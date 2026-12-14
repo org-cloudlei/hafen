@@ -1,0 +1,59 @@
+name: Guest kernel
+
+# Builds the guest kernel twice and fails unless both Images are bit-for-bit identical.
+# A kernel build takes minutes, so it only runs when the kernel inputs change, or on demand.
+on:
+  push:
+    branches: [main]
+    paths:
+      - guest/kernel/**
+      - xtask/src/kernel.rs
+      - .github/workflows/kernel.yml
+  pull_request:
+    paths:
+      - guest/kernel/**
+      - xtask/src/kernel.rs
+      - .github/workflows/kernel.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned by commit SHA; Dependabot keeps them up to date.
+jobs:
+  build:
+    name: Build + reproducibility (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build twice and compare
+        run: cargo xtask kernel --verify
+      - name: Summary
+        run: |
+          {
+            echo "### Guest kernel"
+            echo '```'
+            cat target/kernel/Image.sha256
+            echo '```'
+            echo "Image size: $(stat -c %s target/kernel/Image) bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-kernel
+          path: |
+            target/kernel/Image
+            target/kernel/Image.sha256
+            target/kernel/config
+            target/kernel/System.map
+          if-no-files-found: error
+          retention-days: 14

@@ -7,6 +7,6 @@ Everything that runs in the Linux VM. Target architecture: `aarch64-unknown-linu
   - Reaps zombies; `SIGTERM`/`SIGPWR` power off, `SIGINT` (Ctrl-Alt-Del) reboots, both after an orderly stop (SIGTERM, grace period, SIGKILL).
   - Serves the control channel on vsock port 1024 (`hafen-guest-api`, `proto/hafen/guest/v1/control.proto`): `Ping`, `GetInfo`, `Shutdown`.
   - Log level via the kernel command line, e.g. `HAFEN_LOG=debug`.
-  - Test in a real VM: `cargo xtask vm-test --kernel <Image>` (packs it as `/init` into an initramfs, see `crates/hafen-vmm/README.md`).
-- `kernel/`: kernel config, patches and build scripts (Phase 0)
+  - Test in a real VM: `cargo xtask vm-test` (uses `target/kernel/Image` by default; packs it as `/init` into an initramfs, see `crates/hafen-vmm/README.md`).
+- `kernel/`: guest kernel (pinned Linux LTS, minimal config fragments, reproducible Docker build). Build: `cargo xtask kernel` → `target/kernel/Image`. Details in `kernel/README.md`.
 - `rootfs/`: minimal root file system (Phase 0)

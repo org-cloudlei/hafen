@@ -9,6 +9,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod kernel;
+
 const GUEST_TARGET: &str = "aarch64-unknown-linux-musl";
 
 const HELP: &str = "\
@@ -19,16 +21,19 @@ Commands:
   ci            Run all CI checks locally: fmt, clippy (host + guest), tests, cargo-deny
   fmt           Format the code
   guest         Build hafen-init for the guest VM (static, aarch64-linux-musl)
+  kernel [--verify] [--jobs N]
+                Build the guest kernel in Docker → target/kernel/Image (uncompressed arm64);
+                --verify builds it twice from scratch and fails unless both are identical
   sign [--release]
                 Ad-hoc sign hafend with entitlements (required for Virtualization.framework)
   initramfs [--init <path>]
                 Pack hafen-init as /init into a test initramfs (builds it unless --init)
   vm-test [--kernel <path>]
-                Boot a real VM with hafen-init and test it over vsock (kernel from --kernel
-                or HAFEN_TEST_KERNEL, see crates/hafen-vmm/README.md)
+                Boot a real VM with hafen-init and test it over vsock (kernel from --kernel,
+                HAFEN_TEST_KERNEL or target/kernel/Image, see crates/hafen-vmm/README.md)
 ";
 
-type Result<T = ()> = std::result::Result<T, String>;
+pub(crate) type Result<T = ()> = std::result::Result<T, String>;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -37,6 +42,7 @@ fn main() -> ExitCode {
         Some("ci") => ci(),
         Some("fmt") => cargo(&["fmt", "--all"]),
         Some("guest") => guest(),
+        Some("kernel") => kernel::kernel(&args[1..]),
         Some("sign") => sign(args.iter().any(|a| a == "--release")),
         Some(command @ ("initramfs" | "vm-test" | "run-signed")) => vm::main(command, &args[1..]),
         Some("-h" | "--help" | "help") | None => {
@@ -54,14 +60,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask lives inside the workspace")
         .to_path_buf()
 }
 
-fn run(program: &str, args: &[&str]) -> Result {
+pub(crate) fn run(program: &str, args: &[&str]) -> Result {
     eprintln!("$ {program} {}", args.join(" "));
     let status = Command::new(program)
         .args(args)

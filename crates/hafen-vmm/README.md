@@ -34,7 +34,8 @@ powers the VM off by itself. It also covers pause/resume, a host stop and a rest
 `#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
 
 ```sh
-cargo xtask vm-test --kernel /path/to/Image   # or: HAFEN_TEST_KERNEL=/path/to/Image cargo xtask vm-test
+cargo xtask kernel    # once: builds Hafen's guest kernel → target/kernel/Image (needs Docker)
+cargo xtask vm-test   # or: cargo xtask vm-test --kernel /path/to/Image, or HAFEN_TEST_KERNEL=…
 ```
 
 `vm-test` builds `hafen-init` (`cargo xtask guest`), packs the initramfs
@@ -44,25 +45,15 @@ which signs the test binary with the entitlement before it starts.
 
 ### Kernel
 
-Until Hafen builds its own kernel (#12), any arm64 kernel works that
+The default is Hafen's own guest kernel (`guest/kernel`, built with `cargo xtask kernel`). Any
+other arm64 kernel passed with `--kernel` must
 
-- is an **uncompressed** arm64 `Image` (Virtualization.framework does not decompress; `file` says
+- be an **uncompressed** arm64 `Image` (Virtualization.framework does not decompress; `file` says
   "Linux kernel ARM64 boot executable Image"),
-- has `CONFIG_VIRTIO_PCI`, `CONFIG_VIRTIO_CONSOLE`, `CONFIG_VSOCKETS` and
+- have `CONFIG_VIRTIO_PCI`, `CONFIG_VIRTIO_CONSOLE`, `CONFIG_VSOCKETS` and
   `CONFIG_VIRTIO_VSOCKETS` **built in** (`=y`): the initramfs contains no modules,
-- has `CONFIG_DEVTMPFS`, `CONFIG_TMPFS` and `CONFIG_BLK_DEV_INITRD`.
+- have `CONFIG_DEVTMPFS`, `CONFIG_TMPFS` and `CONFIG_BLK_DEV_INITRD`.
 
-Tested with the Kata Containers guest kernel 6.18.62 from the 38 MB "substrate" release tarball
-(distribution kernels such as Debian or LinuxKit build vsock as a module and do not work):
-
-```sh
-mkdir -p ~/hafen-kernel && cd ~/hafen-kernel
-curl -LO https://github.com/kata-containers/kata-containers/releases/download/4.4.0/kata-static-substrate-4.4.0-arm64.tar.zst
-# sha256: 227cb3de0e98da47d5d9b3c48f263aa81e232345e6b1ce56de4dc374cf178e41
-zstd -dc kata-static-substrate-4.4.0-arm64.tar.zst \
-  | tar xf - ./opt/kata/share/kata-containers/vmlinux-6.18.62-211
-mv opt/kata/share/kata-containers/vmlinux-6.18.62-211 Image && rm -rf opt
-cargo xtask vm-test --kernel ~/hafen-kernel/Image
-```
+Distribution kernels such as Debian or LinuxKit build vsock as a module and do not work.
 
 Do not commit kernels or initramfs images.

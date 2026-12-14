@@ -14,6 +14,8 @@ const ENTITLEMENTS: &str = "crates/hafend/entitlements.plist";
 const GUEST_INIT: &str = "target/aarch64-unknown-linux-musl/dist/hafen-init";
 /// Where `cargo xtask initramfs` writes the archive, relative to the workspace root.
 const INITRAMFS: &str = "target/aarch64-unknown-linux-musl/dist/initramfs.cpio";
+/// Where `cargo xtask kernel` puts the guest kernel, relative to the workspace root.
+const KERNEL: &str = "target/kernel/Image";
 /// `e_machine` of aarch64 ELF files.
 const EM_AARCH64: u16 = 183;
 
@@ -113,11 +115,14 @@ fn initramfs(init: Option<&str>) -> Result {
 }
 
 fn vm_test(kernel: Option<String>) -> Result {
+    // Default: Hafen's own kernel from `cargo xtask kernel`, if it has been built.
+    let built = root().join(KERNEL);
     let kernel = kernel
         .or_else(|| env::var("HAFEN_TEST_KERNEL").ok())
+        .or_else(|| built.is_file().then(|| built.display().to_string()))
         .ok_or(
-            "no kernel: pass --kernel <path> or set HAFEN_TEST_KERNEL \
-                (see crates/hafen-vmm/README.md)",
+            "no kernel: run `cargo xtask kernel` first, or pass --kernel <path> \
+                or set HAFEN_TEST_KERNEL (see crates/hafen-vmm/README.md)",
         )?;
     let kernel = fs::canonicalize(&kernel).map_err(|e| format!("kernel {kernel}: {e}"))?;
     initramfs(None)?;
