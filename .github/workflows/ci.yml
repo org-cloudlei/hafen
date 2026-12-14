@@ -74,11 +74,32 @@ jobs:
           tool: cargo-deny
       - run: cargo deny check
 
+  docs:
+    name: Docs · build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: docs
+    env:
+      ASTRO_TELEMETRY_DISABLED: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: docs/.nvmrc
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
   # A single required check for branch protection, so new jobs need no ruleset changes.
   ci-ok:
     name: CI ok
     if: always()
-    needs: [fmt, host, guest, deny]
+    needs: [fmt, host, guest, deny, docs]
     runs-on: ubuntu-latest
     steps:
       # Every needed job must have succeeded. Checking for "failure" or "cancelled" instead lets

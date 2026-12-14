@@ -29,6 +29,7 @@ cargo xtask ci       # check everything CI checks
 | `cargo xtask vm-test [--kernel <Image>]` | Boot a real VM and talk to `hafen-init` over vsock (opt-in; default kernel `target/kernel/Image` from `cargo xtask kernel`) |
 | `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny (not the VM boot test) |
 | `cargo xtask fmt` | Format |
+| `cd docs && npm ci && npm run dev` | Preview the documentation site (Node version in `docs/.nvmrc`, details in [docs/README.md](./docs/README.md)) |
 
 ## Rules
 

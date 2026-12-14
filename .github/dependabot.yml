@@ -21,3 +21,12 @@ updates:
     directory: /guest/kernel
     schedule:
       interval: monthly
+  # Documentation site (docs/, Astro Starlight). Minor and patch updates in one weekly PR.
+  - package-ecosystem: npm
+    directory: /docs
+    schedule:
+      interval: weekly
+    groups:
+      docs-deps:
+        patterns: ["*"]
+        update-types: [minor, patch]
