@@ -125,6 +125,7 @@ fn ci() -> Result {
         "hafen-init",
         "--target",
         GUEST_TARGET,
+        "--all-targets",
         "--locked",
         "--",
         "-D",

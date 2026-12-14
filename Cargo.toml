@@ -17,9 +17,12 @@ publish = false
 hafen-api = { path = "crates/hafen-api" }
 hafen-client = { path = "crates/hafen-client" }
 hafen-core = { path = "crates/hafen-core" }
+hafen-guest-api = { path = "crates/hafen-guest-api" }
 
 # External crates: versions are maintained only here; crates use `{ workspace = true }`.
 anyhow = "1.0.105"
+# Guest only (hafen-init): safe syscall wrappers, so PID 1 needs no `unsafe` of its own.
+nix = { version = "0.32.0", default-features = false }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 prost = "0.14.6"
 protox = "0.10.0"

@@ -1,0 +1,104 @@
+// Control channel between hafend (host) and hafen-init (PID 1 in the guest), version 1.
+//
+// Transport: vsock, the guest listens on `CONTROL_PORT` (see the crate docs). Every message is
+// one frame: a 4-byte big-endian length followed by that many bytes of Protobuf.
+//
+// Flow: the guest sends `GuestMessage.hello` as the first frame on every new connection. After
+// that the host sends `HostMessage.request` frames and the guest answers each one with a
+// `GuestMessage.response` carrying the same `id`.
+//
+// Rules: additive changes only within v1, field numbers are never reused, breaking changes only
+// in a new package (v2). A guest that does not know a request kind answers with
+// `Error.code = ERROR_CODE_UNSUPPORTED`.
+syntax = "proto3";
+
+package hafen.guest.v1;
+
+// Everything the host sends to the guest.
+message HostMessage {
+  oneof message {
+    Request request = 1;
+  }
+}
+
+// Everything the guest sends to the host.
+message GuestMessage {
+  oneof message {
+    Hello hello = 1;
+    Response response = 2;
+  }
+}
+
+// First frame on every connection. A connection that delivers it means the guest is up.
+message Hello {
+  // `PROTOCOL_VERSION` of the guest. Bumped only together with a new package.
+  uint32 protocol_version = 1;
+  // Version of hafen-init (Cargo package version).
+  string init_version = 2;
+}
+
+message Request {
+  // Chosen by the host, echoed in the matching `Response`.
+  uint64 id = 1;
+  oneof kind {
+    PingRequest ping = 2;
+    GetInfoRequest get_info = 3;
+    ShutdownRequest shutdown = 4;
+  }
+}
+
+message Response {
+  uint64 id = 1;
+  oneof kind {
+    PingResponse ping = 2;
+    GetInfoResponse get_info = 3;
+    ShutdownResponse shutdown = 4;
+    Error error = 15;
+  }
+}
+
+message PingRequest {}
+message PingResponse {}
+
+message GetInfoRequest {}
+
+message GetInfoResponse {
+  string init_version = 1;
+  // Guest kernel release (`uname -r`).
+  string kernel_release = 2;
+  // Time since the guest kernel booted.
+  uint64 uptime_ms = 3;
+}
+
+// Stops every process in the guest and then powers the VM off or reboots it.
+// The guest answers first, then closes all control connections.
+message ShutdownRequest {
+  ShutdownAction action = 1;
+  // How long processes get between SIGTERM and SIGKILL. 0 means the guest's default.
+  // The guest caps very large values.
+  uint32 grace_period_ms = 2;
+}
+
+enum ShutdownAction {
+  // Treated as power off.
+  SHUTDOWN_ACTION_UNSPECIFIED = 0;
+  SHUTDOWN_ACTION_POWER_OFF = 1;
+  SHUTDOWN_ACTION_REBOOT = 2;
+}
+
+message ShutdownResponse {}
+
+message Error {
+  ErrorCode code = 1;
+  string message = 2;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  // The request kind is unknown to this guest (newer host, older guest).
+  ERROR_CODE_UNSUPPORTED = 1;
+  // The request is malformed.
+  ERROR_CODE_INVALID = 2;
+  // The guest is already shutting down.
+  ERROR_CODE_SHUTTING_DOWN = 3;
+}
