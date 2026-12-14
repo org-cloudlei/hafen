@@ -3,14 +3,18 @@
 //! The event loop in `pid1` reads frames, passes each [`HostMessage`] to [`handle`] and sends
 //! the reply back. Everything here is platform-independent, so it is tested on the host.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use hafen_guest_api::PROTOCOL_VERSION;
 use hafen_guest_api::v1::{
-    Error, ErrorCode, GetInfoResponse, GuestMessage, Hello, HostMessage, PingResponse, Response,
+    self, AddPortMappingsRequest, AddPortMappingsResponse, Error, ErrorCode, GetInfoResponse,
+    GuestMessage, Hello, HostMessage, IpFamily, ListPortMappingsResponse, PingResponse,
+    PortProtocol, RemovePortMappingsRequest, RemovePortMappingsResponse, Response,
     ShutdownResponse, guest_message, host_message, request, response,
 };
 
+use crate::ports::{self, Family, Firewall, PortError, PortForwarding, Protocol, Selector};
 use crate::shutdown::ShutdownPlan;
 
 /// Version of `hafen-init`, reported in `Hello` and `GetInfo`.
@@ -47,9 +51,15 @@ pub fn hello() -> GuestMessage {
 
 /// Handles one message from the host.
 ///
+/// `info` is called only for `GetInfo`; port requests change `ports`.
+///
 /// Returns `None` for messages that carry no request (an envelope variant from a newer host):
 /// there is no request id to answer, so they are ignored.
-pub fn handle(message: HostMessage, info: impl FnOnce() -> GuestInfo) -> Option<Handled> {
+pub fn handle(
+    message: HostMessage,
+    info: impl FnOnce() -> GuestInfo,
+    ports: &mut PortForwarding<impl Firewall>,
+) -> Option<Handled> {
     let host_message::Message::Request(request) = message.message?;
     let id = request.id;
     let (kind, shutdown) = match request.kind {
@@ -70,6 +80,16 @@ pub fn handle(message: HostMessage, info: impl FnOnce() -> GuestInfo) -> Option<
             response::Kind::Shutdown(ShutdownResponse {}),
             Some(ShutdownPlan::from_request(&shutdown)),
         ),
+        Some(request::Kind::AddPortMappings(add)) => (add_port_mappings(add, ports), None),
+        Some(request::Kind::RemovePortMappings(remove)) => {
+            (remove_port_mappings(&remove, ports), None)
+        }
+        Some(request::Kind::ListPortMappings(_)) => (
+            response::Kind::ListPortMappings(ListPortMappingsResponse {
+                mappings: ports.list().iter().map(to_wire).collect(),
+            }),
+            None,
+        ),
         None => (
             error(
                 ErrorCode::Unsupported,
@@ -89,6 +109,122 @@ pub fn handle(message: HostMessage, info: impl FnOnce() -> GuestInfo) -> Option<
     })
 }
 
+fn add_port_mappings(
+    add: AddPortMappingsRequest,
+    ports: &mut PortForwarding<impl Firewall>,
+) -> response::Kind {
+    let requests = match add
+        .mappings
+        .into_iter()
+        .map(from_wire)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(requests) => requests,
+        Err(message) => return error(ErrorCode::Invalid, &message),
+    };
+    match ports.add(requests) {
+        Ok(added) => response::Kind::AddPortMappings(AddPortMappingsResponse {
+            mappings: added.iter().map(to_wire).collect(),
+        }),
+        Err(port_error) => port_error_kind(&port_error),
+    }
+}
+
+fn remove_port_mappings(
+    remove: &RemovePortMappingsRequest,
+    ports: &mut PortForwarding<impl Firewall>,
+) -> response::Kind {
+    let selectors = match remove
+        .keys
+        .iter()
+        .map(selector_from_wire)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(selectors) => selectors,
+        Err(message) => return error(ErrorCode::Invalid, &message),
+    };
+    match ports.remove(&selectors, &remove.owner) {
+        Ok(removed) => response::Kind::RemovePortMappings(RemovePortMappingsResponse {
+            removed: removed.iter().map(to_wire).collect(),
+        }),
+        Err(port_error) => port_error_kind(&port_error),
+    }
+}
+
+fn port_error_kind(port_error: &PortError) -> response::Kind {
+    let code = match port_error {
+        PortError::Invalid(_) => ErrorCode::Invalid,
+        PortError::Conflict(_) => ErrorCode::Conflict,
+        PortError::Firewall(_) => ErrorCode::Internal,
+    };
+    error(code, &port_error.to_string())
+}
+
+fn protocol_from_wire(protocol: i32) -> Result<Protocol, String> {
+    match PortProtocol::try_from(protocol) {
+        Ok(PortProtocol::Tcp) => Ok(Protocol::Tcp),
+        Ok(PortProtocol::Udp) => Ok(Protocol::Udp),
+        Ok(PortProtocol::Unspecified) | Err(_) => {
+            Err(format!("unsupported port protocol {protocol}"))
+        }
+    }
+}
+
+fn port_from_wire(port: u32, what: &str) -> Result<u16, String> {
+    u16::try_from(port).map_err(|_| format!("{what} {port} out of range"))
+}
+
+fn from_wire(mapping: v1::PortMapping) -> Result<ports::Request, String> {
+    let protocol = protocol_from_wire(mapping.protocol)?;
+    let target_address: IpAddr = mapping
+        .target_address
+        .parse()
+        .map_err(|_| format!("invalid target address {:?}", mapping.target_address))?;
+    let published_port = match port_from_wire(mapping.published_port, "published port")? {
+        0 => None,
+        port => Some(port),
+    };
+    Ok(ports::Request {
+        protocol,
+        published_port,
+        target_address,
+        target_port: port_from_wire(mapping.target_port, "target port")?,
+        owner: mapping.owner,
+    })
+}
+
+fn selector_from_wire(key: &v1::PortMappingKey) -> Result<Selector, String> {
+    let family = match IpFamily::try_from(key.family) {
+        Ok(IpFamily::Unspecified) => None,
+        Ok(IpFamily::Ipv4) => Some(Family::Ipv4),
+        Ok(IpFamily::Ipv6) => Some(Family::Ipv6),
+        Err(_) => return Err(format!("unsupported address family {}", key.family)),
+    };
+    let port = port_from_wire(key.published_port, "published port")?;
+    if port == 0 {
+        return Err("published port 0".to_owned());
+    }
+    Ok(Selector {
+        protocol: protocol_from_wire(key.protocol)?,
+        family,
+        port,
+    })
+}
+
+fn to_wire(mapping: &ports::Mapping) -> v1::PortMapping {
+    let protocol = match mapping.protocol {
+        Protocol::Tcp => PortProtocol::Tcp,
+        Protocol::Udp => PortProtocol::Udp,
+    };
+    v1::PortMapping {
+        protocol: protocol.into(),
+        published_port: u32::from(mapping.published_port),
+        target_address: mapping.target_address.to_string(),
+        target_port: u32::from(mapping.target_port),
+        owner: mapping.owner.clone(),
+    }
+}
+
 fn error(code: ErrorCode, message: &str) -> response::Kind {
     response::Kind::Error(Error {
         code: code.into(),
@@ -106,11 +242,61 @@ pub fn parse_proc_uptime(content: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use hafen_guest_api::v1::{
-        GetInfoRequest, PingRequest, Request, ShutdownAction, ShutdownRequest,
+        GetInfoRequest, ListPortMappingsRequest, PingRequest, PortMappingKey, Request,
+        ShutdownAction, ShutdownRequest,
     };
 
     use super::*;
     use crate::shutdown::{DEFAULT_GRACE_PERIOD, PowerAction};
+
+    /// Records the applied states; fails while `fail` is set.
+    #[derive(Debug, Default)]
+    struct FakeFirewall {
+        applied: Vec<Vec<ports::Mapping>>,
+        fail: bool,
+    }
+
+    impl Firewall for FakeFirewall {
+        fn apply(&mut self, mappings: &[ports::Mapping]) -> Result<(), String> {
+            if self.fail {
+                return Err("rejected".to_owned());
+            }
+            self.applied.push(mappings.to_vec());
+            Ok(())
+        }
+    }
+
+    fn no_ports() -> PortForwarding<FakeFirewall> {
+        PortForwarding::new(FakeFirewall::default())
+    }
+
+    /// Handles `kind` as request 1 and returns the reply kind.
+    fn call(ports: &mut PortForwarding<FakeFirewall>, kind: request::Kind) -> response::Kind {
+        let handled = handle(request(1, Some(kind)), no_info, ports).expect("reply");
+        assert_eq!(handled.shutdown, None);
+        response_kind(&handled, 1).clone()
+    }
+
+    fn wire(protocol: PortProtocol, published: u32, target: &str, port: u32) -> v1::PortMapping {
+        v1::PortMapping {
+            protocol: protocol.into(),
+            published_port: published,
+            target_address: target.to_owned(),
+            target_port: port,
+            owner: "c1".to_owned(),
+        }
+    }
+
+    fn add(mappings: Vec<v1::PortMapping>) -> request::Kind {
+        request::Kind::AddPortMappings(AddPortMappingsRequest { mappings })
+    }
+
+    fn error_code(kind: &response::Kind) -> ErrorCode {
+        let response::Kind::Error(error) = kind else {
+            panic!("expected an error, got {kind:?}");
+        };
+        error.code()
+    }
 
     fn request(id: u64, kind: Option<request::Kind>) -> HostMessage {
         HostMessage {
@@ -151,6 +337,7 @@ mod tests {
         let handled = handle(
             request(42, Some(request::Kind::Ping(PingRequest {}))),
             no_info,
+            &mut no_ports(),
         )
         .expect("reply");
         assert_eq!(
@@ -165,6 +352,7 @@ mod tests {
         let handled = handle(
             request(1, Some(request::Kind::GetInfo(GetInfoRequest {}))),
             info,
+            &mut no_ports(),
         )
         .expect("reply");
         assert_eq!(
@@ -183,8 +371,12 @@ mod tests {
             action: ShutdownAction::Reboot.into(),
             grace_period_ms: 0,
         };
-        let handled =
-            handle(request(9, Some(request::Kind::Shutdown(shutdown))), no_info).expect("reply");
+        let handled = handle(
+            request(9, Some(request::Kind::Shutdown(shutdown))),
+            no_info,
+            &mut no_ports(),
+        )
+        .expect("reply");
         assert_eq!(
             response_kind(&handled, 9),
             &response::Kind::Shutdown(ShutdownResponse {})
@@ -200,7 +392,7 @@ mod tests {
 
     #[test]
     fn unknown_request_kind_is_unsupported() {
-        let handled = handle(request(5, None), no_info).expect("reply");
+        let handled = handle(request(5, None), no_info, &mut no_ports()).expect("reply");
         let response::Kind::Error(error) = response_kind(&handled, 5) else {
             panic!("expected an error");
         };
@@ -210,7 +402,158 @@ mod tests {
 
     #[test]
     fn message_without_request_is_ignored() {
-        assert_eq!(handle(HostMessage::default(), no_info), None);
+        assert_eq!(
+            handle(HostMessage::default(), no_info, &mut no_ports()),
+            None
+        );
+    }
+
+    #[test]
+    fn add_list_and_remove_port_mappings() {
+        let mut ports = no_ports();
+        let reply = call(
+            &mut ports,
+            add(vec![
+                wire(PortProtocol::Tcp, 8080, "10.88.0.2", 80),
+                wire(PortProtocol::Udp, 0, "fd00:88::2", 53),
+            ]),
+        );
+        let expected = vec![
+            wire(PortProtocol::Tcp, 8080, "10.88.0.2", 80),
+            wire(PortProtocol::Udp, 32768, "fd00:88::2", 53),
+        ];
+        assert_eq!(
+            reply,
+            response::Kind::AddPortMappings(AddPortMappingsResponse {
+                mappings: expected.clone(),
+            })
+        );
+        assert_eq!(ports.firewall().applied.len(), 1);
+
+        let reply = call(
+            &mut ports,
+            request::Kind::ListPortMappings(ListPortMappingsRequest {}),
+        );
+        assert_eq!(
+            reply,
+            response::Kind::ListPortMappings(ListPortMappingsResponse { mappings: expected })
+        );
+
+        let reply = call(
+            &mut ports,
+            request::Kind::RemovePortMappings(RemovePortMappingsRequest {
+                keys: vec![PortMappingKey {
+                    protocol: PortProtocol::Tcp.into(),
+                    family: IpFamily::Ipv4.into(),
+                    published_port: 8080,
+                }],
+                owner: String::new(),
+            }),
+        );
+        assert_eq!(
+            reply,
+            response::Kind::RemovePortMappings(RemovePortMappingsResponse {
+                removed: vec![wire(PortProtocol::Tcp, 8080, "10.88.0.2", 80)],
+            })
+        );
+        assert_eq!(ports.list().len(), 1);
+    }
+
+    #[test]
+    fn malformed_port_mappings_are_invalid() {
+        let mut ports = no_ports();
+        for mapping in [
+            wire(PortProtocol::Unspecified, 80, "10.88.0.2", 80),
+            wire(PortProtocol::Tcp, 70_000, "10.88.0.2", 80),
+            wire(PortProtocol::Tcp, 80, "10.88.0.2", 70_000),
+            wire(PortProtocol::Tcp, 80, "not-an-address", 80),
+            wire(PortProtocol::Tcp, 80, "127.0.0.1", 80),
+            v1::PortMapping {
+                protocol: 9,
+                ..wire(PortProtocol::Tcp, 80, "10.88.0.2", 80)
+            },
+        ] {
+            let reply = call(&mut ports, add(vec![mapping.clone()]));
+            assert_eq!(error_code(&reply), ErrorCode::Invalid, "{mapping:?}");
+        }
+        for key in [
+            PortMappingKey {
+                protocol: PortProtocol::Tcp.into(),
+                family: 7,
+                published_port: 80,
+            },
+            PortMappingKey {
+                protocol: PortProtocol::Tcp.into(),
+                family: IpFamily::Unspecified.into(),
+                published_port: 0,
+            },
+            PortMappingKey {
+                protocol: PortProtocol::Unspecified.into(),
+                family: IpFamily::Unspecified.into(),
+                published_port: 80,
+            },
+        ] {
+            let reply = call(
+                &mut ports,
+                request::Kind::RemovePortMappings(RemovePortMappingsRequest {
+                    keys: vec![key],
+                    owner: String::new(),
+                }),
+            );
+            assert_eq!(error_code(&reply), ErrorCode::Invalid, "{key:?}");
+        }
+        assert_eq!(ports.firewall().applied.len(), 0);
+    }
+
+    #[test]
+    fn taken_port_is_a_conflict() {
+        let mut ports = no_ports();
+        call(
+            &mut ports,
+            add(vec![wire(PortProtocol::Tcp, 8080, "10.88.0.2", 80)]),
+        );
+        let reply = call(
+            &mut ports,
+            add(vec![wire(PortProtocol::Tcp, 8080, "10.88.0.3", 80)]),
+        );
+        assert_eq!(error_code(&reply), ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn firewall_failure_is_internal() {
+        let mut ports = PortForwarding::new(FakeFirewall {
+            fail: true,
+            ..FakeFirewall::default()
+        });
+        let reply = call(
+            &mut ports,
+            add(vec![wire(PortProtocol::Tcp, 8080, "10.88.0.2", 80)]),
+        );
+        assert_eq!(error_code(&reply), ErrorCode::Internal);
+        assert_eq!(ports.list().len(), 0);
+    }
+
+    #[test]
+    fn remove_by_owner_removes_everything_of_that_owner() {
+        let mut ports = no_ports();
+        call(
+            &mut ports,
+            add(vec![
+                wire(PortProtocol::Tcp, 80, "10.88.0.2", 80),
+                wire(PortProtocol::Udp, 80, "10.88.0.2", 80),
+            ]),
+        );
+        let response::Kind::RemovePortMappings(reply) = call(
+            &mut ports,
+            request::Kind::RemovePortMappings(RemovePortMappingsRequest {
+                keys: Vec::new(),
+                owner: "c1".to_owned(),
+            }),
+        ) else {
+            panic!("expected a remove response");
+        };
+        assert_eq!(reply.removed.len(), 2);
+        assert_eq!(ports.list().len(), 0);
     }
 
     #[test]

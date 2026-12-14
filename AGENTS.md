@@ -52,13 +52,13 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | `crates/hafen-cli` | CLI `hafen` (clap), JSON output via `--json`; benchmark harness in `src/bench/` | `version`, `doctor`, `status`, `bench` |
 | `crates/hafen-api` | gRPC API, `proto/hafen/v1/*.proto`, codegen via `protox` (no `protoc` needed) | `SystemService` |
 | `crates/hafen-client` | gRPC client over the Unix socket, used by app, CLI, TUI, MCP | works |
-| `crates/hafen-guest-api` | Control protocol hafend ↔ hafen-init: `proto/hafen/guest/v1/control.proto`, length-prefixed frames over vsock; host-side `ControlClient` (connect with retry, typed calls) behind feature `client` | `Ping`, `GetInfo`, `Shutdown`; client works |
+| `crates/hafen-guest-api` | Control protocol hafend ↔ hafen-init: `proto/hafen/guest/v1/control.proto`, length-prefixed frames over vsock; host-side `ControlClient` (connect with retry, typed calls) behind feature `client` | `Ping`, `GetInfo`, `Shutdown`, port mappings; client works |
 | `crates/hafen-api-docker` | Docker Engine API (Moby-compatible) | scaffold |
 | `crates/hafen-vmm` | `Hypervisor`/`VirtualMachine` traits (platform-independent), Virtualization.framework backend (`vz`, objc2) | boots `hafen-init`, vsock works |
 | `crates/hafen-net` / `-fs` / `-dns` / `-k8s` / `-mcp` | Networking, file system, domains/CA, Kubernetes, MCP | scaffold |
 | `crates/hafen-helper` | Minimal privileged helper | scaffold |
 | `crates/hafen-ui` / `hafen-app` | GPUI components / desktop app | scaffold, GPUI not added yet |
-| `guest/hafen-init` | PID 1 inside the VM: mounts, reaping, signals, vsock control channel, power-off | boots in a VZ VM (`cargo xtask vm-test`) |
+| `guest/hafen-init` | PID 1 inside the VM: mounts, reaping, signals, vsock control channel, power-off, published ports (nftables DNAT over netlink) | boots in a VZ VM (`cargo xtask vm-test`) |
 | `guest/kernel` | Guest kernel: pinned Linux LTS, config fragments, reproducible Docker build (`README.md` there) | builds reproducibly, boots under VZ (`cargo xtask vm-test`) |
 | `xtask/` | Build automation, deliberately dependency-free | done |
 | `rfcs/` | RFC process and template | done |
@@ -121,7 +121,7 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - Test binaries that create VMs need the entitlement, too: `cargo xtask vm-test` signs them via a cargo runner (`xtask run-signed`). Running them with `--ignored` but unsigned fails with an entitlement error.
 - Virtualization.framework boots only **uncompressed** arm64 kernels, and the test initramfs has no modules: virtio-vsock and virtio-console must be built in. Never call a `VzVm` from its own dispatch queue (deadlock).
 - `com.apple.vm.networking` (vmnet bridging) must be requested from Apple and needs a Developer ID certificate. Do not add it to the entitlements until it is granted.
-- Running `hafen-init` on the Mac deliberately exits with an error; check guest code only via the Linux target. Its pure logic (`control`, `mounts`, `shutdown`) is tested on the Mac; the Linux runtime (`pid1`) and `tests/connection.rs` only run on Linux (CI guest job).
+- Running `hafen-init` on the Mac deliberately exits with an error; check guest code only via the Linux target. Its pure logic (`control`, `mounts`, `nftables`, `ports`, `shutdown`) is tested on the Mac; the Linux runtime (`pid1`, `netlink`) and `tests/connection.rs`, `tests/nftables.rs` only run on Linux (CI guest job). `tests/nftables.rs` loads the ruleset into a real kernel inside an unprivileged user + network namespace (`unshare`) and skips itself where user namespaces or `NETLINK_NETFILTER` (qemu-user) are unavailable; with `nft` installed it also compares the loaded ruleset with `nftables::render`.
 - `cargo xtask guest` needs `cargo-zigbuild` and `zig` (`brew bundle`). CI builds natively on an ARM Linux runner instead.
 - `docs/` is a Node project, not part of the Cargo workspace or `cargo xtask ci`; CI builds it in its own job. Its `.npmrc` sets `ignore-scripts` and `save-exact`; add npm dependencies with an exact version and check their license (same allow-list spirit as `deny.toml`). Link between pages with relative links (`../cli/`), since the site may be served under a base path.
 - Unix socket paths on macOS are limited to 104 bytes; `hafend` refuses longer paths.

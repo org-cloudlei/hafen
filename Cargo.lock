@@ -428,6 +428,7 @@ dependencies = [
  "anyhow",
  "hafen-guest-api",
  "nix",
+ "thiserror",
  "tracing",
  "tracing-subscriber",
 ]
