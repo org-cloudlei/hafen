@@ -1,0 +1,84 @@
+# Hafen ⚓
+
+[![CI](https://github.com/org-cloudlei/hafen/actions/workflows/ci.yml/badge.svg)](https://github.com/org-cloudlei/hafen/actions/workflows/ci.yml) [![CodeQL](https://github.com/org-cloudlei/hafen/actions/workflows/codeql.yml/badge.svg)](https://github.com/org-cloudlei/hafen/actions/workflows/codeql.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/org-cloudlei/hafen/badge)](https://scorecard.dev/viewer/?uri=github.com/org-cloudlei/hafen) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
+
+> The fastest and most beautiful way to run containers and Kubernetes on the Mac.
+> Open source and free, including for companies. Linux and Windows will follow.
+
+**Hafen** is an open-source container platform for developers. It replaces
+Docker Desktop and OrbStack with an engine, a CLI and a fast desktop app,
+written entirely in Rust (app built with [GPUI](https://gpui.rs)).
+
+## Why Hafen?
+
+| | Hafen (v1.0 target) | Kiri¹ | OrbStack | Docker Desktop |
+|---|---|---|---|---|
+| Open source | ✅ Apache-2.0 | ✅ | ❌ | ❌ |
+| Free for companies too | ✅ | ✅ | ❌ | ❌ |
+| macOS / Windows / Linux | ✅ / planned / planned | ✅ / ✅ / ✅ | ✅ / ❌ / ❌ | ✅ / ✅ / ✅ |
+| Port throughput (macOS) | **≥ 40 Gbit/s** | user-space proxy | – | – |
+| `docker run` via the API, p50 (macOS) | **≤ 5 ms** (stretch: ≤ 1.5 ms) | 2.55 ms | – | – |
+| Idle RAM (daemon) | **≤ 15 MB** | ~15 MB | – | – |
+| Local domains with HTTPS | ✅ | ✅ | ✅ | ❌ |
+| MCP server for AI agents | ✅ | – | – | – |
+| GPU in containers (macOS) | planned (after v1.0) | ❌ | ❌ | ❌ |
+| Desktop app | Rust/GPUI | native | native (Mac only) | Electron |
+| Reproducible public benchmarks | ✅ CI | self-reported | – | – |
+
+*All Hafen figures are targets, see [PLAN.md](./PLAN.md).*
+*¹ Vendor figures, not yet re-measured with the Hafen harness. Figures for OrbStack and
+Docker Desktop will be measured in Phase 0 and published only after that.*
+
+## Core ideas
+
+- **Compatible first, then fast:** Docker CLI, Compose, buildx, kubectl, Dev Containers and Testcontainers work unchanged. Optimizations land only if the conformance tests stay green.
+- **Measure, don't claim:** public, reproducible benchmarks in CI and conformance tests against the Moby and OCI test suites.
+- **Fast:** minimal VM, custom init process in Rust, port forwarding without a user-space proxy.
+- **Beautiful:** a fast, GPU-rendered desktop app, plus a first-class CLI.
+- **Focus:** macOS (Apple Silicon) done really well first, then Linux and Windows.
+
+## Status
+
+🧭 Phase 0: Foundation. Workspace, CI and tooling are in place; work on the engine and app is starting. The full plan with tech stack, architecture, scope and roadmap is in **[PLAN.md](./PLAN.md)**.
+
+## Planned usage
+
+```sh
+# Installation (planned, macOS 14+ on Apple Silicon)
+brew install --cask hafen
+
+# Migration
+hafen import orbstack              # or: docker-desktop, colima
+
+# Everyday use: your usual docker just works
+docker run --rm -it alpine
+docker compose up
+
+# Extras
+hafen k8s create demo --version latest
+hafen open web                     # opens https://web.hafen.test
+hafen doctor                       # check network, DNS, VPN, certificates
+hafen mcp                          # MCP server for AI agents
+hafen bench                        # reproduce benchmarks locally
+
+# After v1.0
+hafen machine create dev --distro ubuntu
+hafen share 3000                   # public tunnel
+```
+
+## Development
+
+Requirements: Mac with Apple Silicon, macOS 14+, Xcode Command Line Tools, [rustup](https://rustup.rs), Homebrew.
+
+```sh
+brew bundle          # development tools
+cargo xtask setup    # Git hooks, tool check
+cargo xtask ci       # same checks as CI
+cargo run -p hafen-cli -- doctor
+```
+
+Details in [CONTRIBUTING.md](./CONTRIBUTING.md).
+
+## License
+
+Apache-2.0

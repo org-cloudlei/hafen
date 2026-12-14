@@ -1,0 +1,121 @@
+# AGENTS.md: Hafen
+
+Guide for AI agents (Claude Code, Codex, Cursor, Copilot, …) and new contributors.
+This file is the **single source**; `CLAUDE.md` only imports it. Make changes here.
+
+## The project in one sentence
+
+Hafen is an open-source container platform written in Rust (engine, CLI, GPUI desktop app) that
+replaces Docker Desktop and OrbStack. **`PLAN.md` is authoritative** for scope, architecture, SLOs
+and decisions (ADR-001 to ADR-011). If something here contradicts it, `PLAN.md` wins; ask instead of guessing.
+
+Status: **Phase 0 (Foundation).** Most crates are scaffolds.
+
+## Platform: built on the Mac, for the Mac
+
+- v1.0 runs **only on macOS 14+ with Apple Silicon** (ADR-001). No Intel Macs, no Linux or Windows host before v2.0.
+- Development happens on Apple Silicon Macs too. Host target: `aarch64-apple-darwin`, `MACOSX_DEPLOYMENT_TARGET=14.0`, `target-cpu=apple-m1` (see `.cargo/config.toml`).
+- Guest code (`guest/`) is Linux: `aarch64-unknown-linux-musl`, statically linked. It does not run on the Mac.
+- Platform-specific code goes behind traits (`Hypervisor`, `NetBackend`, `FsBackend`) so Linux and Windows can follow later without a rewrite. Wrap macOS code in `#[cfg(target_os = "macos")]`.
+
+## Commands
+
+| Purpose | Command |
+|---|---|
+| Install tools | `brew bundle` |
+| Git hooks + tool check | `cargo xtask setup` |
+| **Run every CI check** | `cargo xtask ci` |
+| Format | `cargo xtask fmt` |
+| Build host crates | `cargo build` |
+| Test one crate | `cargo nextest run -p <crate>` |
+| Run the CLI | `cargo run -p hafen-cli -- doctor --json` |
+| Sign + start the daemon | `cargo xtask sign && target/debug/hafend` |
+| Query the daemon | `cargo run -p hafen-cli -- status` |
+| Build the guest init | `cargo xtask guest` → `target/aarch64-unknown-linux-musl/dist/hafen-init` |
+| Lint guest code | `cargo clippy -p hafen-init --target aarch64-unknown-linux-musl -- -D warnings` |
+
+`cargo build` and `cargo test` without `-p` only cover the `default-members` (`crates/*`), not
+`guest/` and `xtask/`. `cargo xtask ci` and `--workspace` cover everything.
+
+## Layout
+
+| Path | Contents | Status |
+|---|---|---|
+| `crates/hafen-core` | Engine core, state, events, host detection (`host.rs`), paths (`paths.rs`) | started |
+| `crates/hafend` | Daemon (tokio, current_thread); serves gRPC on `~/.hafen/run/hafend.sock` | `GetInfo` works |
+| `crates/hafen-cli` | CLI `hafen` (clap), JSON output via `--json` | `version`, `doctor`, `status` |
+| `crates/hafen-api` | gRPC API, `proto/hafen/v1/*.proto`, codegen via `protox` (no `protoc` needed) | `SystemService` |
+| `crates/hafen-client` | gRPC client over the Unix socket, used by app, CLI, TUI, MCP | works |
+| `crates/hafen-api-docker` | Docker Engine API (Moby-compatible) | scaffold |
+| `crates/hafen-vmm` | Hypervisor trait, Virtualization.framework backend | scaffold |
+| `crates/hafen-net` / `-fs` / `-dns` / `-k8s` / `-mcp` | Networking, file system, domains/CA, Kubernetes, MCP | scaffold |
+| `crates/hafen-helper` | Minimal privileged helper | scaffold |
+| `crates/hafen-ui` / `hafen-app` | GPUI components / desktop app | scaffold, GPUI not added yet |
+| `guest/hafen-init` | PID 1 inside the VM | scaffold |
+| `xtask/` | Build automation, deliberately dependency-free | done |
+| `rfcs/` | RFC process and template | done |
+| `bench/`, `tests/`, `docs/`, `design/` | Benchmarks, E2E, user docs, design | empty |
+
+Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them starts**.
+
+## Architecture rules (not negotiable without an RFC)
+
+- **Compatibility before speed.** Nothing may break Docker semantics.
+- **No FFI between app and daemon.** Every interface (app, CLI, TUI, MCP) speaks gRPC through `hafen-client` (ADR-003). If the app crashes, containers keep running.
+- **One runtime path until v1.0:** containerd + youki in the guest. No fast path (ADR-006).
+- **Virtualization.framework** for v1.0, no custom VMM (ADR-004).
+- **Local domains** under `*.hafen.test`, never `.local` (ADR-007).
+- **Respect the scope tiers** in `PLAN.md` chapter 5: do not pull v1.x or "later" features forward.
+- **Performance changes** need a benchmark that shows the gain **and** green conformance tests.
+- **gRPC API v1:** additive changes only, never reuse field numbers; breaking changes only in `hafen.v2`.
+
+## Code conventions
+
+- **Language:** code, comments, docs, logs, error messages and commit messages are in **English**.
+- **Rust 2024**, toolchain pinned in `rust-toolchain.toml`. Do not change it on your own.
+- **Lints:** Clippy `all` + `pedantic`, CI runs with `-D warnings`. Do not disable lints wholesale; a local `#[allow(clippy::…)]` needs a `reason = "…"`.
+- **`unsafe`** is `deny` workspace-wide. Only FFI crates (`hafen-vmm`, `hafen-helper`, `hafen-init`, possibly `hafen-fs`) opt in with `#![allow(unsafe_code)]`; every block gets a `// SAFETY:` comment.
+- **Errors:** libraries use `thiserror` with their own error types, binaries use `anyhow` with `.context(…)`. No `unwrap()` outside tests; `expect` only with a meaningful message.
+- **Logging:** `tracing` with structured fields (`tracing::info!(container = %id, "started")`), no `println!` except for CLI output. Log filter via `HAFEN_LOG`.
+- **CLI:** every output is also available as JSON (`--json`); exit codes are meaningful.
+- **Resources:** target ≤ 15 MB RAM and 0 % CPU when idle. No polling loops, no timer wakeups > 1/s, no heavy dependencies without a reason.
+- **Formatting:** `rustfmt` (max width 100). The pre-commit hook checks it.
+
+## Dependencies
+
+- Versions **only** in `[workspace.dependencies]` of the root `Cargo.toml`; crates use `foo.workspace = true`.
+- Add internal crates there only once another crate uses them (Cargo warns otherwise).
+- New dependency: justify it in the PR; its license must pass `deny.toml` (`cargo deny check`); no git dependencies.
+- GPUI will be pinned to an **exact version** in the spike; app code reaches it through `hafen-ui`, not directly.
+- `Cargo.lock` is committed; CI builds with `--locked`.
+
+## Tests
+
+- Unit tests live in the module (`#[cfg(test)] mod tests`). New behavior needs tests.
+- Mark platform-dependent tests with `#[cfg(all(target_os = "macos", target_arch = "aarch64"))]`.
+- Keep logic testable: separate system calls from pure logic (example: `MacosVersion::parse` vs. `Host::detect` in `hafen-core/src/host.rs`).
+- End-to-end tests start real binaries (example: `crates/hafend/tests/grpc.rs`). Use short socket paths under `/tmp` (104-byte limit).
+- Test runner: `cargo nextest`; doc tests run separately (`cargo test --doc`).
+
+## Definition of done
+
+1. `cargo xtask ci` is green (fmt, clippy host + guest, tests, cargo-deny).
+2. New behavior has tests.
+3. Affected docs are updated (`README.md`, `CONTRIBUTING.md`, this file for new commands or rules).
+4. Commit message follows [Conventional Commits](https://www.conventionalcommits.org/): `feat(net): …`, `fix(cli): …`, `chore(ci): …`.
+5. The PR references its issue (`Closes #123`) so the milestone and project board stay accurate.
+
+## Pitfalls
+
+- **Virtualization.framework** refuses to work without the `com.apple.security.virtualization` entitlement. Start the daemon via `cargo xtask sign`, not plain `cargo run`, once VM code exists.
+- `com.apple.vm.networking` (vmnet bridging) must be requested from Apple and needs a Developer ID certificate. Do not add it to the entitlements until it is granted.
+- Running `hafen-init` on the Mac deliberately exits with an error; check guest code only via the Linux target.
+- `cargo xtask guest` needs `cargo-zigbuild` and `zig` (`brew bundle`). CI builds natively on an ARM Linux runner instead.
+- Unix socket paths on macOS are limited to 104 bytes; `hafend` refuses longer paths.
+
+## What agents must not do
+
+- Do not commit, push, merge or create releases without an explicit request.
+- Do not weaken `rust-toolchain.toml`, `deny.toml`, workspace lints, CI workflows or repository security settings to make a check pass.
+- Do not put competitor numbers into the README or docs unless they are sourced in `bench/sources.md`.
+- Do not build features outside the current tier or quietly bypass an ADR. Propose an RFC instead (`rfcs/0000-template.md`).

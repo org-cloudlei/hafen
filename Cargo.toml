@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "guest/hafen-init", "xtask"]
+default-members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/org-cloudlei/hafen"
+authors = ["Hafen contributors"]
+publish = false
+
+[workspace.dependencies]
+# Internal crates: add them only once another crate uses them (Cargo warns otherwise).
+hafen-api = { path = "crates/hafen-api" }
+hafen-client = { path = "crates/hafen-client" }
+hafen-core = { path = "crates/hafen-core" }
+
+# External crates: versions are maintained only here; crates use `{ workspace = true }`.
+anyhow = "1.0.105"
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+prost = "0.14.6"
+protox = "0.10.0"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", default-features = false }
+tokio-stream = { version = "0.1.19", default-features = false }
+tonic = { version = "0.14.10", default-features = false }
+tonic-prost = "0.14.10"
+tonic-prost-build = "0.14.10"
+tower = { version = "0.5.3", default-features = false }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"                  # FFI crates (VZ, helper, init) opt in via #![allow]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.dev]
+# Faster builds on the Mac: debug info stays in the .o files (macOS default, set explicitly).
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+debug = "line-tables-only"
+split-debuginfo = "packed"            # produces .dSYM bundles for symbolicated crash reports
+
+# Shipped builds: `cargo build --profile dist`
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,14 @@
+[package]
+name = "xtask"
+description = "Build automation for Hafen (`cargo xtask …`)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# Deliberately dependency-free so `cargo xtask` starts instantly.
+[dependencies]
+
+[lints]
+workspace = true

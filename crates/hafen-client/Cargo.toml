@@ -1,0 +1,21 @@
+[package]
+name = "hafen-client"
+description = "Shared gRPC client for the app, CLI, TUI and MCP server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+hafen-api.workspace = true
+hyper-util.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tonic = { workspace = true, features = ["channel"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

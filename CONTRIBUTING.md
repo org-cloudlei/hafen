@@ -1,0 +1,42 @@
+# Contributing to Hafen
+
+## Requirements
+
+- Mac with **Apple Silicon** and **macOS 14** or later (ADR-001)
+- Xcode Command Line Tools: `xcode-select --install`
+- [rustup](https://rustup.rs) (the Rust version is installed automatically via `rust-toolchain.toml`)
+- [Homebrew](https://brew.sh)
+
+## Getting started
+
+```sh
+brew bundle          # cargo-nextest, cargo-deny, cargo-zigbuild, zig
+cargo xtask setup    # enable Git hooks, check tools
+cargo xtask ci       # check everything CI checks
+```
+
+## Common commands
+
+| Command | Purpose |
+|---|---|
+| `cargo build` | Build host crates (default members, without guest and xtask) |
+| `cargo run -p hafen-cli -- doctor` | Run the CLI |
+| `cargo xtask sign && target/debug/hafend` then `cargo run -p hafen-cli -- status` | Start the daemon and query it over gRPC |
+| `cargo xtask guest` | Build `hafen-init` as a static Linux binary for the guest VM |
+| `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny |
+| `cargo xtask fmt` | Format |
+
+## Rules
+
+- **Compatibility before speed.** An optimization needs a benchmark that shows the gain **and** green conformance tests (PLAN.md, chapter 9).
+- **New features need a tier** (v1.0 / v1.x / later). Larger projects start with an RFC in `rfcs/`.
+- **`unsafe`** is forbidden in the workspace. Crates with FFI (Virtualization.framework, helper, guest init) allow it selectively via `#![allow(unsafe_code)]` and justify every block with a `// SAFETY:` comment.
+- **Dependencies** are versioned only in the workspace `Cargo.toml`. Justify new dependencies in the PR; the license must satisfy `deny.toml`.
+- **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat(net): …`, `fix(cli): …`).
+- **All frontends talk to the gRPC API** via `hafen-client`, no FFI between app and daemon (ADR-003).
+- **Language:** code, comments, docs, logs and error messages are in English.
+
+## Project layout
+
+See [PLAN.md, chapter 14](./PLAN.md#14-repository-structure). Crates for v1.x (e.g. `hafen-machine`)
+are only created once work on them begins.

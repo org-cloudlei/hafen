@@ -1,0 +1,7 @@
+[toolchain]
+# Pinned for reproducible builds. Update deliberately via PR (Dependabot does not cover it).
+channel = "1.100.1"
+components = ["rustfmt", "clippy", "rust-src", "rust-analyzer"]
+# Host: Apple Silicon. Guest (hafen-init): static Linux binary with musl.
+targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-musl"]
+profile = "minimal"

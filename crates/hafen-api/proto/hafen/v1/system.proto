@@ -1,0 +1,19 @@
+// Hafen gRPC API, version 1.
+// Rules: additive changes only within v1, field numbers are never reused,
+// breaking changes only in a new package (v2).
+syntax = "proto3";
+
+package hafen.v1;
+
+service SystemService {
+  // Returns the daemon's version and state.
+  rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+}
+
+message GetInfoRequest {}
+
+message GetInfoResponse {
+  string version = 1;
+  // Is the guest VM currently running (or asleep)?
+  bool vm_running = 2;
+}

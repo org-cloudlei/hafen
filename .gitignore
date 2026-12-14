@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+*.dSYM/
+
+# Editors
+.idea/
+*.swp
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Local artifacts
+/dist/
+/bench/results/
+/guest/kernel/build/
+/guest/rootfs/out/
+.env
+.env.*
+
+# Personal agent settings
+CLAUDE.local.md
+.claude/settings.local.json

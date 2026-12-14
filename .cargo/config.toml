@@ -1,0 +1,14 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+[env]
+# Minimum version per ADR-001: macOS 14 (Sonoma), Apple Silicon only.
+MACOSX_DEPLOYMENT_TARGET = "14.0"
+
+[target.aarch64-apple-darwin]
+# Apple M1 is the oldest supported CPU, so the compiler may use its instruction set.
+rustflags = ["-C", "target-cpu=apple-m1"]
+
+[target.aarch64-unknown-linux-musl]
+# Guest binaries are fully static.
+rustflags = ["-C", "target-feature=+crt-static"]

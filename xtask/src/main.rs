@@ -1,0 +1,195 @@
+//! Build automation: `cargo xtask <command>`.
+//!
+//! Everything CI does can be run locally with the same commands.
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const GUEST_TARGET: &str = "aarch64-unknown-linux-musl";
+
+const HELP: &str = "\
+cargo xtask <command>
+
+Commands:
+  setup         Enable git hooks and check required tools
+  ci            Run all CI checks locally: fmt, clippy (host + guest), tests, cargo-deny
+  fmt           Format the code
+  guest         Build hafen-init for the guest VM (static, aarch64-linux-musl)
+  sign [--release]
+                Ad-hoc sign hafend with entitlements (required for Virtualization.framework)
+";
+
+type Result<T = ()> = std::result::Result<T, String>;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("setup") => setup(),
+        Some("ci") => ci(),
+        Some("fmt") => cargo(&["fmt", "--all"]),
+        Some("guest") => guest(),
+        Some("sign") => sign(args.iter().any(|a| a == "--release")),
+        Some("-h" | "--help" | "help") | None => {
+            print!("{HELP}");
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown command `{other}`\n\n{HELP}")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("xtask: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives inside the workspace")
+        .to_path_buf()
+}
+
+fn run(program: &str, args: &[&str]) -> Result {
+    eprintln!("$ {program} {}", args.join(" "));
+    let status = Command::new(program)
+        .args(args)
+        .current_dir(root())
+        .status()
+        .map_err(|e| format!("`{program}` could not be started: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("`{program} {}` failed", args.join(" ")))
+    }
+}
+
+fn cargo(args: &[&str]) -> Result {
+    run(&env::var("CARGO").unwrap_or_else(|_| "cargo".into()), args)
+}
+
+fn has_cargo_subcommand(name: &str) -> bool {
+    Command::new("cargo")
+        .args([name, "--help"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn has_program(name: &str, version_arg: &str) -> bool {
+    Command::new(name)
+        .arg(version_arg)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn setup() -> Result {
+    run("git", &["config", "core.hooksPath", ".githooks"])?;
+    let mut missing = Vec::new();
+    for tool in ["nextest", "deny", "zigbuild"] {
+        if !has_cargo_subcommand(tool) {
+            missing.push(format!("cargo-{tool}"));
+        }
+    }
+    if !has_program("zig", "version") {
+        missing.push("zig".into());
+    }
+    if missing.is_empty() {
+        eprintln!("✅ All set.");
+        Ok(())
+    } else {
+        Err(format!(
+            "missing: {}\n→ install with: brew bundle",
+            missing.join(", ")
+        ))
+    }
+}
+
+fn ci() -> Result {
+    cargo(&["fmt", "--all", "--check"])?;
+    cargo(&[
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
+    // Check guest code (cfg(target_os = "linux")) against the Linux target. Clippy does not link,
+    // so no cross linker is needed.
+    cargo(&[
+        "clippy",
+        "--package",
+        "hafen-init",
+        "--target",
+        GUEST_TARGET,
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
+    if has_cargo_subcommand("nextest") {
+        cargo(&["nextest", "run", "--workspace", "--locked"])?;
+    } else {
+        eprintln!("note: cargo-nextest missing, falling back to `cargo test` (brew bundle)");
+        cargo(&[
+            "test",
+            "--workspace",
+            "--locked",
+            "--lib",
+            "--bins",
+            "--tests",
+        ])?;
+    }
+    cargo(&["test", "--workspace", "--locked", "--doc"])?;
+    if has_cargo_subcommand("deny") {
+        cargo(&["deny", "check"])?;
+    } else {
+        eprintln!("note: cargo-deny missing, skipping license/advisory checks");
+    }
+    Ok(())
+}
+
+fn guest() -> Result {
+    if !has_cargo_subcommand("zigbuild") {
+        return Err("cargo-zigbuild missing → brew bundle".into());
+    }
+    cargo(&[
+        "zigbuild",
+        "--package",
+        "hafen-init",
+        "--target",
+        GUEST_TARGET,
+        "--profile",
+        "dist",
+    ])?;
+    eprintln!("→ target/{GUEST_TARGET}/dist/hafen-init");
+    Ok(())
+}
+
+fn sign(release: bool) -> Result {
+    let profile = if release { "release" } else { "debug" };
+    let mut build = vec!["build", "--package", "hafend"];
+    if release {
+        build.push("--release");
+    }
+    cargo(&build)?;
+    let binary = format!("target/{profile}/hafend");
+    run(
+        "codesign",
+        &[
+            "--force",
+            "--sign",
+            "-",
+            "--entitlements",
+            "crates/hafend/entitlements.plist",
+            "--options",
+            "runtime",
+            &binary,
+        ],
+    )?;
+    eprintln!("→ {binary} (ad-hoc signed)");
+    Ok(())
+}

@@ -1,0 +1,28 @@
+[package]
+name = "hafend"
+description = "The Hafen daemon."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hafen-api.workspace = true
+hafen-core.workspace = true
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt", "signal"] }
+tokio-stream = { workspace = true, features = ["net"] }
+tonic = { workspace = true, features = ["codegen", "router", "server"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+hafen-client.workspace = true
+tokio = { workspace = true, features = ["process", "rt", "macros", "time"] }
+
+[lints]
+workspace = true

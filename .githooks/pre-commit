@@ -1,0 +1,4 @@
+#!/bin/sh
+# Quick check before every commit. Enable with: cargo xtask setup
+set -e
+cargo fmt --all --check || { echo "→ cargo xtask fmt"; exit 1; }

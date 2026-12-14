@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Required by Virtualization.framework, even for ad-hoc signed dev builds. -->
+    <key>com.apple.security.virtualization</key>
+    <true/>
+    <!--
+      com.apple.vm.networking (vmnet bridging) must be requested from Apple and
+      only works with a Developer ID certificate. To be resolved in Phase 0.
+    -->
+</dict>
+</plist>
