@@ -14,25 +14,21 @@
 
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hafen_guest_api::v1::{
-    GetInfoRequest, GuestMessage, HostMessage, PingRequest, Request, Response, ShutdownAction,
-    ShutdownRequest, guest_message, host_message, request, response,
-};
-use hafen_guest_api::{CONTROL_PORT, FrameDecoder, PROTOCOL_VERSION, encode_frame};
+use hafen_guest_api::client::{AttemptError, ControlClient, RetryPolicy};
+use hafen_guest_api::v1::ShutdownAction;
+use hafen_guest_api::{CONTROL_PORT, PROTOCOL_VERSION};
 use hafen_vmm::vz::VzHypervisor;
 use hafen_vmm::{
     BootConfig, ConsoleOutput, DiskConfig, Hypervisor, KernelCmdline, StopReason, VirtualMachine,
     VmConfig, VmState, VmmError, VsockStream,
 };
 
-/// How long the guest may take from `start` to accepting the control connection.
+/// How long the guest may take from `start` to sending `Hello` on the control connection.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
-const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn env_path(name: &str) -> PathBuf {
@@ -61,75 +57,21 @@ impl Drop for Scratch {
     }
 }
 
-/// Retries the connection while the guest boots. Polling is fine here: it only runs during boot,
-/// and the guest has no way to tell the host it is ready before the channel exists.
-fn connect(vm: &impl VirtualMachine) -> VsockStream {
-    let deadline = Instant::now() + BOOT_TIMEOUT;
-    loop {
-        match vm.connect_vsock(CONTROL_PORT) {
-            Ok(stream) => return stream,
-            Err(VmmError::Backend { message, .. }) if Instant::now() < deadline => {
-                assert_eq!(vm.state(), VmState::Running, "VM left running: {message}");
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(error) => panic!("no control connection after {BOOT_TIMEOUT:?}: {error}"),
+/// Opens a control connection, retrying while the guest boots. A backend error means the guest
+/// does not listen yet; anything else (or a VM that is no longer running) ends the retries.
+fn connect(vm: &impl VirtualMachine) -> ControlClient<VsockStream> {
+    let policy = RetryPolicy {
+        timeout: BOOT_TIMEOUT,
+        ..RetryPolicy::default()
+    };
+    ControlClient::connect(&policy, || match vm.connect_vsock(CONTROL_PORT) {
+        Ok(stream) => Ok(stream),
+        Err(error @ VmmError::Backend { .. }) if vm.state() == VmState::Running => {
+            Err(AttemptError::retry(error))
         }
-    }
-}
-
-struct Channel {
-    stream: VsockStream,
-    decoder: FrameDecoder,
-    next_id: u64,
-}
-
-impl Channel {
-    fn new(stream: VsockStream) -> Self {
-        stream
-            .set_read_timeout(Some(REPLY_TIMEOUT))
-            .expect("set timeout");
-        Self {
-            stream,
-            decoder: FrameDecoder::new(),
-            next_id: 1,
-        }
-    }
-
-    fn receive(&mut self) -> GuestMessage {
-        loop {
-            if let Some(message) = self.decoder.next_frame().expect("valid frame") {
-                return message;
-            }
-            let mut buf = [0; 4096];
-            let n = self.stream.read(&mut buf).expect("read from guest");
-            assert_ne!(n, 0, "guest closed the control connection");
-            self.decoder.push(&buf[..n]);
-        }
-    }
-
-    fn request(&mut self, kind: request::Kind) -> response::Kind {
-        let id = self.next_id;
-        self.next_id += 1;
-        let message = HostMessage {
-            message: Some(host_message::Message::Request(Request {
-                id,
-                kind: Some(kind),
-            })),
-        };
-        self.stream
-            .write_all(&encode_frame(&message).expect("encode"))
-            .expect("write to guest");
-        match self.receive().message {
-            Some(guest_message::Message::Response(Response {
-                id: reply_id,
-                kind: Some(kind),
-            })) => {
-                assert_eq!(reply_id, id, "response id");
-                kind
-            }
-            other => panic!("expected a response, got {other:?}"),
-        }
-    }
+        Err(error) => Err(AttemptError::fatal(error)),
+    })
+    .unwrap_or_else(|error| panic!("no control connection: {error:?}"))
 }
 
 fn console_log(path: &Path) -> String {
@@ -179,62 +121,41 @@ fn boots_hafen_init_and_shuts_down_over_vsock() {
         .unwrap_or_else(|e| panic!("start: {e}\n--- console ---\n{}", console_log(&console)));
     assert_eq!(vm.state(), VmState::Running);
 
-    let mut channel = Channel::new(connect(&vm));
-    match channel.receive().message {
-        Some(guest_message::Message::Hello(hello)) => {
-            assert_eq!(hello.protocol_version, PROTOCOL_VERSION);
-            assert_ne!(hello.init_version, "");
-            eprintln!(
-                "hello from hafen-init {} after {:?}",
-                hello.init_version,
-                booted.elapsed()
-            );
-        }
-        other => panic!("expected Hello first, got {other:?}"),
-    }
+    let mut client = connect(&vm);
+    let hello = client.hello();
+    assert_eq!(hello.protocol_version, PROTOCOL_VERSION);
+    assert_ne!(hello.init_version, "");
+    eprintln!(
+        "hello from hafen-init {} after {:?}",
+        hello.init_version,
+        booted.elapsed()
+    );
 
-    assert!(matches!(
-        channel.request(request::Kind::Ping(PingRequest {})),
-        response::Kind::Ping(_)
-    ));
+    client.ping().expect("ping");
 
-    match channel.request(request::Kind::GetInfo(GetInfoRequest {})) {
-        response::Kind::GetInfo(info) => {
-            eprintln!(
-                "guest kernel {}, uptime {} ms",
-                info.kernel_release, info.uptime_ms
-            );
-            assert_ne!(info.kernel_release, "", "kernel release");
-            assert!(info.uptime_ms > 0, "uptime");
-        }
-        other => panic!("expected GetInfo, got {other:?}"),
-    }
+    let info = client.get_info().expect("get_info");
+    eprintln!(
+        "guest kernel {}, uptime {} ms",
+        info.kernel_release, info.uptime_ms
+    );
+    assert_ne!(info.kernel_release, "", "kernel release");
+    assert!(info.uptime_ms > 0, "uptime");
 
     // Pause and resume with an open connection; the guest must still answer afterwards.
     vm.pause().expect("pause");
     assert_eq!(vm.state(), VmState::Paused);
     vm.resume().expect("resume");
     assert_eq!(vm.state(), VmState::Running);
-    assert!(matches!(
-        channel.request(request::Kind::Ping(PingRequest {})),
-        response::Kind::Ping(_)
-    ));
+    client.ping().expect("ping after resume");
 
-    // A second connection gets its own Hello.
-    let mut second = Channel::new(connect(&vm));
-    assert!(matches!(
-        second.receive().message,
-        Some(guest_message::Message::Hello(_))
-    ));
+    // A second connection gets its own Hello and is served independently.
+    let mut second = connect(&vm);
+    second.ping().expect("ping on the second connection");
     drop(second);
 
-    assert!(matches!(
-        channel.request(request::Kind::Shutdown(ShutdownRequest {
-            action: ShutdownAction::PowerOff.into(),
-            grace_period_ms: 500,
-        })),
-        response::Kind::Shutdown(_)
-    ));
+    client
+        .shutdown(ShutdownAction::PowerOff, Duration::from_millis(500))
+        .expect("shutdown");
 
     let reason = vm
         .wait_for_stop(Some(STOP_TIMEOUT))

@@ -52,7 +52,7 @@ objc2-virtualization = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-hafen-guest-api.workspace = true
+hafen-guest-api = { workspace = true, features = ["client"] }
 
 [lints]
 workspace = true
