@@ -5,7 +5,7 @@
 use std::fmt;
 use std::process::Command;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Oldest supported macOS version.
 pub const MIN_MACOS: MacosVersion = MacosVersion {
@@ -14,7 +14,7 @@ pub const MIN_MACOS: MacosVersion = MacosVersion {
 };
 
 /// macOS version as `major.minor`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MacosVersion {
     pub major: u32,
     pub minor: u32,
@@ -54,11 +54,26 @@ pub enum Unsupported {
 }
 
 /// Description of the host system.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+///
+/// The hardware fields are informational (benchmark results, bug reports); they are `None` when
+/// they cannot be determined, e.g. on hosts other than macOS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
     pub os: String,
     pub arch: String,
     pub macos_version: Option<MacosVersion>,
+    /// Hardware model identifier, e.g. `Mac14,3` (`sysctl hw.model`).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// CPU brand string, e.g. `Apple M2` (`sysctl machdep.cpu.brand_string`).
+    #[serde(default)]
+    pub chip: Option<String>,
+    /// Number of logical CPUs.
+    #[serde(default)]
+    pub cpus: Option<u32>,
+    /// Physical memory in bytes (`sysctl hw.memsize`).
+    #[serde(default)]
+    pub memory_bytes: Option<u64>,
 }
 
 impl Host {
@@ -68,7 +83,13 @@ impl Host {
         Self {
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
-            macos_version: detect_macos_version(),
+            macos_version: sysctl("kern.osproductversion").and_then(|v| MacosVersion::parse(&v)),
+            model: sysctl("hw.model"),
+            chip: sysctl("machdep.cpu.brand_string"),
+            cpus: std::thread::available_parallelism()
+                .ok()
+                .and_then(|n| u32::try_from(n.get()).ok()),
+            memory_bytes: sysctl("hw.memsize").and_then(|v| v.parse().ok()),
         }
     }
 
@@ -88,18 +109,20 @@ impl Host {
     }
 }
 
-fn detect_macos_version() -> Option<MacosVersion> {
+/// Reads a `sysctl` value as trimmed text (`None` off macOS or on any error).
+fn sysctl(name: &str) -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
     }
     let out = Command::new("/usr/sbin/sysctl")
-        .args(["-n", "kern.osproductversion"])
+        .args(["-n", name])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    MacosVersion::parse(std::str::from_utf8(&out.stdout).ok()?)
+    let value = std::str::from_utf8(&out.stdout).ok()?.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 #[cfg(test)]
@@ -111,6 +134,10 @@ mod tests {
             os: "macos".into(),
             arch: "aarch64".into(),
             macos_version: MacosVersion::parse(version),
+            model: None,
+            chip: None,
+            cpus: None,
+            memory_bytes: None,
         }
     }
 
@@ -162,6 +189,29 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn detects_this_mac() {
-        assert!(Host::detect().macos_version.is_some());
+        let host = Host::detect();
+        assert!(host.macos_version.is_some());
+        assert!(host.model.is_some());
+        assert!(host.chip.is_some_and(|c| c.starts_with("Apple")));
+        assert!(host.memory_bytes.is_some_and(|m| m > 0));
+    }
+
+    #[test]
+    fn host_round_trips_through_json() {
+        let host = Host {
+            model: Some("Mac14,3".into()),
+            chip: Some("Apple M2".into()),
+            cpus: Some(8),
+            memory_bytes: Some(16 << 30),
+            ..mac("15.3")
+        };
+        let json = serde_json::to_string(&host).expect("serializes");
+        assert_eq!(serde_json::from_str::<Host>(&json).expect("parses"), host);
+        // Older documents without hardware fields still parse.
+        let old = r#"{"os":"macos","arch":"aarch64","macos_version":{"major":14,"minor":0}}"#;
+        assert_eq!(
+            serde_json::from_str::<Host>(old).expect("parses"),
+            mac("14.0")
+        );
     }
 }

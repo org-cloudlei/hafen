@@ -22,6 +22,7 @@ cargo xtask ci       # check everything CI checks
 | `cargo build` | Build host crates (default members, without guest and xtask) |
 | `cargo run -p hafen-cli -- doctor` | Run the CLI |
 | `cargo xtask sign && target/debug/hafend` then `cargo run -p hafen-cli -- status` | Start the daemon and query it over gRPC |
+| `cargo run -p hafen-cli -- bench` | Benchmark the installed engines ([bench/methodology.md](./bench/methodology.md)) |
 | `cargo xtask guest` | Build `hafen-init` as a static Linux binary for the guest VM |
 | `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny |
 | `cargo xtask fmt` | Format |

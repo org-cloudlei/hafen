@@ -351,6 +351,9 @@ dependencies = [
  "clap",
  "hafen-client",
  "hafen-core",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
  "tokio",
@@ -373,6 +376,7 @@ name = "hafen-core"
 version = "0.0.0"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

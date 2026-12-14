@@ -23,6 +23,10 @@ hafen-guest-api = { path = "crates/hafen-guest-api" }
 anyhow = "1.0.105"
 # Guest only (hafen-init): safe syscall wrappers, so PID 1 needs no `unsafe` of its own.
 nix = { version = "0.32.0", default-features = false }
+# `hafen bench`: minimal HTTP/1.1 client for the Docker Engine API over a Unix socket.
+# Both are already in the graph through tonic; no new crates.
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", default-features = false }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 prost = "0.14.6"
 protox = "0.10.0"
