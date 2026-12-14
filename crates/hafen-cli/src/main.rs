@@ -1,5 +1,7 @@
 //! `hafen`: the command line for everything the Docker CLI does not cover.
 
+mod bench;
+
 use std::process::ExitCode;
 
 use anyhow::Context as _;
@@ -33,6 +35,11 @@ enum Command {
     Doctor,
     /// Show whether the daemon is running.
     Status,
+    /// Benchmark container engines such as Docker Desktop or `OrbStack` through their Docker API.
+    ///
+    /// Exit codes: 0 success, 1 a scenario failed, 2 usage error, 3 a requested engine is not
+    /// available or no engine is reachable.
+    Bench(bench::BenchArgs),
 }
 
 #[derive(Debug, Serialize)]
@@ -64,6 +71,7 @@ fn main() -> anyhow::Result<ExitCode> {
         }
         Command::Doctor => doctor(cli.json),
         Command::Status => status(cli.json),
+        Command::Bench(args) => bench::run(&args, cli.json),
     }
 }
 

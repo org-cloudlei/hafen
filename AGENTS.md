@@ -31,6 +31,7 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Run the CLI | `cargo run -p hafen-cli -- doctor --json` |
 | Sign + start the daemon | `cargo xtask sign && target/debug/hafend` |
 | Query the daemon | `cargo run -p hafen-cli -- status` |
+| Benchmark installed engines | `cargo run -p hafen-cli -- bench` (methodology: `bench/methodology.md`) |
 | Build the guest init | `cargo xtask guest` → `target/aarch64-unknown-linux-musl/dist/hafen-init` |
 | Build the guest kernel | `cargo xtask kernel` → `target/kernel/Image` (needs Docker; `--verify` checks reproducibility) |
 | Build the test initramfs | `cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio` |
@@ -47,7 +48,7 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 |---|---|---|
 | `crates/hafen-core` | Engine core, state, events, host detection (`host.rs`), paths (`paths.rs`) | started |
 | `crates/hafend` | Daemon (tokio, current_thread); serves gRPC on `~/.hafen/run/hafend.sock` | `GetInfo` works |
-| `crates/hafen-cli` | CLI `hafen` (clap), JSON output via `--json` | `version`, `doctor`, `status` |
+| `crates/hafen-cli` | CLI `hafen` (clap), JSON output via `--json`; benchmark harness in `src/bench/` | `version`, `doctor`, `status`, `bench` |
 | `crates/hafen-api` | gRPC API, `proto/hafen/v1/*.proto`, codegen via `protox` (no `protoc` needed) | `SystemService` |
 | `crates/hafen-client` | gRPC client over the Unix socket, used by app, CLI, TUI, MCP | works |
 | `crates/hafen-guest-api` | Control protocol hafend ↔ hafen-init: `proto/hafen/guest/v1/control.proto`, length-prefixed frames over vsock | `Ping`, `GetInfo`, `Shutdown` |
@@ -60,7 +61,8 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | `guest/kernel` | Guest kernel: pinned Linux LTS, config fragments, reproducible Docker build (`README.md` there) | builds reproducibly, boots under VZ (`cargo xtask vm-test`) |
 | `xtask/` | Build automation, deliberately dependency-free | done |
 | `rfcs/` | RFC process and template | done |
-| `bench/`, `tests/`, `docs/`, `design/` | Benchmarks, E2E, user docs, design | empty |
+| `bench/` | Benchmark methodology, sources, reference hardware | started |
+| `tests/`, `docs/`, `design/` | E2E, user docs, design | empty |
 
 Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them starts**.
 
