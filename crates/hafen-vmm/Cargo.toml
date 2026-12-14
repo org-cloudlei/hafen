@@ -52,7 +52,16 @@ objc2-virtualization = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hafen-core.workspace = true
 hafen-guest-api = { workspace = true, features = ["client"] }
+serde_json.workspace = true
+
+# VM cold start and wake benchmark; needs the entitlement, run it with `cargo xtask bench-vm`.
+[[bench]]
+name = "vm"
+harness = false
 
 [lints]
 workspace = true

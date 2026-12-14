@@ -93,8 +93,6 @@ These SLOs from PLAN.md, chapter 4 get their scenarios with the work that makes 
 | Metric | v1.0 target | Issue |
 |---|---|---|
 | Published-port throughput | ≥ 40 Gbit/s | #22 |
-| VM cold start to ready | ≤ 150 ms | #16 |
-| Wake from sleep | ≤ 100 ms | #16 |
 | Daemon RAM while the VM sleeps | ≤ 15 MB | #79 |
 | Idle CPU | 0.0 % | #79 |
 | Bind mount read, 1 GB (virtiofs) | ≥ 2 GB/s | #43 |
@@ -104,6 +102,91 @@ These SLOs from PLAN.md, chapter 4 get their scenarios with the work that makes 
 | App: cold start to first frame | ≤ 300 ms | #30 |
 | App: idle RAM | ≤ 80 MB | #30 |
 | Install size (without k3s) | ≤ 150 MB | #70 |
+
+VM cold start and wake from sleep are measured by `cargo xtask bench-vm`, see the next section.
+
+## VM cold start and wake (`cargo xtask bench-vm`)
+
+These SLOs are measured below the daemon, through `hafen-vmm` directly: a VM booting
+`hafen-init`, talked to over vsock with the host `ControlClient` of `hafen-guest-api`. Results and
+analysis: `vm.md`.
+
+```sh
+cargo xtask kernel                                  # once; or pass --kernel <Image>
+cargo xtask bench-vm                                # all three scenarios, 30 + 5 iterations
+cargo xtask bench-vm -s cold-start -n 100 -o bench/results/vm.json
+cargo xtask bench-vm --help                         # all options
+```
+
+**Why a separate entry point.** Booting a VM needs the `com.apple.security.virtualization`
+entitlement, so the measuring binary must be signed, and the CLI must not link the hypervisor
+(ADR-003: every interface talks to `hafend` over gRPC). The benchmark is therefore a
+`harness = false` bench target of `hafen-vmm` (`crates/hafen-vmm/benches/vm/`), built with the
+optimized bench profile and run by `cargo xtask bench-vm` the same way `cargo xtask vm-test` runs
+the boot test: it builds `hafen-init` and the initramfs, picks the kernel (`--kernel`,
+`$HAFEN_TEST_KERNEL`, then `target/kernel/Image`), and signs the binary through the cargo runner
+`xtask run-signed`. It shares statistics, environment detection and the document format with
+`hafen bench` (`hafen_core::bench`). `hafen bench --list` points to it. Once `hafend` manages
+the VM (#89), an end-to-end variant through the daemon belongs in `hafen bench`.
+
+### Definitions
+
+| Scenario | Starts | Ends | Not timed |
+|---|---|---|---|
+| `vm-cold-start` | before `Hypervisor::create_vm` (no VM object exists, no VM process runs) | the first `Ping` on the control channel is answered | stopping the VM; the `GetInfo` call that reads the guest clock |
+| `vm-resume` | before `VirtualMachine::resume` of a VM that was paused for `--idle-ms` (100 ms) | a `Ping` is answered on the control connection opened before the pause | the pause and the idle time |
+| `vm-restore` | before `VirtualMachine::restore_state` into the stopped VM | a new control connection delivered `Hello` and a `Ping` is answered | booting, pausing and saving the state once before all iterations (save time and state size are recorded); stopping after each iteration |
+
+- **Cold start** = from nothing to a guest that answers requests: VM creation, the
+  Virtualization.framework start, kernel boot, `hafen-init` up to its vsock listener, connection,
+  `Hello`, one round trip. It is the SLO "VM cold start to ready" (≤ 150 ms).
+- **Wake from sleep** = from a sleeping VM to a guest that answers requests again. Sleep means
+  a paused VM (vCPUs frozen, no guest CPU time, memory kept), so the SLO (≤ 100 ms) is measured by
+  `vm-resume`. `vm-restore` measures the deeper alternative that releases the memory (state
+  saved to a file, VM stopped) and is reported alongside, not as the SLO, until the daemon's sleep
+  design (#79, #89) settles which one Hafen uses.
+- **Host sleep** (the Mac sleeping and waking) is not measured: a process cannot put the host to
+  sleep and wake it on a schedule fine enough to time it.
+- The VM: 2 vCPUs, 1024 MiB (`VmConfig` defaults), vsock, virtio-rng and virtio-balloon, no
+  console, no disk, kernel command line `panic=-1`. While the guest boots, the host retries the
+  vsock connection every 1 ms (`--retry-delay-ms`), so the measurement shows when the guest is
+  ready, not the retry schedule; `--retry-delay-ms 0` uses `RetryPolicy`'s default backoff
+  instead, as `hafend` would today.
+- Each scenario runs its warm-up and measured iterations in one block (sequential order): the
+  cold start creates a new VM per iteration, resume and restore reuse one VM each. No other VM of
+  the benchmark runs at the same time.
+
+### Phases
+
+Every result has a `phases` object: per measured iteration, in order, the time of each step.
+The steps of a scenario add up to its total. `vm-cold-start`: `create`, `start` (until
+Virtualization.framework reports the VM running), `hello` (connection attempts until `Hello`),
+`ping`. `vm-resume`: `resume`, `ping`. `vm-restore`: `restore`, `resume`, `hello`, `ping`.
+
+Extra values, not part of the total:
+
+| Phase | Meaning |
+|---|---|
+| `guest_clock_start` | time from the start of the iteration until the guest kernel's clock started, estimated as host time of the `GetInfo` answer minus the guest uptime it reports (`/proc/uptime`: 10 ms resolution, truncated) |
+| `kernel_to_run_init` | with `--console`: guest kernel time at `Run /init as init process` |
+| `init_to_listening` | with `--console`: time from hafen-init's start to `control channel listening` (its own log clock) |
+
+`--console` attaches a virtio console and logs hafen-init at debug level. That slows the boot
+(about 10 ms), so use it to see where time goes, not for the headline number. `--keep-logs`
+keeps the console logs. `--append <param>` adds kernel command line parameters, and
+`--no-entropy` / `--no-balloon` drop devices. Use them to try an optimization before changing a
+default. `--memory-mib` and `--cpus` change the VM size.
+
+### Result document
+
+Schema v1 (see below), written to `~/.hafen/bench/vm-<timestamp>.json` unless `-o` is given, with
+these differences: there is one engine, `hafen-vmm`, whose `version` names the hafen-init version
+and the guest kernel. `config` has `suite: "vm"` and a `vm` object (CPUs, memory, kernel and
+initramfs path and size, command line, devices, retry delay, idle time) instead of `image`.
+`order` is always `sequential`. Results have `phases`, and `vm-restore` also has `state_bytes`
+and `save_ns`. An iteration fails if any step fails or a connection does not deliver `Hello`
+within 30 s. As with `hafen bench`, the first failure ends that scenario, the other scenarios
+still run, and the exit code is 1.
 
 ## Iterations, warm-up and order
 

@@ -89,6 +89,13 @@ noise from that load, not a controlled benchmark. Kernel-side times come from th
 hafen-init timestamps in the boot log. The console (`hvc0`) only shows messages from about
 54 ms on, once virtio-console is up; earlier ones are not replayed.
 
+Since #16, `cargo xtask bench-vm` measures this properly; results and the breakdown are in
+`bench/vm.md` (cold start p50 155 ms without console and with a 1 ms connection retry). The
+`Hello` figure above is higher mainly because `vm-test` uses `RetryPolicy`'s default backoff
+and a console. Of the kernel's time to `/init`, about 37 ms is virtio-pci probing: each device
+waits two jiffies (`msleep(1)` at `CONFIG_HZ=250`) in `vp_reset()`. That is the main kernel-side
+optimization lead.
+
 ## Updating
 
 1. Kernel: pick the newest longterm release on kernel.org, update `KERNEL_VERSION` and

@@ -452,12 +452,16 @@ version = "0.0.0"
 name = "hafen-vmm"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "block2",
+ "clap",
  "dispatch2",
+ "hafen-core",
  "hafen-guest-api",
  "objc2",
  "objc2-foundation",
  "objc2-virtualization",
+ "serde_json",
  "thiserror",
 ]
 

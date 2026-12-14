@@ -1,10 +1,10 @@
-//! VM test commands (`initramfs`, `vm-test`, internal `run-signed`), kept in their own module so
-//! `main.rs` only dispatches to them.
+//! VM commands (`initramfs`, `vm-test`, `bench-vm`, internal `run-signed`), kept in their own
+//! module so `main.rs` only dispatches to them.
 
 use std::env;
 use std::fs;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::{Result, cpio, guest, root};
@@ -24,6 +24,10 @@ pub(crate) fn main(command: &str, args: &[String]) -> Result {
     match command {
         "initramfs" => initramfs(option(args, "--init")?.as_deref()),
         "vm-test" => vm_test(option(args, "--kernel")?),
+        "bench-vm" => {
+            let (kernel, rest) = split_option(args, "--kernel")?;
+            bench_vm(kernel, &rest)
+        }
         // Cargo runner for `vm-test`: `run-signed <test binary> <args>…`.
         "run-signed" => run_signed(args),
         other => Err(format!("unknown VM command `{other}`")),
@@ -46,6 +50,24 @@ fn option(args: &[String], name: &str) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// Removes `--name <value>` (or `--name=<value>`) from `args`: its value and the other arguments.
+fn split_option(args: &[String], name: &str) -> Result<(Option<String>, Vec<String>)> {
+    let value = option(args, name)?;
+    let prefix = format!("{name}=");
+    let mut rest = Vec::with_capacity(args.len());
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+        } else if arg == name {
+            skip_next = true;
+        } else if !arg.starts_with(&prefix) {
+            rest.push(arg.clone());
+        }
+    }
+    Ok((value, rest))
 }
 
 fn run(command: &mut Command) -> Result {
@@ -114,8 +136,9 @@ fn initramfs(init: Option<&str>) -> Result {
     Ok(())
 }
 
-fn vm_test(kernel: Option<String>) -> Result {
-    // Default: Hafen's own kernel from `cargo xtask kernel`, if it has been built.
+/// The kernel for `vm-test` and `bench-vm`: `--kernel`, `$HAFEN_TEST_KERNEL`, or Hafen's own
+/// kernel from `cargo xtask kernel`, if it has been built.
+fn kernel_path(kernel: Option<String>) -> Result<PathBuf> {
     let built = root().join(KERNEL);
     let kernel = kernel
         .or_else(|| env::var("HAFEN_TEST_KERNEL").ok())
@@ -124,39 +147,111 @@ fn vm_test(kernel: Option<String>) -> Result {
             "no kernel: run `cargo xtask kernel` first, or pass --kernel <path> \
                 or set HAFEN_TEST_KERNEL (see crates/hafen-vmm/README.md)",
         )?;
-    let kernel = fs::canonicalize(&kernel).map_err(|e| format!("kernel {kernel}: {e}"))?;
-    initramfs(None)?;
-    let xtask = env::current_exe().map_err(|e| format!("cannot locate xtask: {e}"))?;
-    let xtask = xtask.to_str().ok_or("the workspace path must be UTF-8")?;
-    // Cargo splits the runner at whitespace.
-    if xtask.contains(char::is_whitespace) {
-        return Err("vm-test does not work from a path with spaces".into());
+    fs::canonicalize(&kernel).map_err(|e| format!("kernel {kernel}: {e}"))
+}
+
+/// Environment for cargo commands whose test or bench binaries create VMs: they run signed with
+/// the entitlement (runner `xtask run-signed`), with the kernel and a freshly built initramfs.
+struct Signed {
+    runner: String,
+    kernel: PathBuf,
+}
+
+impl Signed {
+    fn new(kernel: Option<String>) -> Result<Self> {
+        let kernel = kernel_path(kernel)?;
+        initramfs(None)?;
+        let xtask = env::current_exe().map_err(|e| format!("cannot locate xtask: {e}"))?;
+        let xtask = xtask.to_str().ok_or("the workspace path must be UTF-8")?;
+        // Cargo splits the runner at whitespace.
+        if xtask.contains(char::is_whitespace) {
+            return Err("signed VM binaries do not work from a path with spaces".into());
+        }
+        Ok(Self {
+            runner: format!("{xtask} run-signed"),
+            kernel,
+        })
     }
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+
+    /// `cargo <args>` in this environment.
+    fn cargo(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(cargo_program());
+        command
+            .args(args)
+            .env("CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER", &self.runner)
+            .env("HAFEN_TEST_KERNEL", &self.kernel)
+            .env("HAFEN_TEST_INITRAMFS", root().join(INITRAMFS));
+        command
+    }
+}
+
+fn cargo_program() -> String {
+    env::var("CARGO").unwrap_or_else(|_| "cargo".into())
+}
+
+fn vm_test(kernel: Option<String>) -> Result {
+    let signed = Signed::new(kernel)?;
     // The hafend test drives the `hafen` CLI from the same build.
-    run(Command::new(&cargo).args(["build", "--package", "hafen-cli", "--locked"]))?;
+    run(Command::new(cargo_program()).args(["build", "--package", "hafen-cli", "--locked"]))?;
     // hafen-vmm boots VMs in the test binary itself; hafend's test signs its own copy of hafend.
     for (package, test) in [("hafen-vmm", "boot"), ("hafend", "vm")] {
-        run(Command::new(&cargo)
-            .args([
-                "test",
-                "--package",
-                package,
-                "--test",
-                test,
-                "--locked",
-                "--",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env(
-                "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER",
-                format!("{xtask} run-signed"),
-            )
-            .env("HAFEN_TEST_KERNEL", &kernel)
-            .env("HAFEN_TEST_INITRAMFS", root().join(INITRAMFS)))?;
+        run(&mut signed.cargo(&[
+            "test",
+            "--package",
+            package,
+            "--test",
+            test,
+            "--locked",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ]))?;
     }
     Ok(())
+}
+
+/// Runs the VM cold start and wake benchmark (`crates/hafen-vmm/benches/vm`) with the bench
+/// profile (optimized); `args` go to the benchmark (`--help` lists them).
+fn bench_vm(kernel: Option<String>, args: &[String]) -> Result {
+    let cwd = env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    let args = absolute_paths(args, &cwd, &["-o", "--output", "--initramfs"]);
+    let mut cargo_args = vec![
+        "bench",
+        "--package",
+        "hafen-vmm",
+        "--bench",
+        "vm",
+        "--locked",
+        "--",
+    ];
+    cargo_args.extend(args.iter().map(String::as_str));
+    run(&mut Signed::new(kernel)?.cargo(&cargo_args))
+}
+
+/// Makes the values of the path options `names` absolute against `cwd`: `cargo bench` runs the
+/// benchmark in the package directory, not where `cargo xtask` was started.
+fn absolute_paths(args: &[String], cwd: &Path, names: &[&str]) -> Vec<String> {
+    let absolute = |value: &str| cwd.join(value).display().to_string();
+    let mut out = Vec::with_capacity(args.len());
+    let mut path_next = false;
+    for arg in args {
+        if path_next {
+            out.push(absolute(arg));
+            path_next = false;
+            continue;
+        }
+        if names.contains(&arg.as_str()) {
+            path_next = true;
+            out.push(arg.clone());
+        } else if let Some((name, value)) = arg.split_once('=')
+            && names.contains(&name)
+        {
+            out.push(format!("{name}={}", absolute(value)));
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
 }
 
 /// Cargo runner: signs the test binary with the entitlements, then replaces this process with it.
@@ -189,6 +284,51 @@ mod tests {
         );
         assert_eq!(option(&args(&[]), "--kernel"), Ok(None));
         assert!(option(&args(&["--kernel"]), "--kernel").is_err());
+    }
+
+    #[test]
+    fn split_option_keeps_the_other_arguments() {
+        let (kernel, rest) =
+            split_option(&args(&["-n", "5", "--kernel", "/k", "--json"]), "--kernel").expect("ok");
+        assert_eq!(kernel.as_deref(), Some("/k"));
+        assert_eq!(rest, args(&["-n", "5", "--json"]));
+        let (kernel, rest) =
+            split_option(&args(&["--kernel=/k", "-s", "resume"]), "--kernel").expect("ok");
+        assert_eq!(kernel.as_deref(), Some("/k"));
+        assert_eq!(rest, args(&["-s", "resume"]));
+        assert_eq!(
+            split_option(&args(&["--json"]), "--kernel"),
+            Ok((None, args(&["--json"])))
+        );
+    }
+
+    #[test]
+    fn path_options_become_absolute() {
+        let out = absolute_paths(
+            &args(&[
+                "-o",
+                "r.json",
+                "--initramfs=i.cpio",
+                "-n",
+                "5",
+                "--output",
+                "/abs.json",
+            ]),
+            Path::new("/work"),
+            &["-o", "--output", "--initramfs"],
+        );
+        assert_eq!(
+            out,
+            args(&[
+                "-o",
+                "/work/r.json",
+                "--initramfs=/work/i.cpio",
+                "-n",
+                "5",
+                "--output",
+                "/abs.json"
+            ])
+        );
     }
 
     #[test]
