@@ -37,6 +37,7 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Build the test initramfs | `cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio` |
 | Boot a real VM (opt-in) | `cargo xtask vm-test` (kernel: `target/kernel/Image` from `cargo xtask kernel`, or `--kernel <Image>`) |
 | Lint guest code (and `hafen-vmm` without its macOS backend) | `cargo clippy -p hafen-init -p hafen-vmm --target aarch64-unknown-linux-musl --all-targets -- -D warnings` |
+| Build the docs site | `cd docs && npm ci && npm run build` (Node version in `docs/.nvmrc`; preview: `npm run dev`) |
 | Guest Linux-only tests | `cargo test -p hafen-init --target aarch64-unknown-linux-musl` (Linux only; CI runs them on the ARM runner) |
 
 `cargo build` and `cargo test` without `-p` only cover the `default-members` (`crates/*`), not
@@ -62,7 +63,8 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | `xtask/` | Build automation, deliberately dependency-free | done |
 | `rfcs/` | RFC process and template | done |
 | `bench/` | Benchmark methodology, sources, reference hardware | started |
-| `tests/`, `docs/`, `design/` | E2E, user docs, design | empty |
+| `docs/` | User docs: Astro Starlight site (npm, lockfile committed); built by the `Docs · build` CI job, deployed to GitHub Pages by `.github/workflows/docs.yml` | started |
+| `tests/`, `design/` | E2E, design | empty |
 
 Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them starts**.
 
@@ -121,6 +123,7 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - `com.apple.vm.networking` (vmnet bridging) must be requested from Apple and needs a Developer ID certificate. Do not add it to the entitlements until it is granted.
 - Running `hafen-init` on the Mac deliberately exits with an error; check guest code only via the Linux target. Its pure logic (`control`, `mounts`, `shutdown`) is tested on the Mac; the Linux runtime (`pid1`) and `tests/connection.rs` only run on Linux (CI guest job).
 - `cargo xtask guest` needs `cargo-zigbuild` and `zig` (`brew bundle`). CI builds natively on an ARM Linux runner instead.
+- `docs/` is a Node project, not part of the Cargo workspace or `cargo xtask ci`; CI builds it in its own job. Its `.npmrc` sets `ignore-scripts` and `save-exact`; add npm dependencies with an exact version and check their license (same allow-list spirit as `deny.toml`). Link between pages with relative links (`../cli/`), since the site may be served under a base path.
 - Unix socket paths on macOS are limited to 104 bytes; `hafend` refuses longer paths.
 - `cargo xtask kernel` runs `docker build`; if your default buildx builder is broken or remote, pick a local one with `BUILDX_BUILDER=<name>` (e.g. `orbstack`, `desktop-linux`). Use `DOCKER=<path>` for a non-default `docker` binary.
 - Kernel config changes go into `guest/kernel/config/*.config`. Kconfig silently drops options with unmet dependencies; `check-config.sh` turns that into a build error, so add the missing dependency to the fragment instead of ignoring it. Update the reference hash in `guest/kernel/README.md` after a change.

@@ -1,0 +1,31 @@
+---
+title: Project status
+description: What Hafen can do today and what is planned for v1.0.
+---
+
+Hafen is in **Phase 0 (Foundation)**: workspace, CI and tooling are in place, and work on the
+engine and desktop app is starting. The authoritative plan, with scope, architecture, goals and
+roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
+
+## Works today
+
+- Building Hafen from source on an Apple Silicon Mac.
+- `hafen doctor`: checks whether the system is supported.
+- `hafen status`: queries the `hafend` daemon over its gRPC API.
+- `hafen bench`: benchmarks installed container engines through their Docker API.
+- Underneath: a minimal guest kernel and init process that boot in a Virtualization.framework VM
+  in development tests. They are not wired into the daemon yet.
+
+## Not available yet
+
+- An installer or Homebrew cask.
+- Running containers: the Docker Engine API, containerd and the runtime in the VM.
+- Networking, local domains, file sharing, Kubernetes, the desktop app and the MCP server.
+
+## Planned for v1.0
+
+The v1.0 target is a drop-in replacement for Docker Desktop on the Mac: the usual `docker` and
+`docker compose` commands work unchanged, with local domains under `*.hafen.test`, Kubernetes,
+a GPU-rendered desktop app, and public, reproducible benchmarks. Every Hafen figure in the plan
+is a target, not a measurement. The feature scope per release is in
+[PLAN.md, chapter 5](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md#5-feature-scope).
