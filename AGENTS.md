@@ -32,7 +32,8 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Sign + start the daemon | `cargo xtask sign && target/debug/hafend` |
 | Query the daemon | `cargo run -p hafen-cli -- status` |
 | Build the guest init | `cargo xtask guest` → `target/aarch64-unknown-linux-musl/dist/hafen-init` |
-| Lint guest code | `cargo clippy -p hafen-init --target aarch64-unknown-linux-musl -- -D warnings` |
+| Lint guest code | `cargo clippy -p hafen-init --target aarch64-unknown-linux-musl --all-targets -- -D warnings` |
+| Guest Linux-only tests | `cargo test -p hafen-init --target aarch64-unknown-linux-musl` (Linux only; CI runs them on the ARM runner) |
 
 `cargo build` and `cargo test` without `-p` only cover the `default-members` (`crates/*`), not
 `guest/` and `xtask/`. `cargo xtask ci` and `--workspace` cover everything.
@@ -46,12 +47,13 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | `crates/hafen-cli` | CLI `hafen` (clap), JSON output via `--json` | `version`, `doctor`, `status` |
 | `crates/hafen-api` | gRPC API, `proto/hafen/v1/*.proto`, codegen via `protox` (no `protoc` needed) | `SystemService` |
 | `crates/hafen-client` | gRPC client over the Unix socket, used by app, CLI, TUI, MCP | works |
+| `crates/hafen-guest-api` | Control protocol hafend ↔ hafen-init: `proto/hafen/guest/v1/control.proto`, length-prefixed frames over vsock | `Ping`, `GetInfo`, `Shutdown` |
 | `crates/hafen-api-docker` | Docker Engine API (Moby-compatible) | scaffold |
 | `crates/hafen-vmm` | Hypervisor trait, Virtualization.framework backend | scaffold |
 | `crates/hafen-net` / `-fs` / `-dns` / `-k8s` / `-mcp` | Networking, file system, domains/CA, Kubernetes, MCP | scaffold |
 | `crates/hafen-helper` | Minimal privileged helper | scaffold |
 | `crates/hafen-ui` / `hafen-app` | GPUI components / desktop app | scaffold, GPUI not added yet |
-| `guest/hafen-init` | PID 1 inside the VM | scaffold |
+| `guest/hafen-init` | PID 1 inside the VM: mounts, reaping, signals, vsock control channel, power-off | started, not booted in a VM yet |
 | `xtask/` | Build automation, deliberately dependency-free | done |
 | `rfcs/` | RFC process and template | done |
 | `bench/`, `tests/`, `docs/`, `design/` | Benchmarks, E2E, user docs, design | empty |
@@ -109,7 +111,7 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 
 - **Virtualization.framework** refuses to work without the `com.apple.security.virtualization` entitlement. Start the daemon via `cargo xtask sign`, not plain `cargo run`, once VM code exists.
 - `com.apple.vm.networking` (vmnet bridging) must be requested from Apple and needs a Developer ID certificate. Do not add it to the entitlements until it is granted.
-- Running `hafen-init` on the Mac deliberately exits with an error; check guest code only via the Linux target.
+- Running `hafen-init` on the Mac deliberately exits with an error; check guest code only via the Linux target. Its pure logic (`control`, `mounts`, `shutdown`) is tested on the Mac; the Linux runtime (`pid1`) and `tests/connection.rs` only run on Linux (CI guest job).
 - `cargo xtask guest` needs `cargo-zigbuild` and `zig` (`brew bundle`). CI builds natively on an ARM Linux runner instead.
 - Unix socket paths on macOS are limited to 104 bytes; `hafend` refuses longer paths.
 

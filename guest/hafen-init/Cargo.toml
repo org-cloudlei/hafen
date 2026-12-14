@@ -10,7 +10,13 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+hafen-guest-api.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow.workspace = true
+nix = { workspace = true, features = ["fs", "mount", "poll", "process", "reboot", "signal", "socket"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

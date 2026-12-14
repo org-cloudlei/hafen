@@ -1,0 +1,236 @@
+//! Control protocol between `hafend` (host) and `hafen-init` (PID 1 in the guest VM).
+//!
+//! `proto/hafen/guest/v1/control.proto` is the source of truth for the messages. This crate adds
+//! the framing both sides share: every message is a 4-byte big-endian length followed by that
+//! many bytes of Protobuf.
+//!
+//! It is deliberately plain framed Protobuf over vsock instead of gRPC: PID 1 stays small,
+//! synchronous and free of an async runtime. The crate compiles for the host and for the guest
+//! (`aarch64-unknown-linux-musl`).
+//!
+//! Rules for `hafen.guest.v1`: additive changes only, never reuse field numbers, breaking changes
+//! only in a new package (`hafen.guest.v2`) together with a new [`PROTOCOL_VERSION`].
+
+use prost::Message;
+
+/// Package `hafen.guest.v1`.
+#[allow(
+    missing_debug_implementations,
+    unreachable_pub,
+    clippy::pedantic,
+    reason = "generated code"
+)]
+pub mod v1 {
+    include!(concat!(env!("OUT_DIR"), "/hafen.guest.v1.rs"));
+}
+
+/// Protocol version the guest announces in `Hello`.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// vsock port on which `hafen-init` accepts control connections from the host.
+pub const CONTROL_PORT: u32 = 1024;
+
+/// Size of the length prefix in front of every frame.
+pub const HEADER_LEN: usize = 4;
+
+/// Largest accepted payload. Control messages are tiny; the limit protects PID 1 from a
+/// misbehaving peer that would make it buffer unbounded amounts of memory.
+pub const MAX_FRAME_LEN: usize = 1 << 20;
+
+/// Errors while encoding or decoding frames.
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    /// The length prefix (or the message to encode) exceeds [`MAX_FRAME_LEN`].
+    #[error("frame of {len} bytes exceeds the limit of {MAX_FRAME_LEN} bytes")]
+    TooLarge {
+        /// Announced or actual payload length.
+        len: usize,
+    },
+    /// The payload is not a valid message of the expected type.
+    #[error("invalid Protobuf payload: {0}")]
+    Decode(#[from] prost::DecodeError),
+}
+
+/// Encodes `message` as one frame (length prefix plus payload).
+pub fn encode_frame<M: Message>(message: &M) -> Result<Vec<u8>, FrameError> {
+    let len = message.encoded_len();
+    let prefix = u32::try_from(len)
+        .ok()
+        .filter(|_| len <= MAX_FRAME_LEN)
+        .ok_or(FrameError::TooLarge { len })?;
+    let mut frame = Vec::with_capacity(HEADER_LEN + len);
+    frame.extend_from_slice(&prefix.to_be_bytes());
+    message
+        .encode(&mut frame)
+        .expect("a Vec grows on demand, so encoding cannot run out of space");
+    Ok(frame)
+}
+
+/// Incremental decoder for a byte stream of frames.
+///
+/// Feed it whatever a read returned with [`push`](Self::push), then take complete messages with
+/// [`next_frame`](Self::next_frame) until it returns `Ok(None)`. After an error the stream is out
+/// of sync and the connection must be closed.
+#[derive(Debug, Default)]
+pub struct FrameDecoder {
+    buf: Vec<u8>,
+}
+
+impl FrameDecoder {
+    /// Creates an empty decoder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends bytes read from the stream.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Number of buffered bytes that do not form a complete frame yet.
+    #[must_use]
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Returns the next complete message, or `None` if more bytes are needed.
+    pub fn next_frame<M: Message + Default>(&mut self) -> Result<Option<M>, FrameError> {
+        let Some(header) = self.buf.first_chunk::<HEADER_LEN>() else {
+            return Ok(None);
+        };
+        let len = usize::try_from(u32::from_be_bytes(*header)).unwrap_or(usize::MAX);
+        if len > MAX_FRAME_LEN {
+            return Err(FrameError::TooLarge { len });
+        }
+        let end = HEADER_LEN + len;
+        if self.buf.len() < end {
+            return Ok(None);
+        }
+        let message = M::decode(&self.buf[HEADER_LEN..end]);
+        self.buf.drain(..end);
+        Ok(Some(message?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::v1::{
+        GuestMessage, Hello, HostMessage, PingRequest, Request, guest_message, host_message,
+        request,
+    };
+    use super::*;
+
+    fn ping(id: u64) -> HostMessage {
+        HostMessage {
+            message: Some(host_message::Message::Request(Request {
+                id,
+                kind: Some(request::Kind::Ping(PingRequest {})),
+            })),
+        }
+    }
+
+    #[test]
+    fn round_trip_single_frame() {
+        let frame = encode_frame(&ping(7)).expect("encode");
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&frame);
+        assert_eq!(
+            decoder.next_frame::<HostMessage>().expect("decode"),
+            Some(ping(7))
+        );
+        assert_eq!(decoder.next_frame::<HostMessage>().expect("decode"), None);
+        assert_eq!(decoder.buffered(), 0);
+    }
+
+    #[test]
+    fn frame_has_big_endian_length_prefix() {
+        let message = ping(1);
+        let frame = encode_frame(&message).expect("encode");
+        let len = u32::try_from(message.encoded_len()).expect("small message");
+        assert_eq!(frame[..HEADER_LEN], len.to_be_bytes());
+        assert_eq!(frame.len(), HEADER_LEN + message.encoded_len());
+    }
+
+    #[test]
+    fn decodes_byte_by_byte() {
+        let mut stream = encode_frame(&ping(1)).expect("encode");
+        stream.extend(encode_frame(&ping(2)).expect("encode"));
+        let mut decoder = FrameDecoder::new();
+        let mut messages = Vec::new();
+        for byte in stream {
+            decoder.push(&[byte]);
+            while let Some(message) = decoder.next_frame::<HostMessage>().expect("decode") {
+                messages.push(message);
+            }
+        }
+        assert_eq!(messages, vec![ping(1), ping(2)]);
+    }
+
+    #[test]
+    fn empty_message_is_a_valid_frame() {
+        let frame = encode_frame(&HostMessage::default()).expect("encode");
+        assert_eq!(frame, [0, 0, 0, 0]);
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&frame);
+        assert_eq!(
+            decoder.next_frame::<HostMessage>().expect("decode"),
+            Some(HostMessage::default())
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_length_prefix_before_buffering_the_payload() {
+        let mut decoder = FrameDecoder::new();
+        let len = u32::try_from(MAX_FRAME_LEN + 1).expect("fits in u32");
+        decoder.push(&len.to_be_bytes());
+        assert!(matches!(
+            decoder.next_frame::<HostMessage>(),
+            Err(FrameError::TooLarge { len }) if len == MAX_FRAME_LEN + 1
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_message_on_encode() {
+        let message = GuestMessage {
+            message: Some(guest_message::Message::Hello(Hello {
+                protocol_version: PROTOCOL_VERSION,
+                init_version: "x".repeat(MAX_FRAME_LEN),
+            })),
+        };
+        assert!(matches!(
+            encode_frame(&message),
+            Err(FrameError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_payload_is_a_decode_error_and_consumes_the_frame() {
+        let mut decoder = FrameDecoder::new();
+        // Field 1, wire type 2 (length-delimited) with a length running past the end.
+        decoder.push(&[0, 0, 0, 2, 0x0a, 0x05]);
+        assert!(matches!(
+            decoder.next_frame::<HostMessage>(),
+            Err(FrameError::Decode(_))
+        ));
+        assert_eq!(decoder.buffered(), 0);
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        // A newer host may add fields; field 99 (varint) must not break an older guest.
+        let mut payload = encode_frame(&ping(3)).expect("encode")[HEADER_LEN..].to_vec();
+        payload.extend_from_slice(&[0x98, 0x06, 0x01]);
+        let mut frame = u32::try_from(payload.len())
+            .expect("small")
+            .to_be_bytes()
+            .to_vec();
+        frame.extend(payload);
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&frame);
+        assert_eq!(
+            decoder.next_frame::<HostMessage>().expect("decode"),
+            Some(ping(3))
+        );
+    }
+}
