@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod kernel;
+mod rootfs;
 
 const GUEST_TARGET: &str = "aarch64-unknown-linux-musl";
 
@@ -24,6 +25,9 @@ Commands:
   kernel [--verify] [--jobs N]
                 Build the guest kernel in Docker → target/kernel/Image (uncompressed arm64);
                 --verify builds it twice from scratch and fails unless both are identical
+  rootfs [--verify] [--jobs N]
+                Build the guest root file system in Docker → target/rootfs/rootfs.erofs
+                (hafen-init on a read-only erofs image); --verify as for kernel
   sign [--release]
                 Ad-hoc sign hafend with entitlements (required for Virtualization.framework)
   initramfs [--init <path>]
@@ -44,6 +48,7 @@ fn main() -> ExitCode {
         Some("fmt") => cargo(&["fmt", "--all"]),
         Some("guest") => guest(),
         Some("kernel") => kernel::kernel(&args[1..]),
+        Some("rootfs") => rootfs::rootfs(&args[1..]),
         Some("sign") => sign(args.iter().any(|a| a == "--release")),
         Some(command @ ("initramfs" | "vm-test" | "run-signed")) => vm::main(command, &args[1..]),
         Some("-h" | "--help" | "help") | None => {
