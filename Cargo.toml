@@ -18,6 +18,7 @@ hafen-api = { path = "crates/hafen-api" }
 hafen-client = { path = "crates/hafen-client" }
 hafen-core = { path = "crates/hafen-core" }
 hafen-guest-api = { path = "crates/hafen-guest-api" }
+hafen-vmm = { path = "crates/hafen-vmm" }
 
 # External crates: versions are maintained only here; crates use `{ workspace = true }`.
 anyhow = "1.0.105"

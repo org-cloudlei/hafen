@@ -25,3 +25,43 @@ pub fn socket_path() -> Option<PathBuf> {
         _ => home_dir().map(|h| h.join("run").join("hafend.sock")),
     }
 }
+
+/// Directory of the guest VM's files: `~/.hafen/vm`.
+#[must_use]
+pub fn vm_dir() -> Option<PathBuf> {
+    home_dir().map(|h| h.join("vm"))
+}
+
+/// Default guest kernel (uncompressed arm64 `Image`): `~/.hafen/vm/Image`.
+#[must_use]
+pub fn kernel_path() -> Option<PathBuf> {
+    vm_dir().map(|d| d.join("Image"))
+}
+
+/// Default guest initramfs with `hafen-init` as `/init`: `~/.hafen/vm/initramfs.cpio`.
+#[must_use]
+pub fn initramfs_path() -> Option<PathBuf> {
+    vm_dir().map(|d| d.join("initramfs.cpio"))
+}
+
+/// Default guest console log: `~/.hafen/vm/console.log`.
+#[must_use]
+pub fn console_log_path() -> Option<PathBuf> {
+    vm_dir().map(|d| d.join("console.log"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_files_live_in_the_vm_dir() {
+        let Some(dir) = vm_dir() else {
+            return; // no home directory
+        };
+        assert!(dir.ends_with(".hafen/vm"));
+        for path in [kernel_path(), initramfs_path(), console_log_path()] {
+            assert_eq!(path.expect("home is known").parent(), Some(dir.as_path()));
+        }
+    }
+}

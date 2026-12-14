@@ -45,7 +45,9 @@ cargo xtask vm-test   # or: cargo xtask vm-test --kernel /path/to/Image, or HAFE
 `vm-test` builds `hafen-init` (`cargo xtask guest`), packs the initramfs
 (`cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio`), and runs
 `cargo test -p hafen-vmm --test boot -- --ignored` with `xtask run-signed` as the cargo runner,
-which signs the test binary with the entitlement before it starts.
+which signs the test binary with the entitlement before it starts. It then runs the `hafend`
+lifecycle test (`crates/hafend/tests/vm.rs`): a signed copy of `hafend` boots the VM, `hafen status`
+must report it running, and SIGTERM must end in an orderly guest power-off.
 
 ### Kernel
 

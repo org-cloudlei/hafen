@@ -1,23 +1,32 @@
 //! `hafend`: the Hafen daemon.
 //!
-//! Status: scaffold. Checks the host, serves the gRPC API (`hafen.v1`) on a Unix socket and
-//! shuts down cleanly on SIGINT/SIGTERM. Docker API and VM control follow in Phase 0/1
-//! (see `PLAN.md`).
+//! Checks the host, boots the guest VM ([`vm`]), serves the gRPC API (`hafen.v1`) on a Unix
+//! socket, and on SIGINT/SIGTERM shuts the VM down in order before it exits. The Docker API
+//! follows in Phase 1 (see `PLAN.md`).
+
+mod vm;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::Parser;
 use hafen_api::v1::system_service_server::{SystemService, SystemServiceServer};
-use hafen_api::v1::{GetInfoRequest, GetInfoResponse};
+use hafen_api::v1::{GetInfoRequest, GetInfoResponse, VmState};
 use hafen_core::host::Host;
 use hafen_core::paths;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 use tracing_subscriber::EnvFilter;
+
+use crate::vm::{Phase, VmStatus};
+
+/// How long the guest may take from `start` until `hafen-init` answers.
+const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Parser)]
 #[command(name = "hafend", version, about = "The Hafen daemon")]
@@ -29,10 +38,74 @@ struct Args {
     /// Path of the gRPC socket [default: ~/.hafen/run/hafend.sock].
     #[arg(long, env = paths::SOCKET_ENV)]
     socket: Option<PathBuf>,
+
+    /// Run without a guest VM (only the API; for tests and development).
+    #[arg(long)]
+    no_vm: bool,
+
+    /// Guest kernel, an uncompressed arm64 `Image` [default: ~/.hafen/vm/Image].
+    #[arg(long, env = "HAFEN_KERNEL", conflicts_with = "no_vm")]
+    kernel: Option<PathBuf>,
+
+    /// Guest initramfs with `hafen-init` as `/init` [default: ~/.hafen/vm/initramfs.cpio].
+    #[arg(long, env = "HAFEN_INITRAMFS", conflicts_with = "no_vm")]
+    initramfs: Option<PathBuf>,
+
+    /// File the guest console is written to; truncated on every start
+    /// [default: ~/.hafen/vm/console.log].
+    #[arg(long, env = "HAFEN_CONSOLE_LOG", conflicts_with = "no_vm")]
+    console_log: Option<PathBuf>,
+
+    /// Seconds the guest gets to shut down in order before the VM is stopped hard.
+    #[arg(long, value_name = "SECONDS", default_value_t = 15)]
+    stop_timeout: u64,
+}
+
+/// Files the VM boots from.
+#[derive(Debug, Clone)]
+struct VmFiles {
+    kernel: PathBuf,
+    initramfs: PathBuf,
+    console_log: PathBuf,
+}
+
+impl VmFiles {
+    /// Paths from the arguments, defaults under `~/.hafen/vm`.
+    fn from_args(args: &Args) -> anyhow::Result<Self> {
+        let or_default = |path: &Option<PathBuf>, default: fn() -> Option<PathBuf>| {
+            path.clone()
+                .or_else(default)
+                .context("could not determine the home directory")
+        };
+        Ok(Self {
+            kernel: or_default(&args.kernel, paths::kernel_path)?,
+            initramfs: or_default(&args.initramfs, paths::initramfs_path)?,
+            console_log: or_default(&args.console_log, paths::console_log_path)?,
+        })
+    }
 }
 
 #[derive(Debug)]
-struct System;
+struct System {
+    vm: watch::Receiver<VmStatus>,
+}
+
+/// The API's view of a VM status: `(vm_running, vm_state, vm_error)`.
+fn api_vm_state(status: &VmStatus) -> (bool, VmState, String) {
+    let state = match status.phase {
+        Phase::Disabled => VmState::Disabled,
+        Phase::Starting => VmState::Starting,
+        Phase::Running => VmState::Running,
+        Phase::Stopping => VmState::Stopping,
+        Phase::Stopped => VmState::Stopped,
+        Phase::Failed => VmState::Failed,
+    };
+    (
+        status.phase == Phase::Running,
+        state,
+        status.error.clone().unwrap_or_default(),
+    )
+}
 
 #[tonic::async_trait]
 impl SystemService for System {
@@ -40,9 +113,12 @@ impl SystemService for System {
         &self,
         _request: Request<GetInfoRequest>,
     ) -> Result<Response<GetInfoResponse>, Status> {
+        let (vm_running, vm_state, vm_error) = api_vm_state(&self.vm.borrow());
         Ok(Response::new(GetInfoResponse {
             version: hafen_core::VERSION.to_owned(),
-            vm_running: false,
+            vm_running,
+            vm_state: vm_state.into(),
+            vm_error,
         }))
     }
 }
@@ -59,16 +135,38 @@ async fn main() -> anyhow::Result<()> {
     host.check_supported()
         .context("this system is not supported")?;
 
-    let socket = match args.socket {
+    let socket = match args.socket.clone() {
         Some(path) => path,
         None => paths::socket_path().context("could not determine the home directory")?,
+    };
+    let vm_files = if args.no_vm {
+        None
+    } else {
+        Some(VmFiles::from_args(&args)?)
     };
     let listener = bind(&socket).await?;
     tracing::info!(version = hafen_core::VERSION, ?host, socket = %socket.display(), "hafend started");
 
+    let (vm_status, vm_status_rx) = watch::channel(VmStatus::disabled());
+    let supervisor = vm_files.map(|files| {
+        let timeouts = vm::Timeouts {
+            boot: BOOT_TIMEOUT,
+            stop: Duration::from_secs(args.stop_timeout),
+        };
+        vm::spawn(move || create_vm(&files), vm_status, timeouts)
+    });
+
+    // The API keeps answering while the VM shuts down, so clients see `stopping`.
+    let shutdown = async move {
+        shutdown_signal().await;
+        tracing::info!("shutting down");
+        if let Some(supervisor) = supervisor {
+            supervisor.shutdown().await;
+        }
+    };
     let result = tonic::transport::Server::builder()
-        .add_service(SystemServiceServer::new(System))
-        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown_signal())
+        .add_service(SystemServiceServer::new(System { vm: vm_status_rx }))
+        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
         .await
         .context("gRPC server failed");
 
@@ -77,6 +175,76 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!("hafend stopped");
     result
+}
+
+/// Creates the guest VM. Blocking.
+#[cfg(target_os = "macos")]
+fn create_vm(files: &VmFiles) -> anyhow::Result<hafen_vmm::vz::VzVm> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    use hafen_vmm::vz::VzHypervisor;
+    use hafen_vmm::{BootConfig, ConsoleOutput, Hypervisor as _, KernelCmdline, VmConfig};
+
+    if let Some(dir) = files
+        .console_log
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+    {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    // One boot per file: the backend appends.
+    std::fs::File::create(&files.console_log)
+        .with_context(|| format!("could not create {}", files.console_log.display()))?;
+
+    let mut boot = BootConfig::new(&files.kernel);
+    boot.initrd = Some(files.initramfs.clone());
+    // A kernel panic ends the VM at once (reported as an unexpected stop) instead of hanging.
+    boot.cmdline = KernelCmdline::new().with("panic", "-1")?;
+    let config = VmConfig {
+        console: ConsoleOutput::File(files.console_log.clone()),
+        ..VmConfig::new(boot)
+    };
+    tracing::info!(
+        kernel = %files.kernel.display(),
+        initramfs = %files.initramfs.display(),
+        console = %files.console_log.display(),
+        cpus = config.cpus,
+        memory_mib = config.memory_mib,
+        "creating the VM"
+    );
+    Ok(VzHypervisor::new()?.create_vm(&config)?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn create_vm(_files: &VmFiles) -> anyhow::Result<NoVm> {
+    bail!("hafend can only run the guest VM on macOS")
+}
+
+/// Stand-in VM type where no hypervisor backend exists; never constructed.
+#[cfg(not(target_os = "macos"))]
+enum NoVm {}
+
+#[cfg(not(target_os = "macos"))]
+impl vm::GuestVm for NoVm {
+    fn start(&self) -> Result<(), hafen_vmm::VmmError> {
+        match *self {}
+    }
+    fn kill(&self) -> Result<(), hafen_vmm::VmmError> {
+        match *self {}
+    }
+    fn wait_for_stop(&self) -> Result<hafen_vmm::StopReason, hafen_vmm::VmmError> {
+        match *self {}
+    }
+    fn wait_for_guest(&self, _: Duration) -> anyhow::Result<String> {
+        match *self {}
+    }
+    fn request_shutdown(&self, _: Duration) -> anyhow::Result<()> {
+        match *self {}
+    }
 }
 
 /// Binds the socket: directory `0700`, socket `0600`, stale sockets are replaced.

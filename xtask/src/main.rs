@@ -29,8 +29,9 @@ Commands:
   initramfs [--init <path>]
                 Pack hafen-init as /init into a test initramfs (builds it unless --init)
   vm-test [--kernel <path>]
-                Boot a real VM with hafen-init and test it over vsock (kernel from --kernel,
-                HAFEN_TEST_KERNEL or target/kernel/Image, see crates/hafen-vmm/README.md)
+                Boot real VMs: hafen-vmm with hafen-init over vsock, and the signed hafend VM
+                lifecycle with `hafen status` (kernel from --kernel, HAFEN_TEST_KERNEL or
+                target/kernel/Image, see crates/hafen-vmm/README.md)
 ";
 
 pub(crate) type Result<T = ()> = std::result::Result<T, String>;
