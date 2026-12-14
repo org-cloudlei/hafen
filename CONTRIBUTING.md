@@ -23,7 +23,9 @@ cargo xtask ci       # check everything CI checks
 | `cargo run -p hafen-cli -- doctor` | Run the CLI |
 | `cargo xtask sign && target/debug/hafend` then `cargo run -p hafen-cli -- status` | Start the daemon and query it over gRPC |
 | `cargo xtask guest` | Build `hafen-init` as a static Linux binary for the guest VM |
-| `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny |
+| `cargo xtask initramfs` | Pack `hafen-init` into a test initramfs (cpio, built on the Mac) |
+| `cargo xtask vm-test --kernel <Image>` | Boot a real VM and talk to `hafen-init` over vsock (opt-in, see `crates/hafen-vmm/README.md`) |
+| `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny (not the VM boot test) |
 | `cargo xtask fmt` | Format |
 
 ## Rules

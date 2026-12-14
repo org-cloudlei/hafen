@@ -1,0 +1,307 @@
+//! Platform-independent VM configuration and its validation.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use crate::cmdline::{CmdlineError, KernelCmdline};
+
+/// Bytes per MiB.
+pub const MIB: u64 = 1024 * 1024;
+
+/// Everything needed to create a VM. Backends translate it into their own device model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmConfig {
+    /// Number of virtual CPUs.
+    pub cpus: u32,
+    /// Guest memory in MiB.
+    pub memory_mib: u64,
+    /// How the guest kernel is loaded.
+    pub boot: BootConfig,
+    /// Block devices, in order (`/dev/vda`, `/dev/vdb`, … in a Linux guest).
+    pub disks: Vec<DiskConfig>,
+    /// Where the guest console (`hvc0`) is written.
+    pub console: ConsoleOutput,
+    /// virtio-vsock device. Required for the control channel to `hafen-init`.
+    pub vsock: bool,
+    /// virtio-rng device, so the guest does not start with an empty entropy pool.
+    pub entropy: bool,
+    /// virtio-balloon device, so the host can reclaim guest memory later.
+    pub memory_balloon: bool,
+}
+
+impl VmConfig {
+    /// A configuration with sensible defaults: 2 CPUs, 1 GiB, vsock, entropy and balloon on,
+    /// no disks and no console.
+    #[must_use]
+    pub fn new(boot: BootConfig) -> Self {
+        Self {
+            cpus: 2,
+            memory_mib: 1024,
+            boot,
+            disks: Vec::new(),
+            console: ConsoleOutput::None,
+            vsock: true,
+            entropy: true,
+            memory_balloon: true,
+        }
+    }
+
+    /// Guest memory in bytes.
+    #[must_use]
+    pub fn memory_bytes(&self) -> u64 {
+        self.memory_mib.saturating_mul(MIB)
+    }
+
+    /// Checks the configuration against the limits of a hypervisor. Does not touch the file
+    /// system; backends check that the files exist when they create the VM.
+    pub fn validate(&self, limits: &Limits) -> Result<(), ConfigError> {
+        if !(limits.min_cpus..=limits.max_cpus).contains(&self.cpus) {
+            return Err(ConfigError::Cpus {
+                requested: self.cpus,
+                min: limits.min_cpus,
+                max: limits.max_cpus,
+            });
+        }
+        if !(limits.min_memory_mib..=limits.max_memory_mib).contains(&self.memory_mib) {
+            return Err(ConfigError::Memory {
+                requested_mib: self.memory_mib,
+                min_mib: limits.min_memory_mib,
+                max_mib: limits.max_memory_mib,
+            });
+        }
+        if self.boot.kernel.as_os_str().is_empty() {
+            return Err(ConfigError::EmptyPath("kernel"));
+        }
+        if self
+            .boot
+            .initrd
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            return Err(ConfigError::EmptyPath("initrd"));
+        }
+        self.boot.cmdline.render()?;
+        let mut seen = HashSet::new();
+        for disk in &self.disks {
+            if disk.path.as_os_str().is_empty() {
+                return Err(ConfigError::EmptyPath("disk"));
+            }
+            if !seen.insert(&disk.path) {
+                return Err(ConfigError::DuplicateDisk(disk.path.clone()));
+            }
+        }
+        if let ConsoleOutput::File(path) = &self.console
+            && path.as_os_str().is_empty()
+        {
+            return Err(ConfigError::EmptyPath("console"));
+        }
+        Ok(())
+    }
+}
+
+/// Direct kernel boot: no firmware, no boot loader in the guest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootConfig {
+    /// Uncompressed kernel image (arm64 `Image`).
+    pub kernel: PathBuf,
+    /// Initial ramdisk (cpio archive, optionally compressed).
+    pub initrd: Option<PathBuf>,
+    /// Kernel command line. Backends add `console=` for their console device unless it is set.
+    pub cmdline: KernelCmdline,
+}
+
+impl BootConfig {
+    /// Boots `kernel` without an initrd and with an empty command line.
+    #[must_use]
+    pub fn new(kernel: impl Into<PathBuf>) -> Self {
+        Self {
+            kernel: kernel.into(),
+            initrd: None,
+            cmdline: KernelCmdline::new(),
+        }
+    }
+}
+
+/// A disk image attached as a virtio block device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskConfig {
+    /// Raw disk image.
+    pub path: PathBuf,
+    /// Attach the disk read-only.
+    pub read_only: bool,
+}
+
+/// Where the guest console output goes. The host never writes to the guest console.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ConsoleOutput {
+    /// No console device.
+    #[default]
+    None,
+    /// Append to a file (created if missing).
+    File(PathBuf),
+    /// The standard error of the host process (for debugging).
+    Stderr,
+}
+
+/// What a hypervisor supports on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Fewest virtual CPUs.
+    pub min_cpus: u32,
+    /// Most virtual CPUs.
+    pub max_cpus: u32,
+    /// Least guest memory in MiB.
+    pub min_memory_mib: u64,
+    /// Most guest memory in MiB.
+    pub max_memory_mib: u64,
+}
+
+/// A configuration the hypervisor cannot run.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// CPU count outside the supported range.
+    #[error("{requested} CPUs requested, supported are {min} to {max}")]
+    Cpus {
+        /// Requested CPUs.
+        requested: u32,
+        /// Fewest supported CPUs.
+        min: u32,
+        /// Most supported CPUs.
+        max: u32,
+    },
+    /// Memory size outside the supported range.
+    #[error("{requested_mib} MiB of memory requested, supported are {min_mib} to {max_mib} MiB")]
+    Memory {
+        /// Requested memory in MiB.
+        requested_mib: u64,
+        /// Least supported memory in MiB.
+        min_mib: u64,
+        /// Most supported memory in MiB.
+        max_mib: u64,
+    },
+    /// A required path is empty.
+    #[error("the {0} path is empty")]
+    EmptyPath(&'static str),
+    /// The same disk image is attached twice.
+    #[error("disk {} is attached more than once", .0.display())]
+    DuplicateDisk(PathBuf),
+    /// The kernel command line is invalid.
+    #[error(transparent)]
+    Cmdline(#[from] CmdlineError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: Limits = Limits {
+        min_cpus: 1,
+        max_cpus: 8,
+        min_memory_mib: 128,
+        max_memory_mib: 16 * 1024,
+    };
+
+    fn config() -> VmConfig {
+        VmConfig::new(BootConfig::new("/boot/Image"))
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        let config = config();
+        assert_eq!(config.validate(&LIMITS), Ok(()));
+        assert!(config.vsock && config.entropy && config.memory_balloon);
+        assert_eq!(config.console, ConsoleOutput::None);
+        assert_eq!(config.memory_bytes(), 1024 * MIB);
+    }
+
+    #[test]
+    fn rejects_cpu_counts_outside_the_limits() {
+        for cpus in [0, 9] {
+            let config = VmConfig { cpus, ..config() };
+            assert_eq!(
+                config.validate(&LIMITS),
+                Err(ConfigError::Cpus {
+                    requested: cpus,
+                    min: 1,
+                    max: 8
+                })
+            );
+        }
+        for cpus in [1, 8] {
+            assert_eq!(VmConfig { cpus, ..config() }.validate(&LIMITS), Ok(()));
+        }
+    }
+
+    #[test]
+    fn rejects_memory_outside_the_limits() {
+        for memory_mib in [127, 16 * 1024 + 1] {
+            let config = VmConfig {
+                memory_mib,
+                ..config()
+            };
+            assert!(matches!(
+                config.validate(&LIMITS),
+                Err(ConfigError::Memory { requested_mib, .. }) if requested_mib == memory_mib
+            ));
+        }
+    }
+
+    #[test]
+    fn memory_bytes_saturates() {
+        let config = VmConfig {
+            memory_mib: u64::MAX,
+            ..config()
+        };
+        assert_eq!(config.memory_bytes(), u64::MAX);
+    }
+
+    #[test]
+    fn rejects_empty_paths() {
+        let mut no_kernel = config();
+        no_kernel.boot.kernel = PathBuf::new();
+        assert_eq!(
+            no_kernel.validate(&LIMITS),
+            Err(ConfigError::EmptyPath("kernel"))
+        );
+
+        let mut no_initrd = config();
+        no_initrd.boot.initrd = Some(PathBuf::new());
+        assert_eq!(
+            no_initrd.validate(&LIMITS),
+            Err(ConfigError::EmptyPath("initrd"))
+        );
+
+        let mut no_console = config();
+        no_console.console = ConsoleOutput::File(PathBuf::new());
+        assert_eq!(
+            no_console.validate(&LIMITS),
+            Err(ConfigError::EmptyPath("console"))
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_disks() {
+        let disk = DiskConfig {
+            path: "/var/disk.img".into(),
+            read_only: false,
+        };
+        let mut config = config();
+        config.disks = vec![disk.clone(), disk];
+        assert_eq!(
+            config.validate(&LIMITS),
+            Err(ConfigError::DuplicateDisk("/var/disk.img".into()))
+        );
+    }
+
+    #[test]
+    fn rejects_an_overlong_cmdline() {
+        let mut config = config();
+        config.boot.cmdline = KernelCmdline::new()
+            .with("x", &"a".repeat(4096))
+            .expect("valid parameter");
+        assert!(matches!(
+            config.validate(&LIMITS),
+            Err(ConfigError::Cmdline(CmdlineError::TooLong { .. }))
+        ));
+    }
+}
