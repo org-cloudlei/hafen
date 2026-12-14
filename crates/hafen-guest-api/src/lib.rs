@@ -10,8 +10,14 @@
 //!
 //! Rules for `hafen.guest.v1`: additive changes only, never reuse field numbers, breaking changes
 //! only in a new package (`hafen.guest.v2`) together with a new [`PROTOCOL_VERSION`].
+//!
+//! The host-side client (connect with retry, `Hello` check, typed requests) lives in [`client`]
+//! behind the `client` feature, so the guest does not link it.
 
 use prost::Message;
+
+#[cfg(all(feature = "client", unix))]
+pub mod client;
 
 /// Package `hafen.guest.v1`.
 #[allow(

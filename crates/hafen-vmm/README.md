@@ -20,8 +20,11 @@ boot.initrd = Some("/path/to/initramfs.cpio".into());
 boot.cmdline = KernelCmdline::new().with("HAFEN_LOG", "debug")?;
 let vm = VzHypervisor::new()?.create_vm(&VmConfig::new(boot))?;
 vm.start()?;
-let stream = vm.connect_vsock(hafen_guest_api::CONTROL_PORT)?; // retry while the guest boots
+let stream = vm.connect_vsock(hafen_guest_api::CONTROL_PORT)?;
 ```
+
+To talk to `hafen-init`, use `hafen_guest_api::client::ControlClient` (feature `client`): its
+`connect` retries `connect_vsock` with backoff while the guest boots and waits for `Hello`.
 
 The process needs the `com.apple.security.virtualization` entitlement
 (`crates/hafend/entitlements.plist`, `cargo xtask sign`).
@@ -29,7 +32,8 @@ The process needs the `com.apple.security.virtualization` entitlement
 ## Boot test (real VM, opt-in)
 
 `tests/boot.rs` boots a VM with a kernel and an initramfs that contains `hafen-init` as `/init`,
-receives `Hello` over vsock, sends `Ping`, `GetInfo` and `Shutdown`, and checks that the guest
+connects with `hafen_guest_api::client::ControlClient` (retry, `Hello` check), sends `Ping`,
+`GetInfo` and `Shutdown`, and checks that the guest
 powers the VM off by itself. It also covers pause/resume, a host stop and a restart. The tests are
 `#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
 
