@@ -32,8 +32,9 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Sign + start the daemon | `cargo xtask sign && target/debug/hafend` |
 | Query the daemon | `cargo run -p hafen-cli -- status` |
 | Build the guest init | `cargo xtask guest` → `target/aarch64-unknown-linux-musl/dist/hafen-init` |
+| Build the guest kernel | `cargo xtask kernel` → `target/kernel/Image` (needs Docker; `--verify` checks reproducibility) |
 | Build the test initramfs | `cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio` |
-| Boot a real VM (opt-in) | `cargo xtask vm-test --kernel <Image>` (kernel: `crates/hafen-vmm/README.md`) |
+| Boot a real VM (opt-in) | `cargo xtask vm-test` (kernel: `target/kernel/Image` from `cargo xtask kernel`, or `--kernel <Image>`) |
 | Lint guest code (and `hafen-vmm` without its macOS backend) | `cargo clippy -p hafen-init -p hafen-vmm --target aarch64-unknown-linux-musl --all-targets -- -D warnings` |
 | Guest Linux-only tests | `cargo test -p hafen-init --target aarch64-unknown-linux-musl` (Linux only; CI runs them on the ARM runner) |
 
@@ -56,6 +57,7 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | `crates/hafen-helper` | Minimal privileged helper | scaffold |
 | `crates/hafen-ui` / `hafen-app` | GPUI components / desktop app | scaffold, GPUI not added yet |
 | `guest/hafen-init` | PID 1 inside the VM: mounts, reaping, signals, vsock control channel, power-off | boots in a VZ VM (`cargo xtask vm-test`) |
+| `guest/kernel` | Guest kernel: pinned Linux LTS, config fragments, reproducible Docker build (`README.md` there) | builds reproducibly, boots under VZ (`cargo xtask vm-test`) |
 | `xtask/` | Build automation, deliberately dependency-free | done |
 | `rfcs/` | RFC process and template | done |
 | `bench/`, `tests/`, `docs/`, `design/` | Benchmarks, E2E, user docs, design | empty |
@@ -118,6 +120,8 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - Running `hafen-init` on the Mac deliberately exits with an error; check guest code only via the Linux target. Its pure logic (`control`, `mounts`, `shutdown`) is tested on the Mac; the Linux runtime (`pid1`) and `tests/connection.rs` only run on Linux (CI guest job).
 - `cargo xtask guest` needs `cargo-zigbuild` and `zig` (`brew bundle`). CI builds natively on an ARM Linux runner instead.
 - Unix socket paths on macOS are limited to 104 bytes; `hafend` refuses longer paths.
+- `cargo xtask kernel` runs `docker build`; if your default buildx builder is broken or remote, pick a local one with `BUILDX_BUILDER=<name>` (e.g. `orbstack`, `desktop-linux`). Use `DOCKER=<path>` for a non-default `docker` binary.
+- Kernel config changes go into `guest/kernel/config/*.config`. Kconfig silently drops options with unmet dependencies; `check-config.sh` turns that into a build error, so add the missing dependency to the fragment instead of ignoring it. Update the reference hash in `guest/kernel/README.md` after a change.
 
 ## What agents must not do
 

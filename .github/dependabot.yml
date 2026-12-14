@@ -15,3 +15,9 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  # Base image of the guest kernel build (guest/kernel/Dockerfile). An update changes the
+  # toolchain, so the Guest kernel workflow re-checks the build and its reproducibility.
+  - package-ecosystem: docker
+    directory: /guest/kernel
+    schedule:
+      interval: monthly
