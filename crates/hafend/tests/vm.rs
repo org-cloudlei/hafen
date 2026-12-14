@@ -1,0 +1,210 @@
+//! End-to-end VM lifecycle: the signed `hafend` boots the guest, `hafen status` reports it, and
+//! SIGTERM shuts the guest down in order before the daemon exits.
+//!
+//! Opt-in: needs a kernel, an initramfs, the `hafen` CLI and the virtualization entitlement, so
+//! it is `#[ignore]`d and does not run in CI. Run it with `cargo xtask vm-test`, which builds all
+//! of them and sets `HAFEN_TEST_KERNEL` and `HAFEN_TEST_INITRAMFS`. The test signs a copy of
+//! `hafend` with `crates/hafend/entitlements.plist` itself, like `cargo xtask sign` does.
+
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// From spawning `hafend` until `hafen status` reports a running VM.
+const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
+/// From SIGTERM until `hafend` has exited.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn env_path(name: &str) -> PathBuf {
+    let Some(path) = env::var_os(name) else {
+        panic!("{name} is not set; run this test via `cargo xtask vm-test`")
+    };
+    PathBuf::from(path)
+}
+
+/// A scratch directory for the signed binary and the logs, removed when the test passes.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Copies `hafend` and signs the copy with the entitlements, leaving the build output alone.
+fn signed_hafend(dir: &Path) -> PathBuf {
+    let binary = dir.join("hafend");
+    fs::copy(env!("CARGO_BIN_EXE_hafend"), &binary).expect("copy hafend");
+    let entitlements = Path::new(env!("CARGO_MANIFEST_DIR")).join("entitlements.plist");
+    let status = Command::new("codesign")
+        .args([
+            "--force",
+            "--sign",
+            "-",
+            "--options",
+            "runtime",
+            "--entitlements",
+        ])
+        .arg(&entitlements)
+        .arg(&binary)
+        .status()
+        .expect("run codesign");
+    assert!(status.success(), "codesign failed");
+    binary
+}
+
+/// The `hafen` CLI from the same build (`cargo xtask vm-test` builds it).
+fn hafen_cli() -> PathBuf {
+    let cli = env::var_os("HAFEN_TEST_CLI").map_or_else(
+        || Path::new(env!("CARGO_BIN_EXE_hafend")).with_file_name("hafen"),
+        PathBuf::from,
+    );
+    assert!(
+        cli.is_file(),
+        "{} is missing; build it with `cargo build -p hafen-cli` (cargo xtask vm-test does)",
+        cli.display()
+    );
+    cli
+}
+
+fn status(cli: &Path, socket: &Path, json: bool) -> Output {
+    let mut command = Command::new(cli);
+    command.arg("status").env("HAFEN_SOCKET", socket);
+    if json {
+        command.arg("--json");
+    }
+    command.output().expect("run hafen status")
+}
+
+fn status_json(cli: &Path, socket: &Path) -> serde_json::Value {
+    let output = status(cli, socket, true);
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "hafen status --json printed no JSON ({e}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+fn logs(daemon_log: &Path, console: &Path) -> String {
+    format!(
+        "--- hafend ---\n{}\n--- console ---\n{}",
+        read(daemon_log),
+        read(console)
+    )
+}
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().expect("wait for hafend") {
+            return Some(status);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+#[test]
+#[ignore = "boots a real VM: needs a kernel, an initramfs and the entitlement (cargo xtask vm-test)"]
+fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
+    let kernel = env_path("HAFEN_TEST_KERNEL");
+    let initramfs = env_path("HAFEN_TEST_INITRAMFS");
+    let cli = hafen_cli();
+    let scratch = Scratch(env::temp_dir().join(format!("hafend-vm-{}", std::process::id())));
+    fs::create_dir_all(&scratch.0).expect("create scratch dir");
+    let hafend = signed_hafend(&scratch.0);
+    let console = scratch.0.join("console.log");
+    let daemon_log = scratch.0.join("hafend.log");
+    // Short path: Unix sockets on macOS are limited to 104 bytes.
+    let socket = PathBuf::from(format!("/tmp/hafend-vm-{}.sock", std::process::id()));
+
+    // hafend logs to stdout.
+    let log_file = fs::File::create(&daemon_log).expect("create daemon log");
+    let mut daemon = Command::new(&hafend)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--kernel")
+        .arg(&kernel)
+        .arg("--initramfs")
+        .arg(&initramfs)
+        .arg("--console-log")
+        .arg(&console)
+        .env("HAFEN_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stderr(log_file.try_clone().expect("clone daemon log"))
+        .stdout(log_file)
+        .spawn()
+        .expect("start hafend");
+
+    // `hafen status --json` goes from not running → starting → running.
+    let booted = Instant::now();
+    let report = loop {
+        let report = status_json(&cli, &socket);
+        if report["vm_state"] == "running" {
+            break report;
+        }
+        if report["vm_state"] == "failed" || booted.elapsed() > BOOT_TIMEOUT {
+            let _ = daemon.kill();
+            panic!(
+                "VM did not reach running: {report}\n{}",
+                logs(&daemon_log, &console)
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    eprintln!("VM running after {:?}: {report}", booted.elapsed());
+    assert_eq!(report["running"], true);
+    assert_eq!(report["vm_running"], true);
+    assert_eq!(report["daemon_version"], env!("CARGO_PKG_VERSION"));
+    assert!(report["vm_error"].is_null(), "{report}");
+
+    let text = status(&cli, &socket, false);
+    assert!(text.status.success(), "hafen status exits 0");
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("VM:      running"), "{text}");
+
+    // SIGTERM → Shutdown over the control channel → the guest powers off → hafend exits.
+    let stopping = Instant::now();
+    let kill = Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(kill.success());
+    let Some(exit) = wait_with_timeout(&mut daemon, STOP_TIMEOUT) else {
+        let _ = daemon.kill();
+        panic!(
+            "hafend did not exit within {STOP_TIMEOUT:?}\n{}",
+            logs(&daemon_log, &console)
+        );
+    };
+    eprintln!("hafend exited after {:?}", stopping.elapsed());
+    let all = logs(&daemon_log, &console);
+    assert!(exit.success(), "hafend exited with {exit}\n{all}");
+
+    // The VM is gone, and it went in order: the guest powered itself off, no hard stop.
+    let log = read(&daemon_log);
+    assert!(log.contains("VM running"), "{all}");
+    assert!(log.contains("the guest powered off"), "{all}");
+    assert!(!log.contains("stopping the VM"), "no hard stop\n{all}");
+    assert!(!log.contains("unexpectedly"), "{all}");
+    assert!(
+        read(&console).contains("goodbye"),
+        "init powered off\n{all}"
+    );
+    assert!(!socket.exists(), "socket was removed");
+    let after = status_json(&cli, &socket);
+    assert_eq!(after["running"], false, "{after}");
+    eprintln!("{all}");
+}

@@ -132,14 +132,18 @@ fn vm_test(kernel: Option<String>) -> Result {
     if xtask.contains(char::is_whitespace) {
         return Err("vm-test does not work from a path with spaces".into());
     }
-    run(
-        Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    // The hafend test drives the `hafen` CLI from the same build.
+    run(Command::new(&cargo).args(["build", "--package", "hafen-cli", "--locked"]))?;
+    // hafen-vmm boots VMs in the test binary itself; hafend's test signs its own copy of hafend.
+    for (package, test) in [("hafen-vmm", "boot"), ("hafend", "vm")] {
+        run(Command::new(&cargo)
             .args([
                 "test",
                 "--package",
-                "hafen-vmm",
+                package,
                 "--test",
-                "boot",
+                test,
                 "--locked",
                 "--",
                 "--ignored",
@@ -149,9 +153,10 @@ fn vm_test(kernel: Option<String>) -> Result {
                 "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER",
                 format!("{xtask} run-signed"),
             )
-            .env("HAFEN_TEST_KERNEL", kernel)
-            .env("HAFEN_TEST_INITRAMFS", root().join(INITRAMFS)),
-    )
+            .env("HAFEN_TEST_KERNEL", &kernel)
+            .env("HAFEN_TEST_INITRAMFS", root().join(INITRAMFS)))?;
+    }
+    Ok(())
 }
 
 /// Cargo runner: signs the test binary with the entitlements, then replaces this process with it.

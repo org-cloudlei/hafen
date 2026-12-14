@@ -1,0 +1,633 @@
+//! The guest VM: boot on start, supervision, orderly shutdown.
+//!
+//! One supervisor task owns the VM ([`spawn`]). It boots the VM, waits for `hafen-init` to answer
+//! on the control channel and then waits for one of two events: a shutdown request from the
+//! daemon ([`Supervisor::shutdown`]) or the VM stopping by itself. Every state change is
+//! published through a [`watch`] channel that the gRPC API reads.
+//!
+//! Nothing polls. Blocking `hafen-vmm` and control-channel calls run on tokio's blocking pool; a
+//! dedicated watcher thread blocks in [`VirtualMachine::wait_for_stop`], which the backend wakes
+//! when the VM stops, and hands the reason to the supervisor through a oneshot channel.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use hafen_guest_api::CONTROL_PORT;
+use hafen_guest_api::client::{AttemptError, ClientError, ControlClient, RetryPolicy};
+use hafen_guest_api::v1::ShutdownAction;
+use hafen_vmm::{StopReason, VirtualMachine, VmmError, VsockStream};
+use tokio::sync::{oneshot, watch};
+
+/// Time the guest gets between `Shutdown` and powering off, minus the guest's grace period:
+/// syncing and unmounting after every process has exited.
+const POWEROFF_MARGIN: Duration = Duration::from_secs(5);
+
+/// Upper bound for a hard stop to take effect.
+const KILL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Lifecycle phase of the VM, as reported by the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// The daemon runs without a VM.
+    Disabled,
+    /// Booting; `hafen-init` has not answered yet.
+    Starting,
+    /// Running, and `hafen-init` answers.
+    Running,
+    /// An orderly shutdown is in progress.
+    Stopping,
+    /// Shut down on purpose.
+    Stopped,
+    /// Could not boot, or stopped unexpectedly (see [`VmStatus::error`]).
+    Failed,
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Disabled => "disabled",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+        })
+    }
+}
+
+/// What the daemon knows about its VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VmStatus {
+    /// The lifecycle phase.
+    pub(crate) phase: Phase,
+    /// Why the VM is [`Phase::Failed`].
+    pub(crate) error: Option<String>,
+}
+
+impl VmStatus {
+    /// The status of a daemon without a VM.
+    pub(crate) fn disabled() -> Self {
+        Self::new(Phase::Disabled)
+    }
+
+    fn new(phase: Phase) -> Self {
+        Self { phase, error: None }
+    }
+
+    fn failed(error: String) -> Self {
+        Self {
+            phase: Phase::Failed,
+            error: Some(error),
+        }
+    }
+}
+
+/// Timeouts of the lifecycle.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timeouts {
+    /// From `start` until `hafen-init` has answered.
+    pub(crate) boot: Duration,
+    /// From the shutdown request until the VM must have stopped; then it is stopped hard.
+    pub(crate) stop: Duration,
+}
+
+impl Timeouts {
+    /// The grace period the guest gives its processes between SIGTERM and SIGKILL, chosen so
+    /// that the guest powers off within [`Timeouts::stop`].
+    fn guest_grace_period(&self) -> Duration {
+        self.stop
+            .saturating_sub(POWEROFF_MARGIN)
+            .max(Duration::from_millis(1))
+    }
+}
+
+/// What the supervisor needs from a VM. Every [`VirtualMachine`] implements it, talking to
+/// `hafen-init` over the control channel; tests use a fake. All methods block.
+pub(crate) trait GuestVm: Send + Sync + 'static {
+    /// Boots the VM.
+    fn start(&self) -> Result<(), VmmError>;
+
+    /// Stops the VM immediately (power cord).
+    fn kill(&self) -> Result<(), VmmError>;
+
+    /// Blocks until the VM has stopped, without polling.
+    fn wait_for_stop(&self) -> Result<StopReason, VmmError>;
+
+    /// Waits up to `timeout` until `hafen-init` answers; returns its version.
+    fn wait_for_guest(&self, timeout: Duration) -> anyhow::Result<String>;
+
+    /// Asks `hafen-init` to stop its processes (SIGTERM, `grace_period`, SIGKILL) and power off.
+    /// Returns once the guest accepted, not when the VM has stopped.
+    fn request_shutdown(&self, grace_period: Duration) -> anyhow::Result<()>;
+}
+
+impl<V: VirtualMachine + 'static> GuestVm for V {
+    fn start(&self) -> Result<(), VmmError> {
+        VirtualMachine::start(self)
+    }
+
+    fn kill(&self) -> Result<(), VmmError> {
+        VirtualMachine::stop(self)
+    }
+
+    fn wait_for_stop(&self) -> Result<StopReason, VmmError> {
+        VirtualMachine::wait_for_stop(self, None)
+    }
+
+    fn wait_for_guest(&self, timeout: Duration) -> anyhow::Result<String> {
+        let client = connect(self, timeout)?;
+        Ok(client.hello().init_version.clone())
+    }
+
+    fn request_shutdown(&self, grace_period: Duration) -> anyhow::Result<()> {
+        // The guest is up, so a connection succeeds at once or not at all.
+        let mut client = connect(self, Duration::from_secs(2))?;
+        client.set_request_timeout(Duration::from_secs(5))?;
+        client
+            .shutdown(ShutdownAction::PowerOff, grace_period)
+            .context("Shutdown request failed")
+    }
+}
+
+/// Opens a control connection, retrying while the guest boots. A backend error means the guest
+/// does not listen yet; anything else, or a VM that no longer runs, ends the retries.
+fn connect<V: VirtualMachine>(
+    vm: &V,
+    timeout: Duration,
+) -> Result<ControlClient<VsockStream>, ClientError> {
+    let policy = RetryPolicy {
+        timeout,
+        ..RetryPolicy::default()
+    };
+    ControlClient::connect(&policy, || match vm.connect_vsock(CONTROL_PORT) {
+        Ok(stream) => Ok(stream),
+        Err(error @ VmmError::Backend { .. }) if vm.state() == hafen_vmm::VmState::Running => {
+            Err(AttemptError::retry(error))
+        }
+        Err(error) => Err(AttemptError::fatal(error)),
+    })
+}
+
+/// Handle of the supervisor task.
+#[derive(Debug)]
+pub(crate) struct Supervisor {
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Supervisor {
+    /// Shuts the VM down in order and returns once it has stopped (or never ran). The VM gets
+    /// [`Timeouts::stop`], then it is stopped hard.
+    pub(crate) async fn shutdown(self) {
+        // Fails only if the supervisor has already ended (boot failed, VM stopped by itself).
+        let _ = self.shutdown.send(());
+        if let Err(error) = self.task.await {
+            tracing::error!(%error, "VM supervisor failed");
+        }
+    }
+}
+
+/// Starts the supervisor: creates the VM with `create`, boots it and keeps `status` up to date.
+/// Returns at once; the boot runs in the background.
+pub(crate) fn spawn<V, F>(
+    create: F,
+    status: watch::Sender<VmStatus>,
+    timeouts: Timeouts,
+) -> Supervisor
+where
+    V: GuestVm,
+    F: FnOnce() -> anyhow::Result<V> + Send + 'static,
+{
+    let (shutdown, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(supervise(create, status, timeouts, shutdown_rx));
+    Supervisor { shutdown, task }
+}
+
+async fn supervise<V, F>(
+    create: F,
+    status: watch::Sender<VmStatus>,
+    timeouts: Timeouts,
+    mut shutdown: oneshot::Receiver<()>,
+) where
+    V: GuestVm,
+    F: FnOnce() -> anyhow::Result<V> + Send + 'static,
+{
+    status.send_replace(VmStatus::new(Phase::Starting));
+    let started = Instant::now();
+    // Creating and starting are not interrupted by a shutdown request: both are short
+    // (milliseconds), and the VM must not be left half-started.
+    let vm = match blocking(move || {
+        let vm = Arc::new(create().context("cannot create the VM")?);
+        vm.start().context("cannot start the VM")?;
+        Ok(vm)
+    })
+    .await
+    {
+        Ok(vm) => vm,
+        Err(error) => {
+            let error = format!("{error:#}");
+            tracing::error!(%error, "VM did not boot");
+            status.send_replace(VmStatus::failed(error));
+            return;
+        }
+    };
+    let mut stopped = watch_for_stop(Arc::clone(&vm));
+    tracing::info!("VM started, waiting for hafen-init");
+
+    let guest = {
+        let vm = Arc::clone(&vm);
+        blocking(move || vm.wait_for_guest(timeouts.boot))
+    };
+    tokio::select! {
+        result = guest => match result {
+            Ok(init_version) => {
+                tracing::info!(
+                    init_version,
+                    boot_ms = started.elapsed().as_millis(),
+                    "VM running"
+                );
+                status.send_replace(VmStatus::new(Phase::Running));
+            }
+            Err(error) => {
+                let error = format!("hafen-init did not answer: {error:#}");
+                tracing::error!(%error, "VM did not boot; stopping it");
+                status.send_replace(VmStatus::failed(error));
+                kill(&vm, &mut stopped).await;
+                return;
+            }
+        },
+        reason = &mut stopped => {
+            fail_unexpected(&status, &reason);
+            return;
+        }
+        _ = &mut shutdown => {
+            // The guest cannot take an orderly shutdown before it answers.
+            tracing::info!("shutdown during boot, stopping the VM");
+            status.send_replace(VmStatus::new(Phase::Stopping));
+            kill(&vm, &mut stopped).await;
+            status.send_replace(VmStatus::new(Phase::Stopped));
+            return;
+        }
+    }
+
+    tokio::select! {
+        reason = &mut stopped => fail_unexpected(&status, &reason),
+        _ = &mut shutdown => {
+            status.send_replace(VmStatus::new(Phase::Stopping));
+            stop_in_order(&vm, &mut stopped, timeouts).await;
+            status.send_replace(VmStatus::new(Phase::Stopped));
+        }
+    }
+}
+
+/// The reason from the watcher thread; `Err` if it ended without one.
+type StopEvent = Result<Result<StopReason, VmmError>, oneshot::error::RecvError>;
+
+/// Starts a thread that blocks until the VM stops and then reports why. Blocking in the
+/// backend's wait costs no CPU; the thread ends with the VM.
+fn watch_for_stop<V: GuestVm>(vm: Arc<V>) -> oneshot::Receiver<Result<StopReason, VmmError>> {
+    let (sender, receiver) = oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("hafen-vm-watch".into())
+        .spawn(move || {
+            // The receiver is gone only if the supervisor ended; nobody is left to tell.
+            let _ = sender.send(vm.wait_for_stop());
+        });
+    if let Err(error) = spawned {
+        // Without the thread the stop event never arrives; the receiver reports `RecvError`.
+        tracing::error!(%error, "cannot start the VM watcher thread");
+    }
+    receiver
+}
+
+fn describe(event: &StopEvent) -> String {
+    match event {
+        Ok(Ok(StopReason::Guest)) => "the guest powered off".into(),
+        Ok(Ok(StopReason::Host)) => "stopped by the host".into(),
+        Ok(Ok(StopReason::Error(message))) => format!("hypervisor error: {message}"),
+        Ok(Err(error)) => format!("cannot wait for the VM: {error}"),
+        Err(_) => "the VM watcher ended".into(),
+    }
+}
+
+fn fail_unexpected(status: &watch::Sender<VmStatus>, event: &StopEvent) {
+    let error = format!("the VM stopped unexpectedly: {}", describe(event));
+    tracing::error!(%error, "VM stopped");
+    status.send_replace(VmStatus::failed(error));
+}
+
+/// Asks the guest to power off and waits; stops the VM hard if that fails or takes too long.
+async fn stop_in_order<V: GuestVm>(
+    vm: &Arc<V>,
+    stopped: &mut oneshot::Receiver<Result<StopReason, VmmError>>,
+    timeouts: Timeouts,
+) {
+    let deadline = tokio::time::Instant::now() + timeouts.stop;
+    let grace_period = timeouts.guest_grace_period();
+    tracing::info!(?grace_period, "asking the guest to shut down");
+    let request = {
+        let vm = Arc::clone(vm);
+        blocking(move || vm.request_shutdown(grace_period))
+    };
+    let requested = tokio::select! {
+        result = request => result,
+        // The guest stopped before it answered: done.
+        event = &mut *stopped => {
+            tracing::info!(reason = %describe(&event), "VM stopped");
+            return;
+        }
+    };
+    if let Err(error) = requested {
+        tracing::warn!(error = %format!("{error:#}"), "orderly shutdown failed, stopping the VM");
+        kill(vm, stopped).await;
+        return;
+    }
+    if let Ok(event) = tokio::time::timeout_at(deadline, &mut *stopped).await {
+        tracing::info!(reason = %describe(&event), "VM stopped");
+    } else {
+        tracing::warn!(timeout = ?timeouts.stop, "the guest did not power off, stopping the VM");
+        kill(vm, stopped).await;
+    }
+}
+
+/// Stops the VM hard and waits for the stop event.
+async fn kill<V: GuestVm>(
+    vm: &Arc<V>,
+    stopped: &mut oneshot::Receiver<Result<StopReason, VmmError>>,
+) {
+    let result = {
+        let vm = Arc::clone(vm);
+        blocking(move || vm.kill().context("hard stop failed")).await
+    };
+    if let Err(error) = result {
+        // Typically the VM stopped by itself in the meantime; the wait below tells.
+        tracing::debug!(error = %format!("{error:#}"), "hard stop");
+    }
+    if let Ok(event) = tokio::time::timeout(KILL_TIMEOUT, stopped).await {
+        tracing::info!(reason = %describe(&event), "VM stopped");
+    } else {
+        tracing::error!(timeout = ?KILL_TIMEOUT, "the VM did not stop");
+    }
+}
+
+/// Runs blocking `f` on tokio's blocking pool.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .context("blocking VM task panicked")?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Condvar, Mutex};
+
+    use super::*;
+
+    /// How the fake guest behaves.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct Behavior {
+        start_fails: bool,
+        /// `hafen-init` never answers: `wait_for_guest` blocks until the VM stops, then fails.
+        guest_silent: bool,
+        /// The guest accepts `Shutdown` but never powers off.
+        ignores_shutdown: bool,
+    }
+
+    #[derive(Debug, Default)]
+    struct Inner {
+        stopped: Option<StopReason>,
+        started: bool,
+        kills: u32,
+        shutdown_grace: Option<Duration>,
+    }
+
+    /// A VM whose stop is signalled through a condition variable, like the real backend.
+    #[derive(Debug, Default)]
+    struct FakeVm {
+        behavior: Behavior,
+        inner: Mutex<Inner>,
+        changed: Condvar,
+    }
+
+    impl FakeVm {
+        fn new(behavior: Behavior) -> Arc<Self> {
+            Arc::new(Self {
+                behavior,
+                ..Self::default()
+            })
+        }
+
+        fn set_stopped(&self, reason: StopReason) {
+            let mut inner = self.inner.lock().expect("lock");
+            inner.stopped.get_or_insert(reason);
+            self.changed.notify_all();
+        }
+
+        fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+            self.inner.lock().expect("lock")
+        }
+
+        fn wait_until_stopped(&self) -> StopReason {
+            let inner = self.inner();
+            let inner = self
+                .changed
+                .wait_while(inner, |i| i.stopped.is_none())
+                .expect("lock");
+            inner.stopped.clone().expect("stopped")
+        }
+    }
+
+    /// The supervisor owns its VM; the test keeps a second handle.
+    struct Shared(Arc<FakeVm>);
+
+    impl std::ops::Deref for Shared {
+        type Target = FakeVm;
+        fn deref(&self) -> &FakeVm {
+            &self.0
+        }
+    }
+
+    impl GuestVm for Shared {
+        fn start(&self) -> Result<(), VmmError> {
+            if self.behavior.start_fails {
+                return Err(VmmError::Backend {
+                    operation: "start",
+                    message: "no entitlement".into(),
+                });
+            }
+            self.inner().started = true;
+            Ok(())
+        }
+
+        fn kill(&self) -> Result<(), VmmError> {
+            self.inner().kills += 1;
+            self.set_stopped(StopReason::Host);
+            Ok(())
+        }
+
+        fn wait_for_stop(&self) -> Result<StopReason, VmmError> {
+            Ok(self.wait_until_stopped())
+        }
+
+        fn wait_for_guest(&self, _timeout: Duration) -> anyhow::Result<String> {
+            if self.behavior.guest_silent {
+                self.wait_until_stopped();
+                anyhow::bail!("the VM stopped");
+            }
+            Ok("0.0.0-test".into())
+        }
+
+        fn request_shutdown(&self, grace_period: Duration) -> anyhow::Result<()> {
+            self.inner().shutdown_grace = Some(grace_period);
+            if !self.behavior.ignores_shutdown {
+                self.set_stopped(StopReason::Guest);
+            }
+            Ok(())
+        }
+    }
+
+    const TIMEOUTS: Timeouts = Timeouts {
+        boot: Duration::from_secs(1),
+        stop: Duration::from_secs(15),
+    };
+
+    fn start(vm: &Arc<FakeVm>) -> (Supervisor, watch::Receiver<VmStatus>) {
+        let (sender, receiver) = watch::channel(VmStatus::disabled());
+        let vm = Arc::clone(vm);
+        (spawn(move || Ok(Shared(vm)), sender, TIMEOUTS), receiver)
+    }
+
+    async fn wait_for(status: &mut watch::Receiver<VmStatus>, phase: Phase) -> VmStatus {
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            status.wait_for(|s| s.phase == phase),
+        )
+        .await
+        .map(|result| result.expect("supervisor alive").clone());
+        waited.unwrap_or_else(|_| panic!("no {phase} within 5 s, last: {:?}", *status.borrow()))
+    }
+
+    #[tokio::test]
+    async fn boots_and_shuts_down_in_order() {
+        let vm = FakeVm::new(Behavior::default());
+        let (supervisor, mut status) = start(&vm);
+        wait_for(&mut status, Phase::Running).await;
+        assert!(vm.inner().started);
+
+        supervisor.shutdown().await;
+        assert_eq!(*status.borrow(), VmStatus::new(Phase::Stopped));
+        let inner = vm.inner();
+        assert_eq!(inner.stopped, Some(StopReason::Guest));
+        assert_eq!(inner.kills, 0, "no hard stop");
+        assert_eq!(inner.shutdown_grace, Some(Duration::from_secs(10)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stops_hard_when_the_guest_does_not_power_off() {
+        let vm = FakeVm::new(Behavior {
+            ignores_shutdown: true,
+            ..Behavior::default()
+        });
+        let (supervisor, mut status) = start(&vm);
+        wait_for(&mut status, Phase::Running).await;
+
+        supervisor.shutdown().await;
+        assert_eq!(status.borrow().phase, Phase::Stopped);
+        assert_eq!(vm.inner().kills, 1);
+        assert_eq!(vm.inner().stopped, Some(StopReason::Host));
+    }
+
+    #[tokio::test]
+    async fn detects_an_unexpected_stop() {
+        let vm = FakeVm::new(Behavior::default());
+        let (supervisor, mut status) = start(&vm);
+        wait_for(&mut status, Phase::Running).await;
+
+        vm.set_stopped(StopReason::Error("guest crashed".into()));
+        let failed = wait_for(&mut status, Phase::Failed).await;
+        let error = failed.error.expect("error");
+        assert!(error.contains("unexpectedly"), "{error}");
+        assert!(error.contains("guest crashed"), "{error}");
+
+        // Shutting down a stopped VM is a no-op.
+        supervisor.shutdown().await;
+        assert_eq!(status.borrow().phase, Phase::Failed);
+        assert_eq!(vm.inner().kills, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_is_reported() {
+        let vm = FakeVm::new(Behavior {
+            start_fails: true,
+            ..Behavior::default()
+        });
+        let (supervisor, mut status) = start(&vm);
+        let failed = wait_for(&mut status, Phase::Failed).await;
+        let error = failed.error.expect("error");
+        assert!(error.contains("cannot start the VM"), "{error}");
+        assert!(error.contains("no entitlement"), "{error}");
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_is_reported() {
+        let (sender, mut status) = watch::channel(VmStatus::disabled());
+        let supervisor = spawn(
+            || -> anyhow::Result<Shared> { anyhow::bail!("kernel /x/Image: not found") },
+            sender,
+            TIMEOUTS,
+        );
+        let failed = wait_for(&mut status, Phase::Failed).await;
+        assert!(failed.error.expect("error").contains("/x/Image"));
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_guest_fails_the_boot_and_stops_the_vm() {
+        let vm = FakeVm::new(Behavior {
+            guest_silent: true,
+            ..Behavior::default()
+        });
+        let (sender, mut status) = watch::channel(VmStatus::disabled());
+        let fake = Arc::clone(&vm);
+        let supervisor = spawn(move || Ok(Shared(fake)), sender, TIMEOUTS);
+        // The fake blocks until stopped; stand in for the backend's connect timeout.
+        wait_for(&mut status, Phase::Starting).await;
+        let killer = Arc::clone(&vm);
+        tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            killer.set_stopped(StopReason::Error("boot hung".into()));
+        });
+        let failed = wait_for(&mut status, Phase::Failed).await;
+        assert!(failed.error.is_some());
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_boot_stops_the_vm_hard() {
+        let vm = FakeVm::new(Behavior {
+            guest_silent: true,
+            ..Behavior::default()
+        });
+        let (supervisor, mut status) = start(&vm);
+        wait_for(&mut status, Phase::Starting).await;
+
+        supervisor.shutdown().await;
+        assert_eq!(status.borrow().phase, Phase::Stopped);
+        assert_eq!(vm.inner().kills, 1);
+    }
+
+    #[test]
+    fn grace_period_leaves_room_to_power_off() {
+        assert_eq!(TIMEOUTS.guest_grace_period(), Duration::from_secs(10));
+        let short = Timeouts {
+            stop: Duration::from_secs(2),
+            ..TIMEOUTS
+        };
+        assert_eq!(short.guest_grace_period(), Duration::from_millis(1));
+    }
+}

@@ -29,13 +29,13 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Build host crates | `cargo build` |
 | Test one crate | `cargo nextest run -p <crate>` |
 | Run the CLI | `cargo run -p hafen-cli -- doctor --json` |
-| Sign + start the daemon | `cargo xtask sign && target/debug/hafend` |
-| Query the daemon | `cargo run -p hafen-cli -- status` |
+| Sign + start the daemon | `cargo xtask sign && target/debug/hafend` (boots the VM from `~/.hafen/vm/{Image,initramfs.cpio}`; override with `--kernel`/`--initramfs`, or `--no-vm` for the API only) |
+| Query the daemon and VM state | `cargo run -p hafen-cli -- status` |
 | Benchmark installed engines | `cargo run -p hafen-cli -- bench` (methodology: `bench/methodology.md`) |
 | Build the guest init | `cargo xtask guest` → `target/aarch64-unknown-linux-musl/dist/hafen-init` |
 | Build the guest kernel | `cargo xtask kernel` → `target/kernel/Image` (needs Docker; `--verify` checks reproducibility) |
 | Build the test initramfs | `cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio` |
-| Boot a real VM (opt-in) | `cargo xtask vm-test` (kernel: `target/kernel/Image` from `cargo xtask kernel`, or `--kernel <Image>`) |
+| Boot a real VM (opt-in) | `cargo xtask vm-test` (hafen-vmm boot test + signed `hafend` lifecycle test; kernel: `target/kernel/Image` from `cargo xtask kernel`, or `--kernel <Image>`) |
 | Lint guest code (and `hafen-vmm` without its macOS backend) | `cargo clippy -p hafen-init -p hafen-vmm --target aarch64-unknown-linux-musl --all-targets -- -D warnings` |
 | Build the docs site | `cd docs && npm ci && npm run build` (Node version in `docs/.nvmrc`; preview: `npm run dev`) |
 | Guest Linux-only tests | `cargo test -p hafen-init --target aarch64-unknown-linux-musl` (Linux only; CI runs them on the ARM runner) |
@@ -48,7 +48,7 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Path | Contents | Status |
 |---|---|---|
 | `crates/hafen-core` | Engine core, state, events, host detection (`host.rs`), paths (`paths.rs`) | started |
-| `crates/hafend` | Daemon (tokio, current_thread); serves gRPC on `~/.hafen/run/hafend.sock` | `GetInfo` works |
+| `crates/hafend` | Daemon (tokio, current_thread); serves gRPC on `~/.hafen/run/hafend.sock`; owns the guest VM (`src/vm.rs`: boot, stop detection, orderly shutdown) | `GetInfo` with VM state; VM lifecycle works |
 | `crates/hafen-cli` | CLI `hafen` (clap), JSON output via `--json`; benchmark harness in `src/bench/` | `version`, `doctor`, `status`, `bench` |
 | `crates/hafen-api` | gRPC API, `proto/hafen/v1/*.proto`, codegen via `protox` (no `protoc` needed) | `SystemService` |
 | `crates/hafen-client` | gRPC client over the Unix socket, used by app, CLI, TUI, MCP | works |
@@ -125,6 +125,8 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - `cargo xtask guest` needs `cargo-zigbuild` and `zig` (`brew bundle`). CI builds natively on an ARM Linux runner instead.
 - `docs/` is a Node project, not part of the Cargo workspace or `cargo xtask ci`; CI builds it in its own job. Its `.npmrc` sets `ignore-scripts` and `save-exact`; add npm dependencies with an exact version and check their license (same allow-list spirit as `deny.toml`). Link between pages with relative links (`../cli/`), since the site may be served under a base path.
 - Unix socket paths on macOS are limited to 104 bytes; `hafend` refuses longer paths.
+- `hafend` logs to stdout. A VM that cannot boot (missing kernel, unsigned binary) does not stop the daemon: `hafen status` shows `failed` with the reason. Use `--no-vm` for tests that only need the API.
+- `hafend` waits for VM events on a dedicated thread (`wait_for_stop`) and runs other blocking `hafen-vmm` and control-channel calls via `spawn_blocking`; never call them directly on the `current_thread` runtime.
 - `cargo xtask kernel` runs `docker build`; if your default buildx builder is broken or remote, pick a local one with `BUILDX_BUILDER=<name>` (e.g. `orbstack`, `desktop-linux`). Use `DOCKER=<path>` for a non-default `docker` binary.
 - Kernel config changes go into `guest/kernel/config/*.config`. Kconfig silently drops options with unmet dependencies; `check-config.sh` turns that into a build error, so add the missing dependency to the fragment instead of ignoring it. Update the reference hash in `guest/kernel/README.md` after a change.
 

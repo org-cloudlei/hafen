@@ -14,6 +14,29 @@ message GetInfoRequest {}
 
 message GetInfoResponse {
   string version = 1;
-  // Is the guest VM currently running (or asleep)?
+  // Is the guest VM up and its init answering? Same as `vm_state == VM_STATE_RUNNING`; kept for
+  // clients that do not know `vm_state`.
   bool vm_running = 2;
+  // Lifecycle state of the guest VM. Daemons older than this field send VM_STATE_UNSPECIFIED.
+  VmState vm_state = 3;
+  // Why the VM is in VM_STATE_FAILED (boot error, unexpected stop); empty otherwise.
+  string vm_error = 4;
+}
+
+// Lifecycle state of the guest VM as hafend sees it.
+enum VmState {
+  // Unknown: the daemon does not report a state.
+  VM_STATE_UNSPECIFIED = 0;
+  // hafend runs without a VM (`--no-vm`).
+  VM_STATE_DISABLED = 1;
+  // The VM is booting; the guest init has not answered yet.
+  VM_STATE_STARTING = 2;
+  // The VM runs and the guest init answers on the control channel.
+  VM_STATE_RUNNING = 3;
+  // An orderly shutdown is in progress.
+  VM_STATE_STOPPING = 4;
+  // The VM was shut down on purpose.
+  VM_STATE_STOPPED = 5;
+  // The VM could not boot or stopped unexpectedly; see `vm_error`.
+  VM_STATE_FAILED = 6;
 }
