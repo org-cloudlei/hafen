@@ -2,6 +2,9 @@
 //!
 //! Everything CI does can be run locally with the same commands.
 
+mod cpio;
+mod vm;
+
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -18,6 +21,11 @@ Commands:
   guest         Build hafen-init for the guest VM (static, aarch64-linux-musl)
   sign [--release]
                 Ad-hoc sign hafend with entitlements (required for Virtualization.framework)
+  initramfs [--init <path>]
+                Pack hafen-init as /init into a test initramfs (builds it unless --init)
+  vm-test [--kernel <path>]
+                Boot a real VM with hafen-init and test it over vsock (kernel from --kernel
+                or HAFEN_TEST_KERNEL, see crates/hafen-vmm/README.md)
 ";
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -30,6 +38,7 @@ fn main() -> ExitCode {
         Some("fmt") => cargo(&["fmt", "--all"]),
         Some("guest") => guest(),
         Some("sign") => sign(args.iter().any(|a| a == "--release")),
+        Some(command @ ("initramfs" | "vm-test" | "run-signed")) => vm::main(command, &args[1..]),
         Some("-h" | "--help" | "help") | None => {
             print!("{HELP}");
             Ok(())
@@ -117,12 +126,15 @@ fn ci() -> Result {
         "-D",
         "warnings",
     ])?;
-    // Check guest code (cfg(target_os = "linux")) against the Linux target. Clippy does not link,
-    // so no cross linker is needed.
+    // Check guest code (cfg(target_os = "linux")) against the Linux target, and hafen-vmm without
+    // its macOS backend (the Hypervisor trait is platform-independent). Clippy does not link, so
+    // no cross linker is needed.
     cargo(&[
         "clippy",
         "--package",
         "hafen-init",
+        "--package",
+        "hafen-vmm",
         "--target",
         GUEST_TARGET,
         "--all-targets",
