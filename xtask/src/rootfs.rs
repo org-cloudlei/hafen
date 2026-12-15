@@ -16,6 +16,9 @@ const BUILD_IMAGE: &str = "hafen-rootfs-build";
 /// The image file `build.sh` writes into its output directory.
 const IMAGE: &str = "rootfs.erofs";
 
+/// Every image `build.sh` writes; `--verify` compares all of them.
+const IMAGES: &[&str] = &[IMAGE, "selftest.erofs", "selftest-data.ext4"];
+
 pub(crate) fn rootfs(args: &[String]) -> Result {
     let options = Options::parse(args)?;
     let target = root().join("target/rootfs");
@@ -44,21 +47,24 @@ pub(crate) fn rootfs(args: &[String]) -> Result {
     // and with a different job count, so a parallelism-dependent result would show up.
     let second = target.join("verify");
     build(&second, &cache, Some(options.second_jobs()))?;
-    let (a, b) = (target.join(IMAGE), second.join(IMAGE));
-    let same = read(&a)? == read(&b)?;
+    for name in IMAGES {
+        let (a, b) = (target.join(name), second.join(name));
+        if read(&a)? != read(&b)? {
+            return Err(format!(
+                "not reproducible: {} and {} differ",
+                a.display(),
+                b.display()
+            ));
+        }
+    }
     let hash = fs::read_to_string(target.join(format!("{IMAGE}.sha256")))
         .map_err(|e| format!("cannot read {IMAGE}.sha256: {e}"))?;
     let hash = hash.split_whitespace().next().unwrap_or_default();
-    if same {
-        eprintln!("✅ reproducible: both builds produced {IMAGE} with SHA-256 {hash}");
-        Ok(())
-    } else {
-        Err(format!(
-            "not reproducible: {} and {} differ",
-            a.display(),
-            b.display()
-        ))
-    }
+    eprintln!(
+        "✅ reproducible: both builds produced identical {} ({IMAGE} SHA-256 {hash})",
+        IMAGES.join(", ")
+    );
+    Ok(())
 }
 
 /// One clean build into `out`.

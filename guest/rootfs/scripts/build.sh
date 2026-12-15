@@ -3,13 +3,18 @@
 # (device nodes); start it through `cargo xtask rootfs`, which mounts:
 #
 #   /src    the workspace (read-only): guest/rootfs, guest/hafen-init and its dependencies
-#   /cache  cargo download cache (target/rootfs/cache)
+#   /cache  cargo and release download cache (target/rootfs/cache)
 #   /out    output directory (target/rootfs/...)
+#
+# Outputs: rootfs.erofs (the product), its checksum and manifest, plus the self-test disk
+# selftest.erofs and an empty ext4 data disk image selftest-data.ext4 for the tests
+# (`cargo xtask qemu-test`, hafen-vmm's VM test). Nothing of the self-test goes into
+# rootfs.erofs.
 #
 # Optional environment: JOBS (parallel jobs, default: all CPUs), OWNER (uid:gid that gets the
 # output and the cache, default: root).
 #
-# Every build compiles hafen-init into a fresh target directory and stages a fresh tree, so no
+# Every build compiles hafen-init into a fresh target directory and stages fresh trees, so no
 # state leaks between builds.
 set -eu
 
@@ -30,7 +35,24 @@ umask 022
 JOBS="${JOBS:-$(nproc)}"
 
 rm -rf "$BUILD"
-mkdir -p "$BUILD" "$OUT"
+mkdir -p "$BUILD" "$OUT" "$CACHE/downloads"
+
+# fetch <url> <sha256>: downloads into the cache once, verifies the pinned checksum every time
+# and prints the cached path.
+fetch() {
+    file="$CACHE/downloads/${1##*/}"
+    if [ ! -f "$file" ]; then
+        echo "==> downloading ${1##*/}" >&2
+        curl --fail --location --retry 5 --silent --show-error --output "$file.part" "$1"
+        mv "$file.part" "$file"
+    fi
+    echo "$2  $file" | sha256sum --check --strict --quiet || {
+        echo "error: ${1##*/} does not match its pinned SHA-256 in rootfs.env" >&2
+        rm -f "$file"
+        exit 1
+    }
+    echo "$file"
+}
 
 # 1. hafen-init: the same profile and target as `cargo xtask guest`, built from the locked
 # dependency graph. Static (crt-static from .cargo/config.toml); symbols are kept so panics and
@@ -45,37 +67,84 @@ echo "==> building hafen-init with $JOBS jobs"
 )
 init="$BUILD/target/$TARGET/dist/hafen-init"
 
-# 2. The tree. Read-only at run time: every mount point hafen-init uses must already exist
+# 2. containerd and youki: official static arm64 releases, pinned by version and SHA-256.
+releases="$BUILD/releases"
+mkdir -p "$releases/containerd" "$releases/youki"
+tar -xzf "$(fetch "https://github.com/containerd/containerd/releases/download/v$CONTAINERD_VERSION/containerd-static-$CONTAINERD_VERSION-linux-arm64.tar.gz" "$CONTAINERD_SHA256")" \
+    -C "$releases/containerd"
+tar -xzf "$(fetch "https://github.com/youki-dev/youki/releases/download/v$YOUKI_VERSION/youki-$YOUKI_VERSION-aarch64-musl.tar.gz" "$YOUKI_SHA256")" \
+    -C "$releases/youki"
+
+# 3. The tree. Read-only at run time: every mount point hafen-init uses must already exist
 # (guest/hafen-init/src/mounts.rs; /dev/pts, /dev/shm and /sys/fs/cgroup live inside other
-# mounts). /dev/console is opened by the kernel for PID 1 before devtmpfs is mounted.
+# mounts, /run/containerd and /var/lib/containerd inside /run and /var/lib). /dev/console is
+# opened by the kernel for PID 1 before devtmpfs is mounted.
 tree="$BUILD/rootfs"
 mkdir -p "$tree"
 cd "$tree"
-mkdir -m 0755 dev proc sys run sbin
+mkdir -m 0755 dev proc sys run sbin usr usr/bin etc etc/containerd var var/lib
 mkdir -m 1777 tmp
 mknod -m 0600 dev/console c 5 1
 install -m 0755 "$init" sbin/hafen-init
 # The kernel runs /sbin/init when the command line names no init=.
 ln -s hafen-init sbin/init
+# containerd, the runc v2 shim it starts per container, and youki as the OCI runtime. The
+# shim runs `runc` from PATH; the link makes youki the only runtime (ADR-006).
+install -m 0755 "$releases/containerd/bin/containerd" usr/bin/containerd
+install -m 0755 "$releases/containerd/bin/containerd-shim-runc-v2" \
+    usr/bin/containerd-shim-runc-v2
+install -m 0755 "$releases/youki/youki" usr/bin/youki
+ln -s youki usr/bin/runc
+install -m 0644 "$ROOTFS/files/etc/containerd/config.toml" etc/containerd/config.toml
 chmod 0755 .
 
-# 3. The image: erofs, LZ4HC-compressed, owned by root, every timestamp SOURCE_DATE_EPOCH, a
-# fixed UUID and no xattrs (the staging directory may carry some from the container's overlay).
-image="$BUILD/rootfs.erofs"
-mkfs.erofs --quiet -zlz4hc,level=12 -T"$SOURCE_DATE_EPOCH" --all-time -U"$ROOTFS_UUID" \
-    --all-root -x-1 -L hafen-rootfs --workers="$JOBS" "$image" "$tree"
-fsck.erofs "$image" >/dev/null
+# erofs <tree> <image> <label> <uuid>: LZ4HC-compressed, owned by root, every timestamp
+# SOURCE_DATE_EPOCH, a fixed UUID and no xattrs (the staging directory may carry some from the
+# container's overlay).
+erofs() {
+    mkfs.erofs --quiet -zlz4hc,level=12 -T"$SOURCE_DATE_EPOCH" --all-time -U"$4" \
+        --all-root -x-1 -L "$3" --workers="$JOBS" "$2" "$1"
+    fsck.erofs "$2" >/dev/null
+}
 
-# 4. Outputs: the image, its checksum and a manifest of the contents (mode, size, path).
-cp "$image" "$OUT/rootfs.erofs"
-find . -mindepth 1 -printf '%P\t%M\t%y\t%s\t%l\n' | sort | awk -F '\t' '{
+# 4. The image.
+erofs "$tree" "$BUILD/rootfs.erofs" hafen-rootfs "$ROOTFS_UUID"
+
+# 5. The self-test disk (tests only): its script, busybox as its shell and tools, ctr from the
+# same containerd release, and a tiny OCI image to import (scripts/oci-image.sh).
+selftest="$BUILD/selftest"
+mkdir -p "$selftest/bin" "$selftest/images"
+install -m 0755 "$ROOTFS/selftest/run" "$selftest/run"
+install -m 0755 /bin/busybox "$selftest/bin/busybox"
+for applet in $(/bin/busybox --list); do
+    [ "$applet" = busybox ] || ln -s busybox "$selftest/bin/$applet"
+done
+install -m 0755 "$releases/containerd/bin/ctr" "$selftest/bin/ctr"
+"$ROOTFS/scripts/oci-image.sh" /bin/busybox hafen.test/selftest:1 \
+    "$selftest/images/selftest.tar"
+chmod 0755 "$selftest"
+erofs "$selftest" "$BUILD/selftest.erofs" hafen-selftest "$SELFTEST_UUID"
+
+# 6. An empty ext4 data disk for the tests (sparse, 1 GiB), as the host would attach it with
+# `hafen.data=` (#44). Fixed UUID, hash seed and time, so it is reproducible too.
+rm -f "$BUILD/selftest-data.ext4"
+E2FSPROGS_FAKE_TIME="$SOURCE_DATE_EPOCH" mke2fs -q -F -t ext4 -L hafen-data -U "$DATA_UUID" \
+    -E "root_owner=0:0,hash_seed=$DATA_UUID,lazy_itable_init=0,lazy_journal_init=0" \
+    "$BUILD/selftest-data.ext4" 1G
+
+# 7. Outputs: the images, checksums and a manifest of the rootfs contents (mode, size, path).
+cp "$BUILD/rootfs.erofs" "$BUILD/selftest.erofs" "$OUT/"
+cp --sparse=always "$BUILD/selftest-data.ext4" "$OUT/"
+(cd "$tree" && find . -mindepth 1 -printf '%P\t%M\t%y\t%s\t%l\n') | sort | awk -F '\t' '{
     size = ($3 == "f") ? $4 : "-"
     link = ($5 != "") ? " -> " $5 : ""
     printf "%s %9s /%s%s\n", $2, size, $1, link
 }' > "$OUT/manifest.txt"
 (cd "$OUT" && sha256sum rootfs.erofs > rootfs.erofs.sha256)
+(cd "$OUT" && sha256sum selftest.erofs selftest-data.ext4 > selftest.sha256)
 if [ -n "${OWNER:-}" ]; then
     chown -R "$OWNER" "$OUT" "$CACHE"
 fi
 echo "==> $(cat "$OUT/rootfs.erofs.sha256")"
-echo "==> image: $(stat -c %s "$OUT/rootfs.erofs") bytes, hafen-init: $(stat -c %s "$init") bytes"
+echo "==> rootfs.erofs: $(stat -c %s "$OUT/rootfs.erofs") bytes, hafen-init: $(stat -c %s "$init") bytes"
+echo "==> selftest.erofs: $(stat -c %s "$OUT/selftest.erofs") bytes"

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod kernel;
+mod qemu;
 mod rootfs;
 
 const GUEST_TARGET: &str = "aarch64-unknown-linux-musl";
@@ -28,11 +29,17 @@ Commands:
                 --verify builds it twice from scratch and fails unless both are identical
   rootfs [--verify] [--jobs N]
                 Build the guest root file system in Docker → target/rootfs/rootfs.erofs
-                (hafen-init on a read-only erofs image); --verify as for kernel
+                (hafen-init, containerd, youki on a read-only erofs image), plus the container
+                self-test disk selftest.erofs and an empty data disk selftest-data.ext4;
+                --verify as for kernel
   install-vm [--no-build] [--kernel <path>] [--rootfs <path>] [--dir <path>]
                 Build kernel and rootfs (as above) and install them atomically into ~/.hafen/vm,
                 where hafend boots them from; --no-build installs the existing target/kernel/Image
                 and target/rootfs/rootfs.erofs, --kernel/--rootfs install the given files instead
+  qemu-test [--kernel <path>] [--qemu <binary>]
+                Boot the guest under QEMU (HVF on a Mac, KVM on arm64 Linux, else TCG) and run
+                the container self-test (containerd + youki) without and with a data disk;
+                needs target/kernel/Image (or --kernel) and the `rootfs` outputs
   sign [--release]
                 Ad-hoc sign hafend with entitlements (required for Virtualization.framework)
   initramfs [--init <path>]
@@ -63,6 +70,7 @@ fn main() -> ExitCode {
         Some("kernel") => kernel::kernel(&args[1..]),
         Some("rootfs") => rootfs::rootfs(&args[1..]),
         Some("install-vm") => install::install_vm(&args[1..]),
+        Some("qemu-test") => qemu::qemu_test(&args[1..]),
         Some("sign") => sign(args.iter().any(|a| a == "--release")),
         Some(command @ ("initramfs" | "vm-test" | "bench-vm" | "bench-net" | "run-signed")) => {
             vm::main(command, &args[1..])

@@ -9,19 +9,22 @@
 //!
 //! That builds `hafen-init`, packs it into an initramfs, finds the root file system image
 //! (`cargo xtask rootfs`), and runs this test signed with the entitlement. Every test boots the
-//! production root (the erofs image as `/dev/vda`); one boots the initramfs as well. See
-//! `crates/hafen-vmm/README.md` for where to get a kernel.
+//! production root (the erofs image as `/dev/vda`); one boots the initramfs as well. One runs
+//! the container self-test (containerd + youki) from the self-test disk that `cargo xtask
+//! rootfs` builds next to the rootfs. See `crates/hafen-vmm/README.md` for where to get a
+//! kernel.
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use hafen_guest_api::client::{AttemptError, ControlClient, RetryPolicy};
-use hafen_guest_api::v1::ShutdownAction;
+use hafen_guest_api::v1::{ServiceState, ShutdownAction};
 use hafen_guest_api::{CONTROL_PORT, PROTOCOL_VERSION};
 use hafen_vmm::vz::VzHypervisor;
 use hafen_vmm::{
@@ -32,6 +35,8 @@ use hafen_vmm::{
 /// How long the guest may take from `start` to sending `Hello` on the control connection.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// From `start` until the self-test has powered the VM off (a few seconds under VZ).
+const SELFTEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn env_path(name: &str) -> PathBuf {
     let Some(path) = env::var_os(name) else {
@@ -119,7 +124,7 @@ fn console_log(path: &Path) -> String {
 #[test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 fn boots_hafen_init_from_the_rootfs_and_shuts_down_over_vsock() {
-    let log = boot_and_shut_down("boot-rootfs", &rootfs());
+    let log = boot_and_shut_down("boot-rootfs", &rootfs(), ServiceState::Running);
     assert!(
         log.contains("VFS: Mounted root (erofs filesystem) readonly"),
         "the kernel mounted the erofs image as /"
@@ -130,17 +135,19 @@ fn boots_hafen_init_from_the_rootfs_and_shuts_down_over_vsock() {
 #[test]
 #[ignore = "boots a real VM: needs a kernel, an initramfs and the entitlement (cargo xtask vm-test)"]
 fn boots_hafen_init_from_the_initramfs_and_shuts_down_over_vsock() {
+    // The initramfs has only hafen-init, no containerd.
     let log = boot_and_shut_down(
         "boot-initramfs",
         &GuestRoot::Initramfs(env_path("HAFEN_TEST_INITRAMFS")),
+        ServiceState::Unavailable,
     );
     assert!(log.contains("Run /init as init process"));
     assert!(!log.contains("VFS: Mounted root"), "no root disk mounted");
 }
 
 /// Boots `root`, exercises the control channel, pause/resume and an orderly power-off, and
-/// returns the console log.
-fn boot_and_shut_down(name: &str, root: &GuestRoot) -> String {
+/// returns the console log. `containerd` is the state `GetInfo` must report for it.
+fn boot_and_shut_down(name: &str, root: &GuestRoot, containerd: ServiceState) -> String {
     let scratch = Scratch::new(name);
     let console = scratch.0.join("console.log");
     // An extra empty disk after the root: hafen-init does not use it yet, but the framework
@@ -187,6 +194,9 @@ fn boot_and_shut_down(name: &str, root: &GuestRoot) -> String {
     );
     assert_ne!(info.kernel_release, "", "kernel release");
     assert!(info.uptime_ms > 0, "uptime");
+    let status = info.containerd.expect("GetInfo reports containerd");
+    eprintln!("containerd: {status:?}");
+    assert_eq!(status.state(), containerd, "containerd state");
 
     // Pause and resume with an open connection; the guest must still answer afterwards.
     vm.pause().expect("pause");
@@ -216,6 +226,94 @@ fn boot_and_shut_down(name: &str, root: &GuestRoot) -> String {
     assert!(log.contains("hafen-init starting"), "console shows init");
     assert!(log.contains("goodbye"), "init powered off orderly");
     log
+}
+
+/// The container self-test (#44): boots the rootfs with a fresh ext4 data disk (`/dev/vdb`)
+/// and the self-test disk (`/dev/vdc`). `hafen-init` starts containerd, runs the self-test
+/// (import an image, run containers through the runc v2 shim and youki, check isolation and
+/// cgroups) and powers off when it ends, stopping a still-running container before containerd.
+/// A second boot from the same data disk must find the image again and a cleanly unmounted
+/// file system. The same test runs under QEMU with `cargo xtask qemu-test`.
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and self-test images and the entitlement (cargo xtask vm-test)"]
+fn runs_containers_with_containerd_and_youki() {
+    let scratch = Scratch::new("selftest");
+    let console = scratch.0.join("console.log");
+    // A fresh copy of the empty data disk; `cp -c` clones it on APFS (instant, stays sparse).
+    let data = scratch.0.join("data.ext4");
+    let copied = Command::new("cp")
+        .arg("-c")
+        .arg(env_path("HAFEN_TEST_DATA_DISK"))
+        .arg(&data)
+        .status()
+        .expect("run cp");
+    assert!(copied.success(), "copy the data disk image");
+
+    let cmdline = debug_cmdline()
+        .with("hafen.data", "/dev/vdb")
+        .and_then(|c| c.with("hafen.selftest", "/dev/vdc"))
+        .expect("valid cmdline");
+    let mut config = config(&rootfs(), cmdline);
+    config.memory_mib = 1024;
+    config.disks.push(DiskConfig {
+        path: data,
+        read_only: false,
+    });
+    config
+        .disks
+        .push(DiskConfig::read_only(env_path("HAFEN_TEST_SELFTEST")));
+    config.console = ConsoleOutput::File(console.clone());
+    let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
+
+    for round in ["fresh data disk", "same data disk again"] {
+        let _ = fs::remove_file(&console);
+        let vm = hypervisor.create_vm(&config).expect("create VM");
+        let started = Instant::now();
+        vm.start().expect("start");
+        let reason = vm
+            .wait_for_stop(Some(SELFTEST_TIMEOUT))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{round}: {e}
+--- console ---
+{}",
+                    console_log(&console)
+                )
+            });
+        let log = console_log(&console);
+        eprintln!("--- {round}: console ---\n{log}");
+        assert_eq!(reason, StopReason::Guest, "{round}: the guest powered off");
+        for line in [
+            "selftest: ok: /var/lib on the data disk",
+            "selftest: ok: youki manages the running container",
+            "selftest: ok: containerd restarted by hafen-init, the container kept running",
+            "selftest: PASS",
+            "selftest passed",
+            "selftest: container stopper got SIGTERM",
+            "containers stopped",
+            "goodbye",
+        ] {
+            assert!(log.contains(line), "{round}: `{line}` missing");
+        }
+        let got_sigterm = log.find("container stopper got SIGTERM");
+        let services = log.find("stopping services");
+        assert!(
+            got_sigterm < services,
+            "{round}: containers stop before containerd"
+        );
+        if round == "same data disk again" {
+            assert!(
+                log.contains("image already present")
+                    && log.contains("removed the container left from the previous boot"),
+                "{round}: the data disk kept the image and the container"
+            );
+            assert!(
+                !log.contains("recovery complete"),
+                "{round}: ext4 was unmounted cleanly"
+            );
+        }
+        eprintln!("{round}: self-test passed in {:?}", started.elapsed());
+    }
 }
 
 /// The rootfs boot with a console, many times: #99 found that PID 1 can start without

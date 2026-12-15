@@ -123,6 +123,94 @@ pub const MOUNTS: &[Mount] = &[
     },
 ];
 
+/// Where writable container state lives: containerd's root (`/var/lib/containerd`), later
+/// volumes and the `BuildKit` cache. The rootfs is read-only and only has the empty directory.
+pub const DATA_MOUNT_POINT: &str = "/var/lib";
+
+/// The file system mounted on [`DATA_MOUNT_POINT`]. Mounted without `nosuid`/`nodev`: image
+/// layers contain setuid binaries, and overlayfs whiteouts are device nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataMount<'a> {
+    /// Device or `tmpfs`.
+    pub source: &'a str,
+    /// File system type.
+    pub fstype: &'static str,
+    /// File-system-specific options.
+    pub data: Option<&'static str>,
+}
+
+/// The data disk (`hafen.data=`, ext4) if the host attached one, else a tmpfs: container state
+/// then lives in guest memory and is lost when the VM stops (the prototype default, #44).
+#[must_use]
+pub fn data_mount(disk: Option<&str>) -> DataMount<'_> {
+    match disk {
+        Some(device) => DataMount {
+            source: device,
+            fstype: "ext4",
+            data: None,
+        },
+        None => DATA_TMPFS,
+    }
+}
+
+/// The fallback for [`DATA_MOUNT_POINT`]: no data disk, or it could not be mounted.
+pub const DATA_TMPFS: DataMount<'static> = DataMount {
+    source: "tmpfs",
+    fstype: "tmpfs",
+    data: Some("mode=0755"),
+};
+
+/// What to unmount before power-off, in this order: every mount below [`DATA_MOUNT_POINT`] or
+/// below `/run` (container root file systems, the self-test disk), the latest first, then the
+/// data mount point itself. Unmounting the data disk is what leaves its ext4 clean; it fails as
+/// long as overlays still use it, hence the order. `mountinfo` is `/proc/self/mountinfo`.
+#[must_use]
+pub fn unmount_order(mountinfo: &str) -> Vec<String> {
+    let in_scope = |target: &str| {
+        is_within(target, DATA_MOUNT_POINT) || (is_within(target, "/run") && target != "/run")
+    };
+    let mut targets: Vec<String> = mountinfo
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .map(unescape_mountinfo)
+        .filter(|target| in_scope(target))
+        .collect();
+    targets.reverse();
+    // The data mount point goes last, after everything that may live on it.
+    if let Some(i) = targets.iter().position(|t| t == DATA_MOUNT_POINT) {
+        let data = targets.remove(i);
+        targets.retain(|t| t != DATA_MOUNT_POINT);
+        targets.push(data);
+    }
+    targets
+}
+
+/// Undoes the octal escapes of `/proc/self/mountinfo` (`\040` for a space and so on).
+fn unescape_mountinfo(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && let Some(octal) = bytes.get(i + 1..i + 4)
+            && let Ok(code) = u8::from_str_radix(std::str::from_utf8(octal).unwrap_or("x"), 8)
+        {
+            out.push(code);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `true` if `path` is `base` or lies below it.
+fn is_within(path: &str, base: &str) -> bool {
+    path.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Symlinks devtmpfs does not create but shells and runtimes expect: `(link, target)`.
 pub const DEV_SYMLINKS: &[(&str, &str)] = &[
     ("/dev/fd", "/proc/self/fd"),
@@ -136,12 +224,6 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-
-    /// `true` if `path` is `base` or lies below it.
-    fn is_within(path: &str, base: &str) -> bool {
-        path.strip_prefix(base)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    }
 
     #[test]
     fn targets_are_absolute_and_unique() {
@@ -179,6 +261,52 @@ mod tests {
             assert!(is_within(link, "/dev"), "{link}");
             assert!(is_within(target, "/proc"), "{target}");
         }
+    }
+
+    #[test]
+    fn data_lives_on_the_disk_or_in_memory() {
+        let disk = data_mount(Some("/dev/vdb"));
+        assert_eq!((disk.source, disk.fstype), ("/dev/vdb", "ext4"));
+        assert_eq!(data_mount(None), DATA_TMPFS);
+        assert_eq!(DATA_TMPFS.fstype, "tmpfs");
+        // Not below one of the tmpfs or kernel mounts, so it needs its own mount point in the
+        // rootfs image (guest/rootfs/scripts/build.sh).
+        assert!(
+            MOUNTS
+                .iter()
+                .all(|m| !is_within(DATA_MOUNT_POINT, m.target))
+        );
+    }
+
+    #[test]
+    fn unmounts_container_mounts_before_the_data_disk() {
+        let mountinfo = "\
+22 1 254:0 / / ro,relatime - erofs /dev/vda ro
+23 22 0:5 / /run rw,nosuid,nodev - tmpfs tmpfs rw
+24 22 0:21 / /var/lib rw,relatime - ext4 /dev/vdb rw
+25 22 0:22 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw
+26 23 254:32 / /run/selftest ro - erofs /dev/vdc ro
+27 23 0:40 / /run/containerd/io.containerd.runtime.v2.task/default/a\\040b/rootfs rw - overlay overlay rw
+28 24 0:41 / /var/lib/containerd/tmpmounts/m1 rw - overlay overlay rw
+29 22 0:42 / /variable rw - tmpfs tmpfs rw
+";
+        assert_eq!(
+            unmount_order(mountinfo),
+            [
+                "/var/lib/containerd/tmpmounts/m1",
+                "/run/containerd/io.containerd.runtime.v2.task/default/a b/rootfs",
+                "/run/selftest",
+                "/var/lib",
+            ]
+        );
+        assert_eq!(unmount_order(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn unescapes_mountinfo() {
+        assert_eq!(unescape_mountinfo("/a\\040b\\134c"), "/a b\\c");
+        assert_eq!(unescape_mountinfo("/plain"), "/plain");
+        assert_eq!(unescape_mountinfo("/bad\\9"), "/bad\\9");
     }
 
     #[test]

@@ -1,11 +1,14 @@
 # Guest root file system
 
-The root file system of the Hafen VM (PLAN.md 6 and 7.3): a read-only **erofs** image that
-contains `hafen-init` and nothing it does not need, built reproducibly in Docker.
+The root file system of the Hafen VM (PLAN.md 6 and 7.3): a read-only **erofs** image with
+`hafen-init`, containerd and youki (ADR-005/006) and nothing they do not need, built
+reproducibly in Docker.
 
 ```sh
-cargo xtask rootfs           # → target/rootfs/rootfs.erofs, rootfs.erofs.sha256, manifest.txt
-cargo xtask rootfs --verify  # build twice from scratch, fail unless both images are identical
+cargo xtask rootfs           # → target/rootfs/rootfs.erofs, rootfs.erofs.sha256, manifest.txt,
+                             #   plus the test images selftest.erofs and selftest-data.ext4
+cargo xtask rootfs --verify  # build twice from scratch, fail unless all images are identical
+cargo xtask qemu-test        # run the container self-test under QEMU (see "Self-test" below)
 ```
 
 Needs Docker with arm64 Linux containers (OrbStack or Docker Desktop on Apple Silicon; the
@@ -63,20 +66,54 @@ without restoring an older state.
 | Size | compressed archive | uncompressed, plus metadata | LZ4-compressed |
 | Reproducible build | yes (our `cpio.rs`) | hard (`mke2fs -d` hash seeds, timestamps) | yes (`mkfs.erofs -T -U --all-root`) |
 
-The deciding point is the next step (#44, containerd + youki, ADR-005/006): their binaries add
+The deciding point was the next step (#44, containerd + youki, ADR-005/006): their binaries add
 tens of MiB. In an initramfs all of that stays resident in every VM; on erofs it is ordinary
 page cache that the balloon can hand back to macOS. A read-only root also keeps the guest system
 identical to what was shipped; it is replaced as a whole when Hafen updates. Writable state
 does not belong on it:
 
-- `/run`, `/tmp`, `/dev/shm`: tmpfs (mounted by `hafen-init`).
-- Container data (`/var/lib/containerd`, images, snapshots, volumes): a separate ext4 data
-  disk, `/dev/vdb` (#44 and the storage work; ext4 and overlayfs are already in the kernel).
+- `/run`, `/tmp`, `/dev/shm`: tmpfs (mounted by `hafen-init`). containerd's state
+  (`/run/containerd`) and youki's live here.
+- Container data (`/var/lib`, with containerd's root `/var/lib/containerd`: content store,
+  overlayfs snapshots; later volumes and the BuildKit cache): see "Writable state" below.
 
 VZ only boots a kernel plus an optional initrd; it has no boot loader for a disk. Booting
 straight from the erofs disk keeps the initrd slot empty, so there is no `switch_root` step in
 `hafen-init`. The kernel needs `CONFIG_EROFS_FS` and `CONFIG_EROFS_FS_ZIP` built in
 (`guest/kernel/config/40-fs.config`).
+
+## Writable state: data disk or tmpfs (#44)
+
+`hafen-init` mounts one writable file system on `/var/lib`, the only writable place besides the
+tmpfs mounts:
+
+| Kernel command line | `/var/lib` | Lifetime |
+|---|---|---|
+| (nothing, today's default) | tmpfs | until the VM stops |
+| `hafen.data=/dev/vdb` | that disk, ext4 | persistent |
+
+The device is named explicitly instead of probing `/dev/vdb`: the existing VM tests attach an
+unrelated scratch disk there, and a guest must never mount (or later format) a disk the host did
+not mean as its data disk. If the disk cannot be mounted (not formatted, wrong file system),
+`hafen-init` logs an error and falls back to the tmpfs, so containers still run. At shutdown it
+unmounts container mounts and then `/var/lib`, so the ext4 needs no journal recovery at the next
+boot (`cargo xtask qemu-test` checks that).
+
+Decision for the prototype: **the guest supports both, `hafend` does not attach a data disk
+yet**, so container state lives in memory and is lost when the VM stops. Attaching the disk is
+host work (`hafend` creates and attaches a sparse disk image; `hafen-vmm` already supports
+writable disks) and is tracked as a follow-up. Who formats the disk:
+
+- **Host ships a pre-formatted image (chosen direction).** The rootfs build already produces an
+  empty, sparse ext4 image reproducibly (`selftest-data.ext4`, 1 GiB, `mke2fs` with fixed UUID,
+  hash seed and time); `hafend` would copy a larger one with an APFS clone on first start. The
+  guest needs no `mke2fs` (e2fsprogs: ~1 MiB of tools and GPL code in the image) and macOS
+  needs no ext4 tools.
+- Formatting in the guest on first boot was rejected: it needs `mke2fs` in the read-only image
+  and a rule for when a disk may be formatted, which is exactly what must never go wrong.
+
+Growing the disk (`resize2fs`) and reclaiming space (`fstrim`, discard, PLAN.md 5.3) belong to
+the storage work.
 
 ## Contents
 
@@ -89,28 +126,92 @@ output):
 | `/sbin/init` → `hafen-init` | The kernel's default init path, so the command line needs no `init=` |
 | `/dev/console` (c 5:1) | The kernel opens it for PID 1's stdin/stdout/stderr **before** `hafen-init` mounts devtmpfs; without it the boot log of `hafen-init` is lost |
 | `/dev`, `/proc`, `/sys`, `/run`, `/tmp` | Mount points of `hafen-init`. The root is read-only, so they must exist in the image (`/dev/pts`, `/dev/shm` and `/sys/fs/cgroup` live inside other mounts) |
+| `/var/lib` | Mount point of the writable data file system (data disk or tmpfs, see above); `/var` itself stays read-only |
+| `/usr/bin/containerd` | containerd (ADR-005): image store, snapshots, container lifecycle. Started and restarted by `hafen-init`. Official static arm64 release |
+| `/usr/bin/containerd-shim-runc-v2` | The shim containerd starts per container; it drives the OCI runtime and stays the container's parent. Same release |
+| `/usr/bin/youki` | The OCI runtime (ADR-006). Official static aarch64 musl release |
+| `/usr/bin/runc` → `youki` | The runc v2 shim runs `runc` from `PATH`. The link makes youki the runtime for every client without per-client options, and there is no other runtime in the image (ADR-006: one runtime path) |
+| `/etc/containerd/config.toml` | containerd's configuration (`files/etc/containerd/config.toml`): defaults plus the plugins Hafen does not use switched off (CRI, other snapshotters, NRI, tracing) |
 
-**No tools yet.** `hafen-init` does everything with system calls and starts no programs, so a
-shell, busybox or coreutils would only add size and attack surface. Each later addition gets a
-row in the table above with its reason. Expected with #44 (not added here):
+**No shell or other tools.** `hafen-init` does everything with system calls and starts only
+containerd, so a shell, busybox or coreutils would only add size and attack surface. `ctr` (the
+containerd CLI, 21 MiB) is not in the image either: nothing in the guest calls it, and the host
+will talk to containerd's API (#37/#38). Each later addition gets a row in the table above with
+its reason. Still expected later:
 
-- `containerd`, `containerd-shim-runc-v2` and `youki` (static) under `/usr/bin`.
-- A mount point for the data disk (e.g. `/var/lib/containerd`), since the root is read-only.
 - CA certificates (`/etc/ssl/certs/ca-certificates.crt`) for registry pulls, and
-  `/etc/resolv.conf` as a link into `/run` so the guest's resolver can be set at run time.
-- Something that formats the data disk on first boot (`mke2fs`), unless the host ships a
-  pre-formatted image; macOS has no ext4 tools.
+  `/etc/resolv.conf` as a link into `/run` so the guest's resolver can be set at run time
+  (image pulls, #37/#38).
 
 `nft` for published ports (#21) would be another candidate; #21 decides whether it uses the
 tool or talks netlink directly.
+
+### containerd and youki
+
+| | Version | License | Source | Verified by |
+|---|---|---|---|---|
+| containerd, containerd-shim-runc-v2 | 2.4.3 | Apache-2.0 | `containerd-static-2.4.3-linux-arm64.tar.gz` from the GitHub release | SHA-256 from the release's `.sha256sum` file, pinned in `rootfs.env` |
+| youki | 0.8.0 | Apache-2.0 | `youki-0.8.0-aarch64-musl.tar.gz` from the GitHub release | SHA-256 of the asset (the release has no checksum file), pinned in `rootfs.env` |
+
+Both are statically linked, so the image needs no libc or loader. `scripts/build.sh` downloads
+them once into `target/rootfs/cache/downloads` and checks the pinned checksum on every build.
+Official release binaries instead of building from source: their checksums are published (for
+containerd), they are what upstream tests, and the build stays fast. A build from source with
+only the plugins Hafen uses (Go build tags) could shrink containerd by a third; it would need a
+pinned Go toolchain in the build image and its own reproducibility check, so it waits until the
+size matters.
+
+How containers run: client → containerd (gRPC on `/run/containerd/containerd.sock`) →
+`containerd-shim-runc-v2` → `runc` = youki → container. `hafen-init` starts containerd in the
+cgroup `/system` with `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, its output on the console, and
+restarts it when it ends (100 ms back-off, doubling to 10 s, reset after a minute of uptime;
+a timer that is only armed while containerd is down). Container cgroups are created by youki
+outside `/system` (`/default/<id>` for `ctr`, `/docker/<id>` for Docker clients). At shutdown
+`hafen-init` uses that split: SIGTERM to every container process, wait for their cgroups to
+empty for most of the grace period (inotify on `cgroup.events`), `cgroup.kill` for the rest,
+then SIGTERM to containerd and the shims, and power-off. `GetInfo` on the control channel
+reports containerd's state, PID, restart count and last exit.
+
+## Self-test: containers without a network (#44)
+
+`cargo xtask rootfs` also builds two images for tests, next to the rootfs. Neither ends up in
+`rootfs.erofs`:
+
+| Image | Contents |
+|---|---|
+| `selftest.erofs` | `run` (the test script, `selftest/run`), busybox (static, Debian `busybox-static`) as its shell, `ctr` from the same containerd release, and a tiny OCI image `hafen.test/selftest:1` (busybox on one uncompressed layer, built by `scripts/oci-image.sh` with fixed timestamps) |
+| `selftest-data.ext4` | An empty 1 GiB sparse ext4 file system for `hafen.data=` |
+
+With `hafen.selftest=<disk>` on the kernel command line, `hafen-init` mounts that disk on
+`/run/selftest` after starting containerd, runs `/run/selftest/run` and powers the VM off when
+it ends (exit status 0 logs `selftest passed`). The script waits for containerd, imports the
+image (no registry, no network) and runs containers with `ctr` through the runc v2 shim and
+youki: output, exit status, PID and network namespace, seccomp, a memory limit and `io.weight`
+in the container's cgroup, `youki list`/`youki state` showing the running container, a
+containerd restart by `hafen-init` (SIGKILL) that the running container survives, stop and
+removal. It leaves one container running that reports SIGTERM, so the following shutdown shows
+containers stopping before containerd.
+
+Two drivers boot it:
+
+- `cargo xtask qemu-test`: QEMU (`qemu-system-aarch64`; HVF on a Mac, KVM on arm64 Linux,
+  otherwise TCG emulation). Three boots: without a data disk (tmpfs), with a fresh copy of
+  `selftest-data.ext4`, and with the same disk again (the image must still be there, and the
+  file system must not need journal recovery). Console logs in `target/rootfs/qemu-test/`.
+- `cargo xtask vm-test` on the Mac: `runs_containers_with_containerd_and_youki` in
+  `crates/hafen-vmm/tests/boot.rs` does the same under Virtualization.framework (two boots with
+  a data disk); `vm-test` passes the images from `target/rootfs/`.
 
 ## Files
 
 | Path | Purpose |
 |---|---|
-| `rootfs.env` | Fixed build time (`SOURCE_DATE_EPOCH`) and file system UUID |
-| `Dockerfile` | Build environment: `rust` image pinned by digest (same Rust as `rust-toolchain.toml`), erofs-utils from a fixed snapshot.debian.org date |
-| `scripts/build.sh` | The build (runs in the container): compile `hafen-init`, stage the tree, `mkfs.erofs`, `fsck.erofs` |
+| `rootfs.env` | Fixed build time (`SOURCE_DATE_EPOCH`), file system UUIDs, containerd and youki versions with their SHA-256 |
+| `Dockerfile` | Build environment: `rust` image pinned by digest (same Rust as `rust-toolchain.toml`); erofs-utils, curl, and for the test images busybox-static and e2fsprogs, from a fixed snapshot.debian.org date |
+| `scripts/build.sh` | The build (runs in the container): compile `hafen-init`, fetch and verify containerd and youki, stage the tree, `mkfs.erofs`, `fsck.erofs`; then the test images |
+| `files/` | Files copied into the image as they are (`/etc/containerd/config.toml`) |
+| `selftest/run` | The container self-test script (on `selftest.erofs` only) |
+| `scripts/oci-image.sh` | Builds the self-test's OCI image reproducibly |
 
 ## Reproducibility
 
@@ -119,33 +220,46 @@ The same inputs give a bit-for-bit identical `rootfs.erofs`:
 - `hafen-init` is compiled in the container from `Cargo.lock` (`--locked`) with the pinned
   toolchain, always into a fresh target directory, with the same source, cargo home and target
   paths in every build, so embedded paths match.
-- Build image pinned by digest; erofs-utils from a fixed Debian snapshot.
+- Build image pinned by digest; erofs-utils (and the test images' busybox and e2fsprogs) from
+  a fixed Debian snapshot; containerd and youki pinned by version and SHA-256.
 - `mkfs.erofs` gets a fixed build time for the superblock and every inode (`-T`, `--all-time`),
   a fixed UUID (`-U`), root ownership for every file (`--all-root`) and no xattrs (`-x-1`).
   Directory entries are sorted by erofs itself.
 - Locale, time zone and umask are fixed.
 
 `--verify` runs a second build with a different number of jobs (cargo and mkfs workers) and
-compares the images. The `Guest rootfs` CI workflow does the same on every change to the rootfs,
+compares the images (`rootfs.erofs` and both test images). The `Guest rootfs` CI workflow does the same on every change to the rootfs,
 `hafen-init`, `hafen-guest-api` or the toolchain, and uploads the image as an artifact.
 
 The image hash changes with every change to `hafen-init`, so the reference below documents one
 point in time; CI is what enforces reproducibility.
 
-Reference (2026-12-15: `hafen-init` as of commit 0b6f3c2, Rust 1.100.1, erofs-utils 1.8.6;
-`--verify` on an Apple Silicon Mac, OrbStack):
+Reference (2026-12-15, #44: `hafen-init` with containerd supervision, containerd 2.4.3,
+youki 0.8.0, Rust 1.100.1, erofs-utils 1.8.6; `--verify` on an x86-64 host emulating arm64):
 
 ```
-a348c38037e5e3835e664fd1d89abc14cefc8993f720ee410b611fa4edc98a99  rootfs.erofs
+881b7be71b0443e3ae8ce49a986c2c4598f3760fdf624ee72faaaabd2df7bfa4  rootfs.erofs
 ```
 
 ## Numbers
 
 | Metric | Value |
 |---|---|
-| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 900 KiB (921 600 bytes) |
-| `hafen-init` in it, uncompressed | 1.52 MiB (1 598 240 bytes) |
+| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 27.7 MiB (29 020 160 bytes); 900 KiB (921 600 bytes) before #44 |
+| `hafen-init` in it, uncompressed | 1.62 MiB (1 703 344 bytes) |
+| `containerd`, uncompressed | 35.6 MiB (37 365 800 bytes) |
+| `containerd-shim-runc-v2`, uncompressed | 7.7 MiB (8 061 088 bytes) |
+| `youki`, uncompressed | 7.0 MiB (7 291 448 bytes) |
+| `selftest.erofs` (tests only) | 13.6 MiB (14 311 424 bytes) |
+| `selftest-data.ext4` (tests only) | 1 GiB apparent, 868 KiB allocated (sparse) |
 | Build time (`--verify`, x86-64 host emulating arm64, 16 jobs) | ~9 min per build, almost all of it compiling `hafen-init` (fat LTO) |
+
+The image is read through the page cache on demand (only touched blocks), so its size costs
+disk space and download size, not resident memory up front. Under QEMU TCG emulation on an
+x86-64 host, containerd reported "successfully booted in 0.45 s" (at log level `info`, with
+other builds running), and one self-test boot (kernel, containerd, eight containers, a
+containerd restart, shutdown) takes 12 to 16 s. VZ on Apple Silicon is much faster; `cargo
+xtask bench-vm` on a Mac measures the effect of starting containerd on the cold start.
 
 ## Updating
 
@@ -153,4 +267,7 @@ a348c38037e5e3835e664fd1d89abc14cefc8993f720ee410b611fa4edc98a99  rootfs.erofs
    `RUSTUP_TOOLCHAIN` in the `Dockerfile` in the same PR. Dependabot only proposes new digests of
    the same tag.
 2. erofs-utils: update `SNAPSHOT` in the `Dockerfile`.
-3. `cargo xtask rootfs --verify`, then update the reference hash and the numbers above.
+3. containerd, youki: update the version and SHA-256 in `rootfs.env` (containerd: the release's
+   `.sha256sum` file; youki: `sha256sum` of the downloaded asset, and check its license), then
+   `cargo xtask qemu-test` (or `vm-test` on the Mac).
+4. `cargo xtask rootfs --verify`, then update the reference hash and the numbers above.

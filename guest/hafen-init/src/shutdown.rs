@@ -11,6 +11,11 @@ pub const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(10);
 /// Upper bound for a host-chosen grace period, so a bad value cannot hang the VM.
 pub const MAX_GRACE_PERIOD: Duration = Duration::from_secs(300);
 
+/// Part of the grace period kept for the services (containerd and its shims) after the
+/// containers: they only record the containers' exits and stop. At most a quarter of the grace
+/// period, so containers always get most of it.
+pub const SERVICE_STOP_TIME: Duration = Duration::from_secs(2);
+
 /// What happens to the VM once every process is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerAction {
@@ -41,6 +46,15 @@ impl ShutdownPlan {
         action: PowerAction::Reboot,
         grace_period: DEFAULT_GRACE_PERIOD,
     };
+
+    /// How long containers get between SIGTERM and SIGKILL: the grace period minus the time kept
+    /// for the services. Containers stop first, then containerd and its shims, all within the
+    /// grace period the host chose (hafend waits only that long plus a margin).
+    #[must_use]
+    pub fn container_grace_period(&self) -> Duration {
+        self.grace_period
+            .saturating_sub(SERVICE_STOP_TIME.min(self.grace_period / 4))
+    }
 
     /// Builds the plan for a `ShutdownRequest` from the host.
     #[must_use]
@@ -96,6 +110,18 @@ mod tests {
         assert_eq!(
             ShutdownPlan::from_request(&request(1, 0)).grace_period,
             DEFAULT_GRACE_PERIOD
+        );
+    }
+
+    #[test]
+    fn containers_get_most_of_the_grace_period() {
+        let containers = |ms| ShutdownPlan::from_request(&request(1, ms)).container_grace_period();
+        assert_eq!(containers(10_000), Duration::from_secs(8));
+        assert_eq!(containers(2_000), Duration::from_millis(1_500));
+        assert_eq!(containers(1), Duration::from_micros(750));
+        assert_eq!(
+            ShutdownPlan::POWER_OFF.container_grace_period(),
+            DEFAULT_GRACE_PERIOD.saturating_sub(SERVICE_STOP_TIME)
         );
     }
 

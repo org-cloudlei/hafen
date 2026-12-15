@@ -1,0 +1,120 @@
+#!/run/selftest/bin/sh
+# Self-test of the container runtime path (#44): containerd + youki, no network.
+#
+# Lives on the self-test disk (selftest.erofs, built by `cargo xtask rootfs`), never in the
+# rootfs. hafen-init runs it when the kernel command line has `hafen.selftest=<disk>`, after it
+# has started containerd, and powers the VM off when it ends: exit status 0 logs
+# "selftest passed". It leaves one container running on purpose, so the shutdown that follows
+# shows that containers are stopped before containerd.
+set -eu
+
+export PATH=/run/selftest/bin:/usr/bin:/usr/sbin
+IMAGE=hafen.test/selftest:1
+NS=default
+YOUKI_ROOT=/run/containerd/runc/$NS
+
+say() { echo "selftest: $*"; }
+fail() {
+    echo "selftest: FAIL: $*"
+    exit 1
+}
+# expect <what> <expected> <actual>
+expect() {
+    [ "$3" = "$2" ] || fail "$1: expected '$2', got '$3'"
+    say "ok: $1"
+}
+
+# wait_for <what> <command...>: retries every 0.1 s for up to 180 s. Generous because under
+# emulation (QEMU TCG) every Go program takes seconds to start; under VZ it takes milliseconds.
+wait_for() {
+    what=$1
+    shift
+    i=0
+    until "$@" >/dev/null 2>&1; do
+        i=$((i + 1))
+        [ "$i" -le 1800 ] || fail "timed out waiting for $what"
+        sleep 0.1
+    done
+}
+task_is() { ctr task ls | grep -q "^$1 .*$2"; }
+
+say "waiting for containerd"
+wait_for containerd ctr version
+say "containerd answers: $(ctr version | grep -m2 Version | tail -1 | tr -s ' \t' ' ')"
+
+# The only OCI runtime is youki, reached through the runc v2 shim as `runc`.
+expect "runc is youki" "/usr/bin/youki" "$(readlink -f /usr/bin/runc)"
+[ ! -e /usr/sbin/runc ] || fail "a second runc exists"
+
+data=$(grep ' /var/lib ' /proc/mounts | cut -d' ' -f3)
+if grep -q 'hafen\.data=' /proc/cmdline; then
+    expect "/var/lib on the data disk" ext4 "$data"
+else
+    expect "/var/lib in memory" tmpfs "$data"
+fi
+
+if ctr images ls -q | grep -qx "$IMAGE"; then
+    say "image already present: the data disk kept it across boots"
+    # Containers survive a reboot too (their tasks do not): remove the one this script left
+    # running at the end of the previous boot.
+    if ctr containers ls -q | grep -qx stopper; then
+        ctr containers rm stopper
+        say "ok: removed the container left from the previous boot"
+    fi
+else
+    ctr images import /run/selftest/images/selftest.tar
+fi
+ctr images ls -q | grep -qx "$IMAGE" || fail "image $IMAGE missing after import"
+
+# A container prints, and its output comes back through the shim.
+expect "container output" "hello from a youki container" \
+    "$(ctr run --rm "$IMAGE" hello echo hello from a youki container)"
+
+# Isolation: own PID namespace (PID 1), own network namespace (only lo), seccomp filter.
+expect "PID namespace" 1 "$(ctr run --rm "$IMAGE" pid sh -c 'echo $$')"
+expect "network namespace" lo \
+    "$(ctr run --rm "$IMAGE" net sh -c 'ls /sys/class/net | tr "\n" " " | sed "s/ $//"')"
+expect "seccomp filter" 2 \
+    "$(ctr run --rm --seccomp "$IMAGE" seccomp sh -c 'grep ^Seccomp: /proc/self/status | cut -f2')"
+status=0
+ctr run --rm "$IMAGE" exit3 sh -c 'exit 3' || status=$?
+expect "exit status" 3 "$status"
+
+# youki runs the containers: its state directory lists a running one, and its own `state`
+# command reports it. The memory limit lands in the container's cgroup v2, and the io
+# controller offers io.weight.
+ctr run -d --memory-limit 67108864 "$IMAGE" sleeper sleep 600
+wait_for "sleeper to run" task_is sleeper RUNNING
+youki --root "$YOUKI_ROOT" list | grep -q '^sleeper .*running' ||
+    fail "youki does not list the running container: $(youki --root "$YOUKI_ROOT" list 2>&1)"
+youki --root "$YOUKI_ROOT" state sleeper | grep -q '"status": *"running"' ||
+    fail "youki state: $(youki --root "$YOUKI_ROOT" state sleeper 2>&1)"
+say "ok: youki manages the running container"
+expect "memory limit" 67108864 "$(cat /sys/fs/cgroup/$NS/sleeper/memory.max)"
+# io.weight comes from the kernel's iocost controller; without it `--blkio-weight` fails.
+[ -f /sys/fs/cgroup/$NS/sleeper/io.weight ] || fail "no io.weight in the container's cgroup"
+say "ok: io.weight"
+
+# hafen-init restarts containerd when it dies, and a running container survives that (its shim
+# keeps it; the new containerd reconnects).
+old=$(pidof containerd)
+kill -KILL "$old"
+restarted() {
+    new=$(pidof containerd) && [ "$new" != "$old" ] && ctr version && task_is sleeper RUNNING
+}
+wait_for "containerd to be restarted" restarted
+say "ok: containerd restarted by hafen-init, the container kept running"
+ctr task kill -s KILL sleeper
+wait_for "sleeper to stop" task_is sleeper STOPPED
+ctr task rm sleeper
+ctr container rm sleeper
+say "ok: container stopped and removed"
+
+# Left running for the shutdown: it reports SIGTERM on the console.
+ctr run -d --log-uri file:///dev/console "$IMAGE" stopper sh -c \
+    'trap "echo selftest: container stopper got SIGTERM; exit 0" TERM
+     echo selftest: container stopper running
+     while :; do sleep 0.2; done'
+wait_for "stopper to run" task_is stopper RUNNING
+
+say PASS
