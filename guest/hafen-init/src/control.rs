@@ -168,14 +168,18 @@ pub fn handle(
         ),
     };
     Some(Handled {
-        reply: GuestMessage {
-            message: Some(guest_message::Message::Response(Response {
-                id,
-                kind: Some(kind),
-            })),
-        },
+        reply: reply(id, kind),
         shutdown,
     })
+}
+
+pub(crate) fn reply(id: u64, kind: response::Kind) -> GuestMessage {
+    GuestMessage {
+        message: Some(guest_message::Message::Response(Response {
+            id,
+            kind: Some(kind),
+        })),
+    }
 }
 
 fn read_rootfs_files(
@@ -195,7 +199,7 @@ fn read_rootfs_files(
     }
 }
 
-fn copy_up_kind(
+pub(crate) fn copy_up_kind(
     request: &CopyUpRequest,
     copy: impl FnOnce(&copyup::Plan) -> Result<bool, ReadError>,
 ) -> response::Kind {

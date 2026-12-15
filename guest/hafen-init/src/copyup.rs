@@ -57,7 +57,7 @@ pub use self::linux::copy;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::fs::{self, Metadata};
+    use std::fs::{self, File, Metadata};
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
@@ -97,18 +97,56 @@ mod linux {
             // Below the resolved directory, entries are walked without following links.
             let source_dir = PathBuf::from(format!("/proc/self/fd/{}", source.as_raw_fd()));
             let target = Path::new(&plan.target);
-            let mut entries = fs::read_dir(target).map_err(io(target))?;
-            if entries.next().is_some() {
-                return Ok(false);
-            }
-            copy_entries(&source_dir, target)?;
-            let meta = fs::metadata(&source_dir).map_err(io(&source_dir))?;
-            set_attributes(target, &meta)?;
-            Ok(true)
+            populate(&source_dir, target)
         })
     }
 
-    fn copy_entries(source: &Path, target: &Path) -> Result<(), ReadError> {
+    fn populate(source: &Path, target: &Path) -> Result<bool, ReadError> {
+        // Lock the directory inode, not the spelling of its path. Only the worker
+        // waits, and the next copier checks emptiness after any rollback.
+        let volume = File::open(target).map_err(io(target))?;
+        volume.lock().map_err(io(target))?;
+        if fs::read_dir(target)
+            .map_err(io(target))?
+            .next()
+            .transpose()
+            .map_err(io(target))?
+            .is_some()
+        {
+            return Ok(false);
+        }
+
+        // A partial tree would count as populated on retry. Track only top-level
+        // entries we created, never sweep unrelated files from a shared volume.
+        let mut created = Vec::new();
+        let meta = fs::metadata(source).map_err(io(source))?;
+        let result = copy_entries(source, target, &mut |path| created.push(path.to_owned()))
+            .and_then(|()| set_attributes(target, &meta));
+        if let Err(error) = result {
+            for path in created {
+                let removed = match fs::remove_file(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => {
+                        fs::remove_dir_all(&path)
+                    }
+                    other => other,
+                };
+                if let Err(e) = removed {
+                    return Err(ReadError::System(format!(
+                        "{error}; cannot roll back {}: {e}",
+                        path.display()
+                    )));
+                }
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    fn copy_entries(
+        source: &Path,
+        target: &Path,
+        created: &mut dyn FnMut(&Path),
+    ) -> Result<(), ReadError> {
         for entry in fs::read_dir(source).map_err(io(source))? {
             let entry = entry.map_err(io(source))?;
             let from = entry.path();
@@ -117,12 +155,17 @@ mod linux {
             let kind = meta.file_type();
             if kind.is_dir() {
                 fs::create_dir(&to).map_err(io(&to))?;
-                copy_entries(&from, &to)?;
+                created(&to);
+                copy_entries(&from, &to, &mut |_| {})?;
             } else if kind.is_file() {
-                fs::copy(&from, &to).map_err(io(&to))?;
+                let mut input = File::open(&from).map_err(io(&from))?;
+                let mut output = File::create_new(&to).map_err(io(&to))?;
+                created(&to);
+                std::io::copy(&mut input, &mut output).map_err(io(&to))?;
             } else if kind.is_symlink() {
                 let link = fs::read_link(&from).map_err(io(&from))?;
                 std::os::unix::fs::symlink(link, &to).map_err(io(&to))?;
+                created(&to);
             } else if kind.is_fifo() || kind.is_char_device() || kind.is_block_device() {
                 let node = if kind.is_fifo() {
                     SFlag::S_IFIFO
@@ -138,6 +181,7 @@ mod linux {
                     meta.rdev(),
                 )
                 .map_err(|errno| system(&format!("creating {}", to.display()), errno))?;
+                created(&to);
             } else {
                 // Sockets belong to a running process; Docker skips them, too.
                 continue;
@@ -172,6 +216,41 @@ mod linux {
 
     fn system(what: &str, errno: Errno) -> ReadError {
         ReadError::System(format!("{what} failed: {errno}"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn failed_copy_rolls_back_before_concurrent_retries() {
+            let dir = std::env::temp_dir().join(format!("hafen-copy-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let source = dir.join("source");
+            let target = dir.join("target");
+            fs::create_dir_all(source.join("sub")).unwrap();
+            fs::write(source.join("sub/content"), b"image").unwrap();
+            fs::create_dir(&target).unwrap();
+
+            // Pad the target to let mkdir succeed but exceed Linux PATH_MAX
+            // when creating the nested file, even when running as root.
+            let padded = format!(
+                "{}{}",
+                "/".repeat(4090 - target.as_os_str().len()),
+                target.display()
+            );
+            let error = populate(&source, Path::new(&padded)).unwrap_err();
+            assert!(error.to_string().contains("sub/content"), "{error}");
+            assert!(fs::read_dir(&target).unwrap().next().is_none());
+
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| populate(&source, &target).unwrap());
+                let second = populate(&source, &target).unwrap();
+                assert_ne!(first.join().unwrap(), second);
+            });
+            assert_eq!(fs::read(target.join("sub/content")).unwrap(), b"image");
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }
 
