@@ -114,6 +114,11 @@ struct Args {
     #[arg(long)]
     no_balloon: bool,
 
+    /// Boot with only `panic=-1` instead of the production defaults
+    /// (`KernelCmdline::guest_defaults`), to measure the defaults against the baseline of #16.
+    #[arg(long)]
+    bare_cmdline: bool,
+
     /// Extra kernel command line parameters (`name` or `name=value`, repeatable), e.g. to try
     /// an optimization before changing the default.
     #[arg(long, value_name = "PARAM")]
@@ -527,10 +532,14 @@ impl Bench<'_> {
     }
 }
 
-/// Kernel command line of every benchmark VM. A panic reboots at once (ends the VM) instead of
-/// hanging until the timeout. With a console, hafen-init logs every mount (for the breakdown).
+/// Kernel command line of every benchmark VM: the production defaults, as `hafend` boots. With a
+/// console, hafen-init logs every mount (for the breakdown).
 fn cmdline(args: &Args) -> anyhow::Result<KernelCmdline> {
-    let mut cmdline = KernelCmdline::new().with("panic", "-1")?;
+    let mut cmdline = if args.bare_cmdline {
+        KernelCmdline::new().with("panic", "-1")?
+    } else {
+        KernelCmdline::guest_defaults()
+    };
     if args.console {
         cmdline.push("HAFEN_LOG", "debug")?;
     }

@@ -202,8 +202,8 @@ fn create_vm(files: &VmFiles) -> anyhow::Result<hafen_vmm::vz::VzVm> {
 
     let mut boot = BootConfig::new(&files.kernel);
     boot.initrd = Some(files.initramfs.clone());
-    // A kernel panic ends the VM at once (reported as an unexpected stop) instead of hanging.
-    boot.cmdline = KernelCmdline::new().with("panic", "-1")?;
+    // Among others, a kernel panic ends the VM at once (reported as an unexpected stop).
+    boot.cmdline = KernelCmdline::guest_defaults();
     let config = VmConfig {
         console: ConsoleOutput::File(files.console_log.clone()),
         ..VmConfig::new(boot)

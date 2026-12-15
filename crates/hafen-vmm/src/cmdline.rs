@@ -50,6 +50,32 @@ impl KernelCmdline {
         Self::default()
     }
 
+    /// The command line every Hafen guest boots with. Callers append their own parameters.
+    ///
+    /// - `panic=-1`: a kernel panic reboots at once, which ends the VM (reported as an unexpected
+    ///   stop), instead of hanging.
+    /// - `rcupdate.rcu_expedited=1`: keep RCU grace periods expedited after boot. Mounting
+    ///   cgroup2 in `hafen-init` otherwise waits ≈ 11 ms for a normal grace period. Expedited
+    ///   grace periods interrupt only CPUs that are not idle, so an idle guest is not woken.
+    ///
+    /// Deliberately absent: `driver_async_probe=virtio-pci`. It makes boot faster, but the
+    /// kernel opens `/dev/console` for PID 1 before it waits for async probes, so PID 1 can
+    /// start without a console (virtio-console not probed yet) and dies. Measurements and the
+    /// analysis: `bench/vm.md` (#99).
+    #[must_use]
+    pub fn guest_defaults() -> Self {
+        let params = [("panic", "-1"), ("rcupdate.rcu_expedited", "1")];
+        Self {
+            params: params
+                .into_iter()
+                .map(|(name, value)| Param {
+                    name: name.to_owned(),
+                    value: Some(value.to_owned()),
+                })
+                .collect(),
+        }
+    }
+
     /// Appends `name=value`.
     pub fn push(&mut self, name: &str, value: &str) -> Result<&mut Self, CmdlineError> {
         check_name(name)?;
@@ -239,6 +265,22 @@ mod tests {
         assert_eq!(cmdline.get("a"), Some(Some("2")));
         assert_eq!(cmdline.get("b"), Some(None));
         assert_eq!(cmdline.get("c"), None);
+    }
+
+    #[test]
+    fn guest_defaults() {
+        let cmdline = KernelCmdline::guest_defaults();
+        assert_eq!(
+            cmdline.render().expect("valid"),
+            "panic=-1 rcupdate.rcu_expedited=1"
+        );
+        // Every default passes the same checks as a pushed parameter.
+        for param in &cmdline.params {
+            check_name(&param.name).expect("valid name");
+            if let Some(value) = &param.value {
+                check_value(&param.name, value).expect("valid value");
+            }
+        }
     }
 
     #[test]

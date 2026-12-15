@@ -22,7 +22,8 @@ use hafen_vmm::vz::VzHypervisor;
 
 let mut boot = BootConfig::new("/path/to/Image");
 boot.initrd = Some("/path/to/initramfs.cpio".into());
-boot.cmdline = KernelCmdline::new().with("HAFEN_LOG", "debug")?;
+// `panic=-1` and the boot-time tuning from #99; append your own parameters.
+boot.cmdline = KernelCmdline::guest_defaults().with("HAFEN_LOG", "debug")?;
 let vm = VzHypervisor::new()?.create_vm(&VmConfig::new(boot))?;
 vm.start()?;
 let stream = vm.connect_vsock(hafen_guest_api::CONTROL_PORT)?;

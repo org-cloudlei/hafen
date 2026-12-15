@@ -148,7 +148,9 @@ the VM (#89), an end-to-end variant through the daemon belongs in `hafen bench`.
 - **Host sleep** (the Mac sleeping and waking) is not measured: a process cannot put the host to
   sleep and wake it on a schedule fine enough to time it.
 - The VM: 2 vCPUs, 1024 MiB (`VmConfig` defaults), vsock, virtio-rng and virtio-balloon, no
-  console, no disk, kernel command line `panic=-1`. While the guest boots, the host retries the
+  console, no disk, the kernel command line `hafend` uses (`KernelCmdline::guest_defaults()`:
+  `panic=-1 rcupdate.rcu_expedited=1`; `--bare-cmdline` boots with only `panic=-1`, the state
+  before #99). While the guest boots, the host retries the
   vsock connection with `RetryPolicy::default()`, as `hafend` does: every 1 ms, so the
   measurement shows when the guest is ready, not the retry schedule. `--retry-delay-ms <n>` uses
   a fixed delay of n ms instead.

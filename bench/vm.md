@@ -4,6 +4,9 @@ Results of `cargo xtask bench-vm` (#16). What is measured and how: `methodology.
 "VM cold start and wake". SLOs (PLAN.md, chapter 4): cold start to ready **≤ 150 ms**, wake from
 sleep **≤ 100 ms**.
 
+The sections "Run" to "Wake" are the state of #16. Changes since then: "Update (#98)" (connection
+retry, restore race) and "Update (#99)" (cold start p50 155 → 115 ms, p95 under 150 ms).
+
 ## Run
 
 | | |
@@ -153,18 +156,93 @@ rounds each:
 
 The cold start still misses 150 ms; the remaining leads (2–10) are for #99 and later.
 
+## Update (#99): cold start under 150 ms
+
+Two changes, both on top of #98's connection retry:
+
+- **`CONFIG_HZ=1000`** (was 250; `guest/kernel/config/00-base.config`, lead 3). virtio-pci's
+  `vp_reset()` waits for each device with `msleep(1)`, which sleeps two jiffies: 8 ms at 250 Hz,
+  2 ms at 1000 Hz. Four devices are probed one after another, so this saves ≈ 24 ms of kernel
+  boot; the rest comes from other jiffy-bound waits. Kernel clock 0 → `Run /init` with console:
+  22.2 ms p50 (#16: ≈ 53 ms).
+- **`rcupdate.rcu_expedited=1`** on the kernel command line (lead 4), now part of
+  `KernelCmdline::guest_defaults()` (`crates/hafen-vmm/src/cmdline.rs`), which `hafend`, the
+  boot tests and the benchmark use. The cgroup2 mount in hafen-init no longer waits for a normal
+  RCU grace period: hafen-init start → listening is 0.36 ms p50 (#16: 11.8 ms). The mount order
+  in hafen-init stays as it is, so the guest still has cgroup2 when it says `Hello`.
+
+**Measured** on the same laptop as above: 2026-12-15, **on battery** (no AC power available for
+this run), load average 1.4–2.7 unless noted, `cold-start` only, n = 100 after 5 warm-up per
+run. Baseline = the #16 kernel (250 Hz, `Image` `58eff500…`) with `--bare-cmdline` (only
+`panic=-1`).
+
+Each change alone and together, before #98 was merged (fixed 1 ms retry), four rounds with the
+order of the variants reversed every round, pooled (n = 400 each):
+
+| Variant | p50 | p95 | p99 | `hello` phase p50 |
+|---|---|---|---|---|
+| Baseline: 250 Hz, `panic=-1` | 153.4 ms | 170.8 ms | 175.4 ms | 80.0 ms |
+| + `rcupdate.rcu_expedited=1` | 137.0 ms | 142.0 ms | 144.2 ms | 64.5 ms |
+| 1000 Hz alone | 119.6 ms | 125.3 ms | 136.5 ms | 48.1 ms |
+| **1000 Hz + `rcu_expedited`** (this change) | **114.6 ms** | **116.9 ms** | 120.0 ms | 43.1 ms |
+
+Final, rebased onto #98 (`RetryPolicy::default()`, as `hafend` connects), two interleaved rounds
+(baseline n = 200, new n = 300 including the suite run below):
+
+| | p50 | p95 | p99 | min | max |
+|---|---|---|---|---|---|
+| Baseline | 155.4 ms | 174.6 ms | 183.2 ms | 145.2 ms | 186.2 ms |
+| **New** | **115.6 ms** | **125.6 ms** | 130.0 ms | 112.5 ms | 133.7 ms |
+
+Full suite with the new defaults (`cargo xtask bench-vm -n 100`, one run):
+
+| Scenario | p50 | p95 | p99 | min | max | Target |
+|---|---|---|---|---|---|---|
+| `vm-cold-start` | **114.6 ms** | 116.7 ms | 117.6 ms | 112.5 ms | 118.3 ms | ≤ 150 ms: **met** |
+| `vm-resume` | **0.48 ms** | 0.69 ms | 0.73 ms | 0.30 ms | 0.78 ms | ≤ 100 ms: met |
+| `vm-restore` | 190.7 ms | 193.1 ms | 194.7 ms | 179.8 ms | 195.0 ms | none (deep sleep) |
+
+Of the 114.6 ms, Virtualization.framework's `start` is 71.8 ms (63 %, lead 9). With the console
+(n = 30) the cold start is 117.2 ms p50.
+
+Under heavy load from other sessions (load average 10–27, earlier the same day) the new defaults
+still gave p95 124–150 ms, the baseline up to 192 ms.
+
+**Idle cost of 1000 Hz.** The guest stays tickless when idle (`NO_HZ_IDLE`). `hafend` with each
+kernel, 60 s idle after boot, CPU time of the VM's XPC process: 0.04 s at 250 Hz and 0.04 s at
+1000 Hz (two runs each, ≈ 0.07 %). The tick costs more only while a vCPU is busy. Expedited RCU
+interrupts only CPUs that are not idle, so it does not wake an idle guest either; at run time it
+trades IPIs for shorter `synchronize_rcu()` waits (namespace and cgroup teardown), which helps
+container start latency.
+
+**Not applied: `driver_async_probe=virtio-pci`** (lead 2). It is fast (with expedited RCU:
+118–128 ms p50 at 250 Hz, 112–119 ms at 1000 Hz without console), but it is **unsafe with a
+console**. The kernel opens `/dev/console` for PID 1 in `console_on_rootfs()`, before it waits
+for async probes (`async_synchronize_full()` in `kernel_init`). If virtio-console has not
+registered `hvc0` yet, PID 1 starts with fds 0–2 closed. The crash matches what follows from
+that (inferred from the code paths, not traced): Rust's runtime reopens closed standard fds on
+`/dev/null` before `main`, which the initramfs (and the rootfs) do not have, so it aborts, and
+for PID 1 musl's `abort()` ends in a forced SIGSEGV. The console shows `Attempted to kill init!
+exitcode=0x0000000b` from a user-mode data abort right after `Run /init`, before hafen-init's
+first log line; `panic=-1` reboots and the loop repeats. With 250 Hz and a console it happened in 396 of 397 and 609 of 610
+boots; `hafend` always attaches a console (to a file). 1000 Hz made it disappear in short tests,
+but that only shrinks the window. Applying lead 2 later needs either `/dev/null` in the image
+plus hafen-init reattaching `/dev/console` once it runs (all probes are done by then), or a
+kernel-side fix. The same window exists for the rootfs boot (#105): the console is opened before
+`prepare_namespace()` waits for the root device.
+
 ## Optimization leads
 
-None of these is applied here. Each needs its own PR with this benchmark before and after
+As of #16, none of these was applied (1, 3 and 4 are now, see the updates above). Each needs its own PR with this benchmark before and after
 (AGENTS.md). Effects are from exploratory runs (n = 20 after 3 warm-up, same session). Baseline
 in those runs: p50 155–161 ms.
 
 | # | Lead | Measured effect on p50 | Notes |
 |---|---|---|---|
 | 1 | **Done in #98** (fixed 1 ms retry, −36 to −44 ms). **Do not poll for readiness.** Let hafen-init connect to the host when it listens (host side: `VZVirtioSocketListener`), or retry at a fixed 1–2 ms during boot | default backoff costs **+47 ms** (202 vs 155 ms) | Touches `hafend` (#89) and the guest protocol. A guest-initiated connection also removes the stale connections the retry loop leaves behind (see restore) |
-| 2 | `driver_async_probe=virtio-pci` on the kernel command line: probe the virtio devices in parallel | **−25 ms** (131.3 ms) | vsock was still ready in time in every run, but check that hafen-init cannot race the vsock device |
-| 3 | `CONFIG_HZ=1000`, or poll the virtio reset without `msleep` | not measured; expected −20 to −30 ms | `msleep(1)` would be 1–2 ms instead of 8 ms. HZ affects idle wakeups (0 % CPU goal), so `NO_HZ_IDLE` must stay. An upstream patch to `vp_reset` is the cleaner fix |
-| 4 | `rcupdate.rcu_expedited=1`, or mount cgroup2 after the control channel listens | **−15 ms** (141.7 ms) | Expedited RCU costs IPIs at runtime; mounting later only moves the cost off the critical path |
+| 2 | **Rejected in #99 (unsafe with a console, see "Update (#99)").** `driver_async_probe=virtio-pci` on the kernel command line: probe the virtio devices in parallel | **−25 ms** (131.3 ms) | vsock was always ready (probes finish before `/init`), but the console is opened before they finish |
+| 3 | **Done in #99** (`CONFIG_HZ=1000`, −34 ms). `CONFIG_HZ=1000`, or poll the virtio reset without `msleep` | not measured; expected −20 to −30 ms | `msleep(1)` would be 1–2 ms instead of 8 ms. HZ affects idle wakeups (0 % CPU goal), so `NO_HZ_IDLE` must stay. An upstream patch to `vp_reset` is the cleaner fix |
+| 4 | **Done in #99** (`rcupdate.rcu_expedited=1`, −16 ms alone). `rcupdate.rcu_expedited=1`, or mount cgroup2 after the control channel listens | **−15 ms** (141.7 ms) | Expedited RCU costs IPIs at runtime; mounting later only moves the cost off the critical path |
 | 2+4 | both command line parameters | **−38 ms** (117.6 ms p50, 123.6 ms p95) | Meets the SLO with margin; host `start` is then 62 % of the total |
 | 5 | Fewer devices at boot: no virtio-rng, no balloon | −20 ms (135.1 ms) | Each device costs one reset sleep. Overlaps with 2 and 3. The balloon is needed for memory reclaim (#79) |
 | 6 | Smaller boot memory (grow later via balloon / hotplug) | 512 MiB: −2 ms; 4096 MiB: **+14 ms** | Struct page and memory map init scale with memory |
@@ -185,6 +263,6 @@ cargo xtask kernel                        # or --kernel <Image> below
 caffeinate -dims cargo xtask bench-vm -n 100 -o bench/results/vm.json
 cargo xtask bench-vm -s cold-start --console -n 30          # breakdown (adds the console)
 cargo xtask bench-vm -s cold-start --retry-delay-ms 10      # a slower fixed retry
-cargo xtask bench-vm -s cold-start -n 20 --append driver_async_probe=virtio-pci \
-    --append rcupdate.rcu_expedited=1                       # leads 2 + 4
+cargo xtask bench-vm -s cold-start -n 100 --bare-cmdline  # without the #99 command line
+cargo xtask bench-vm -s cold-start -n 20 --append driver_async_probe=virtio-pci  # lead 2
 ```
