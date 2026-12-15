@@ -2,12 +2,22 @@
 //! (`oci/defaults.go`, `daemon/oci_linux.go`).
 //!
 //! Not yet part of it: bind mounts and volumes (#41), `/etc/hosts`, `/etc/resolv.conf` and
-//! network setup (#42; containers get an empty network namespace), Docker's default seccomp
-//! profile and `--init`.
+//! network setup (#42; containers get an empty network namespace) and `--init`.
 
 use serde_json::{Value, json};
 
 use super::config::{Config, HostConfig};
+use super::seccomp::SeccompError;
+use super::security::{SecurityOptError, SecurityOptions};
+
+/// Why a configuration has no spec: what Moby rejects at create or start, with its messages.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SpecError {
+    #[error(transparent)]
+    SecurityOpt(#[from] SecurityOptError),
+    #[error(transparent)]
+    Seccomp(#[from] SeccompError),
+}
 
 /// Capabilities a container gets by default (Moby's `caps.DefaultCapabilities`).
 pub const DEFAULT_CAPABILITIES: &[&str] = &[
@@ -110,6 +120,9 @@ pub struct SpecInput<'a> {
     pub host_config: &'a HostConfig,
     pub path: &'a str,
     pub args: &'a [String],
+    /// The guest kernel's release (`uname -r`), if it has reported it; seccomp profiles can
+    /// depend on it.
+    pub kernel: Option<&'a str>,
 }
 
 /// `HostConfig.ConsoleSize` (`[height, width]`), if set.
@@ -126,14 +139,14 @@ pub fn console_size_spec([height, width]: [u32; 2]) -> Value {
 }
 
 /// The container's OCI runtime spec.
-#[must_use]
-pub fn build(input: &SpecInput<'_>) -> Value {
+pub fn build(input: &SpecInput<'_>) -> Result<Value, SpecError> {
     let SpecInput {
         id,
         config,
         host_config: host,
         path,
         args,
+        kernel,
     } = *input;
     let hostname = if config.hostname.is_empty() {
         &id[..super::names::SHORT_ID_LEN.min(id.len())]
@@ -145,6 +158,10 @@ pub fn build(input: &SpecInput<'_>) -> Value {
         .chain(args.iter().map(String::as_str))
         .collect();
     let capabilities = capabilities(host);
+    let security = SecurityOptions::parse(host.security_opt.as_deref().unwrap_or_default())?;
+    let seccomp = security.seccomp(host.privileged, &capabilities, kernel)?;
+    // Moby: writable unless asked otherwise for `--privileged`, read-only otherwise.
+    let writable_cgroups = security.writable_cgroups.unwrap_or(host.privileged);
     let cwd = if config.working_dir.is_empty() {
         "/"
     } else {
@@ -171,12 +188,12 @@ pub fn build(input: &SpecInput<'_>) -> Value {
                 "effective": capabilities,
                 "permitted": capabilities,
             },
-            "noNewPrivileges": false,
+            "noNewPrivileges": security.no_new_privileges,
         },
         "root": {"path": "rootfs", "readonly": host.readonly_rootfs},
         "hostname": hostname,
         "domainname": config.domainname,
-        "mounts": mounts(host),
+        "mounts": mounts(host, writable_cgroups),
         "linux": {
             "sysctl": {
                 // Moby's defaults for containers with their own network namespace.
@@ -200,11 +217,14 @@ pub fn build(input: &SpecInput<'_>) -> Value {
     {
         spec["process"]["consoleSize"] = console_size_spec(size);
     }
-    spec
+    if let Some(seccomp) = seccomp {
+        spec["linux"]["seccomp"] = serde_json::to_value(seccomp).expect("serializable");
+    }
+    Ok(spec)
 }
 
 /// Docker's default mounts: `/proc`, `/dev` and friends, `/sys`, cgroups and `/dev/shm`.
-fn mounts(host: &HostConfig) -> Vec<Value> {
+fn mounts(host: &HostConfig, writable_cgroups: bool) -> Vec<Value> {
     let mut mounts = vec![
         mount("/proc", "proc", "proc", &["nosuid", "noexec", "nodev"]),
         mount(
@@ -245,7 +265,7 @@ fn mounts(host: &HostConfig) -> Vec<Value> {
                 "nosuid",
                 "noexec",
                 "nodev",
-                if host.privileged { "rw" } else { "ro" },
+                if writable_cgroups { "rw" } else { "ro" },
             ],
         ),
         mount(
@@ -423,7 +443,9 @@ mod tests {
             host_config: host,
             path: "sleep",
             args: &["60".to_owned()],
+            kernel: Some("6.18.68-hafen"),
         })
+        .expect("valid spec")
     }
 
     #[test]
@@ -542,6 +564,71 @@ mod tests {
                 .len(),
             ALL_CAPABILITIES.len()
         );
+    }
+
+    #[test]
+    fn seccomp_and_security_options() {
+        // Docker's default profile for the container's capabilities.
+        let default = spec(&Config::default(), &HostConfig::default());
+        let seccomp = &default["linux"]["seccomp"];
+        assert_eq!(seccomp["defaultAction"], "SCMP_ACT_ERRNO");
+        assert_eq!(seccomp["defaultErrnoRet"], 1);
+        assert_eq!(default["process"]["noNewPrivileges"], false);
+
+        let host = |options: &[&str], privileged: bool| HostConfig {
+            security_opt: Some(options.iter().map(|&o| o.to_owned()).collect()),
+            privileged,
+            ..HostConfig::default()
+        };
+        let unconfined = spec(&Config::default(), &host(&["seccomp=unconfined"], false));
+        assert!(unconfined["linux"].get("seccomp").is_none());
+        let privileged = spec(&Config::default(), &host(&[], true));
+        assert!(privileged["linux"].get("seccomp").is_none());
+
+        let custom = spec(
+            &Config::default(),
+            &host(
+                &[
+                    r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW"}"#,
+                    "no-new-privileges",
+                ],
+                false,
+            ),
+        );
+        assert_eq!(
+            custom["linux"]["seccomp"],
+            json!({"defaultAction": "SCMP_ACT_ALLOW"})
+        );
+        assert_eq!(custom["process"]["noNewPrivileges"], true);
+
+        // Writable cgroups: `--privileged` by default, `writable-cgroups` explicitly.
+        let cgroup_options = |spec: &Value| {
+            spec["mounts"]
+                .as_array()
+                .expect("mounts")
+                .iter()
+                .find(|m| m["type"] == "cgroup")
+                .expect("cgroup mount")["options"]
+                .clone()
+        };
+        let options = |rw: &str| json!(["nosuid", "noexec", "nodev", rw]);
+        assert_eq!(cgroup_options(&default), options("ro"));
+        assert_eq!(cgroup_options(&privileged), options("rw"));
+        let writable = spec(&Config::default(), &host(&["writable-cgroups"], false));
+        assert_eq!(cgroup_options(&writable), options("rw"));
+        let read_only = spec(&Config::default(), &host(&["writable-cgroups=false"], true));
+        assert_eq!(cgroup_options(&read_only), options("ro"));
+
+        let error = build(&SpecInput {
+            id: ID,
+            config: &Config::default(),
+            host_config: &host(&["seccomp=nope"], false),
+            path: "true",
+            args: &[],
+            kernel: None,
+        })
+        .expect_err("invalid profile");
+        assert!(matches!(error, SpecError::Seccomp(_)));
     }
 
     #[test]

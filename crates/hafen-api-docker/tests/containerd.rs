@@ -516,6 +516,57 @@ async fn spec_and_exit_codes(api: &TestApi) {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// Docker's default seccomp profile and `--security-opt`, enforced by youki: `unshare` needs
+/// `CAP_SYS_ADMIN` (EPERM otherwise); `seccomp=unconfined` and `--privileged` run without a filter.
+async fn security_options(api: &TestApi) {
+    let checks = [
+        (
+            "seccomp",
+            r#"[ "$(grep ^Seccomp: /proc/self/status | cut -f2)" = 2 ] && ! unshare -U true"#,
+            json!({}),
+        ),
+        (
+            "seccomp-eperm",
+            r#"unshare -U true 2>&1 | grep -q "Operation not permitted""#,
+            json!({}),
+        ),
+        (
+            "unconfined",
+            r#"[ "$(grep ^Seccomp: /proc/self/status | cut -f2)" = 0 ] && unshare -U true"#,
+            json!({"HostConfig": {"SecurityOpt": ["seccomp=unconfined"]}}),
+        ),
+        (
+            "privileged",
+            r#"[ "$(grep ^Seccomp: /proc/self/status | cut -f2)" = 0 ]"#,
+            json!({"HostConfig": {"Privileged": true}}),
+        ),
+        (
+            "seccomp-sys-admin",
+            r"unshare -U true",
+            json!({"HostConfig": {"CapAdd": ["SYS_ADMIN"]}}),
+        ),
+        (
+            "seccomp-custom",
+            r"! mkdir /x 2>/dev/null && touch /y",
+            json!({"HostConfig": {"SecurityOpt": [
+                r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO"}]}"#,
+            ]}}),
+        ),
+        (
+            "no-new-privileges",
+            r#"[ "$(grep ^NoNewPrivs: /proc/self/status | cut -f2)" = 1 ]"#,
+            json!({"HostConfig": {"SecurityOpt": ["no-new-privileges"]}}),
+        ),
+    ];
+    for (name, script, config) in checks {
+        assert_eq!(
+            run_script(api, name, script, config).await,
+            0,
+            "{name}: {script}"
+        );
+    }
+}
+
 /// Users and groups from the image's `/etc/passwd` and `/etc/group`, as Docker resolves them,
 /// and an OOM kill in `State.OOMKilled`.
 async fn users_and_oom(api: &TestApi) {
@@ -663,6 +714,7 @@ async fn runs_docker_containers_on_containerd() {
 
     lifecycle(&api).await;
     spec_and_exit_codes(&api).await;
+    security_options(&api).await;
     users_and_oom(&api).await;
     standard_streams(&api, &server.socket).await;
 

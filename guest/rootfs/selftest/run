@@ -76,6 +76,22 @@ expect "network namespace" lo \
     "$(ctr run --rm "$IMAGE" net sh -c 'ls /sys/class/net | tr "\n" " " | sed "s/ $//"')"
 expect "seccomp filter" 2 \
     "$(ctr run --rm --seccomp "$IMAGE" seccomp sh -c 'grep ^Seccomp: /proc/self/status | cut -f2')"
+
+# Docker's default seccomp profile as Hafen puts it into the spec of a container with the
+# default capabilities (seccomp-default.json, kept current by a hafen-api-docker test): youki
+# enforces it, so `unshare` (allowed only with CAP_SYS_ADMIN) fails with EPERM, while the same
+# call works without a filter.
+PROFILE=/run/selftest/seccomp-default.json
+expect "Docker's default seccomp profile is applied" 2 \
+    "$(ctr run --rm --seccomp --seccomp-profile "$PROFILE" "$IMAGE" docker-seccomp \
+        sh -c 'grep ^Seccomp: /proc/self/status | cut -f2')"
+expect "default profile blocks unshare with EPERM" \
+    "unshare: unshare(0x10000000): Operation not permitted" \
+    "$(ctr run --rm --seccomp --seccomp-profile "$PROFILE" "$IMAGE" docker-unshare \
+        sh -c 'unshare -U true 2>&1; echo "exit $?"' | head -1)"
+expect "unconfined allows unshare" "exit 0" \
+    "$(ctr run --rm "$IMAGE" unconfined-unshare sh -c 'unshare -U true 2>&1; echo "exit $?"')"
+
 status=0
 ctr run --rm "$IMAGE" exit3 sh -c 'exit 3' || status=$?
 expect "exit status" 3 "$status"

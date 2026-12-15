@@ -19,6 +19,8 @@ pub(crate) mod fake;
 pub mod logs;
 pub mod names;
 pub mod runtime;
+pub mod seccomp;
+pub mod security;
 pub mod signal;
 pub mod spec;
 pub mod stdio;
@@ -386,11 +388,13 @@ impl<R: ContainerRuntime> Containers<R> {
         unreachable!("the retry loop only ends with a free name")
     }
 
-    /// `POST /containers/create`: returns the new ID and warnings for the client.
+    /// `POST /containers/create`: returns the new ID and warnings for the client. `kernel` is
+    /// the guest kernel's release, if known (seccomp rules can depend on it).
     pub async fn create(
         &self,
         name: Option<&str>,
         body: CreateBody,
+        kernel: Option<&str>,
     ) -> Result<(String, Vec<String>), Error> {
         let CreateBody {
             mut config,
@@ -436,6 +440,15 @@ impl<R: ContainerRuntime> Containers<R> {
         }
         let mut warnings = warnings(&host_config);
         warnings.extend(log_warning);
+        let spec = spec::build(&spec::SpecInput {
+            id: &id,
+            config: &config,
+            host_config: &host_config,
+            path: &command.path,
+            args: &command.args,
+            kernel,
+        })
+        .map_err(|error| Error::InvalidParameter(error.to_string()))?;
         let name = self.reserve_name(name, &id)?;
         let log_path = match self.prepare_logs(&id, log_config) {
             Ok(path) => path,
@@ -447,13 +460,6 @@ impl<R: ContainerRuntime> Containers<R> {
             }
         };
 
-        let spec = spec::build(&spec::SpecInput {
-            id: &id,
-            config: &config,
-            host_config: &host_config,
-            path: &command.path,
-            args: &command.args,
-        });
         let request = CreateRequest {
             id: id.clone(),
             image_reference: config.image.clone(),

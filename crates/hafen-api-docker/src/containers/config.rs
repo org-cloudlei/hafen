@@ -106,6 +106,9 @@ pub struct HostConfig {
     pub cap_add: Vec<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub cap_drop: Vec<String>,
+    /// `--security-opt`; `null` when the client sent none, as Moby returns it.
+    #[serde(default)]
+    pub security_opt: Option<Vec<String>>,
     #[serde(default, deserialize_with = "null_default")]
     pub binds: Vec<String>,
     #[serde(default, deserialize_with = "null_default")]

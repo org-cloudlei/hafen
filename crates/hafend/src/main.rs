@@ -724,7 +724,7 @@ impl vm::GuestVm for NoVm {
     fn wait_for_stop(&self) -> Result<hafen_vmm::StopReason, hafen_vmm::VmmError> {
         match *self {}
     }
-    fn wait_for_guest(&self, _: Duration) -> anyhow::Result<String> {
+    fn wait_for_guest(&self, _: Duration) -> anyhow::Result<vm::GuestInfo> {
         match *self {}
     }
     fn request_shutdown(&self, _: Duration) -> anyhow::Result<()> {
