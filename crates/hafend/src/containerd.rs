@@ -23,7 +23,9 @@ use hafen_containerd::Containerd;
 use hafen_containerd::types::Mount;
 use hafen_guest_api::client::ControlClient;
 use hafen_guest_api::v1::{GetInfoResponse, RootfsMount, ServiceState, ServiceStatus};
-use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, STDIO_PORT};
+use hafen_guest_api::{
+    CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, REGISTRY_PORT, STDIO_PORT,
+};
 use hafen_vmm::{VmmError, VsockStream};
 use tokio::net::UnixStream;
 
@@ -107,6 +109,27 @@ async fn docker_client(mut stream: UnixStream) -> io::Result<UnixStream> {
         ));
     }
     Ok(stream)
+}
+
+/// Registry connections for `hafen-api-docker`'s registry client: each one is a connection to
+/// `hafen-init`'s `REGISTRY_PORT`, which connects to the registry from the guest (TLS there).
+impl hafen_api_docker::registry::Dialer for GuestLink {
+    fn dial(
+        &self,
+        target: hafen_api_docker::registry::Target,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<hafen_api_docker::registry::Connection, String>> + Send + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let stream = GuestLink::dial(self, REGISTRY_PORT, "the registry relay")
+                .await
+                .map_err(|error| error.to_string())?;
+            let stream = hafen_api_docker::registry::guest_handshake(stream, &target).await?;
+            Ok(Box::new(stream) as hafen_api_docker::registry::Connection)
+        })
+    }
 }
 
 /// How long reading root file system files may take, handshake included.

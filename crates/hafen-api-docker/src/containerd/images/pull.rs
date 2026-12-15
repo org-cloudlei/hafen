@@ -24,7 +24,7 @@ use tonic::{Code, Status};
 use super::{ContainerdImages, SNAPSHOTTER, image_error, platform_proto};
 
 /// Messages buffered between containerd and a slow client before the pull waits for it.
-const BUFFER: usize = 64;
+pub(super) const BUFFER: usize = 64;
 
 /// How long progress events may trail the end of the transfer.
 const DRAIN: Duration = Duration::from_millis(500);
@@ -161,7 +161,9 @@ fn transfer_request(
     }
 }
 
-async fn run(
+/// Pulls one tag or digest, sending its messages on `sender`. `Ok` also when the client went
+/// away ([`mpsc::Sender::is_closed`] tells).
+pub(super) async fn run(
     images: &ContainerdImages,
     request: PullRequest,
     sender: &mpsc::Sender<Result<JsonMessage, ImageError>>,

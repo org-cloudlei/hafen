@@ -55,6 +55,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # hafen-init's TLS (rustls on ring) compiles C for the musl target; cc-rs would look for an
+      # `aarch64-linux-musl-gcc` that Ubuntu does not have.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - run: echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
       # hafen-vmm without its macOS backend: proves the Hypervisor trait is platform-independent.
       - run: cargo clippy -p hafen-init -p hafen-netbench -p hafen-fsbench -p hafen-vmm --target aarch64-unknown-linux-musl --all-targets --locked -- -D warnings
       # Linux-only tests (cfg(target_os = "linux")) cannot run on the Mac, so they run here.

@@ -14,6 +14,7 @@ ARG SNAPSHOT=20261201T000000Z
 # Use the image's toolchain even though /src/rust-toolchain.toml asks for host components and
 # the macOS target: rustup would otherwise download them on every build.
 ENV RUSTUP_TOOLCHAIN=1.100.1
+ENV CC_aarch64_unknown_linux_musl=musl-gcc
 
 # Plain HTTP because apt verifies the signed Release files against the Debian archive keys in
 # the base image. The snapshot is older than the Valid-Until date allows, hence
@@ -22,7 +23,8 @@ ENV RUSTUP_TOOLCHAIN=1.100.1
 # ca-certificates for the CA bundle the rootfs ships (/etc/ssl/certs/ca-certificates.crt, built
 # by the package's update-ca-certificates; listed explicitly, not only as curl's dependency, so
 # it stays when curl goes); for the self-test disk only (never in rootfs.erofs): busybox-static
-# as its shell and e2fsprogs for an empty ext4 data disk image.
+# as its shell and e2fsprogs for an empty ext4 data disk image; musl-tools (`musl-gcc`) for the C
+# part of hafen-init's TLS (ring), which cc-rs would otherwise look for as `aarch64-linux-musl-gcc`.
 RUN rm -f /etc/apt/sources.list.d/* /etc/apt/sources.list \
  && printf '%s\n' \
     "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${SNAPSHOT} trixie main" \
@@ -30,6 +32,6 @@ RUN rm -f /etc/apt/sources.list.d/* /etc/apt/sources.list \
     > /etc/apt/sources.list \
  && apt-get -o Acquire::Retries=5 update \
  && apt-get install -y --no-install-recommends busybox-static ca-certificates curl e2fsprogs \
-    erofs-utils \
+    erofs-utils musl-tools \
  && rm -rf /var/lib/apt/lists/* \
  && rustup target add aarch64-unknown-linux-musl

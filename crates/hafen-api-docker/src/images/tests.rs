@@ -48,6 +48,19 @@ fn pull_requests_as_the_cli_sends_them() {
 }
 
 #[test]
+fn a_pull_without_tag_pulls_all_tags() {
+    let pull = PullRequest::from_query(&query(&[("fromImage", "ghcr.io/o/a")]), "").expect("valid");
+    assert!(pull.all_tags());
+    assert_eq!(pull.reference.to_string(), "ghcr.io/o/a");
+    let pull = PullRequest::from_query(&query(&[("fromImage", "alpine"), ("tag", "")]), "")
+        .expect("valid");
+    assert!(pull.all_tags(), "an empty tag is no tag");
+    let pull = PullRequest::from_query(&query(&[("fromImage", "alpine"), ("tag", "3")]), "")
+        .expect("valid");
+    assert!(!pull.all_tags());
+}
+
+#[test]
 fn invalid_pulls_are_bad_requests() {
     let error =
         |pairs: &[(&str, &str)]| PullRequest::from_query(&query(pairs), "").expect_err("invalid");
@@ -55,10 +68,6 @@ fn invalid_pulls_are_bad_requests() {
     assert!(matches!(
         error(&[("fromImage", "Alpine")]),
         ImageError::InvalidArgument(m) if m.contains("lowercase")
-    ));
-    assert!(matches!(
-        error(&[("fromImage", "alpine")]),
-        ImageError::InvalidArgument(m) if m.contains("all tags")
     ));
     assert!(matches!(
         error(&[("fromImage", "alpine"), ("tag", "x"), ("platform", "linux/arm64/v8/x")]),

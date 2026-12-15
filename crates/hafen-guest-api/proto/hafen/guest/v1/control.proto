@@ -510,3 +510,28 @@ message StdioReady {
   // Set if the guest could not create the FIFOs; the connection closes after this frame.
   string error = 4;
 }
+
+// --- Registry connections (`REGISTRY_PORT`) ----------------------------------------------------
+//
+// Not part of the control channel: every connection to `REGISTRY_PORT` becomes one TCP connection
+// from the guest to a registry, so registry calls containerd has no API for (`docker pull
+// --all-tags` lists a repository's tags) use the guest's network, DNS and CA bundle, exactly as
+// containerd's own pulls do, and the host needs no TLS stack. The host sends `RegistryDial` as the
+// first frame (length-prefixed like control messages); the guest connects, completes the TLS
+// handshake if asked (certificate verified against the guest's CA bundle, server name `host`),
+// and answers with `RegistryDialed`. After that the connection carries the plaintext bytes of the
+// registry connection in both directions (HTTP/1.1, spoken by the host) until either side closes
+// it. The guest closes it after `error`.
+
+message RegistryDial {
+  // DNS name or IP address of the server (no port, no brackets).
+  string host = 1;
+  uint32 port = 2;
+  // Speak TLS to the server (HTTPS); plain TCP otherwise (an `--insecure-registry`).
+  bool tls = 3;
+}
+
+message RegistryDialed {
+  // Set if the guest could not connect or the TLS handshake failed.
+  string error = 1;
+}

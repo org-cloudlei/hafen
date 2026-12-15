@@ -19,9 +19,10 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
 - `hafen bench`: benchmarks installed container engines through their Docker API.
 - The Docker Engine API on `~/.hafen/run/docker.sock`: `docker version` and `docker info` work
   against `hafend`, and so do the image commands: `docker login`, `docker pull` (Docker Hub and
-  private registries), `docker save`, `docker load`, `docker import` (a root file system
-  tarball from a file, stdin or a URL; plain, gzip, zstd, xz or bzip2; with `--change` and
-  `--message`), `docker images` (with Docker's sizes), `docker image inspect`, `docker tag`
+  private registries, including `docker pull --all-tags`), `docker save`, `docker load`,
+  `docker import` (a root file system tarball from a file, stdin or a URL in plain, gzip, zstd,
+  xz or bzip2 format, with `--change` and `--message`), `docker images` (with Docker's sizes),
+  `docker image inspect`, `docker tag`
   and `docker rmi`. The container commands work as well:
   `docker run` (also `-it` with a terminal and `-d`, and `--restart` with every restart policy),
   `docker start -a`, `docker stop`, `docker kill`, `docker restart`, `docker wait`,
@@ -57,7 +58,7 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
 
 - An installer or Homebrew cask.
 - The rest of the Docker Engine API: `docker cp`, `docker stats`,
-  `docker push`, `docker pull --all-tags`.
+  `docker push`.
 - IPv6 container networks, local domains, Kubernetes and the MCP server.
 
 ## Planned for v1.0

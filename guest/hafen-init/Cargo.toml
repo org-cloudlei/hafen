@@ -19,6 +19,7 @@ tracing.workspace = true
 anyhow.workspace = true
 nix = { workspace = true, features = ["fs", "inotify", "mount", "poll", "process", "reboot", "sched", "signal", "socket", "net", "time"] }
 tracing-subscriber.workspace = true
+rustls.workspace = true
 
 [lints]
 workspace = true

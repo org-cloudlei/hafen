@@ -134,7 +134,8 @@ impl Platform {
 /// A validated `POST /images/create?fromImage=…` (pull).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequest {
-    /// The normalized reference, with a tag or digest.
+    /// The normalized reference: with a tag or digest, or without both for every tag of the
+    /// repository ([`all_tags`](Self::all_tags)).
     pub reference: Reference,
     /// `None`: the guest's platform.
     pub platform: Option<Platform>,
@@ -142,6 +143,13 @@ pub struct PullRequest {
 }
 
 impl PullRequest {
+    /// Pulls every tag of the repository (`docker pull --all-tags`): the reference names
+    /// neither a tag nor a digest.
+    #[must_use]
+    pub fn all_tags(&self) -> bool {
+        self.reference.tag().is_none() && self.reference.digest().is_none()
+    }
+
     /// Builds a pull from the query of `POST /images/create` and the `X-Registry-Auth` header.
     /// Imports (`fromSrc` without `fromImage`) are [`ImportRequest`]s.
     pub fn from_query(query: &[(String, String)], auth_header: &str) -> Result<Self, ImageError> {
@@ -164,12 +172,8 @@ impl PullRequest {
                 Reference::parse(&format!("{}:{tag}", reference.name()))?
             };
         }
-        if reference.tag().is_none() && reference.digest().is_none() {
-            // Moby pulls every tag of the repository here (`docker pull --all-tags`).
-            return Err(ImageError::InvalidArgument(
-                "pulling all tags of a repository is not supported yet; name a tag".into(),
-            ));
-        }
+        // Neither tag nor digest: every tag of the repository (`docker pull --all-tags`; the
+        // CLI adds `latest` itself otherwise).
         let platform = get("platform").map(Platform::parse).transpose()?;
         let auth = AuthConfig::from_header(auth_header)
             .map_err(|error| ImageError::InvalidArgument(error.to_string()))?;

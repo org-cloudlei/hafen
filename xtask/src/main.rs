@@ -203,10 +203,21 @@ fn ci() -> Result {
         "warnings",
     ])?;
     // Check guest code (cfg(target_os = "linux")) against the Linux target, and hafen-vmm without
-    // its macOS backend (the Hypervisor trait is platform-independent). Clippy does not link, so
-    // no cross linker is needed.
-    cargo(&[
-        "clippy",
+    // its macOS backend (the Hypervisor trait is platform-independent). Clippy does not link, but
+    // hafen-init's TLS (rustls on ring) compiles C for the guest: on the Mac through zig
+    // (`cargo-zigbuild clippy`), on Linux with the compiler in `CC_aarch64_unknown_linux_musl`
+    // (CI: `musl-gcc`).
+    let guest_clippy = |args: &[&str]| {
+        if cfg!(target_os = "macos") {
+            if !has_cargo_subcommand("zigbuild") {
+                return Err("cargo-zigbuild missing → brew bundle".into());
+            }
+            run("cargo-zigbuild", &[&["clippy"], args].concat())
+        } else {
+            cargo(&[&["clippy"], args].concat())
+        }
+    };
+    guest_clippy(&[
         "--package",
         "hafen-fsbench",
         "--package",
