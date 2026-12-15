@@ -119,6 +119,17 @@ fn routes() {
     assert!(is_upload(&Method::POST, "/v1.47/images/load"));
     assert!(!is_upload(&Method::POST, "/v1.47/images/create"));
     assert!(!is_upload(&Method::GET, "/images/load"));
+    assert_eq!(
+        Route::parse(&Method::GET, "/images/get"),
+        Some(Route::Save(None))
+    );
+    assert_eq!(
+        Route::parse(&Method::GET, "/images/ghcr.io/o/a:v1/get"),
+        Some(Route::Save(Some("ghcr.io/o/a:v1")))
+    );
+    assert_eq!(Route::parse(&Method::POST, "/auth"), Some(Route::Auth));
+    assert_eq!(Route::parse(&Method::GET, "/auth"), None);
+    assert_eq!(Route::parse(&Method::GET, "/images//get"), None);
     assert_eq!(Route::parse(&Method::GET, "/images//json"), None);
     assert_eq!(Route::parse(&Method::PUT, "/images/alpine"), None);
     assert_eq!(Route::parse(&Method::GET, "/containers/json"), None);

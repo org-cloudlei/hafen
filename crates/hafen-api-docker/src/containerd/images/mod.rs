@@ -11,22 +11,28 @@
 //! - **Pull:** containerd's transfer service resolves, downloads (several layers in parallel,
 //!   containerd's `max_concurrent_downloads`), verifies and unpacks into the overlayfs
 //!   snapshotter. Progress and credentials travel on streams of the streaming service.
-//! - **Size:** the bytes of the image's content (compressed layers and configuration).
+//! - **Size:** as Docker reports it with the containerd image store: a listed image's `Size` is
+//!   its content (manifest, configuration, compressed layers) plus its unpacked size (the usage
+//!   of its snapshots in the snapshotter); `docker inspect` reports the content only.
+//! - **Save:** the archive is written from the content store ([`save`]).
+//! - **Login:** credentials are checked by containerd's registry client in the guest ([`login`]).
 
 mod load;
+mod login;
 mod oci;
 #[cfg(fuzzing)]
 pub(crate) use self::oci::fuzz as fuzz_oci;
 mod pull;
+mod save;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::images::types::{GraphDriver, ImageMetadata, RootFs};
 use crate::images::{
-    Archive, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary, ManifestImageData,
-    ManifestSize, ManifestSummary, OciDescriptor, OciPlatform, Platform, PullRequest, PullStream,
-    Reference, UnpackedSize,
+    Archive, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary, LoginRequest,
+    ManifestImageData, ManifestSize, ManifestSummary, OciDescriptor, OciPlatform, Platform,
+    PullRequest, PullStream, Reference, SaveStream, UnpackedSize,
 };
 use hafen_containerd::Containerd;
 use hafen_containerd::services::containers::v1::ListContainersRequest;
@@ -34,7 +40,7 @@ use hafen_containerd::services::images::v1::{
     CreateImageRequest, DeleteImageRequest, GetImageRequest, Image, ListImagesRequest,
     UpdateImageRequest,
 };
-use hafen_containerd::services::snapshots::v1::StatSnapshotRequest;
+use hafen_containerd::services::snapshots::v1::{StatSnapshotRequest, UsageRequest};
 use tonic::{Code, Status};
 
 use self::oci::ImageConfig;
@@ -53,8 +59,12 @@ pub(crate) struct Resolved {
     /// `sha256:…` of the target (index or manifest): the Docker image id.
     pub(crate) id: String,
     pub(crate) config: ImageConfig,
-    /// Content bytes: configuration plus compressed layers.
+    /// Content bytes of the platform: manifest, configuration and compressed layers.
     pub(crate) size: i64,
+    /// The index's bytes, if the target is one.
+    pub(crate) index_size: i64,
+    /// Bytes of the unpacked layers in the snapshotter; 0 if not unpacked.
+    pub(crate) unpacked: i64,
     /// The manifest of the guest's platform.
     pub(crate) manifest: oci::Descriptor,
 }
@@ -166,14 +176,16 @@ fn manifest_summary(resolved: &Resolved) -> ManifestSummary {
         },
         available: true,
         size: ManifestSize {
-            total: resolved.size,
+            total: resolved.size + resolved.unpacked,
             content: resolved.size,
         },
         kind: "image".to_owned(),
         image_data: Some(ManifestImageData {
             platform,
             containers: Vec::new(),
-            size: UnpackedSize { unpacked: 0 },
+            size: UnpackedSize {
+                unpacked: resolved.unpacked,
+            },
         }),
     }
 }
@@ -217,6 +229,18 @@ impl ContainerdImages {
                 found.manifest_digest
             ))
         })?;
+        // A size that cannot be read is reported as 0 rather than hiding the image.
+        let unpacked = match found.snapshot(&self.containerd).await {
+            Ok(Some(top)) => self.unpacked_size(top).await.unwrap_or_else(|status| {
+                tracing::debug!(image = image.name, %status, "no unpacked size");
+                None
+            }),
+            Ok(None) => None,
+            Err(status) => {
+                tracing::debug!(image = image.name, %status, "no unpacked size");
+                None
+            }
+        };
         let config: ImageConfig = serde_json::from_value(found.config).map_err(|error| {
             Status::data_loss(format!(
                 "invalid image config {}: {error}",
@@ -230,21 +254,83 @@ impl ContainerdImages {
         } else {
             manifest.media_type
         };
+        let index_size = if target.digest == found.manifest_digest {
+            0
+        } else {
+            target.size
+        };
         let resolved = Arc::new(Resolved {
             id: target.digest.clone(),
             config,
             size,
+            index_size,
+            unpacked: unpacked.unwrap_or(0),
             manifest: oci::Descriptor {
                 media_type,
                 digest: found.manifest_digest,
                 size: manifest_size,
             },
         });
-        self.cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(target.digest.clone(), Arc::clone(&resolved));
+        // Not unpacked (yet): the size changes once it is, so it is looked up again.
+        if unpacked.is_some() {
+            self.cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(target.digest.clone(), Arc::clone(&resolved));
+        }
         Ok(resolved)
+    }
+
+    /// The disk usage of a snapshot and its parents: the unpacked size of the image whose top
+    /// layer it is, as Docker computes it. `None` if a snapshot of the chain is missing.
+    async fn unpacked_size(&self, top: String) -> Result<Option<i64>, Status> {
+        let mut key = top;
+        let mut total: i64 = 0;
+        // A chain is as long as the image has layers; more than this is a cycle.
+        for _ in 0..1024 {
+            let usage = self
+                .containerd
+                .retry(|c| {
+                    let key = key.clone();
+                    async move {
+                        c.snapshots()
+                            .usage(UsageRequest {
+                                snapshotter: SNAPSHOTTER.to_owned(),
+                                key,
+                            })
+                            .await
+                    }
+                })
+                .await;
+            let usage = match usage {
+                Ok(usage) => usage.into_inner(),
+                Err(status) if status.code() == Code::NotFound => return Ok(None),
+                Err(status) => return Err(status),
+            };
+            total = total.saturating_add(usage.size);
+            let parent = self
+                .containerd
+                .retry(|c| {
+                    let key = key.clone();
+                    async move {
+                        c.snapshots()
+                            .stat(StatSnapshotRequest {
+                                snapshotter: SNAPSHOTTER.to_owned(),
+                                key,
+                            })
+                            .await
+                    }
+                })
+                .await?
+                .into_inner()
+                .info
+                .map_or_else(String::new, |info| info.parent);
+            if parent.is_empty() {
+                return Ok(Some(total));
+            }
+            key = parent;
+        }
+        Err(Status::data_loss("snapshot chain too long"))
     }
 
     /// Every image record that resolves, in containerd's order.
@@ -422,7 +508,7 @@ impl ContainerdImages {
                     repo_tags,
                     repo_digests,
                     created: oci::unix_seconds(&resolved.config.created).unwrap_or_default(),
-                    size: resolved.size,
+                    size: resolved.size + resolved.unpacked,
                     shared_size: -1,
                     labels: resolved.config.labels(),
                     containers: -1,
@@ -467,7 +553,7 @@ impl ContainerdImages {
             variant: config.variant.clone(),
             os: config.os.clone(),
             os_version: config.os_version.clone(),
-            size: resolved.size,
+            size: resolved.size + resolved.index_size,
             graph_driver: GraphDriver {
                 name: SNAPSHOTTER.to_owned(),
                 data: BTreeMap::new(),
@@ -617,6 +703,14 @@ impl ImageStore for ContainerdImages {
 
     async fn tag(&self, source: &str, target: Reference) -> Result<(), ImageError> {
         self.tag_image(source, target).await
+    }
+
+    async fn save(&self, names: Vec<String>) -> Result<SaveStream, ImageError> {
+        save::start(self, names).await
+    }
+
+    async fn login(&self, request: LoginRequest) -> Result<(), ImageError> {
+        login::check(self, &request).await
     }
 }
 

@@ -64,7 +64,7 @@ fn auth_response(credentials: &Credentials) -> AuthResponse {
 }
 
 /// Answers every credential request on `stream` until containerd closes it.
-async fn serve_auth(mut stream: Stream, credentials: Credentials) {
+pub(super) async fn serve_auth(mut stream: Stream, credentials: Credentials) {
     let response = to_any(&auth_response(&credentials));
     loop {
         match stream.receiver.message().await {

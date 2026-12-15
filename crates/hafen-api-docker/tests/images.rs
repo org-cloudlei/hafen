@@ -1,8 +1,9 @@
 //! The image endpoints on containerd in a real VM: boots the rootfs with the NAT network, then
 //! drives [`Api::handle`] with [`ContainerdImages`]: `docker load` of the self-test image,
-//! list, inspect (by name and id prefix), tag, the `rmi` conflicts (several names, a container
-//! using it) and removal; then `docker pull` from Docker Hub (skipped with
-//! `HAFEN_TEST_NO_PULL=1`, e.g. offline).
+//! list (with unpacked sizes), inspect (by name and id prefix), `docker save` → `rmi` → `load`
+//! round trip, tag, the `rmi` conflicts (several names, a container using it) and removal; then
+//! `docker pull` from Docker Hub and a `docker login` there with wrong credentials (both skipped
+//! with `HAFEN_TEST_NO_PULL=1`, e.g. offline).
 //!
 //! Opt-in: needs a kernel, the rootfs with its self-test image and the virtualization
 //! entitlement, so it is `#[ignore]`d. Run it with `cargo xtask vm-test` (after
@@ -173,15 +174,30 @@ async fn local_images(api: &TestApi, tar: Vec<u8>) {
     assert_eq!(images[0]["RepoTags"], json!([IMAGE]));
     let id = images[0]["Id"].as_str().expect("Id").to_owned();
     assert!(id.starts_with("sha256:"), "{id}");
-    assert!(images[0]["Size"].as_i64().expect("Size") > 0);
+    // Listed: content plus unpacked size, as Docker's containerd image store reports it.
+    let size = images[0]["Size"].as_i64().expect("Size");
+    let manifest = &images[0]["Manifests"][0];
+    let unpacked = manifest["ImageData"]["Size"]["Unpacked"]
+        .as_i64()
+        .expect("Unpacked");
+    let content = manifest["Size"]["Content"].as_i64().expect("Content");
+    assert!(unpacked > 0, "not unpacked: {list}");
+    assert_eq!(size, content + unpacked, "{list}");
+    assert_eq!(manifest["Size"]["Total"], size, "{list}");
 
     let (status, inspect) = call(api, Method::GET, &format!("/images/{IMAGE}/json")).await;
     assert_eq!(status, StatusCode::OK, "{inspect}");
     assert_eq!(inspect["Id"], id.as_str());
     assert_eq!(inspect["Os"], "linux");
     assert_eq!(inspect["Architecture"], "arm64");
+    assert!(
+        inspect["Size"].as_i64().expect("Size") >= content,
+        "{inspect}"
+    );
     let layers = inspect["RootFS"]["Layers"].as_array().expect("layers");
     assert_ne!(layers.len(), 0, "{inspect}");
+
+    save_round_trip(api, &id).await;
 
     // A second name; the image is then found by an id prefix with both names.
     let (status, body) = call(
@@ -235,6 +251,95 @@ async fn local_images(api: &TestApi, tar: Vec<u8>) {
     let (status, body) = call(api, Method::GET, &format!("/images/{IMAGE}/json")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["message"], format!("No such image: {IMAGE}"));
+}
+
+/// The entry names and the `manifest.json` of a tar (ustar, as the server writes it).
+fn tar_entries(tar: &[u8]) -> (Vec<String>, Value) {
+    let mut names = Vec::new();
+    let mut manifest = Value::Null;
+    let mut at = 0;
+    while at + 512 <= tar.len() && tar[at..at + 512].iter().any(|&b| b != 0) {
+        let header = &tar[at..at + 512];
+        let name = String::from_utf8_lossy(&header[..100])
+            .trim_end_matches('\0')
+            .to_owned();
+        let size = usize::from_str_radix(&String::from_utf8_lossy(&header[124..135]), 8)
+            .expect("octal size");
+        let contents = &tar[at + 512..at + 512 + size];
+        if name == "manifest.json" {
+            manifest = serde_json::from_slice(contents).expect("manifest.json");
+        }
+        names.push(name);
+        at += 512 + size.div_ceil(512) * 512;
+    }
+    (names, manifest)
+}
+
+/// `docker save` → `docker rmi` → `docker load` gives back the same image.
+async fn save_round_trip(api: &TestApi, id: &str) {
+    let saved = Instant::now();
+    let response = api
+        .handle(ApiRequest::new(
+            Method::GET,
+            &format!("/v1.51/images/{IMAGE}/get"),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .map(hyper::http::HeaderValue::as_bytes),
+        Some(&b"application/x-tar"[..])
+    );
+    let tar = response
+        .into_body()
+        .collect()
+        .await
+        .expect("complete archive")
+        .to_bytes()
+        .to_vec();
+    eprintln!("saved {} bytes in {:?}", tar.len(), saved.elapsed());
+    let (names, manifest) = tar_entries(&tar);
+    assert!(names.contains(&"index.json".to_owned()), "{names:?}");
+    assert!(names.contains(&"oci-layout".to_owned()), "{names:?}");
+    assert_eq!(manifest[0]["RepoTags"], json!([IMAGE]), "{manifest}");
+    for layer in manifest[0]["Layers"].as_array().expect("layers") {
+        assert!(
+            names.contains(&layer.as_str().expect("path").to_owned()),
+            "{layer} missing in {names:?}"
+        );
+    }
+
+    let (status, body) = call(api, Method::GET, "/images/get?names=hafen-no-such-image").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, body) = call(api, Method::DELETE, &format!("/images/{IMAGE}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, output) = load(api, tar).await;
+    assert_eq!(status, StatusCode::OK, "{output}");
+    assert!(
+        output.contains(&format!("Loaded image: {IMAGE}")),
+        "{output}"
+    );
+    let (status, inspect) = call(api, Method::GET, &format!("/images/{IMAGE}/json")).await;
+    assert_eq!(status, StatusCode::OK, "{inspect}");
+    assert_eq!(inspect["Id"], id, "the round trip keeps the image id");
+}
+
+/// `docker login` to Docker Hub with wrong credentials is refused with Docker's message.
+async fn login_refused(api: &TestApi) {
+    let request = ApiRequest::new(Method::POST, "/v1.51/auth").json(&json!({
+        "username": "hafen-test-no-such-user",
+        "password": "wrong",
+        "serveraddress": "https://index.docker.io/v1/",
+    }));
+    let (status, body) = call_text(api, request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(
+        body.contains("unauthorized: incorrect username or password"),
+        "{body}"
+    );
 }
 
 /// `docker pull` from Docker Hub: progress, the up-to-date check and an unknown repository.
@@ -340,6 +445,7 @@ async fn manages_docker_images_on_containerd() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         pull(&api).await;
+        login_refused(&api).await;
     }
 
     tokio::task::spawn_blocking(move || {

@@ -5,8 +5,8 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Response, StatusCode};
 
 use super::{
-    DeleteItem, ImageError, ImageStore, JsonMessage, PullRequest, PullStream, REGISTRY_AUTH_HEADER,
-    Route, tag_target,
+    DeleteItem, ImageError, ImageStore, JsonMessage, LoginRequest, LoginResponse, PullRequest,
+    PullStream, REGISTRY_AUTH_HEADER, Route, SaveStream, tag_target,
 };
 use crate::query::Query;
 use crate::{ApiRequest, ApiResponse, body, error_response, json_response};
@@ -26,6 +26,29 @@ pub(crate) async fn handle<I: ImageStore>(
 ) -> ApiResponse {
     let query = Query::parse(request.query.as_deref());
     let result = match route {
+        Route::Auth => match LoginRequest::from_body(&request.body) {
+            Ok(login) => store
+                .login(login)
+                .await
+                .map(|()| json_response(StatusCode::OK, &LoginResponse::succeeded())),
+            Err(error) => Err(error),
+        },
+        Route::Save(name) => {
+            let names: Vec<String> = match name {
+                Some(name) => vec![name.to_owned()],
+                None => query
+                    .pairs()
+                    .iter()
+                    .filter(|(key, value)| key == "names" && !value.is_empty())
+                    .map(|(_, value)| value.clone())
+                    .collect(),
+            };
+            if names.is_empty() {
+                Err(ImageError::InvalidArgument("no images to save".into()))
+            } else {
+                store.save(names).await.map(tar_response)
+            }
+        }
         Route::Create => {
             let auth = request
                 .headers
@@ -66,6 +89,33 @@ pub(crate) async fn handle<I: ImageStore>(
         },
     };
     result.unwrap_or_else(|error| image_error(&error))
+}
+
+/// A saved archive as a streamed `200` (`application/x-tar`). A failure while streaming aborts
+/// the response, so `docker save` reports it instead of writing a cut-off archive.
+fn tar_response(mut chunks: SaveStream) -> ApiResponse {
+    let (sender, body) = body::fallible_stream(STREAM_BUFFER);
+    tokio::spawn(async move {
+        while let Some(chunk) = chunks.recv().await {
+            let (chunk, last) = match chunk {
+                Ok(bytes) => (Ok(bytes), false),
+                Err(error) => {
+                    tracing::warn!(%error, "saving images failed");
+                    (Err(error.to_string().into()), true)
+                }
+            };
+            // A failed send means the client is gone; dropping `chunks` stops the producer.
+            if sender.send(chunk).await.is_err() || last {
+                return;
+            }
+        }
+    });
+    let mut response = Response::new(body);
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-tar"),
+    );
+    response
 }
 
 /// `[{"Untagged": "…"}, {"Deleted": "…"}]`.
@@ -127,7 +177,7 @@ mod tests {
             .into_body()
             .collect()
             .await
-            .expect("infallible")
+            .expect("complete body")
             .to_bytes();
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
@@ -165,6 +215,32 @@ mod tests {
         assert_eq!(
             body,
             "{\"status\":\"a\"}\r\n{\"errorDetail\":{\"message\":\"broke\"},\"error\":\"broke\"}\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_saved_archive_streams_until_it_fails() {
+        let (sender, receiver) = mpsc::channel(4);
+        sender.send(Ok(Bytes::from("tar"))).await.expect("open");
+        drop(sender);
+        let response = tar_response(receiver);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/x-tar"))
+        );
+        let (status, body) = text(response).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "tar"));
+
+        let (sender, receiver) = mpsc::channel(4);
+        sender.send(Ok(Bytes::from("ta"))).await.expect("open");
+        sender
+            .send(Err(ImageError::Internal("gone".into())))
+            .await
+            .expect("open");
+        let collected = tar_response(receiver).into_body().collect().await;
+        assert_eq!(
+            collected.err().map(|e| e.to_string()).as_deref(),
+            Some("gone")
         );
     }
 

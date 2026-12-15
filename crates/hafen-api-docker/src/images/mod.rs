@@ -1,14 +1,17 @@
-//! The image endpoints: pull (`POST /images/create`), load (`POST /images/load`), list
-//! (`GET /images/json`), inspect (`GET /images/{name}/json`), remove (`DELETE /images/{name}`)
-//! and tag (`POST /images/{name}/tag`).
+//! The image endpoints: pull (`POST /images/create`), load (`POST /images/load`), save
+//! (`GET /images/get`, `GET /images/{name}/get`), list (`GET /images/json`), inspect
+//! (`GET /images/{name}/json`), remove (`DELETE /images/{name}`) and tag
+//! (`POST /images/{name}/tag`), and `POST /auth` (`docker login`).
 //!
 //! The daemon's image store comes in through [`ImageStore`] (in `hafend`: containerd's image,
 //! content and transfer services). This module parses requests, normalizes references
-//! ([`reference`]), decodes credentials ([`auth`]) and maps results and errors to Docker's
-//! shapes; it does no I/O itself.
+//! ([`reference`]), decodes credentials ([`auth`]), lays out saved archives ([`archive`]) and
+//! maps results and errors to Docker's shapes; it does no I/O itself.
 
 pub(crate) mod api;
+pub mod archive;
 pub mod auth;
+pub mod login;
 pub mod progress;
 pub mod reference;
 pub mod types;
@@ -21,6 +24,7 @@ use hyper::{Method, StatusCode};
 use tokio::sync::mpsc;
 
 pub use self::auth::{AuthConfig, Credentials};
+pub use self::login::{LoginRequest, LoginResponse};
 pub use self::progress::{JsonMessage, PullProgress, TransferEvent};
 pub use self::reference::{Reference, ReferenceError};
 pub use self::types::{
@@ -217,10 +221,25 @@ pub trait ImageStore: Send + Sync + 'static {
     /// `Loaded image: …` per name. As with [`pull`](Self::pull), the first message waits until
     /// the import succeeded or failed, so an `Err` first becomes an HTTP error.
     fn load(&self, archive: Archive) -> PullStream;
+
+    /// Exports the images `names` name (references, ids or id prefixes) as one `docker save`
+    /// tar ([`archive`]). Unknown names and missing content fail before the first byte; an
+    /// `Err` in the stream means the archive broke off.
+    fn save(
+        &self,
+        names: Vec<String>,
+    ) -> impl Future<Output = Result<SaveStream, ImageError>> + Send;
+
+    /// Checks credentials with the registry (`docker login`): `Ok` if it accepts them,
+    /// [`ImageError::Unauthorized`] with Docker's message if it refuses them.
+    fn login(&self, request: LoginRequest) -> impl Future<Output = Result<(), ImageError>> + Send;
 }
 
 /// The chunks of an uploaded body; an `Err` means the upload broke off.
 pub type Archive = mpsc::Receiver<Result<Bytes, String>>;
+
+/// The chunks of a saved archive, in order; an `Err` ends it unfinished.
+pub type SaveStream = mpsc::Receiver<Result<Bytes, ImageError>>;
 
 /// Store of a daemon without images: every image request fails.
 #[derive(Debug, Clone, Copy, Default)]
@@ -267,6 +286,19 @@ impl ImageStore for NoImageStore {
 
     fn load(&self, _archive: Archive) -> PullStream {
         failed_stream()
+    }
+
+    fn save(
+        &self,
+        names: Vec<String>,
+    ) -> impl Future<Output = Result<SaveStream, ImageError>> + Send {
+        std::future::ready(Err(names
+            .first()
+            .map_or_else(no_images, |name| ImageError::no_such_image(name))))
+    }
+
+    fn login(&self, _request: LoginRequest) -> impl Future<Output = Result<(), ImageError>> + Send {
+        std::future::ready(Err(no_images()))
     }
 }
 
@@ -326,8 +358,12 @@ pub fn is_upload(method: &Method, path: &str) -> bool {
 /// An image endpoint, from method and path (after the version prefix).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route<'a> {
+    /// `POST /auth`.
+    Auth,
     Create,
     Load,
+    /// `GET /images/get?names=…` (`None`) or `GET /images/{name}/get`.
+    Save(Option<&'a str>),
     List,
     Inspect(&'a str),
     Remove(&'a str),
@@ -339,15 +375,21 @@ impl<'a> Route<'a> {
     /// (`ghcr.io/org/app:v1`), so they are taken between prefix and suffix.
     #[must_use]
     pub fn parse(method: &Method, endpoint: &'a str) -> Option<Self> {
+        if endpoint == "/auth" && method == Method::POST {
+            return Some(Self::Auth);
+        }
         let rest = endpoint.strip_prefix("/images/")?;
         match (method, rest) {
             (&Method::POST, "create") => Some(Self::Create),
             (&Method::POST, "load") => Some(Self::Load),
             (&Method::GET, "json") => Some(Self::List),
-            (&Method::GET, _) => rest
-                .strip_suffix("/json")
-                .filter(|name| !name.is_empty())
-                .map(Self::Inspect),
+            (&Method::GET, "get") => Some(Self::Save(None)),
+            (&Method::GET, _) => {
+                let named = |suffix| rest.strip_suffix(suffix).filter(|name| !name.is_empty());
+                named("/json")
+                    .map(Self::Inspect)
+                    .or_else(|| named("/get").map(|name| Self::Save(Some(name))))
+            }
             (&Method::POST, _) => rest
                 .strip_suffix("/tag")
                 .filter(|name| !name.is_empty())
