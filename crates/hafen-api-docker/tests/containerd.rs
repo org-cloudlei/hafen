@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hafen_api_docker::containerd::images::ContainerdImages;
-use hafen_api_docker::containerd::{ContainerdRuntime, Guest};
+use hafen_api_docker::containerd::{ContainerdRuntime, Guest, Workdir};
 use hafen_api_docker::networks::driver::{
     BridgeSpec, NetworkDriver, NetworkError, SandboxPaths, SandboxSpec, Uplink,
 };
@@ -45,7 +45,8 @@ use hafen_containerd::types::{Mount, Platform};
 use hafen_guest_api::CONTAINERD_PORT;
 use hafen_guest_api::client::{AttemptError, ClientError, ControlClient, RetryPolicy};
 use hafen_guest_api::v1::{
-    BridgeNetwork, Endpoint, PortMapping, PortProtocol, RootfsMount, Sandbox, Share, ShutdownAction,
+    BridgeNetwork, Endpoint, PortMapping, PortProtocol, RootfsMount, Sandbox, Share,
+    ShutdownAction, WorkdirState,
 };
 use hafen_guest_api::{CONTROL_PORT, STDIO_PORT, container_file_path, netns_path};
 use hafen_vmm::vz::{VzHypervisor, VzVm};
@@ -152,6 +153,21 @@ impl Guest for TestGuest {
         self.control(move |client| {
             client
                 .copy_up(mounts, path, target)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    async fn make_workdir(&self, mounts: Vec<Mount>, path: String) -> Result<Workdir, String> {
+        let mounts = rootfs_mounts(mounts);
+        self.control(move |client| {
+            client
+                .make_workdir(mounts, path)
+                .map(|state| match state {
+                    WorkdirState::Created => Workdir::Created,
+                    WorkdirState::NotADirectory => Workdir::NotADirectory,
+                    WorkdirState::Exists | WorkdirState::Unspecified => Workdir::Exists,
+                })
                 .map_err(|error| error.to_string())
         })
         .await
@@ -894,6 +910,134 @@ async fn failed_starts(api: &TestApi) {
     }
 }
 
+/// A missing working directory is created before the process starts, as Moby does: every
+/// missing directory owned by root with mode 0755, also for another user and a read-only root
+/// file system, and again after a restart; existing directories keep their mode.
+async fn working_dirs(api: &TestApi) {
+    let checks = [
+        (
+            "workdir-new",
+            r#"[ "$(pwd)" = /new/subfolder ] && [ "$(stat -c '%a %u %g' /new)" = "755 0 0" ] && [ "$(stat -c '%a %u %g' /new/subfolder)" = "755 0 0" ]"#,
+            json!({"WorkingDir": "/new/subfolder"}),
+        ),
+        (
+            "workdir-user",
+            r#"[ "$(pwd)" = /home/app ] && [ "$(id -u)" = 1000 ] && [ "$(stat -c '%u' /home/app)" = 0 ]"#,
+            json!({"WorkingDir": "/home/app", "User": "app"}),
+        ),
+        (
+            "workdir-read-only",
+            r#"[ "$(pwd)" = /ro/dir ] && ! touch /ro/dir/file 2>/dev/null"#,
+            json!({"WorkingDir": "/ro/dir", "HostConfig": {"ReadonlyRootfs": true}}),
+        ),
+        (
+            "workdir-existing",
+            r#"[ "$(pwd)" = /tmp ] && [ "$(stat -c %a /tmp)" = 1777 ]"#,
+            json!({"WorkingDir": "/tmp"}),
+        ),
+        (
+            "workdir-cleaned",
+            r#"[ "$(pwd)" = /srv/x ]"#,
+            json!({"WorkingDir": "/new/../srv/./x/"}),
+        ),
+    ];
+    for (name, script, config) in checks {
+        assert_eq!(
+            run_script(api, name, script, config).await,
+            0,
+            "{name}: {script}"
+        );
+    }
+
+    // `docker run --rm --workdir /new/subfolder … pwd`, as the Docker CLI sends it.
+    create(
+        api,
+        "workdir-pwd",
+        json!({"WorkingDir": "/new/subfolder", "Cmd": ["/bin/sh", "-c", "pwd"],
+               "HostConfig": {"AutoRemove": true}}),
+    )
+    .await;
+    assert_eq!(
+        inspect(api, "workdir-pwd").await["Config"]["WorkingDir"],
+        "/new/subfolder"
+    );
+    let removed = api
+        .handle(ApiRequest::new(
+            Method::POST,
+            "/containers/workdir-pwd/wait?condition=removed",
+        ))
+        .await
+        .into_body()
+        .collect();
+    let (status, body) = post(api, "/containers/workdir-pwd/start").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let waited: Value =
+        serde_json::from_slice(&removed.await.expect("wait body").to_bytes()).expect("JSON");
+    assert_eq!(waited["StatusCode"], 0, "{waited}");
+
+    // Created again by the second start, which finds it: both runs succeed.
+    create(
+        api,
+        "workdir-twice",
+        json!({"WorkingDir": "/twice", "Cmd": ["/bin/sh", "-c", "[ \"$(pwd)\" = /twice ]"]}),
+    )
+    .await;
+    for run in 0..2 {
+        let (status, body) = post(api, "/containers/workdir-twice/start").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "run {run}: {body}");
+        let (_, waited) = post(api, "/containers/workdir-twice/wait").await;
+        assert_eq!(waited["StatusCode"], 0, "run {run}: {waited}");
+    }
+    remove(api, "workdir-twice").await;
+
+    working_dir_errors(api).await;
+}
+
+/// A file on the working directory's path fails the start with Moby's message; a relative
+/// working directory fails the create.
+async fn working_dir_errors(api: &TestApi) {
+    for (working_dir, script) in [
+        ("/etc/passwd", "true"),
+        ("/bin/sh/sub", "true"),
+        ("/etc/group/sub", "true"),
+    ] {
+        create(
+            api,
+            "workdir-file",
+            json!({"WorkingDir": working_dir, "Cmd": ["/bin/sh", "-c", script]}),
+        )
+        .await;
+        let (status, body) = post(api, "/containers/workdir-file/start").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(
+            body["message"],
+            format!("Cannot mkdir: {working_dir} is not a directory"),
+            "{body}"
+        );
+        assert_eq!(
+            inspect(api, "workdir-file").await["State"]["Status"],
+            "created"
+        );
+        remove(api, "workdir-file").await;
+    }
+
+    // A relative working directory is refused at create, with Moby's message.
+    let (status, body) = call(
+        api,
+        ApiRequest::new(
+            Method::POST,
+            "/v1.51/containers/create?name=workdir-relative",
+        )
+        .json(&json!({"Image": IMAGE, "WorkingDir": "relative/dir"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["message"],
+        "the working directory 'relative/dir' is invalid, it needs to be an absolute path"
+    );
+}
+
 /// `docker run --rm` removes the container after both a failed start and a normal exit.
 async fn auto_remove(api: &TestApi) {
     create(
@@ -1204,6 +1348,7 @@ async fn runs_docker_containers_on_containerd() {
     lifecycle(&api).await;
     spec_and_exit_codes(&api).await;
     failed_starts(&api).await;
+    working_dirs(&api).await;
     auto_remove(&api).await;
     security_options(&api).await;
     users_and_oom(&api).await;

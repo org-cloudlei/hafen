@@ -47,10 +47,11 @@ use std::time::{Duration, Instant};
 use crate::v1::{
     AddPortMappingsRequest, BridgeNetwork, ConfigureNetworksRequest, ConfigureSandboxRequest,
     CopyUpRequest, ErrorCode, GetInfoRequest, GetInfoResponse, GuestMessage, Hello, HostMessage,
-    ListPortMappingsRequest, MountSharesRequest, NotifyFileChangesRequest,
+    ListPortMappingsRequest, MakeWorkdirRequest, MountSharesRequest, NotifyFileChangesRequest,
     NotifyFileChangesResponse, PingRequest, PortMapping, PortMappingKey, ReadRootfsFilesRequest,
     RemovePortMappingsRequest, RemoveSandboxRequest, Request, Response, RootfsMount, Sandbox,
-    Share, ShutdownAction, ShutdownRequest, guest_message, host_message, request, response,
+    Share, ShutdownAction, ShutdownRequest, WorkdirState, guest_message, host_message, request,
+    response,
 };
 use crate::{FrameDecoder, FrameError, PROTOCOL_VERSION, encode_frame};
 
@@ -572,6 +573,28 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
         }
     }
 
+    /// Creates the working directory `path` in a container's root file system (`mounts`, a
+    /// writable snapshot) if it is missing, as Docker does before the container starts. Returns
+    /// whether it existed, was created, or is not a directory. A guest older than this call
+    /// answers [`ErrorCode::Unsupported`].
+    pub fn make_workdir(
+        &mut self,
+        mounts: Vec<RootfsMount>,
+        path: String,
+    ) -> Result<WorkdirState, ClientError> {
+        match self.call(request::Kind::MakeWorkdir(MakeWorkdirRequest {
+            mounts,
+            path,
+        }))? {
+            response::Kind::MakeWorkdir(response)
+                if response.state() != WorkdirState::Unspecified =>
+            {
+                Ok(response.state())
+            }
+            other => Err(self.unexpected("MakeWorkdir", &other)),
+        }
+    }
+
     /// Sets the guest's bridge networks to exactly `networks` (see `control.proto`).
     pub fn configure_networks(&mut self, networks: Vec<BridgeNetwork>) -> Result<(), ClientError> {
         match self.call(request::Kind::ConfigureNetworks(ConfigureNetworksRequest {
@@ -732,9 +755,9 @@ mod tests {
     use super::*;
     use crate::v1::{
         AddPortMappingsResponse, ConfigureNetworksResponse, ConfigureSandboxResponse,
-        CopyUpResponse, Error as WireError, ListPortMappingsResponse, MountSharesResponse,
-        PingResponse, PortProtocol, ReadRootfsFilesResponse, RemovePortMappingsResponse,
-        RemoveSandboxResponse, RootfsFile, ShutdownResponse,
+        CopyUpResponse, Error as WireError, ListPortMappingsResponse, MakeWorkdirResponse,
+        MountSharesResponse, PingResponse, PortProtocol, ReadRootfsFilesResponse,
+        RemovePortMappingsResponse, RemoveSandboxResponse, RootfsFile, ShutdownResponse,
     };
 
     const SHORT: Duration = Duration::from_millis(100);
@@ -863,6 +886,17 @@ mod tests {
                     Some(request::Kind::CopyUp(copy)) => response::Kind::CopyUp(CopyUpResponse {
                         copied: copy.target == "/empty",
                     }),
+                    // `/file` is a file, `/srv` exists, everything else is created.
+                    Some(request::Kind::MakeWorkdir(make)) => {
+                        response::Kind::MakeWorkdir(MakeWorkdirResponse {
+                            state: match make.path.as_str() {
+                                "/file" => WorkdirState::NotADirectory,
+                                "/srv" => WorkdirState::Exists,
+                                _ => WorkdirState::Created,
+                            }
+                            .into(),
+                        })
+                    }
                     Some(request::Kind::ConfigureNetworks(configure)) => {
                         if configure.networks.iter().all(|n| n.bridge.len() <= 15) {
                             response::Kind::ConfigureNetworks(ConfigureNetworksResponse {})
@@ -1028,6 +1062,16 @@ mod tests {
         };
         assert!(copy(&mut client, "/empty").expect("copy_up"));
         assert!(!copy(&mut client, "/full").expect("copy_up"));
+        for (path, expected) in [
+            ("/new/dir", WorkdirState::Created),
+            ("/srv", WorkdirState::Exists),
+            ("/file", WorkdirState::NotADirectory),
+        ] {
+            let state = client
+                .make_workdir(vec![RootfsMount::default()], path.to_owned())
+                .expect("make_workdir");
+            assert_eq!(state, expected, "{path}");
+        }
         client
             .configure_networks(vec![BridgeNetwork {
                 bridge: "docker0".into(),

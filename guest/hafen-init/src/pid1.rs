@@ -82,6 +82,7 @@ use crate::shares::{Mounter, Share, Shares};
 use crate::shutdown::{PowerAction, ShutdownPlan};
 use crate::stdio::Sessions;
 use crate::supervisor::{self, Supervised};
+use crate::workdir;
 
 /// More concurrent control connections than hafend ever needs; extra ones are closed at once.
 const MAX_CONNECTIONS: usize = 8;
@@ -695,6 +696,16 @@ fn serve_connection(
                 closed,
             });
             return Ok(Flow::Open);
+        }
+        if let Some(host_message::Message::Request(Request {
+            id,
+            kind: Some(request::Kind::MakeWorkdir(request)),
+        })) = &message.message
+        {
+            // A few directories in a freshly mounted overlay: answered in place.
+            let kind = control::make_workdir_kind(request, workdir::make);
+            connection.send(&control::reply(*id, kind))?;
+            continue;
         }
         let Some(handled) = control::handle(
             message,

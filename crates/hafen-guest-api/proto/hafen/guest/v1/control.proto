@@ -59,6 +59,8 @@ message Request {
     ConfigureNetworksRequest configure_networks = 12;
     ConfigureSandboxRequest configure_sandbox = 13;
     RemoveSandboxRequest remove_sandbox = 14;
+    // 15–19 are left to other additions; 20 matches the response's number.
+    MakeWorkdirRequest make_workdir = 20;
   }
 }
 
@@ -79,6 +81,7 @@ message Response {
     ConfigureSandboxResponse configure_sandbox = 13;
     RemoveSandboxResponse remove_sandbox = 14;
     Error error = 15;
+    MakeWorkdirResponse make_workdir = 20;
   }
 }
 
@@ -366,6 +369,42 @@ message CopyUpRequest {
 message CopyUpResponse {
   // False if nothing was copied: `path` is missing or not a directory, or `target` is not empty.
   bool copied = 1;
+}
+
+// --- Working directory ----------------------------------------------------------------------------
+//
+// Docker creates a container's missing working directory in its root file system before the
+// process starts (`SetupWorkingDirectory` in Moby): every missing directory of the path, owned by
+// root with mode 0755, symbolic links resolved inside the root file system. Volumes and bind
+// mounts are not mounted at that point, so they are never touched. The root file system exists
+// only in the guest, so the guest creates the directory.
+
+message MakeWorkdirRequest {
+  // The container's root file system, as in `ReadRootfsFilesRequest`: exactly one overlay or bind
+  // mount, and a writable one (an active snapshot: an overlay with `upperdir` and `workdir`, a
+  // bind mount without `ro`). The overlay is mounted writable in a private directory while the
+  // directory is created; only the container's own writable layer changes. Never call it while
+  // the container has a task.
+  repeated RootfsMount mounts = 1;
+  // The working directory: an absolute path inside the root file system, cleaned by the guest
+  // (`.` and `..` resolved lexically, as Go's `filepath.Clean`). Symbolic links are resolved
+  // inside the root file system, never outside.
+  string path = 2;
+}
+
+message MakeWorkdirResponse {
+  WorkdirState state = 1;
+}
+
+enum WorkdirState {
+  WORKDIR_STATE_UNSPECIFIED = 0;
+  // The directory existed already; nothing changed.
+  WORKDIR_STATE_EXISTS = 1;
+  // At least one missing directory was created.
+  WORKDIR_STATE_CREATED = 2;
+  // The path, or one of its parents, exists but is not a directory; nothing changed. Docker
+  // fails the container with "Cannot mkdir: <path> is not a directory".
+  WORKDIR_STATE_NOT_A_DIRECTORY = 3;
 }
 
 // --- Container networks (Docker's bridge driver) ----------------------------------------------

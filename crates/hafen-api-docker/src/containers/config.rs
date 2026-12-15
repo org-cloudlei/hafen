@@ -230,6 +230,8 @@ pub enum ConfigError {
     NoCommand,
     #[error("invalid environment variable: {0}")]
     InvalidEnv(String),
+    #[error("the working directory '{0}' is invalid, it needs to be an absolute path")]
+    RelativeWorkingDir(String),
 }
 
 impl HostConfig {
@@ -268,6 +270,22 @@ impl Command {
     }
 }
 
+/// Absolute `path` cleaned as Go's `filepath.Clean`: no empty or `.` components, `..` removes
+/// the component before it and stays at the root.
+fn clean_absolute(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => parts.push(name),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
 impl Config {
     /// Merges the image's defaults into the client's config as Moby does (`merge` in
     /// `daemon/commit.go`) and returns the command to run.
@@ -278,6 +296,13 @@ impl Config {
     /// - `User`, `WorkingDir`, `StopSignal`: the image's if the client left them empty.
     /// - `Labels`, `ExposedPorts`, `Volumes`: union, the client's values win.
     pub fn merge_image(&mut self, image: &ImageConfig) -> Result<Command, ConfigError> {
+        // Moby's `translateWorkingDir`: absolute, then cleaned.
+        if !self.working_dir.is_empty() {
+            if !self.working_dir.starts_with('/') {
+                return Err(ConfigError::RelativeWorkingDir(self.working_dir.clone()));
+            }
+            self.working_dir = clean_absolute(&self.working_dir);
+        }
         for var in &self.env {
             if var.is_empty() || var.starts_with('=') {
                 return Err(ConfigError::InvalidEnv(var.clone()));
@@ -479,6 +504,33 @@ mod tests {
             config.merge_image(&image()),
             Err(ConfigError::InvalidEnv("=x".to_owned()))
         );
+    }
+
+    #[test]
+    fn working_dir_must_be_absolute_and_is_cleaned() {
+        let mut relative = config(json!({"Cmd": ["true"], "WorkingDir": "app"}));
+        assert_eq!(
+            relative.merge_image(&image()),
+            Err(ConfigError::RelativeWorkingDir("app".to_owned()))
+        );
+        assert_eq!(
+            ConfigError::RelativeWorkingDir("app".to_owned()).to_string(),
+            "the working directory 'app' is invalid, it needs to be an absolute path"
+        );
+        for (requested, cleaned) in [
+            ("/new/subfolder", "/new/subfolder"),
+            ("/new//./subfolder/", "/new/subfolder"),
+            ("/../a/b/..", "/a"),
+            ("/", "/"),
+        ] {
+            let mut config = config(json!({"Cmd": ["true"], "WorkingDir": requested}));
+            config.merge_image(&image()).expect("merged");
+            assert_eq!(config.working_dir, cleaned, "{requested}");
+        }
+        // Empty: the image's.
+        let mut config = config(json!({"Cmd": ["true"]}));
+        config.merge_image(&image()).expect("merged");
+        assert_eq!(config.working_dir, "/app");
     }
 
     #[test]
