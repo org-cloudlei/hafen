@@ -28,6 +28,11 @@ Until there is a release, run the CLI from a source checkout with
 | `HAFEN_STATE` | Path of the daemon's state database (read by `hafend`; SQLite, with `-wal` and `-shm` files next to it). Default: `~/.hafen/state/hafen.db`. |
 | `HAFEN_LOG` | Log filter, for example `HAFEN_LOG=debug`. |
 
+Give the gRPC and Docker sockets separate paths in a private directory. At startup,
+`hafend` replaces a stale socket only if it refuses connections. It leaves regular files,
+symbolic links and active listeners alone. On shutdown, an open subscription to engine
+events ends automatically, so you can stop the daemon with the desktop app still open.
+
 ## Docker Engine API
 
 `hafend` serves the Docker Engine API on `~/.hafen/run/docker.sock`. Point the `docker` CLI or

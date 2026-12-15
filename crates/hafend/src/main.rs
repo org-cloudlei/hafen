@@ -21,9 +21,9 @@ mod forward;
 )]
 mod mac;
 mod network;
+mod socket;
 mod vm;
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,7 +49,6 @@ use hafen_vmm::{
     BootConfig, ConsoleOutput, DiskConfig, GuestRoot, KernelCmdline, Network, SharedDirectory,
     VmConfig,
 };
-use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
@@ -401,6 +400,7 @@ const EVENT_STREAM_BUFFER: usize = 16;
 #[derive(Debug)]
 struct Events {
     bus: EventBus,
+    stopped: watch::Receiver<bool>,
 }
 
 /// An event as `hafen.v1` sends it.
@@ -448,7 +448,9 @@ impl EventService for Events {
         }
         let (replay, mut subscription) = self.bus.subscribe(filter, window);
         let (sender, receiver) = mpsc::channel(EVENT_STREAM_BUFFER);
+        let stopped = when_stopped(self.stopped.clone());
         tokio::spawn(async move {
+            tokio::pin!(stopped);
             for event in replay {
                 if sender.send(Ok(api_event(event))).await.is_err() {
                     return;
@@ -458,6 +460,7 @@ impl EventService for Events {
                 let event = tokio::select! {
                     event = subscription.next() => event,
                     () = sender.closed() => None,
+                    () = &mut stopped => None,
                 };
                 let Some(event) = event else { return };
                 if sender.send(Ok(api_event(event))).await.is_err() {
@@ -628,14 +631,8 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
             .with_shares(shared_dirs(vm_files.as_ref())),
     );
     let info_link = guest_link.clone();
-    let listener = bind(&socket).await?;
-    let docker_listener = match bind(&docker_socket).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            remove_socket(&socket);
-            return Err(error);
-        }
-    };
+    let (listener, _grpc_path) = socket::bind(&socket).await?;
+    let (docker_listener, _docker_path) = socket::bind(&docker_socket).await?;
     tracing::info!(
         version = hafen_core::VERSION,
         ?host,
@@ -657,38 +654,50 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         }
         stopped.send_replace(true);
     };
-    let when_stopped = |mut stopped: watch::Receiver<bool>| async move {
-        // An error means the sender is gone: the shutdown ended without finishing.
-        let _ = stopped.wait_for(|stopped| *stopped).await;
-    };
     // Also stops once `shutdown` is dropped, e.g. because the gRPC server failed.
     let docker_server = tokio::spawn(hafen_api_docker::server::serve(
         docker_listener,
         Arc::clone(&docker),
-        when_stopped(stopped_rx),
+        when_stopped(stopped_rx.clone()),
     ));
-    let result = tonic::transport::Server::builder()
+    let grpc = tonic::transport::Server::builder()
         .add_service(SystemServiceServer::new(System {
             vm: vm_status_rx,
             containerd,
             link: info_link,
             data_disk: data_attachment,
         }))
-        .add_service(EventServiceServer::new(Events { bus: events }))
+        .add_service(EventServiceServer::new(Events {
+            bus: events,
+            stopped: stopped_rx.clone(),
+        }))
         .add_service(ContainerServiceServer::new(containers::Containers {
             api: Arc::clone(&docker),
         }))
-        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
-        .await
-        .context("gRPC server failed");
+        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown);
+    // Tonic drains open streams indefinitely. A blocked reader must not keep hafend
+    // alive after the VM has stopped. The VM's own shutdown has a separate deadline.
+    let result = tokio::select! {
+        result = grpc => result.context("gRPC server failed"),
+        () = async {
+            when_stopped(stopped_rx).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        } => {
+            tracing::warn!("closing remaining gRPC connections after shutdown");
+            Ok(())
+        }
+    };
     if let Err(error) = docker_server.await {
         tracing::error!(%error, "Docker API server failed");
     }
 
-    remove_socket(&socket);
-    remove_socket(&docker_socket);
     tracing::info!("hafend stopped");
     result
+}
+
+async fn when_stopped(mut stopped: watch::Receiver<bool>) {
+    // An error means the sender is gone: shutdown ended without finishing.
+    let _ = stopped.wait_for(|stopped| *stopped).await;
 }
 
 /// The VM's files (none with `--no-vm`) with the data disk attached, and how it is attached.
@@ -869,12 +878,6 @@ async fn reconcile_on_boot<E, R, I, N>(
     }
 }
 
-fn remove_socket(socket: &Path) {
-    if let Err(e) = std::fs::remove_file(socket) {
-        tracing::warn!(error = %e, socket = %socket.display(), "could not remove socket");
-    }
-}
-
 /// The VM's configuration: the default resources, booting `files`, with a NAT network device
 /// (the guest's uplink: `hafen-init` configures it by DHCP).
 fn vm_config(files: &VmFiles) -> VmConfig {
@@ -995,39 +998,6 @@ impl vm::GuestVm for NoVm {
     fn control(&self) -> anyhow::Result<Box<dyn vm::GuestControl>> {
         match *self {}
     }
-}
-
-/// Binds the socket: directory `0700`, socket `0600`, stale sockets are replaced.
-async fn bind(socket: &Path) -> anyhow::Result<UnixListener> {
-    if socket.as_os_str().len() >= paths::MAX_SOCKET_PATH {
-        bail!(
-            "socket path is longer than {} bytes: {}",
-            paths::MAX_SOCKET_PATH - 1,
-            socket.display()
-        );
-    }
-    // New directories are private (0700); existing ones (e.g. /tmp) are left untouched.
-    if let Some(dir) = socket.parent().filter(|d| !d.as_os_str().is_empty()) {
-        tokio::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .await
-            .with_context(|| format!("could not create {}", dir.display()))?;
-    }
-    if tokio::fs::try_exists(socket).await? {
-        if UnixStream::connect(socket).await.is_ok() {
-            bail!("hafend is already running ({})", socket.display());
-        }
-        tracing::debug!(socket = %socket.display(), "removing stale socket");
-        tokio::fs::remove_file(socket).await?;
-    }
-    let listener = UnixListener::bind(socket)
-        .with_context(|| format!("could not bind {}", socket.display()))?;
-    tokio::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
-        .await
-        .context("could not restrict socket permissions")?;
-    Ok(listener)
 }
 
 async fn shutdown_signal() {

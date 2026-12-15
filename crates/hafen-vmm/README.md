@@ -47,6 +47,10 @@ reconnecting when a connection stays silent. After `restore_state`, connections 
 save are dead and a new one can be reset by the guest right after `resume`; `connect` handles
 that (see `bench/vm.md`, "Update (#98)").
 
+Only a running VM accepts a new vsock connection. If the VM stops during a connect,
+the stop signal wakes the waiting caller. This also covers a shutdown during early
+boot, when Virtualization.framework can leave the connection callback pending.
+
 The process needs the `com.apple.security.virtualization` entitlement
 (`crates/hafend/entitlements.plist`, `cargo xtask sign`).
 
