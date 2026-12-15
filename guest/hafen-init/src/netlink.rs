@@ -129,7 +129,7 @@ pub fn apply_batch(batch: &[u8], last: u32) -> io::Result<()> {
 
 /// Turns on IP forwarding for `family`. Failures are logged: DNAT rules still load, and the
 /// error is visible when traffic does not arrive.
-fn enable_forwarding(family: Family) {
+pub(crate) fn enable_forwarding(family: Family) {
     let path = match family {
         Family::Ipv4 => "/proc/sys/net/ipv4/ip_forward",
         Family::Ipv6 => "/proc/sys/net/ipv6/conf/all/forwarding",

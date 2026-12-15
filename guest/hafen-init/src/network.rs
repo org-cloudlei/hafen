@@ -6,6 +6,7 @@
 
 use std::fmt::{self, Display, Write as _};
 use std::net::Ipv4Addr;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::dhcp::{MessageType, Reply};
@@ -28,6 +29,23 @@ const INFINITE: u32 = u32::MAX;
 #[must_use]
 pub fn uplink_interface<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     names.into_iter().find(|name| name.starts_with("eth"))
+}
+
+/// The lease applied last, for `GetInfo` and the embedded DNS server's upstream servers.
+static CURRENT: Mutex<Option<Lease>> = Mutex::new(None);
+
+/// Records the lease the uplink applied (`None`: the uplink has none).
+pub fn set_current_lease(lease: Option<Lease>) {
+    *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = lease;
+}
+
+/// The lease the uplink applied last, if any.
+#[must_use]
+pub fn current_lease() -> Option<Lease> {
+    CURRENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// A lease from an ACK: what the runtime configures.

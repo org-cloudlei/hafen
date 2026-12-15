@@ -5,8 +5,11 @@
 //! resolved from the image's `/etc/passwd` and `/etc/group` (read by `hafen-init`), OOM kills and
 //! restart policies. The standard streams go through the API served on a socket, as the docker
 //! CLI uses them: attach (multiplexed and with a terminal, upgraded), logs after the exit, exec
-//! with stdin and exit code, terminal size and detach keys. Then volumes, bind mounts of a virtiofs share (`/Users`, as
-//! `hafend` shares it) and tmpfs mounts.
+//! with stdin and exit code, terminal size and detach keys. Then volumes, bind mounts of a
+//! virtiofs share (`/Users`, as `hafend` shares it) and tmpfs mounts. Containers get networks
+//! from the guest as in `hafend` (bridges, embedded DNS, published ports by guest DNAT; the Mac
+//! reaches them at the guest's address, `hafend`'s `localhost` forwarder is not part of this
+//! test).
 //!
 //! Opt-in: needs a kernel, the rootfs with its self-test image and the virtualization
 //! entitlement, so it is `#[ignore]`d. Run it with `cargo xtask vm-test` (after
@@ -16,15 +19,21 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use std::env;
-use std::io;
+use std::io::{self, Read as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, TcpStream};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hafen_api_docker::containerd::{ContainerdRuntime, Guest};
+use hafen_api_docker::networks::driver::{
+    BridgeSpec, NetworkDriver, NetworkError, SandboxPaths, SandboxSpec, Uplink,
+};
+use hafen_api_docker::networks::ipam::{Ipv4Net, parse_cidr};
+use hafen_api_docker::networks::ports::{PortBinding, PortRequest, Protocol};
 use hafen_api_docker::volumes::host::SharedDir;
-use hafen_api_docker::{Api, ApiRequest, Engine, SystemState};
+use hafen_api_docker::{Api, ApiRequest, Engine, NoImageStore, SystemState};
 use hafen_containerd::Containerd;
 use hafen_containerd::services::streaming::v1::StreamInit;
 use hafen_containerd::services::transfer::v1::TransferRequest;
@@ -33,13 +42,15 @@ use hafen_containerd::types::transfer::{
 };
 use hafen_containerd::types::{Mount, Platform};
 use hafen_guest_api::CONTAINERD_PORT;
-use hafen_guest_api::client::{AttemptError, ControlClient, RetryPolicy};
-use hafen_guest_api::v1::{RootfsMount, Share, ShutdownAction};
-use hafen_guest_api::{CONTROL_PORT, STDIO_PORT};
+use hafen_guest_api::client::{AttemptError, ClientError, ControlClient, RetryPolicy};
+use hafen_guest_api::v1::{
+    BridgeNetwork, Endpoint, PortMapping, PortProtocol, RootfsMount, Sandbox, Share, ShutdownAction,
+};
+use hafen_guest_api::{CONTROL_PORT, STDIO_PORT, container_file_path, netns_path};
 use hafen_vmm::vz::{VzHypervisor, VzVm};
 use hafen_vmm::{
-    BootConfig, ConsoleOutput, GuestRoot, Hypervisor, KernelCmdline, SharedDirectory, StopReason,
-    VirtualMachine, VmConfig, VmState, VmmError, VsockStream,
+    BootConfig, ConsoleOutput, GuestRoot, Hypervisor, KernelCmdline, Network, SharedDirectory,
+    StopReason, VirtualMachine, VmConfig, VmState, VmmError, VsockStream,
 };
 use http_body_util::BodyExt as _;
 use hyper::{Method, StatusCode};
@@ -159,7 +170,139 @@ impl Guest for TestGuest {
     }
 }
 
-type TestApi = Api<Running, ContainerdRuntime<TestGuest>>;
+/// Container networking through control connections, as `hafend` does it, without the host
+/// listeners: a published port is the guest's DNAT rule on the same port number.
+#[derive(Clone)]
+struct Net(Arc<VzVm>);
+
+impl Net {
+    async fn control<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&mut ControlClient<VsockStream>) -> Result<T, ClientError> + Send + 'static,
+    ) -> Result<T, NetworkError> {
+        let vm = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let stream = vm
+                .connect_vsock(CONTROL_PORT)
+                .map_err(|error| error.to_string())?;
+            let mut client = ControlClient::handshake(stream, Duration::from_secs(10))
+                .map_err(|error| error.to_string())?;
+            call(&mut client).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| NetworkError(error.to_string()))?
+        .map_err(NetworkError)
+    }
+}
+
+impl NetworkDriver for Net {
+    fn paths(&self, id: &str) -> Option<SandboxPaths> {
+        Some(SandboxPaths {
+            netns: netns_path(id),
+            hostname: container_file_path(id, "hostname"),
+            hosts: container_file_path(id, "hosts"),
+            resolv_conf: container_file_path(id, "resolv.conf"),
+        })
+    }
+
+    async fn uplink(&self) -> Result<Uplink, NetworkError> {
+        let status = self.control(ControlClient::get_info).await?.uplink;
+        Ok(status.map_or_else(Uplink::default, |status| Uplink {
+            subnet: parse_cidr(&status.address)
+                .ok()
+                .and_then(|(address, prefix)| Ipv4Net::new(address, prefix)),
+            gateway: status.gateway.parse().ok(),
+            nameservers: status.nameservers,
+        }))
+    }
+
+    async fn configure_networks(&self, networks: Vec<BridgeSpec>) -> Result<(), NetworkError> {
+        let networks = networks
+            .into_iter()
+            .map(|n| BridgeNetwork {
+                bridge: n.bridge,
+                subnet: n.subnet.to_string(),
+                gateway: n.gateway.to_string(),
+                internal: n.internal,
+                masquerade: n.masquerade,
+                mtu: n.mtu,
+            })
+            .collect();
+        self.control(move |c| c.configure_networks(networks)).await
+    }
+
+    async fn configure_sandbox(&self, spec: SandboxSpec) -> Result<(), NetworkError> {
+        let sandbox = Sandbox {
+            id: spec.id,
+            host_network: spec.host_network,
+            endpoints: spec
+                .endpoints
+                .into_iter()
+                .map(|e| Endpoint {
+                    bridge: e.bridge,
+                    interface: e.interface,
+                    mac_address: e.mac_address,
+                    address: format!("{}/{}", e.address, e.prefix),
+                    default_route: e.default_route,
+                    network_name: e.network_name,
+                    dns_names: e.dns_names,
+                })
+                .collect(),
+            hostname: spec.hostname,
+            hosts: spec.hosts,
+            resolv_conf: spec.resolv_conf,
+            embedded_dns: spec.embedded_dns,
+            dns_upstream: spec.dns_upstream,
+        };
+        self.control(move |c| c.configure_sandbox(sandbox).map(drop))
+            .await
+    }
+
+    async fn remove_sandbox(&self, id: &str) -> Result<(), NetworkError> {
+        let id = id.to_owned();
+        self.control(move |c| c.remove_sandbox(id)).await
+    }
+
+    async fn publish(
+        &self,
+        owner: &str,
+        target: Ipv4Addr,
+        ports: Vec<PortRequest>,
+    ) -> Result<Vec<PortBinding>, NetworkError> {
+        let mappings = ports
+            .iter()
+            .map(|request| PortMapping {
+                protocol: match request.port.protocol {
+                    Protocol::Tcp => PortProtocol::Tcp,
+                    Protocol::Udp => PortProtocol::Udp,
+                }
+                .into(),
+                published_port: request.host_ports.map_or(0, |(first, _)| u32::from(first)),
+                target_address: target.to_string(),
+                target_port: u32::from(request.port.number),
+                owner: owner.to_owned(),
+            })
+            .collect();
+        let applied = self.control(move |c| c.add_port_mappings(mappings)).await?;
+        Ok(ports
+            .iter()
+            .zip(applied)
+            .map(|(request, mapping)| PortBinding {
+                port: request.port,
+                host_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                host_port: u16::try_from(mapping.published_port).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    async fn unpublish(&self, owner: &str) -> Result<(), NetworkError> {
+        let owner = owner.to_owned();
+        self.control(move |c| c.remove_port_mappings(Vec::new(), owner).map(drop))
+            .await
+    }
+}
+
+type TestApi = Api<Running, ContainerdRuntime<TestGuest>, NoImageStore, Net>;
 
 /// A containerd connection through the VM's vsock, as `hafend` dials it.
 fn containerd(vm: Arc<VzVm>) -> Containerd {
@@ -511,6 +654,8 @@ fn vm_config(console: &std::path::Path) -> VmConfig {
     let mut config = VmConfig {
         memory_mib: 1024,
         console: ConsoleOutput::File(console.to_owned()),
+        // The uplink, as `hafend` gives the VM: published ports are reached at its address.
+        network: Network::Nat { mac: None },
         ..VmConfig::new(boot)
     };
     GuestRoot::Erofs(env_path("HAFEN_TEST_ROOTFS")).apply(&mut config);
@@ -645,12 +790,23 @@ async fn spec_and_exit_codes(api: &TestApi) {
             r#"[ "$(id -u):$(id -g)" = 1000:1000 ]"#,
             json!({"User": "1000:1000"}),
         ),
-        // Own network namespace with only `lo`; Docker's default capabilities (no NET_ADMIN).
-        ("net", r#"[ "$(ls /sys/class/net)" = lo ]"#, json!({})),
-        ("caps", r"! ip link set lo up 2>/dev/null", json!({})),
+        // Own network namespace on the default bridge; with `none`, only `lo`. Docker's default
+        // capabilities (no NET_ADMIN).
+        (
+            "net",
+            r#"[ "$(ls /sys/class/net | tr '\n' ' ')" = "eth0 lo " ]"#,
+            json!({}),
+        ),
+        (
+            "net-none",
+            r#"[ "$(ls /sys/class/net)" = lo ]"#,
+            json!({"HostConfig": {"NetworkMode": "none"}}),
+        ),
+        // `lo` is up already, as in Docker; changing it needs NET_ADMIN.
+        ("caps", r"! ip link set lo down 2>/dev/null", json!({})),
         (
             "cap-add",
-            r"ip link set lo up",
+            r"ip link set lo down",
             json!({"HostConfig": {"CapAdd": ["NET_ADMIN"]}}),
         ),
         // Masked and read-only paths, read-only root file system.
@@ -964,10 +1120,11 @@ async fn runs_docker_containers_on_containerd() {
     let containers_dir =
         env::temp_dir().join(format!("hafen-containerd-ctrs-{}", std::process::id()));
     let api = Arc::new(
-        Api::new(
+        Api::with_network(
             hafen_core::host::Host::detect(),
             Running,
             ContainerdRuntime::new(containerd.clone(), TestGuest(Arc::clone(&vm))),
+            Net(Arc::clone(&vm)),
         )
         .with_containers_dir(containers_dir.clone())
         .with_shares([SharedDir {
@@ -994,6 +1151,7 @@ async fn runs_docker_containers_on_containerd() {
     restart_policies(&api).await;
     bind_mounts(&api).await;
     volumes(&api).await;
+    networking(&api, &Net(Arc::clone(&vm))).await;
 
     // Nothing left behind in containerd.
     let (_, list) = call(&api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;
@@ -1358,6 +1516,137 @@ async fn mount_users(mut control: ControlClient<VsockStream>) -> ControlClient<V
     })
     .await
     .expect("join")
+}
+
+/// `GET /` over HTTP/1.0 from the Mac; the whole reply.
+async fn http_get(address: Ipv4Addr, port: u16) -> String {
+    tokio::task::spawn_blocking(move || {
+        let mut stream =
+            TcpStream::connect_timeout(&(address, port).into(), Duration::from_secs(5))
+                .expect("connect to the published port");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        stream
+            .write_all(b"GET / HTTP/1.0\r\n\r\n")
+            .expect("request");
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).expect("reply");
+        reply
+    })
+    .await
+    .expect("join")
+}
+
+/// User networks with names and aliases, isolation from the default bridge, the files Docker
+/// writes, and published ports reached from the Mac at the guest's address.
+async fn networking(api: &TestApi, net: &Net) {
+    let (status, body) = call(
+        api,
+        ApiRequest::new(Method::POST, "/networks/create").json(&json!({"Name": "testnet"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    create(
+        api,
+        "web",
+        json!({
+            "Cmd": ["/bin/sh", "-c",
+                "mkdir -p /www && echo hello-hafen > /www/index.html && exec httpd -f -p 80 -h /www"],
+            "ExposedPorts": {"80/tcp": {}},
+            "HostConfig": {
+                "NetworkMode": "testnet",
+                "PortBindings": {
+                    "80/tcp": [{"HostPort": "18080"}],
+                    "5353/udp": [{"HostPort": "15353"}],
+                },
+            },
+            "NetworkingConfig": {"EndpointsConfig": {"testnet": {"Aliases": ["www"]}}},
+        }),
+    )
+    .await;
+    let (status, body) = post(api, "/containers/web/start").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let web = inspect(api, "web").await;
+    let address = web["NetworkSettings"]["Networks"]["testnet"]["IPAddress"]
+        .as_str()
+        .expect("address")
+        .to_owned();
+    assert!(address.starts_with("172.18."), "{web}");
+    assert_eq!(
+        web["NetworkSettings"]["Ports"]["80/tcp"][0]["HostPort"], "18080",
+        "{web}"
+    );
+
+    // Names, aliases and the embedded DNS server on the user network; the files Docker writes.
+    let user_network = [
+        "wget -qO- http://web/ | grep -q hello-hafen",
+        "wget -qO- http://www/ | grep -q hello-hafen",
+        "nslookup web 127.0.0.11",
+        "grep -q 'nameserver 127.0.0.11' /etc/resolv.conf",
+        r#"grep -q "$(hostname)" /etc/hosts"#,
+        r#"[ "$(cat /etc/hostname)" = "$(hostname)" ]"#,
+        "ip route | grep -q 'default via 172.18.0.1'",
+    ];
+    for (i, script) in user_network.iter().enumerate() {
+        let config = json!({"HostConfig": {"NetworkMode": "testnet"}});
+        assert_eq!(
+            run_script(api, &format!("user-{i}"), script, config).await,
+            0,
+            "{script}"
+        );
+    }
+    // The default bridge has no embedded DNS and cannot reach other networks.
+    let default_bridge = [
+        format!("! wget -T 2 -qO- http://{address}/"),
+        "! grep -q 127.0.0.11 /etc/resolv.conf".to_owned(),
+        "ip route | grep -q 'default via 172.17.0.1'".to_owned(),
+    ];
+    for (i, script) in default_bridge.iter().enumerate() {
+        assert_eq!(
+            run_script(api, &format!("bridge-{i}"), script, json!({})).await,
+            0,
+            "{script}"
+        );
+    }
+
+    // From the Mac: the published TCP port at the guest's address.
+    let status = net.control(ControlClient::get_info).await.expect("info");
+    let guest_ip: Ipv4Addr = parse_cidr(&status.uplink.expect("uplink").address)
+        .expect("address")
+        .0;
+    let reply = http_get(guest_ip, 18080).await;
+    assert!(reply.contains("hello-hafen"), "{reply}");
+    // The UDP port is a DNAT rule in the guest (busybox has no UDP server to answer it; the
+    // traffic path is covered by `cargo xtask bench-net` and the forwarder's tests).
+    let mappings = net
+        .control(ControlClient::list_port_mappings)
+        .await
+        .expect("list");
+    assert!(
+        mappings.iter().any(|m| m.published_port == 15353
+            && m.protocol == i32::from(PortProtocol::Udp)
+            && m.target_address == address
+            && m.target_port == 5353),
+        "{mappings:?}"
+    );
+
+    // Stopping takes the ports and the address away; then the network can go.
+    let (status, body) = call(api, ApiRequest::new(Method::DELETE, "/networks/testnet")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _) = call(
+        api,
+        ApiRequest::new(Method::DELETE, "/containers/web?force=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let mappings = net
+        .control(ControlClient::list_port_mappings)
+        .await
+        .expect("list");
+    assert!(mappings.is_empty(), "{mappings:?}");
+    let (status, body) = call(api, ApiRequest::new(Method::DELETE, "/networks/testnet")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
 
 /// Waits until containerd in the guest answers, at most `CONTAINERD_TIMEOUT` after boot.

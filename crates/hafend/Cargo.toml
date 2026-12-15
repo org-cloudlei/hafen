@@ -20,8 +20,10 @@ hafen-fs.workspace = true
 hafen-guest-api = { workspace = true, features = ["client"] }
 hafen-vmm.workspace = true
 thiserror.workspace = true
+socket2.workspace = true
 tokio = { workspace = true, features = [
   "fs",
+  "io-util",
   "macros",
   "net",
   "rt",

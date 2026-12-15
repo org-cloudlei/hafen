@@ -10,14 +10,14 @@ The v1.0 path (PLAN.md, chapter 9) and which parts this benchmark covers:
 
 | Hop | v1.0 design | Today | Measured |
 |---|---|---|---|
-| 1. Client on the Mac → port | `localhost:<port>` or the guest/container IP, no user-space proxy; route helper (#18) | does not exist: the vmnet entitlement is pending (#19) | no: the benchmark connects to the guest's IP |
+| 1. Client on the Mac → port | `localhost:<port>` or the guest/container IP, no user-space proxy; route helper (#18) | guest IP: no proxy. `localhost`/LAN: `hafend`'s user-space forwarder (#42), a fallback until the vmnet entitlement (#19) and the helper (#18, #20) exist | `bench-net`: no (guest IP); hand measurement below: yes |
 | 2. Host ↔ guest link | vmnet (bridged/host mode, #18) | `Network::Nat`: virtio-net behind `VZNATNetworkDeviceAttachment` (vmnet shared mode), new in this change | **yes** |
 | 3. Guest kernel: DNAT | nftables DNAT, `hafen-init` (#21) | exists (`AddPortMappings`) | **yes** (`tcp-dnat` vs `tcp-direct`) |
-| 4. Guest bridge + veth → container network namespace | Docker's bridge network | does not exist (no containers yet, #44) | no |
+| 4. Guest bridge + veth → container network namespace | Docker's bridge network | exists (#42: `hafen-init` bridges, veth pairs, DNAT to the container) | `bench-net`: no; hand measurement below: yes |
 | 5. Server | the container's process | `hafen-netbench` (test-only) on the guest's own address | stand-in |
 
-So the numbers below are an **upper bound for hops 2 + 3**. Hops 1 and 4 add work (see "Gap to
-the SLO").
+So the `bench-net` numbers below are an **upper bound for hops 2 + 3**. Hops 1 and 4 add work
+(see "Gap to the SLO" and "Published ports into a container (#42)").
 
 ## Run
 
@@ -104,6 +104,39 @@ stable number matters more than the default configuration. Larger samples give s
 numbers (4 GiB: 96 Gbit/s median upload in an 89-mode VM vs ≈ 85–89 with 1 GiB), because the
 per-sample costs (slow start, the confirmation round trip) weigh less.
 
+## Published ports into a container (#42)
+
+A hand measurement of the full path, until `bench-net` has a container path (lead 6). Setup: a
+signed debug `hafend` with the default VM (2 vCPUs, rootfs), M-series reference Mac; in the guest
+an `alpine` container with `socat -b 1048576` as sink (`TCP-LISTEN … OPEN:/dev/null`) and source
+(`OPEN:/dev/zero TCP-LISTEN …`), published with `-p 15001:15001 -p 15002:15002`; on the Mac a
+Python client (`socket.sendall`/`recv_into` with 1 MiB buffers, 4 s per sample) with 1 or 4
+parallel streams, summed. Three rounds; round 1 (warm-up) was noisy and is left out of the
+medians. Gbit/s:
+
+| Path | Upload (Mac → container), 1 / 4 streams | Download (container → Mac), 1 / 4 streams |
+|---|---|---|
+| Guest IP, socat with `--network host` (hops 2, no DNAT, no veth: baseline) | 69–85 / 70–83 | 68 / 100–115 |
+| Guest IP → DNAT → bridge → veth → container (hops 2–4, no proxy) | 17–18 / 15–16 | 74–98 / 114–125 |
+| `localhost:<port>` → `hafend` forwarder → guest IP → container (hops 1–4) | 17–18 / 16 | 53–59 / 57–58 |
+
+Findings:
+
+- **Upload into a container misses the SLO** (≈ 17 vs ≥ 40 Gbit/s) and the loss is in the guest,
+  not in the forwarder: the same socat in the guest's own network namespace takes 70–85. Bridge +
+  veth + DNAT cost ≈ 4× on the upload path; more streams do not help, so it is per-packet work on
+  one vCPU. First suspects: GRO/TSO lost when forwarding from `eth0` onto the bridge and veth
+  (checksum and segmentation offloads on the veth pair, `rx-udp-gro-forwarding`/GRO on `eth0`),
+  then conntrack. Lead 7.
+- **Download is fine** (≥ 50 everywhere). The forwarder caps it at ≈ 55–58 (one copy through
+  `hafend`'s `current_thread` runtime), the proxy-free guest-IP path reaches 74–125.
+- **The forwarder is not the bottleneck today** for upload (same 16–18 as the proxy-free path),
+  but it is a user-space proxy, which the v1.0 design excludes: it is the documented fallback for
+  `localhost`/LAN until #18/#19/#20 allow routing or a `pf` redirect. The guest IP (e.g.
+  `192.168.64.x:<port>`) is reachable from the Mac without it.
+- The Python client is a weak load generator; the baseline row shows it reaches ≥ 70 Gbit/s, so it
+  does not explain the container numbers.
+
 ## Gap to the SLO: what the final path adds (#18)
 
 The SLO is measured from a client on the Mac to a server in a container. Compared with this
@@ -119,13 +152,14 @@ benchmark that adds:
 3. **Container networking (hop 4).** DNAT to a container address routes the packet over the
    guest's bridge and a veth pair into the container's network namespace: two more devices per
    packet in the guest and a namespace crossing. On the 2-vCPU upload path, which is already
-   bound by one vCPU, this lowers the single-stream number; how much must be measured once
-   containers exist (#44). Add a `tcp-container` path to this benchmark then.
+   bound by one vCPU, this lowers the single-stream number: measured since #42 at ≈ 17 Gbit/s
+   upload (above). Add a `tcp-container` path to this benchmark (lead 6).
 4. **A real server** (e.g. nginx, a Node service) does more per byte than `hafen-netbench`, which
    only reads or writes a buffer.
 
-With today's margins (download ≥ 140, upload ≥ 50 in the worst mode) the SLO looks reachable;
-the single-stream upload in the 55-mode is the number to watch once hops 1 and 4 exist.
+Hops 2 + 3 alone have margin (download ≥ 140, upload ≥ 50 in the worst mode), but with hop 4 the
+upload into a container drops to ≈ 17 Gbit/s (#42 measurement above): the SLO is **not met** for
+uploads until lead 7 is resolved.
 
 ## Optimization leads
 
@@ -139,7 +173,8 @@ after).
 | 3 | Check the guest's virtio-net offloads (TSO/GSO/GRO, checksum) and MTU | guest, VZ | VZ's NAT runs at MTU 1500; larger frames would cut per-packet cost. In the bindings we use (`objc2-virtualization` 0.3.2) only `VZFileHandleNetworkDeviceAttachment` has an MTU setting, not the NAT or vmnet attachments |
 | 4 | Socket buffer sizes / congestion control (BBR vs CUBIC) in the guest | guest sysctl | single-stream upload; probably small |
 | 5 | Keep published ports off vsock | design | vsock is 10–25× slower (above); already the plan (no user-space proxy) |
-| 6 | Measure hops 1 and 4 as soon as they exist | this benchmark | `pf` redirect (#18) and container veth path (#44) |
+| 6 | Add hops 1 and 4 to this benchmark | this benchmark | container veth path exists since #42 (hand measurement above); `pf` redirect (#18) still missing |
+| 7 | Recover the upload loss on the container path (≈ 70–85 → 17 Gbit/s) | guest (`hafen-init` bridge/veth setup, sysctl) | check GRO on `eth0` and the bridge, TSO/GSO and checksum offloads on the veth pair, `net.netfilter` conntrack cost; the SLO depends on it |
 
 ## Reproduce
 

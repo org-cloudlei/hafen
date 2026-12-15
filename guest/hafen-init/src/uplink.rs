@@ -290,6 +290,7 @@ impl Uplink {
             error!(%error, path = RESOLV_CONF, "cannot write the resolver configuration");
             ok = false;
         }
+        crate::network::set_current_lease(Some(lease.clone()));
         let (address, gateway, dns) = lease.describe();
         if ok {
             info!(interface = %name, %address, %gateway, %dns, "network configured");

@@ -7,11 +7,13 @@
 
 mod containerd;
 mod data_disk;
+mod forward;
 #[cfg_attr(
     not(target_os = "macos"),
     allow(dead_code, reason = "only the macOS VM backend sets a MAC address")
 )]
 mod mac;
+mod network;
 mod vm;
 
 use std::os::unix::fs::PermissionsExt as _;
@@ -529,13 +531,14 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     // One containerd connection for the whole daemon; it dials through the VM while it runs.
     let guest_link = containerd::GuestLink::default();
     let containerd = containerd::connect(guest_link.clone());
-    let docker = DockerApi::new(
+    let docker = DockerApi::with_network(
         host,
         Docker {
             vm: vm_status_rx.clone(),
             resources: vm_resources(vm_files.as_ref()),
         },
         ContainerdRuntime::new(containerd.clone(), guest_link.clone()),
+        network::GuestNetwork::new(guest_link.clone()),
     )
     .with_containers_dir(containers_dir)
     .with_images(ContainerdImages::new(

@@ -56,6 +56,9 @@ message Request {
     NotifyFileChangesRequest notify_file_changes = 9;
     ReadRootfsFilesRequest read_rootfs_files = 10;
     CopyUpRequest copy_up = 11;
+    ConfigureNetworksRequest configure_networks = 12;
+    ConfigureSandboxRequest configure_sandbox = 13;
+    RemoveSandboxRequest remove_sandbox = 14;
   }
 }
 
@@ -72,6 +75,9 @@ message Response {
     NotifyFileChangesResponse notify_file_changes = 9;
     ReadRootfsFilesResponse read_rootfs_files = 10;
     CopyUpResponse copy_up = 11;
+    ConfigureNetworksResponse configure_networks = 12;
+    ConfigureSandboxResponse configure_sandbox = 13;
+    RemoveSandboxResponse remove_sandbox = 14;
     Error error = 15;
   }
 }
@@ -92,6 +98,9 @@ message GetInfoResponse {
   ServiceStatus containerd = 4;
   // The writable file system on /var/lib (container data). Unset by a guest older than #113.
   DataDiskStatus data_disk = 5;
+  // The guest's uplink (VZ's NAT), unset until its DHCP lease is applied or by a guest older
+  // than #42.
+  UplinkStatus uplink = 6;
 }
 
 // What is mounted on /var/lib: the data disk named by `hafen.data=`, or a tmpfs.
@@ -120,6 +129,17 @@ enum DataDiskState {
   // The data disk could not be mounted (see `error`); /var/lib is a tmpfs instead. The guest
   // never formats a disk.
   DATA_DISK_STATE_FAILED = 3;
+}
+
+// The guest's own network: what DHCP configured on its uplink interface.
+message UplinkStatus {
+  // The guest's address with its prefix length, e.g. `192.168.64.5/24`. The host reaches the
+  // guest (and its published ports) at this address.
+  string address = 1;
+  // The default gateway (the host's side of VZ's NAT), empty without one.
+  string gateway = 2;
+  // DNS servers from the lease, as in `/run/resolv.conf`.
+  repeated string nameservers = 3;
 }
 
 // A long-running guest service that hafen-init supervises.
@@ -347,6 +367,102 @@ message CopyUpResponse {
   // False if nothing was copied: `path` is missing or not a directory, or `target` is not empty.
   bool copied = 1;
 }
+
+// --- Container networks (Docker's bridge driver) ----------------------------------------------
+//
+// Docker's networks live in the guest: one Linux bridge per network, a veth pair per container
+// endpoint into the container's network namespace, masquerading through the guest's uplink and
+// isolation between networks (nftables table `ip hafen_net`), and an embedded DNS server on
+// 127.0.0.11:53 inside the namespaces of containers on user-defined networks. The host owns the
+// Docker state (networks, IPAM, which container is on which network) and sends the guest the
+// complete desired state of each part; every request is idempotent, so retries are safe.
+
+// One bridge network.
+message BridgeNetwork {
+  // Interface name of the Linux bridge, at most 15 bytes (e.g. `docker0`, `br-0123456789ab`).
+  string bridge = 1;
+  // IPv4 subnet in CIDR notation, e.g. `172.18.0.0/16`.
+  string subnet = 2;
+  // The bridge's own address in the subnet, the containers' gateway, e.g. `172.18.0.1`.
+  string gateway = 3;
+  // No traffic between the network and anything outside it (`docker network create --internal`).
+  bool internal = 4;
+  // Masquerade traffic that leaves the network through the uplink
+  // (`com.docker.network.bridge.enable_ip_masquerade`). Ignored for internal networks.
+  bool masquerade = 5;
+  // MTU of the bridge and its veth pairs; 0 means 1500.
+  uint32 mtu = 6;
+}
+
+// Sets the guest's bridge networks to exactly `networks`: missing bridges are created, bridges
+// that are no longer listed are deleted. Fails with `ERROR_CODE_CONFLICT` if a network to delete
+// or change still has endpoints, `ERROR_CODE_INVALID` for a malformed or overlapping network.
+message ConfigureNetworksRequest {
+  repeated BridgeNetwork networks = 1;
+}
+
+message ConfigureNetworksResponse {}
+
+// A container's interface on one bridge network.
+message Endpoint {
+  // The network's bridge (`BridgeNetwork.bridge`); the network must be configured.
+  string bridge = 1;
+  // Interface name inside the container (`eth0`, `eth1`, ...).
+  string interface = 2;
+  // MAC address of that interface, `02:42:ac:12:00:02` style.
+  string mac_address = 3;
+  // The container's address with the network's prefix length, e.g. `172.18.0.2/16`.
+  string address = 4;
+  // Set on the one endpoint whose network carries the container's default route: the route goes
+  // through the network's gateway.
+  bool default_route = 5;
+  // The network's name, for `<name>.<network>` lookups in the embedded DNS.
+  string network_name = 6;
+  // Names the embedded DNS resolves to `address` for containers on the same network (container
+  // name, aliases, short ID, hostname). Empty: not resolvable (the default bridge network).
+  repeated string dns_names = 7;
+}
+
+// The network side of one container (Docker's sandbox).
+message Sandbox {
+  // The container ID (64 hex digits). Paths: the network namespace is bind-mounted at
+  // `/run/hafen/netns/<id>`, the files below are written to `/run/hafen/containers/<id>/`.
+  string id = 1;
+  // Share the guest's network namespace (`--network host`): no namespace is created and
+  // `endpoints` must be empty.
+  bool host_network = 2;
+  // The container's endpoints. An endpoint that is not listed any more is removed; one that
+  // changed (other than `default_route`) is replaced.
+  repeated Endpoint endpoints = 3;
+  // Contents of the container's `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`. Written
+  // in place on every request, since the files are bind-mounted into the container.
+  string hostname = 4;
+  string hosts = 5;
+  string resolv_conf = 6;
+  // Serve the embedded DNS server on 127.0.0.11:53 (UDP and TCP) in the namespace.
+  bool embedded_dns = 7;
+  // Where the embedded DNS forwards names it does not know (`ip` or `ip:port`, `--dns`). Empty:
+  // the guest's own resolvers.
+  repeated string dns_upstream = 8;
+}
+
+// Creates or updates a sandbox to exactly the given state.
+message ConfigureSandboxRequest {
+  Sandbox sandbox = 1;
+}
+
+message ConfigureSandboxResponse {
+  // Path of the network namespace, empty for `host_network`.
+  string network_namespace = 1;
+}
+
+// Removes a sandbox: its endpoints, DNS server, network namespace and files. Removing an
+// unknown sandbox succeeds.
+message RemoveSandboxRequest {
+  string id = 1;
+}
+
+message RemoveSandboxResponse {}
 
 message Error {
   ErrorCode code = 1;

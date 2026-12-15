@@ -44,6 +44,7 @@ export default defineConfig({
             { label: 'CLI', slug: 'reference/cli' },
             { label: 'System requirements', slug: 'reference/requirements' },
             { label: 'File sharing', slug: 'reference/file-sharing' },
+            { label: 'Networking', slug: 'reference/networking' },
             { label: 'Storage', slug: 'reference/storage' },
           ],
         },

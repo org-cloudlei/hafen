@@ -63,9 +63,11 @@ use tracing_subscriber::fmt::time::Uptime;
 use hafen_guest_api::v1::ServiceStatus;
 
 use crate::boot::BootOptions;
+use crate::bridge::Networking;
 use crate::control::{self, GuestInfo, INIT_VERSION, parse_proc_uptime};
 use crate::copyup;
 use crate::mounts::{DATA_MOUNT_POINT, DEV_SYMLINKS, MOUNTS, Mount, unmount_order};
+use crate::netdev::LinuxNet;
 use crate::netlink::NftFirewall;
 use crate::ports::PortForwarding;
 use crate::relay::Relays;
@@ -163,6 +165,7 @@ fn run() -> Result<PowerAction> {
         connections: Vec::new(),
         ports: PortForwarding::new(NftFirewall::new()),
         shares: Shares::new(Virtiofs),
+        net: Networking::new(LinuxNet::new()),
         containerd: Supervised::containerd().context("cannot create the restart timer")?,
         selftest: None,
     };
@@ -275,6 +278,8 @@ struct Init {
     ports: PortForwarding<NftFirewall>,
     /// Mounted virtiofs shares.
     shares: Shares<Virtiofs>,
+    /// Docker's bridge networks and the containers' sandboxes.
+    net: Networking<LinuxNet>,
     /// containerd, restarted whenever it ends.
     containerd: Supervised,
     /// The running self-test (`hafen.selftest=`); its end powers the VM off.
@@ -393,6 +398,7 @@ impl Init {
                 &mut connection,
                 &mut self.ports,
                 &mut self.shares,
+                &mut self.net,
                 &containerd,
             ) {
                 Ok(Flow::Open) => self.connections.push(connection),
@@ -555,6 +561,7 @@ fn serve_connection(
     connection: &mut Connection,
     ports: &mut PortForwarding<NftFirewall>,
     shares: &mut Shares<Virtiofs>,
+    net: &mut Networking<LinuxNet>,
     containerd: &ServiceStatus,
 ) -> io::Result<Flow> {
     let received = connection.receive()?;
@@ -564,6 +571,7 @@ fn serve_connection(
             || guest_info(containerd.clone()),
             ports,
             shares,
+            net,
             rootfs::read,
             copyup::copy,
         ) else {
@@ -628,6 +636,7 @@ fn guest_info(containerd: ServiceStatus) -> GuestInfo {
         uptime,
         containerd,
         data_disk: crate::data::status(),
+        uplink: crate::network::current_lease(),
     }
 }
 

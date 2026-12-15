@@ -179,7 +179,19 @@ async fn serves_ping_version_info_and_negotiates() {
         "{images:?}"
     );
 
-    let missing = request(socket, "GET", "/v1.51/networks").await;
+    // Networks are daemon state: listed without a VM.
+    let networks = request(socket, "GET", "/v1.51/networks").await;
+    assert_eq!(networks.status, 200, "{networks:?}");
+    let names: Vec<String> = networks
+        .json()
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|n| n["Name"].as_str().expect("name").to_owned())
+        .collect();
+    assert_eq!(names, ["bridge", "host", "none"]);
+
+    let missing = request(socket, "GET", "/v1.51/swarm").await;
     assert_eq!(missing.status, 404, "{missing:?}");
     assert_eq!(
         missing.json(),

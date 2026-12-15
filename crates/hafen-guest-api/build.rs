@@ -9,6 +9,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_client(false)
         .build_server(false)
+        // Keeps `GetInfoResponse`, and with it every `Response`, small.
+        .boxed(".hafen.guest.v1.GetInfoResponse.uplink")
         .compile_fds(fds)?;
     Ok(())
 }
