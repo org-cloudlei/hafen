@@ -989,6 +989,74 @@ async fn list_entries_have_the_moby_shape() {
     assert_eq!(list[0]["Status"], "Exited (143) Less than a second ago");
 }
 
+/// Moby's `TestContainerList_Annotations`: list entries carry `HostConfig.Annotations` from API
+/// 1.46 on, older requests get none; inspect and Hafen's own view are not affected.
+#[tokio::test]
+async fn list_entries_carry_annotations_from_api_1_46() {
+    let h = harness();
+    let annotations = json!({"foo": "bar", "io.kubernetes.docker.type": "container"});
+    let id = h
+        .create(
+            "annotated",
+            json!({"Image": "alpine", "HostConfig": {"Annotations": annotations}}),
+        )
+        .await;
+    h.create(
+        "empty",
+        json!({"Image": "alpine", "HostConfig": {"Annotations": {}}}),
+    )
+    .await;
+    h.create("plain", json!({"Image": "alpine"})).await;
+    let host_config = |list: &Value, name: &str| {
+        list.as_array()
+            .expect("list")
+            .iter()
+            .find(|c| c["Names"][0] == name)
+            .map(|c| c["HostConfig"].clone())
+            .expect("listed")
+    };
+    for (prefix, expected) in [
+        ("/v1.44", None),
+        ("/v1.45", None),
+        ("/v1.46", Some(&annotations)),
+        ("/v1.51", Some(&annotations)),
+        ("", Some(&annotations)),
+    ] {
+        let (status, list) = h
+            .get(&format!(
+                "{prefix}/containers/json?all=1&filters={{\"id\":[\"{id}\"]}}"
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list.as_array().map(Vec::len), Some(1), "{prefix}: {list}");
+        let mut want = json!({"NetworkMode": "bridge"});
+        if let Some(annotations) = expected {
+            want["Annotations"] = annotations.clone();
+        }
+        assert_eq!(host_config(&list, "/annotated"), want, "{prefix}");
+
+        // Empty or missing annotations are left out (`omitempty`).
+        let (_, list) = h.get(&format!("{prefix}/containers/json?all=1")).await;
+        for name in ["/empty", "/plain"] {
+            assert_eq!(
+                host_config(&list, name),
+                json!({"NetworkMode": "bridge"}),
+                "{prefix} {name}"
+            );
+        }
+    }
+    let (_, inspect) = h.get("/v1.44/containers/annotated/json").await;
+    assert_eq!(inspect["HostConfig"]["Annotations"], annotations);
+    assert_eq!(
+        h.api
+            .container_summaries(true)
+            .iter()
+            .filter(|summary| summary.name == "annotated")
+            .count(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn info_counts_containers() {
     let h = harness();

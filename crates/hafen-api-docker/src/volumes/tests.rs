@@ -592,9 +592,27 @@ async fn volumes_from_copies_mounts_and_their_users() {
         )
         .await
         .expect_err("no such container");
+    // Moby reports a missing source as an invalid parameter, not as a missing container.
     assert_eq!(
         (status, error.as_str()),
-        (StatusCode::NOT_FOUND, "No such container: nope")
+        (StatusCode::BAD_REQUEST, "No such container: nope")
+    );
+    let (status, error) = h
+        .try_create(
+            "yy",
+            json!({"Image": "alpine", "Cmd": ["true"], "HostConfig": {"VolumesFrom": ["nope:ro"]}}),
+        )
+        .await
+        .expect_err("no such container");
+    assert_eq!(
+        (status, error.as_str()),
+        (StatusCode::BAD_REQUEST, "No such container: nope")
+    );
+    let (status, _) = h.get("/containers/xx/json").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a failed create leaves nothing"
     );
 }
 

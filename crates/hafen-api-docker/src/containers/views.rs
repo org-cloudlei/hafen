@@ -10,6 +10,7 @@ use super::{Error, Record, State, Status};
 use crate::networks::driver::SandboxPaths;
 use crate::query::Filters;
 use crate::time::{GO_ZERO_TIME, rfc3339_nanos};
+use crate::version::ApiVersion;
 
 /// The storage driver containers report (containerd's snapshotter).
 const DRIVER: &str = "overlayfs";
@@ -155,7 +156,13 @@ pub(super) struct ListOptions {
     pub before: Option<String>,
     /// ID of the `since` container.
     pub since: Option<String>,
+    /// The request's API version (shapes the entries).
+    pub version: ApiVersion,
 }
+
+/// The first API version whose list entries carry `HostConfig.Annotations` (Moby clears them
+/// for older requests).
+const LIST_ANNOTATIONS_SINCE: ApiVersion = ApiVersion::new(1, 46);
 
 const FILTERS: &[&str] = &[
     "ancestor", "before", "exited", "health", "id", "is-task", "label", "name", "since", "status",
@@ -235,7 +242,7 @@ pub(super) fn list(
         if !matches_filters(record, state, filters, &exited) {
             continue;
         }
-        out.push(summary(record, state, net, options.size, now));
+        out.push(summary(record, state, net, &options, now));
         if options.limit > 0 && out.len() >= usize::try_from(options.limit).unwrap_or(usize::MAX) {
             break;
         }
@@ -316,7 +323,13 @@ fn mounts(record: &Record) -> Vec<Value> {
 }
 
 /// One entry of `GET /containers/json`.
-fn summary(record: &Record, state: &State, net: &NetState, size: bool, now: SystemTime) -> Value {
+fn summary(
+    record: &Record,
+    state: &State,
+    net: &NetState,
+    options: &ListOptions,
+    now: SystemTime,
+) -> Value {
     let (networks, ports) = network::summary(record, net, state.running());
     let created = record
         .created
@@ -338,7 +351,14 @@ fn summary(record: &Record, state: &State, net: &NetState, size: bool, now: Syst
         "NetworkSettings": {"Networks": networks},
         "Mounts": mounts(record),
     });
-    if size {
+    // `HostConfig.Annotations` is `omitempty` in Moby's summary and cleared below API 1.46.
+    if options.version >= LIST_ANNOTATIONS_SINCE
+        && let Some(annotations) = record.host_config.extra.get("Annotations")
+        && annotations.as_object().is_some_and(|map| !map.is_empty())
+    {
+        body["HostConfig"]["Annotations"] = annotations.clone();
+    }
+    if options.size {
         body["SizeRw"] = json!(0);
         body["SizeRootFs"] = json!(0);
     }
