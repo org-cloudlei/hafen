@@ -98,6 +98,8 @@ struct Inner {
     copied: Vec<(String, String, String)>,
     /// The error the next start of a container fails with, once.
     fail_start: HashMap<String, String>,
+    /// Simulate a runtime signal failure independently of the task's exit.
+    fail_signal: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -145,6 +147,20 @@ impl FakeRuntime {
         self.inner()
             .fail_start
             .insert(id.to_owned(), message.to_owned());
+    }
+
+    pub(crate) fn fail_next_signal(&self, id: &str, message: &str) {
+        self.inner()
+            .fail_signal
+            .insert(id.to_owned(), message.to_owned());
+    }
+
+    /// Keep a process's output open past its exit, as an inherited pipe can do.
+    pub(crate) fn hold_output(&self, id: &str) -> mpsc::Sender<Output> {
+        self.inner().tasks[id]
+            .output
+            .clone()
+            .expect("running task with output")
     }
 
     /// How many times container `id` was started.
@@ -431,6 +447,9 @@ impl FakeRuntime {
 
     fn kill_now(&self, id: &str, signal: i32) -> Result<(), RuntimeError> {
         let mut inner = self.inner();
+        if let Some(message) = inner.fail_signal.remove(id) {
+            return Err(RuntimeError::Failed(message));
+        }
         let task = inner
             .tasks
             .get_mut(id)

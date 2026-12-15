@@ -293,7 +293,7 @@ pub(super) fn from_row(row: &ContainerRow) -> Result<(Record, State, NetState), 
         oom_killed: stored.oom_killed,
         started_at: stored.started_at.map(time),
         finished_at: stored.finished_at.map(time),
-        started: None,
+        live_since: None,
         exits: 0,
         removed: false,
         restart_policy: stored.restart_policy,
@@ -365,7 +365,7 @@ mod tests {
         };
         state.restart_count = 2;
         state.manually_stopped = true;
-        state.started = Some(tokio::time::Instant::now());
+        state.live_since = Some(tokio::time::Instant::now());
 
         let net = NetState {
             mode: Mode::Bridge,
@@ -402,7 +402,7 @@ mod tests {
             loaded_state,
             State {
                 exits: 0,
-                started: None,
+                live_since: None,
                 ..state
             }
         );
