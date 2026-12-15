@@ -71,6 +71,7 @@ jobs:
             target/rootfs/rootfs.erofs.sha256
             target/rootfs/manifest.txt
             target/rootfs/selftest.erofs
+            target/rootfs/selftest.tar
             target/rootfs/data.ext4
             target/rootfs/data.ext4.sha256
             target/rootfs/selftest.sha256

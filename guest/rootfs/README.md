@@ -177,7 +177,7 @@ output):
 | `/Users` (empty) | Mount point of `hafend`'s default virtiofs share. A project such as `/Users/me/app` can also be shared on its own. The guest uses a tmpfs on the empty directory to create the mount point without exposing the parent on the Mac (#43). |
 | `/etc/resolv.conf` → `/run/resolv.conf` | The resolver configuration for containerd's image pulls (Go's resolver reads it). `hafen-init` writes `/run/resolv.conf` from the DHCP lease (option 6, the NAT gateway under VZ); the link keeps the root read-only |
 | `/etc/hosts` | `localhost` for 127.0.0.1 and ::1 (`files/etc/hosts`). Go's resolver consults it before DNS (no `/etc/nsswitch.conf` means "files, then DNS") |
-| `/etc/ssl/certs/ca-certificates.crt` | The Mozilla CA bundle from Debian's `ca-certificates` package (build image, fixed snapshot), so containerd can verify registries over HTTPS (Docker Hub). Go reads exactly this path on Linux; `hafen-init`'s registry connections (`REGISTRY_PORT`, rustls) read it too. 218 KiB of PEM, the only data file in the image |
+| `/etc/ssl/certs/ca-certificates.crt` | The Mozilla roots enabled by Debian's `ca-certificates` package in the pinned snapshot. Both containerd and `hafen-init`'s registry connections (`REGISTRY_PORT`, rustls) use this bundle to verify HTTPS connections to registries. |
 
 **No shell or other tools.** `hafen-init` does everything with system calls and starts only
 containerd, so a shell, busybox or coreutils would only add size and attack surface. `ctr` (the
@@ -292,7 +292,7 @@ Two drivers boot it:
 
 | Path | Purpose |
 |---|---|
-| `rootfs.env` | Fixed build time (`SOURCE_DATE_EPOCH`), file system UUIDs, containerd and youki versions with their SHA-256, youki's commit, and the versions and SHA-256 of the C libraries youki links |
+| `rootfs.env` | Fixed build time (`SOURCE_DATE_EPOCH`), file system UUIDs, CA bundle checksum, containerd and youki versions with their SHA-256, youki's commit, and the versions and SHA-256 of the C libraries youki links |
 | `Dockerfile` | Build environment: `rust` image pinned by digest (same Rust as `rust-toolchain.toml`); erofs-utils, curl, ca-certificates (the image's CA bundle), musl-tools (`musl-gcc` for the C part of ring, the crypto under `hafen-init`'s rustls, and for youki's C libraries), youki's build tools, and for the test images busybox-static and e2fsprogs, from a fixed snapshot.debian.org date |
 | `scripts/build.sh` | The build (runs in the container): compile `hafen-init`, fetch and verify containerd, build youki (`scripts/youki.sh`), stage the tree, `mkfs.erofs`, `fsck.erofs`; then the test images |
 | `scripts/youki.sh` | Builds youki and the C libraries it links from their pinned sources (sourced by `build.sh`) |
@@ -311,14 +311,20 @@ The same inputs give a bit-for-bit identical `rootfs.erofs`:
   paths in every build, so embedded paths match.
 - Build image pinned by digest; erofs-utils (and the test images' busybox and e2fsprogs) from
   a fixed Debian snapshot; containerd and youki pinned by version and SHA-256.
+- Some container engines add local certificates to the builder's live trust store. The build
+  runs `update-ca-certificates` in a fresh directory with empty local certificate and hook
+  directories. This keeps the builder's trust store intact. The build verifies the staged
+  bundle against `CA_BUNDLE_SHA256` in `rootfs.env` before making the guest image.
 - `mkfs.erofs` gets a fixed build time for the superblock and every inode (`-T`, `--all-time`),
   a fixed UUID (`-U`), root ownership for every file (`--all-root`) and no xattrs (`-x-1`).
   Directory entries are sorted by erofs itself.
 - Locale, time zone and umask are fixed.
 
 `--verify` runs a second build with a different number of jobs (cargo and mkfs workers) and
-compares the images (`rootfs.erofs` and both test images). The `Guest rootfs` CI workflow does the same on every change to the rootfs,
-`hafen-init`, `hafen-guest-api` or the toolchain, and uploads the image as an artifact.
+compares `rootfs.erofs`, `data.ext4`, `selftest.erofs` and `selftest.tar`. The `Guest rootfs`
+CI workflow does the same on every change to the rootfs, `hafen-init`, `hafen-guest-api`
+or the toolchain. It uploads all four files, their checksums and the file manifest.
+After unpacking the artifact, run `shasum -c rootfs.erofs.sha256 data.ext4.sha256 selftest.sha256`.
 
 The image hash changes with every change to `hafen-init`, so the reference below documents one
 point in time; CI is what enforces reproducibility.
@@ -333,7 +339,7 @@ Built with Rust 1.100.1 and erofs-utils 1.8.6 on an Apple Silicon Mac with OrbSt
 `--verify` compared independent builds with eight and four jobs. All four images matched byte for byte.
 
 ```
-72a4b62641e4040511d9c2f70b482a1ad4088d614a196d3b10a725923a92124a  rootfs.erofs
+0114e1d0ab710442a86cb5dfae3cb7da8152ad776930413bdc210c28df43fd56  rootfs.erofs
 73214bfbf76e43aefaddd5e44baa15181b987de68dd8ffc9e5a7b193cbe2497e  data.ext4
 ```
 
@@ -341,9 +347,9 @@ Built with Rust 1.100.1 and erofs-utils 1.8.6 on an Apple Silicon Mac with OrbSt
 
 | Metric | Value |
 |---|---|
-| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 29.0 MiB (30 445 568 bytes); 29.0 MiB (30 408 704 bytes) with the youki release binary (before #36), 28.2 MiB (29 548 544 bytes) before #129, 28.0 MiB (29 351 936 bytes) before #42, 28.0 MiB (29 335 552 bytes) before #41, 28.0 MiB (29 323 264 bytes) before #113, 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
+| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 29.0 MiB (30 441 472 bytes), 29.0 MiB (30 408 704 bytes) with the youki release binary (before #36), 28.2 MiB (29 548 544 bytes) before #129, 28.0 MiB (29 351 936 bytes) before #42, 28.0 MiB (29 335 552 bytes) before #41, 28.0 MiB (29 323 264 bytes) before #113, 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
 | `hafen-init` in it, uncompressed | 3.41 MiB (3 574 264 bytes; rustls and ring for registry connections, #129); 2.19 MiB (2 294 704 bytes) before #129, 1.88 MiB (1 967 816 bytes) before #42 |
-| `/etc/ssl/certs/ca-certificates.crt`, uncompressed | 218 KiB (222 849 bytes) |
+| `/etc/ssl/certs/ca-certificates.crt`, uncompressed | 217 KiB (222 073 bytes, 148 roots) |
 | `containerd`, uncompressed | 35.6 MiB (37 365 800 bytes) |
 | `containerd-shim-runc-v2`, uncompressed | 7.7 MiB (8 061 088 bytes) |
 | `youki`, uncompressed | 7.0 MiB (7 291 528 bytes) built from source; the release binary had 7.0 MiB (7 291 448 bytes) |
@@ -365,8 +371,10 @@ xtask bench-vm` on a Mac measures the effect of starting containerd on the cold 
 1. Rust: when `rust-toolchain.toml` changes, update the `rust` tag, digest and
    `RUSTUP_TOOLCHAIN` in the `Dockerfile` in the same PR. Dependabot only proposes new digests of
    the same tag.
-2. erofs-utils and the CA certificates: update `SNAPSHOT` in the `Dockerfile` (a newer snapshot
-   is also how the CA bundle gets updated).
+2. Update erofs-utils and the CA certificates by changing `SNAPSHOT` in the `Dockerfile`.
+   If Debian changes the enabled roots, review the certificate changes and update the
+   package version comment and `CA_BUNDLE_SHA256` in `rootfs.env`. Calculate the checksum
+   from the isolated bundle produced by `scripts/build.sh`.
 3. containerd, youki: update the version and SHA-256 in `rootfs.env` (containerd: the release's
    `.sha256sum` file; youki: `sha256sum` of the tag's source archive and the tag's commit, and
    check its license; drop the source build once both patches are obsolete,
