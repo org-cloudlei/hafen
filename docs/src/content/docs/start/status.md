@@ -25,7 +25,9 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
   are kept in Docker's `json-file` format under `~/.hafen/containers`.
   [Volumes, bind mounts and tmpfs mounts](../../reference/file-sharing/#volumes-bind-mounts-and-tmpfs)
   work too: `-v`, `--mount`, `--tmpfs`, `--volumes-from` and `docker volume create`, `ls`,
-  `inspect`, `rm` and `prune`. `docker events` streams what happens to containers and images.
+  `inspect`, `rm` and `prune`. Trusted containers can also mount
+  [Hafen's Docker socket](../../reference/file-sharing/#docker-socket) at `/var/run/docker.sock`.
+  `docker events` streams what happens to containers and images.
 - [Networking](../../reference/networking/): the default `bridge` network and user-defined
   networks (`docker network create`, `ls`, `inspect`, `rm`, `prune`, `connect`, `disconnect`),
   where containers reach each other by name through the embedded DNS server; `host`, `none`

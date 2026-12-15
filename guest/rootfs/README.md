@@ -281,15 +281,15 @@ compares the images (`rootfs.erofs` and both test images). The `Guest rootfs` CI
 The image hash changes with every change to `hafen-init`, so the reference below documents one
 point in time; CI is what enforces reproducibility.
 
-Reference (2026-12-15, #42 on top of #41, #113, #39, #40, #43, #44 and #38: `hafen-init` with
-containerd supervision, the containerd relay, the stdio relay, virtiofs shares, root file system
+Reference (2026-12-15, #136 on top of #42, #41, #113, #39, #40, #43, #44 and #38: `hafen-init` with
+containerd supervision, the Docker socket, containerd and stdio relays, virtiofs shares, root file system
 reads, volume copy-up, DHCP and the data disk's online growth and discard, bridge networks with
 the embedded DNS server, the `/Users` mount point, containerd 2.4.3, youki 0.8.0, the CA bundle
 and `/etc/hosts`, Rust 1.100.1, erofs-utils 1.8.6; built on an Apple Silicon Mac, OrbStack;
 `--verify` reproducible):
 
 ```
-6cbe3ef6cd0ebb51d2bd75bc90e5e17327ae2a097a04e0a36b4181fb0a7ba53f  rootfs.erofs
+c3ec75269305a3fd488beac59e4754046d861f9ed4be6bcea5c07b529de836db  rootfs.erofs
 73214bfbf76e43aefaddd5e44baa15181b987de68dd8ffc9e5a7b193cbe2497e  data.ext4
 ```
 
@@ -297,8 +297,8 @@ and `/etc/hosts`, Rust 1.100.1, erofs-utils 1.8.6; built on an Apple Silicon Mac
 
 | Metric | Value |
 |---|---|
-| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 28.2 MiB (29 528 064 bytes); 28.0 MiB (29 351 936 bytes) before #42, 28.0 MiB (29 335 552 bytes) before #41, 28.0 MiB (29 323 264 bytes) before #113, 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
-| `hafen-init` in it, uncompressed | 2.18 MiB (2 285 600 bytes); 1.88 MiB (1 967 816 bytes) before #42 |
+| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 28.2 MiB (29 536 256 bytes); 28.0 MiB (29 351 936 bytes) before #42, 28.0 MiB (29 335 552 bytes) before #41, 28.0 MiB (29 323 264 bytes) before #113, 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
+| `hafen-init` in it, uncompressed | 2.18 MiB (2 287 680 bytes); 1.88 MiB (1 967 816 bytes) before #42 |
 | `/etc/ssl/certs/ca-certificates.crt`, uncompressed | 218 KiB (222 849 bytes) |
 | `containerd`, uncompressed | 35.6 MiB (37 365 800 bytes) |
 | `containerd-shim-runc-v2`, uncompressed | 7.7 MiB (8 061 088 bytes) |

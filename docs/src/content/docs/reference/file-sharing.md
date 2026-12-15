@@ -28,7 +28,7 @@ The `docker` CLI's mount options work as with Docker:
   resolved on the Mac first, so symbolic links work as long as they point into a share; the
   container sees the files live, and writes land on the Mac. `-v` creates a missing directory,
   `--mount type=bind` refuses a missing source as Docker does. A path outside every share (for
-  example `/opt/data`, or `/var/run/docker.sock`) fails with `Mounts denied: the path … is not
+  example `/opt/data`) fails with `Mounts denied: the path … is not
   shared from the host`; share it by starting `hafend` with `--share PATH` (shares are fixed
   while the VM runs). Relative paths (`-v ./src:/src`) are resolved by the `docker` CLI.
 - **Named volumes** (`-v data:/data`, `docker volume create`) live inside the VM, not on the
@@ -48,6 +48,21 @@ Only the `local` volume driver exists. Its options work for `type=tmpfs` and for
 shared Mac paths (`--opt type=none --opt o=bind --opt device=/Users/…`); the file system is
 mounted for each container that uses the volume, so a `tmpfs` volume is not shared between
 containers. Volumes are not shown in Finder yet.
+
+## Docker socket
+
+Mount Hafen's Docker API socket to let a trusted container manage the same engine as the Mac
+client. Both source paths below work with either bind syntax, even with `hafend --no-share`.
+Hafen uses a socket inside the VM and ignores any Mac symlink at `/var/run/docker.sock`.
+
+```sh
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock docker:cli docker ps
+docker run --rm --mount type=bind,source=/run/docker.sock,target=/var/run/docker.sock docker:cli docker ps
+```
+
+The socket is owned by root with mode `0660`. **Mounting it grants full control of Hafen**,
+including the ability to start containers and mount shared Mac files. A read-only bind still
+allows API calls that change state.
 
 ## File watchers
 

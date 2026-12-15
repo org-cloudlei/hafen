@@ -636,7 +636,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         docker_socket = %docker_socket.display(),
         "hafend started"
     );
-    tokio::spawn(reconcile_on_boot(Arc::clone(&docker), vm_status_rx.clone()));
+    start_guest_services(&docker, &vm_status_rx, guest_link.clone());
 
     let supervisor = vm_files.map(|files| spawn_vm(files, &args, vm_status, guest_link));
 
@@ -767,6 +767,45 @@ where
         events,
     )
     .map_err(|error| anyhow::anyhow!("cannot load the containers and networks: {error}"))
+}
+
+/// Start the tasks that need a running guest and the same API as the Mac listener.
+fn start_guest_services<E, R, I, N>(
+    api: &Arc<DockerApi<E, R, I, N>>,
+    status: &watch::Receiver<VmStatus>,
+    relay: containerd::GuestLink,
+) where
+    E: DockerEngine,
+    R: hafen_api_docker::ContainerRuntime,
+    I: hafen_api_docker::ImageStore,
+    N: hafen_api_docker::networks::driver::NetworkDriver,
+{
+    tokio::spawn(reconcile_on_boot(Arc::clone(api), status.clone()));
+    let mut status = status.clone();
+    let api = Arc::clone(api);
+    tokio::spawn(async move {
+        if status
+            .wait_for(|s| s.phase == Phase::Running)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        while status.borrow().phase == Phase::Running {
+            match relay.accept_docker().await {
+                Ok(stream) => hafen_api_docker::server::spawn_connection(stream, Arc::clone(&api)),
+                // PID 1 drops the spare if it cannot start a relay (e.g. at capacity).
+                // Replace that stream so the next client can still connect.
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(error) => {
+                    if status.borrow().phase == Phase::Running {
+                        tracing::warn!(%error, "guest Docker socket relay unavailable");
+                    }
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// How often reconciling is tried after the VM came up (containerd may start a moment later).

@@ -46,23 +46,30 @@ pub async fn serve<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriv
                 }
             },
         };
-        let api = Arc::clone(&api);
-        tokio::spawn(async move {
-            let service = service_fn(move |request| {
-                let api = Arc::clone(&api);
-                async move { Ok::<_, Infallible>(handle(&api, request).await) }
-            });
-            let connection = http1::Builder::new()
-                // Header names as Moby writes them (`Api-Version`), for clients that care.
-                .title_case_headers(true)
-                .serve_connection(TokioIo::new(stream), service)
-                // Attach and exec take the connection over (`hijack`).
-                .with_upgrades();
-            if let Err(error) = connection.await {
-                tracing::debug!(%error, "Docker API connection ended with an error");
-            }
-        });
+        spawn_connection(stream, Arc::clone(&api));
     }
+}
+
+/// Serve one Docker connection from the Mac listener or the guest socket relay.
+pub fn spawn_connection<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver>(
+    stream: tokio::net::UnixStream,
+    api: Arc<Api<E, R, I, N>>,
+) {
+    tokio::spawn(async move {
+        let service = service_fn(move |request| {
+            let api = Arc::clone(&api);
+            async move { Ok::<_, Infallible>(handle(&api, request).await) }
+        });
+        let connection = http1::Builder::new()
+            // Header names as Moby writes them (`Api-Version`), for clients that care.
+            .title_case_headers(true)
+            .serve_connection(TokioIo::new(stream), service)
+            // Attach and exec take the connection over (`hijack`).
+            .with_upgrades();
+        if let Err(error) = connection.await {
+            tracing::debug!(%error, "Docker API connection ended with an error");
+        }
+    });
 }
 
 async fn handle<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver>(

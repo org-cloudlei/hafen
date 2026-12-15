@@ -597,11 +597,19 @@ fn docker_json(
 /// Creates, starts, waits for and removes a container `name` from `image` that exits with 3;
 /// returns its exit code.
 fn run_container(socket: &Path, image: &str, name: &str) -> i64 {
+    run_config(
+        socket,
+        &serde_json::json!({"Image": image, "Cmd": ["/bin/sh", "-c", "exit 3"]}),
+        name,
+    )
+}
+
+fn run_config(socket: &Path, config: &serde_json::Value, name: &str) -> i64 {
     let (code, created) = docker_json(
         socket,
         "POST",
         &format!("/v1.51/containers/create?name={name}"),
-        Some(&serde_json::json!({"Image": image, "Cmd": ["/bin/sh", "-c", "exit 3"]})),
+        Some(config),
     );
     assert_eq!(code, 201, "create: {created}");
     let (code, started) = docker_request(
@@ -784,6 +792,61 @@ fn images_survive_a_hafend_restart() {
         "{report}"
     );
     second.stop();
+}
+
+/// The self-test busybox lacks Unix socket support in nc. Use curl when pulls are enabled.
+#[test]
+#[ignore = "boots a real VM and pulls curl from Docker Hub (cargo xtask vm-test)"]
+fn mounted_docker_socket_reaches_this_daemon() {
+    if env::var_os("HAFEN_TEST_NO_PULL").is_some() {
+        return;
+    }
+    let scratch = Scratch(env::temp_dir().join(format!("hafend-socket-{}", std::process::id())));
+    fs::create_dir_all(&scratch.0).expect("create scratch dir");
+    let daemon = Daemon::start(
+        &signed_hafend(&scratch.0),
+        &hafen_cli(),
+        &scratch.0,
+        "relay",
+        &[],
+    );
+    let socket = &daemon.docker_socket;
+    let (code, body) = docker_request(
+        socket,
+        "POST",
+        "/v1.51/images/create?fromImage=curlimages%2Fcurl&tag=8.12.1",
+        None,
+    );
+    let progress = String::from_utf8_lossy(&body);
+    assert!(
+        code == 200 && !progress.contains("\"error\""),
+        "pull: {code} {progress}"
+    );
+    let script = r#"
+        get() { curl -fsS --max-time 10 --unix-socket /var/run/docker.sock "http://localhost/$1"; }
+        test "$(get _ping)" = OK
+        get containers/json | grep -q "/$PROBE_NAME"
+    "#;
+    for (name, mount) in [
+        (
+            "socket-bind",
+            serde_json::json!({"Binds": ["/var/run/docker.sock:/var/run/docker.sock"]}),
+        ),
+        (
+            "socket-mount",
+            serde_json::json!({"Mounts": [{
+                "Type": "bind", "Source": "/run/docker.sock", "Target": "/var/run/docker.sock"
+            }]}),
+        ),
+    ] {
+        let config = serde_json::json!({
+            "Image": "curlimages/curl:8.12.1", "User": "0",
+            "Entrypoint": ["/bin/sh"], "Cmd": ["-ec", script],
+            "Env": [format!("PROBE_NAME={name}")], "HostConfig": mount
+        });
+        assert_eq!(run_config(socket, &config, name), 0, "{}", daemon.logs());
+    }
+    daemon.stop();
 }
 
 /// Name of the image in the self-test tar (`HAFEN_TEST_IMAGE`).
