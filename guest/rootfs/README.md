@@ -207,7 +207,11 @@ How containers run: client → containerd (gRPC on `/run/containerd/containerd.s
 `containerd-shim-runc-v2` → `runc` = youki → container. `hafen-init` starts containerd in the
 cgroup `/system` with `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, its output on the console, and
 restarts it when it ends (100 ms back-off, doubling to 10 s, reset after a minute of uptime;
-a timer that is only armed while containerd is down). Container cgroups are created by youki
+a timer that is only armed while containerd is down), with an empty signal mask: `hafen-init`
+blocks every signal to read them from a signalfd, and a mask passed on would reach every
+container through the shim and youki (#36). Known gap: youki 0.8.0 itself ignores `SIGPIPE`
+(the Rust runtime does at start) and does not restore it before it executes the container's
+process, so containers start with `SIGPIPE` ignored, unlike Docker's. Container cgroups are created by youki
 outside `/system` (`/default/<id>` for `ctr`, `/docker/<id>` for Docker clients). At shutdown
 `hafen-init` uses that split: SIGTERM to every container process, wait for their cgroups to
 empty for most of the grace period (inotify on `cgroup.events`), `cgroup.kill` for the rest,
@@ -229,7 +233,7 @@ With `hafen.selftest=<disk>` on the kernel command line, `hafen-init` mounts tha
 `/run/selftest` after starting containerd, runs `/run/selftest/run` and powers the VM off when
 it ends (exit status 0 logs `selftest passed`). The script waits for containerd, imports the
 image (no registry, no network) and runs containers with `ctr` through the runc v2 shim and
-youki: output, exit status, PID and network namespace, seccomp (Docker's default profile
+youki: output, exit status, PID and network namespace, an empty signal mask, seccomp (Docker's default profile
 blocks `unshare` with EPERM, which works without a filter), a memory limit and `io.weight`
 in the container's cgroup, `youki list`/`youki state` showing the running container, a
 containerd restart by `hafen-init` (SIGKILL) that the running container survives, stop and

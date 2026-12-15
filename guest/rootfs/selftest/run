@@ -94,6 +94,11 @@ expect "default profile blocks unshare with EPERM" \
 expect "unconfined allows unshare" "exit 0" \
     "$(ctr run --rm "$IMAGE" unconfined-unshare sh -c 'unshare -U true 2>&1; echo "exit $?"')"
 
+# No signal is blocked in a container: PID 1 blocks every signal (it reads them from a
+# signalfd), and its services must not pass that mask on through containerd, the shim and youki.
+expect "container blocks no signal" 0000000000000000 \
+    "$(ctr run --rm "$IMAGE" sigmask awk '/^SigBlk:/ { print $2 }' /proc/self/status)"
+
 status=0
 ctr run --rm "$IMAGE" exit3 sh -c 'exit 3' || status=$?
 expect "exit status" 3 "$status"
