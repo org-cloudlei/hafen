@@ -9,7 +9,8 @@ Hafen is an open-source container platform written in Rust (engine, CLI, GPUI de
 replaces Docker Desktop and OrbStack. **`PLAN.md` is authoritative** for scope, architecture, SLOs
 and decisions (ADR-001 to ADR-011). If something here contradicts it, `PLAN.md` wins; ask instead of guessing.
 
-Status: **Phase 0 (Foundation).** Most crates are scaffolds.
+Status: **Phase 0 (Foundation) and Phase 1 (Engine MVP) in progress.** The engine, CLI and
+desktop prototype run together on an Apple Silicon Mac with `cargo xtask dev`.
 
 ## Platform: built on the Mac, for the Mac
 
@@ -29,6 +30,7 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Build host crates | `cargo build` |
 | Test one crate | `cargo nextest run -p <crate>` |
 | Run the CLI | `cargo run -p hafen-cli -- doctor --json` |
+| Open the local desktop prototype | `cargo xtask dev [--release]` (Apple Silicon Mac, builds `target/Hafen.app`, connects to an existing daemon or starts a signed foreground daemon with guest files from `target/`, builds missing guest files using Docker. Rebuild the rootfs after guest changes. Ctrl-C stops the daemon started by this command.) |
 | Sign + start the daemon | `cargo xtask sign && target/debug/hafend` (boots the VM from `~/.hafen/vm/{Image,rootfs.erofs}` with the persistent data disk `~/.hafen/vm/data.img` (created from `data.ext4` on first start; `--data-size 64G`, `--data-disk`, `--data-template`, `--no-data-disk`); keeps its state in `~/.hafen/state/hafen.db`, `--state <PATH>` elsewhere; override with `--kernel`/`--rootfs`, `--initramfs <cpio>` boots the test initramfs instead, `--no-vm` serves the API only, `--insecure-registry <host:port>` pulls from an HTTP registry; shares `/Users` over virtiofs by default: `--share PATH[:ro]` (repeatable) replaces it, `--no-share` disables sharing, `--no-file-events` the `FSEvents` → inotify bridge; container logs go to `~/.hafen/containers`, `--containers-dir`/`HAFEN_CONTAINERS_DIR` overrides it; the guest's MAC address is kept in `~/.hafen/vm/mac-address`, `--mac-file PATH` uses another file; `--route-helper` routes container networks from the Mac through the route helper, if installed) |
 | Install the guest files for `hafend` | `cargo xtask install-vm` (builds kernel + rootfs, installs them and the data disk template `data.ext4` atomically into `~/.hafen/vm`, never touches `data.img`; `--data <path>` a given template; `--no-build` installs the existing `target/` files, `--kernel`/`--rootfs <path>` given ones) |
 | Measure hafend's idle memory and CPU | `cargo xtask sign --release && bench/idle-memory.sh` (VM running, 60 s idle; results in `bench/memory.md`) |

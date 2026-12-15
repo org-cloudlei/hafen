@@ -3,21 +3,26 @@ title: Project status
 description: What Hafen can do today and what is planned for v1.0.
 ---
 
-Hafen is in **Phase 0 (Foundation)**: workspace, CI and tooling are in place, and work on the
-engine and desktop app is starting. The authoritative plan, with scope, architecture, goals and
-roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
+Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Work on
+**Phase 0 (Foundation)** and **Phase 1 (Engine MVP)** is ongoing. Follow
+[Getting started](../getting-started/) to run a development build. The roadmap is in
+[PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 
 ## Works today
 
-- Building Hafen from source on an Apple Silicon Mac.
+- `cargo xtask dev` builds Hafen from source, starts a local engine if needed and opens the
+  Mac app. The app shows engine and VM status, lists containers, and lets you start, stop
+  and restart a container or follow its logs. Use the Docker CLI to create a container.
+  Closing the app leaves the engine and containers running.
 - `hafen doctor`: checks whether the system is supported.
 - `hafen status`: queries the `hafend` daemon over its gRPC API.
 - `hafen bench`: benchmarks installed container engines through their Docker API.
 - The Docker Engine API on `~/.hafen/run/docker.sock`: `docker version` and `docker info` work
   against `hafend`, and so do the image commands: `docker login`, `docker pull` (Docker Hub and
-  private registries), `docker save`, `docker load`, `docker import` (a root file system
-  tarball from a file, stdin or a URL; plain, gzip, zstd, xz or bzip2; with `--change` and
-  `--message`), `docker images` (with Docker's sizes), `docker image inspect`, `docker tag`
+  private registries, including `docker pull --all-tags`), `docker save`, `docker load`,
+  `docker import` (a root file system tarball from a file, stdin or a URL in plain, gzip, zstd,
+  xz or bzip2 format, with `--change` and `--message`), `docker images` (with Docker's sizes),
+  `docker image inspect`, `docker tag`
   and `docker rmi`. The container commands work as well:
   `docker run` (also `-it` with a terminal and `-d`, and `--restart` with every restart policy),
   `docker start -a`, `docker stop`, `docker kill`, `docker restart`, `docker wait`,
@@ -45,8 +50,7 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
   that survives restarts and gives space back to the Mac when images are deleted.
 - Underneath: a minimal guest kernel and root file system that `hafend` boots in a
   Virtualization.framework VM. Inside it, the init process starts containerd with youki as the
-  container runtime; so far only a development self-test runs containers there.
-
+  container runtime.
 - A [Moby compatibility dashboard](../../compatibility/moby/): Docker's own integration tests
   against Hafen, per API area.
 
@@ -55,7 +59,7 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 - An installer or Homebrew cask.
 - The rest of the Docker Engine API: `docker cp`, `docker stats`,
   `docker push`.
-- IPv6 container networks, local domains, Kubernetes, the desktop app and the MCP server.
+- IPv6 container networks, local domains, Kubernetes and the MCP server.
 
 ## Planned for v1.0
 

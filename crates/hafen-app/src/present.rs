@@ -16,7 +16,7 @@ pub(crate) struct Headline {
 }
 
 /// How to start the daemon from a checkout (shown while it is not running).
-pub(crate) const START_HINT: &str = "cargo xtask sign && target/debug/hafend";
+pub(crate) const START_HINT: &str = "cargo xtask dev";
 
 #[must_use]
 pub(crate) fn headline(snapshot: &Snapshot) -> Headline {

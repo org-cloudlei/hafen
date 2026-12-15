@@ -3,11 +3,9 @@ title: Getting started
 description: Build Hafen from source on an Apple Silicon Mac and run the commands that work today.
 ---
 
-:::caution[Phase 0: no release yet]
-Hafen is in its foundation phase. There is **no installer, no Homebrew cask and no container
-engine yet**: `docker run` does not go through Hafen today. This page shows how to build Hafen
-from source and try the parts that already work. The planned user experience is described in
-[Project status](../status/).
+:::caution[Development build]
+Hafen has no installer or Homebrew cask yet. Use a disposable workload while testing the
+engine. See [Project status](../status/) for current limitations.
 :::
 
 ## Requirements
@@ -18,6 +16,8 @@ from source and try the parts that already work. The planned user experience is 
 - [rustup](https://rustup.rs). The Rust version is pinned in the repository and installed
   automatically on the first build.
 - [Homebrew](https://brew.sh) for the development tools.
+- A Docker CLI and a running Docker-compatible engine such as OrbStack for the first
+  Linux guest build.
 
 Linux and Windows hosts are planned after v1.0, see [System requirements](../../reference/requirements/).
 
@@ -27,11 +27,27 @@ Linux and Windows hosts are planned after v1.0, see [System requirements](../../
 git clone https://github.com/org-cloudlei/hafen.git
 cd hafen
 brew bundle          # development tools (cargo-nextest, cargo-deny, ...)
-cargo build          # builds the host crates, including the hafen CLI and the hafend daemon
+cargo xtask dev      # open Hafen and start a local daemon if needed
 ```
 
-The binaries end up in `target/debug/`. The examples below use `cargo run`, which builds on
-demand.
+The first run builds missing guest files under `target/`. Later launches reuse those files.
+The command signs `hafend` locally and opens `target/Hafen.app`. A running daemon is reused.
+Closing the app leaves the engine running. Ctrl-C in the terminal that started the engine
+shuts it down. Its [data disk](../../reference/storage/) persists across launches.
+
+## Run a container
+
+In another terminal, try a short command and a web server. The examples select Hafen
+for one command at a time, leaving your Docker context unchanged.
+
+```sh
+DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker run --rm alpine echo "Hello from Hafen"
+DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker run -d --rm --name hafen-demo -p 127.0.0.1:8080:80 nginx:alpine
+curl http://127.0.0.1:8080
+DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker stop hafen-demo
+```
+
+Pick another host port if 8080 is already in use.
 
 ## Check your system: `hafen doctor`
 
@@ -47,12 +63,13 @@ command also accepts `--json`:
 cargo run -p hafen-cli -- doctor --json
 ```
 
-## Start the daemon and query it: `hafen status`
+## Check the daemon
 
-The daemon `hafend` must be signed with the Virtualization.framework entitlement, so build and
-start it through `xtask` rather than plain `cargo run`:
+For a terminal-only session, install the guest files and sign the daemon with the
+Virtualization.framework entitlement. Skip this step if `cargo xtask dev` is running.
 
 ```sh
+cargo xtask install-vm
 cargo xtask sign && target/debug/hafend
 ```
 
@@ -70,7 +87,7 @@ daemon is not reachable.
 ## Use the `docker` CLI: the Docker Engine API
 
 `hafend` also serves the Docker Engine API, on `~/.hafen/run/docker.sock` (or
-`$HAFEN_DOCKER_SOCKET`). So far it answers `docker version` and `docker info`:
+`$HAFEN_DOCKER_SOCKET`). Query the engine with:
 
 ```sh
 DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker info
