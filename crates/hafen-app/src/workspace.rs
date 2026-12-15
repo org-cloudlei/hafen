@@ -737,6 +737,14 @@ impl Workspace {
                             }),
                     ),
             )
+            .child(
+                label(
+                    "empty-hint",
+                    "Then open http://localhost:8080 (published on this Mac's loopback only).",
+                )
+                .text_size(px(Type::CAPTION))
+                .text_color(c.text_faint),
+            )
             .into_any_element()
     }
 
@@ -1646,7 +1654,7 @@ mod tests {
             has(
                 &n,
                 "Label",
-                "DOCKER_HOST=unix:///tmp/hafen-app-test/docker.sock docker run -d --name hello -p 8080:80 nginx:alpine"
+                "DOCKER_HOST=unix:///tmp/hafen-app-test/docker.sock docker run -d --name hello -p 127.0.0.1:8080:80 nginx:alpine"
             ),
             "{n:?}"
         );

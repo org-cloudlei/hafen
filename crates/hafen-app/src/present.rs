@@ -173,7 +173,7 @@ pub(crate) fn docker_example(docker_socket: &std::path::Path) -> String {
     } else {
         format!("'unix://{}'", path.replace('\'', r"'\''"))
     };
-    format!("DOCKER_HOST={host} docker run -d --name hello -p 8080:80 nginx:alpine")
+    format!("DOCKER_HOST={host} docker run -d --name hello -p 127.0.0.1:8080:80 nginx:alpine")
 }
 
 /// `100000` → `100,000`.
@@ -339,7 +339,7 @@ mod tests {
     fn docker_example_is_shell_safe() {
         assert_eq!(
             docker_example(std::path::Path::new("/Users/a/.hafen/run/docker.sock")),
-            "DOCKER_HOST=unix:///Users/a/.hafen/run/docker.sock docker run -d --name hello -p 8080:80 nginx:alpine"
+            "DOCKER_HOST=unix:///Users/a/.hafen/run/docker.sock docker run -d --name hello -p 127.0.0.1:8080:80 nginx:alpine"
         );
         assert!(
             docker_example(std::path::Path::new("/tmp/my dir/it's.sock"))
