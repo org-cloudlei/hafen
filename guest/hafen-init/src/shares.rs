@@ -109,6 +109,26 @@ fn normalized_absolute(path: &str) -> Option<PathBuf> {
     (clean && !dotted).then(|| parsed.components().collect())
 }
 
+/// Image directories that only exist as mount points for shares (`guest/rootfs/scripts/build.sh`)
+/// and may get a tmpfs. Never a system directory: a tmpfs on `/var` would hide the data disk.
+const TMPFS_BASES: &[&str] = &["/Users"];
+
+/// Where a tmpfs makes a missing mount point creatable on the read-only root: `/Users` if the
+/// mount point lies below it and `/Users` is the closest existing ancestor (still the bare image
+/// directory). `exists` answers whether a path exists in the guest. `None` for anything else, so
+/// the mount fails as before.
+///
+/// Example: sharing `/Users/me/app` without `/Users` mounts a tmpfs on `/Users` first, so the
+/// path below it can be created; the default share (`/Users` itself) never needs one.
+#[must_use]
+pub fn tmpfs_base(mount_point: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let ancestor = mount_point.ancestors().skip(1).find(|a| exists(a))?;
+    TMPFS_BASES
+        .iter()
+        .any(|base| ancestor == Path::new(base))
+        .then(|| ancestor.to_path_buf())
+}
+
 /// Mounts virtiofs devices. The real one is a `mount(2)` call (`pid1`); tests use a fake.
 pub trait Mounter {
     /// Mounts `share.tag` on `share.mount_point`, creating the mount point if it is missing.
@@ -164,8 +184,9 @@ impl<M: Mounter> Shares<M> {
         &self.mounted
     }
 
-    /// Mounts `shares` in order. A share already mounted the same way is skipped; one whose mount
-    /// point is taken by another share is a conflict. Shares before a failing one stay mounted.
+    /// Mounts `shares`, those closer to `/` first (so `/Users` never hides a share below it). A
+    /// share already mounted the same way is skipped; one whose mount point is taken by another
+    /// share is a conflict. Shares before a failing one stay mounted.
     ///
     /// # Errors
     ///
@@ -174,11 +195,12 @@ impl<M: Mounter> Shares<M> {
         if shares.is_empty() {
             return Err(ShareError::Invalid("no shares to mount".into()));
         }
-        let shares = shares
+        let mut shares = shares
             .iter()
             .map(Share::from_wire)
             .collect::<Result<Vec<_>, _>>()
             .map_err(ShareError::Invalid)?;
+        shares.sort_by_key(|s| s.mount_point.components().count());
         for share in shares {
             if let Some(existing) = self
                 .mounted
@@ -337,6 +359,33 @@ mod tests {
         let mut table = Shares::new(FakeMounter::default());
         table.mount(shares).expect("mount");
         table
+    }
+
+    #[test]
+    fn mounts_shallow_shares_first() {
+        let table = mounted(&[
+            wire("deep", "/Users/me/app"),
+            wire("users", "/Users"),
+            wire("other", "/Users/me/lib/x"),
+        ]);
+        assert_eq!(table.mounter.mounted, ["users", "deep", "other"]);
+    }
+
+    #[test]
+    fn tmpfs_base_is_only_the_bare_users_directory() {
+        let image = |p: &Path| p == Path::new("/") || p == Path::new("/Users");
+        assert_eq!(
+            tmpfs_base(Path::new("/Users/me/.hafen/bench"), image),
+            Some(PathBuf::from("/Users"))
+        );
+        // Not in the image at all: no tmpfs on `/`.
+        assert_eq!(tmpfs_base(Path::new("/Volumes/disk"), image), None);
+        // System directories never get one (a tmpfs on /var would hide /var/lib).
+        let system = |p: &Path| image(p) || p == Path::new("/var");
+        assert_eq!(tmpfs_base(Path::new("/var/folders/x"), system), None);
+        // The closest existing ancestor lies deeper: a tmpfs would hide its contents.
+        let deeper = |p: &Path| image(p) || p == Path::new("/Users/me");
+        assert_eq!(tmpfs_base(Path::new("/Users/me/app"), deeper), None);
     }
 
     #[test]

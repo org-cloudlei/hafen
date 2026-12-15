@@ -722,8 +722,27 @@ struct Virtiofs;
 
 impl Mounter for Virtiofs {
     fn mount(&mut self, share: &Share) -> io::Result<()> {
-        // Fails on the read-only root unless the mount point is in the image or on a tmpfs.
-        fs::create_dir_all(&share.mount_point)?;
+        // Fails on the read-only root unless the mount point is in the image or on a tmpfs: a
+        // share below `/Users` (without `/Users` itself) gets a tmpfs on `/Users` first.
+        if let Err(error) = fs::create_dir_all(&share.mount_point) {
+            let base = crate::shares::tmpfs_base(&share.mount_point, std::path::Path::exists);
+            // Only the bare image directory: never over a share already mounted there (a
+            // read-only `/Users` share also fails with EROFS).
+            let Some(base) = base.filter(|base| {
+                error.raw_os_error() == Some(Errno::EROFS as i32) && on_root_fs(base)
+            }) else {
+                return Err(error);
+            };
+            mount(
+                Some("tmpfs"),
+                &base,
+                Some("tmpfs"),
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                Some("mode=0755,size=1m"),
+            )?;
+            info!(path = %base.display(), "tmpfs for share mount points");
+            fs::create_dir_all(&share.mount_point)?;
+        }
         let mut flags = MsFlags::empty();
         flags.set(MsFlags::MS_RDONLY, share.read_only);
         // Linux's virtiofs takes no cache options (only `dax`, which Virtualization.framework
@@ -742,6 +761,15 @@ impl Mounter for Virtiofs {
             "share mounted"
         );
         Ok(())
+    }
+}
+
+/// Whether `path` lies on the same file system as `/` (nothing is mounted on it).
+fn on_root_fs(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (fs::metadata(path), fs::metadata("/")) {
+        (Ok(path), Ok(root)) => path.dev() == root.dev(),
+        _ => false,
     }
 }
 

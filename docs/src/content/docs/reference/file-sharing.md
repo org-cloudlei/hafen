@@ -14,7 +14,7 @@ under your home directory can be bind-mounted. Change it with:
 
 | Option | Effect |
 |---|---|
-| `--share PATH` | Share `PATH` instead of `/Users` (repeatable; absolute paths only, not `/`). |
+| `--share PATH` | Share `PATH` instead of `/Users` (repeatable; absolute paths only, not `/`). A directory below `/Users` (such as `~/code`) works on its own; paths outside `/Users` that do not exist in the VM (`/opt/data`, `/Volumes/…`) cannot be shared yet. |
 | `--share PATH:ro` | Share `PATH` read-only. |
 | `--no-share` | Share nothing. |
 | `--no-file-events` | Do not forward file changes into the VM (see below). |
