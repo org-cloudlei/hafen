@@ -40,8 +40,7 @@ use crate::images::{
 use hafen_containerd::Containerd;
 use hafen_containerd::services::containers::v1::ListContainersRequest;
 use hafen_containerd::services::images::v1::{
-    CreateImageRequest, DeleteImageRequest, GetImageRequest, Image, ListImagesRequest,
-    UpdateImageRequest,
+    CreateImageRequest, DeleteImageRequest, Image, ListImagesRequest, UpdateImageRequest,
 };
 use hafen_containerd::services::snapshots::v1::{StatSnapshotRequest, UsageRequest};
 use tonic::{Code, Status};
@@ -367,19 +366,21 @@ impl ContainerdImages {
 
     /// The record named `name` (a full reference), if any.
     async fn get(&self, name: &str) -> Result<Option<Image>, Status> {
-        let name = name.to_owned();
-        let result = self
-            .containerd
-            .retry(|containerd| {
-                let name = name.clone();
-                async move { containerd.images().get(GetImageRequest { name }).await }
-            })
-            .await;
-        match result {
-            Ok(response) => Ok(response.into_inner().image),
-            Err(status) if status.code() == Code::NotFound => Ok(None),
-            Err(status) => Err(status),
+        super::image::get(&self.containerd, name).await
+    }
+
+    /// Inspecting or tagging reads the content. Saving and deleting operate on names and
+    /// must never silently pick another tag just because it has the same digest.
+    async fn source(&self, name: &str) -> Result<Vec<Entry>, ImageError> {
+        if !name.contains('@') {
+            return self.find(name).await.map(|(found, _)| found);
         }
+        let image = super::image::named_image(&self.containerd, name)
+            .await
+            .map_err(|s| image_error(&s))?
+            .ok_or_else(|| ImageError::no_such_image(name))?;
+        let resolved = self.resolve(&image).await.map_err(|s| image_error(&s))?;
+        Ok(vec![Entry { image, resolved }])
     }
 
     /// The image `name` refers to, as Docker looks it up: a reference (tag `latest` if none), a
@@ -642,7 +643,7 @@ impl ContainerdImages {
     }
 
     async fn tag_image(&self, source: &str, target: Reference) -> Result<(), ImageError> {
-        let (found, _) = self.find(source).await?;
+        let found = self.source(source).await?;
         self.put(Image {
             name: target.to_string(),
             labels: HashMap::new(),
@@ -700,7 +701,7 @@ impl ImageStore for ContainerdImages {
     }
 
     async fn inspect(&self, name: &str) -> Result<ImageInspect, ImageError> {
-        let (found, _) = self.find(name).await?;
+        let found = self.source(name).await?;
         let all = self.same_id(&found[0].resolved.id).await?;
         Ok(Self::inspect_entries(if all.is_empty() {
             &found

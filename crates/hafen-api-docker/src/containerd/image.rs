@@ -6,13 +6,16 @@
 
 use hafen_containerd::Containerd;
 use hafen_containerd::services::content::v1::{InfoRequest, ReadContentRequest};
-use hafen_containerd::services::images::v1::{GetImageRequest, ListImagesRequest};
+use hafen_containerd::services::images::v1::{
+    GetImageRequest, Image as ImageRecord, ListImagesRequest,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use tonic::{Code, Status};
 
 use super::reference;
 use crate::containers::runtime::{Image, ImageConfig};
+use crate::images::Reference;
 
 /// The platform containers run on.
 pub const OS: &str = "linux";
@@ -84,10 +87,10 @@ pub async fn resolve(
     containerd: &Containerd,
     reference: &str,
 ) -> Result<Option<ResolvedImage>, Status> {
-    if let Some(name) = reference::normalize(reference)
-        && let Some(image) = get(containerd, &name).await?
-    {
-        return resolve_target(containerd, name, image).await.map(Some);
+    if let Some(image) = named_image(containerd, reference).await? {
+        return resolve_target(containerd, image.name.clone(), image)
+            .await
+            .map(Some);
     }
     let Some(prefix) = reference::id_prefix(reference) else {
         return Ok(None);
@@ -119,10 +122,45 @@ pub async fn resolve(
         .map(Some)
 }
 
-async fn get(
+/// A digest pins the content within a repository. The tag is only a hint, and the local
+/// record may have been stored under a tag, a digest, or both. Use the record's actual
+/// name when creating the container so containerd can keep track of the reference.
+pub(super) async fn named_image(
     containerd: &Containerd,
     name: &str,
-) -> Result<Option<hafen_containerd::services::images::v1::Image>, Status> {
+) -> Result<Option<ImageRecord>, Status> {
+    if name.contains('@') {
+        let Ok(reference) = Reference::parse(name) else {
+            return Ok(None);
+        };
+        let Some(digest) = reference.digest() else {
+            return Ok(None);
+        };
+        let repository = reference.name();
+        let response = containerd
+            .retry(|c| async move {
+                c.images()
+                    .list(ListImagesRequest {
+                        filters: vec![format!("target.digest=={digest}")],
+                    })
+                    .await
+            })
+            .await?;
+        return Ok(response.into_inner().images.into_iter().find(|image| {
+            image.target.as_ref().is_some_and(|t| t.digest == digest)
+                && Reference::parse(&image.name).is_ok_and(|stored| stored.name() == repository)
+        }));
+    }
+    let Some(name) = reference::normalize(name) else {
+        return Ok(None);
+    };
+    get(containerd, &name).await
+}
+
+pub(super) async fn get(
+    containerd: &Containerd,
+    name: &str,
+) -> Result<Option<ImageRecord>, Status> {
     let result = containerd
         .retry(|c| {
             let name = name.to_owned();

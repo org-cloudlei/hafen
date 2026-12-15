@@ -165,6 +165,34 @@ async fn load(api: &TestApi, tar: Vec<u8>) -> (StatusCode, String) {
     call_text(api, request).await
 }
 
+/// The local record is stored by tag alone. Both forms of digest pin must work offline.
+async fn pinned_images(api: &TestApi, id: &str) {
+    for reference in [format!("hafen.test/selftest@{id}"), format!("{IMAGE}@{id}")] {
+        let (status, body) = call(api, Method::GET, &format!("/images/{reference}/json")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["Id"], id);
+    }
+    let (status, _) = call(
+        api,
+        Method::GET,
+        &format!("/images/hafen.test/unrelated@{id}/json"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = call(
+        api,
+        Method::POST,
+        &format!("/images/{IMAGE}@{id}/tag?repo=local/pinned&tag=test"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, copy) = call(api, Method::GET, "/images/local/pinned:test/json").await;
+    assert_eq!(status, StatusCode::OK, "{copy}");
+    assert_eq!(copy["Id"], id);
+    let (status, _) = call(api, Method::DELETE, "/images/local/pinned:test").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
 /// Load, list, inspect, tag and every `rmi` case, on the self-test image.
 async fn local_images(api: &TestApi, tar: Vec<u8>) {
     let loaded = Instant::now();
@@ -206,6 +234,7 @@ async fn local_images(api: &TestApi, tar: Vec<u8>) {
     let layers = inspect["RootFS"]["Layers"].as_array().expect("layers");
     assert_ne!(layers.len(), 0, "{inspect}");
 
+    pinned_images(api, &id).await;
     save_round_trip(api, &id).await;
 
     // A second name; the image is then found by an id prefix with both names.
