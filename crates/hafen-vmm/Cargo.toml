@@ -33,6 +33,9 @@ objc2-virtualization = { workspace = true, features = [
   "VZFileHandleSerialPortAttachment",
   "VZLinuxBootLoader",
   "VZMemoryBalloonDeviceConfiguration",
+  "VZNATNetworkDeviceAttachment",
+  "VZNetworkDeviceAttachment",
+  "VZNetworkDeviceConfiguration",
   "VZSerialPortAttachment",
   "VZSerialPortConfiguration",
   "VZSocketDevice",
@@ -42,6 +45,7 @@ objc2-virtualization = { workspace = true, features = [
   "VZVirtioBlockDeviceConfiguration",
   "VZVirtioConsoleDeviceSerialPortConfiguration",
   "VZVirtioEntropyDeviceConfiguration",
+  "VZVirtioNetworkDeviceConfiguration",
   "VZVirtioSocketConnection",
   "VZVirtioSocketDevice",
   "VZVirtioSocketDeviceConfiguration",
@@ -56,11 +60,17 @@ anyhow.workspace = true
 clap.workspace = true
 hafen-core.workspace = true
 hafen-guest-api = { workspace = true, features = ["client"] }
+hafen-netbench.workspace = true
 serde_json.workspace = true
 
 # VM cold start and wake benchmark; needs the entitlement, run it with `cargo xtask bench-vm`.
 [[bench]]
 name = "vm"
+harness = false
+
+# Network throughput benchmark; needs the entitlement, run it with `cargo xtask bench-net`.
+[[bench]]
+name = "net"
 harness = false
 
 [lints]

@@ -380,3 +380,108 @@ fn wakes_from_a_fresh_save_every_time() {
         "a restored guest answers within 1 s, slowest took {slowest:?}"
     );
 }
+
+/// A NAT network device (`Network::Nat`) end to end: the test-only `hafen-netbench` initramfs
+/// (`cargo xtask vm-test` builds it) gets an address by DHCP from Virtualization.framework, and
+/// the host reaches the guest's TCP server through a port that `hafen-init` publishes with
+/// nftables DNAT, and directly.
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the netbench initramfs and the entitlement (cargo xtask vm-test)"]
+fn reaches_a_published_port_over_the_nat_network() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+
+    use hafen_guest_api::v1::{PortMapping, PortProtocol};
+    use hafen_netbench::protocol::{self, Command};
+    use hafen_vmm::Network;
+
+    const PUBLISHED: u16 = 8080;
+    const BYTES: u64 = 4 * 1024 * 1024;
+
+    let scratch = Scratch::new("nat");
+    let console = scratch.0.join("console.log");
+    let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
+    let root = GuestRoot::Initramfs(env_path("HAFEN_NETBENCH_INITRAMFS"));
+    let mut config = config(&root, debug_cmdline());
+    config.network = Network::Nat;
+    config.console = ConsoleOutput::File(console.clone());
+    let vm = hypervisor.create_vm(&config).expect("create VM");
+    vm.start().expect("start");
+    let fail = |what: &str, error: &dyn std::fmt::Display| -> ! {
+        panic!(
+            "{what}: {error}\n--- console ---\n{}",
+            console_log(&console)
+        )
+    };
+
+    // hafen-init is PID 1 even though hafen-netbench is /init.
+    let mut client = connect(&vm);
+
+    // The guest's address, once DHCP is done.
+    let deadline = Instant::now() + BOOT_TIMEOUT;
+    let mut info = loop {
+        match vm.connect_vsock(u32::from(protocol::PORT)) {
+            Ok(stream) => break stream,
+            Err(error) if Instant::now() > deadline => fail("netbench vsock", &error),
+            Err(_) => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    info.set_read_timeout(Some(BOOT_TIMEOUT))
+        .expect("read timeout");
+    info.write_all(&Command::Info.encode()).expect("send Info");
+    let mut line = String::new();
+    BufReader::new(info)
+        .read_line(&mut line)
+        .expect("read the Info answer");
+    let address: Ipv4Addr =
+        protocol::parse_info_reply(&line).unwrap_or_else(|e| fail("guest address", &e));
+    eprintln!("guest address {address}");
+
+    let applied = client
+        .add_port_mappings(vec![PortMapping {
+            protocol: PortProtocol::Tcp.into(),
+            published_port: u32::from(PUBLISHED),
+            target_address: address.to_string(),
+            target_port: u32::from(protocol::PORT),
+            owner: "test".into(),
+        }])
+        .expect("publish the port");
+    assert_eq!(applied.len(), 1);
+
+    // Only the DNAT rule leads from the published port to the server; the direct port works too.
+    for port in [PUBLISHED, protocol::PORT] {
+        let target = SocketAddrV4::new(address, port).into();
+        let mut stream = TcpStream::connect_timeout(&target, BOOT_TIMEOUT)
+            .unwrap_or_else(|e| fail(&format!("TCP connect to {target}"), &e));
+        stream
+            .set_read_timeout(Some(BOOT_TIMEOUT))
+            .expect("read timeout");
+        stream
+            .write_all(&Command::Sink(BYTES).encode())
+            .expect("send Sink");
+        stream
+            .write_all(&vec![0x5a; usize::try_from(BYTES).expect("small")])
+            .expect("send data");
+        let mut count = [0; 8];
+        stream.read_exact(&mut count).expect("the guest's count");
+        assert_eq!(u64::from_be_bytes(count), BYTES, "port {port}");
+
+        let mut stream = TcpStream::connect_timeout(&target, BOOT_TIMEOUT).expect("connect");
+        stream
+            .write_all(&Command::Source(BYTES).encode())
+            .expect("send Source");
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).expect("receive");
+        assert_eq!(received.len() as u64, BYTES, "port {port}");
+    }
+
+    client
+        .shutdown(ShutdownAction::PowerOff, Duration::from_millis(500))
+        .expect("shutdown");
+    let reason = vm
+        .wait_for_stop(Some(STOP_TIMEOUT))
+        .unwrap_or_else(|e| fail("stop", &e));
+    assert_eq!(reason, StopReason::Guest);
+    let log = console_log(&console);
+    assert!(log.contains("by DHCP"), "{log}");
+}

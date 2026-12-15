@@ -56,9 +56,9 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # hafen-vmm without its macOS backend: proves the Hypervisor trait is platform-independent.
-      - run: cargo clippy -p hafen-init -p hafen-vmm --target aarch64-unknown-linux-musl --all-targets --locked -- -D warnings
+      - run: cargo clippy -p hafen-init -p hafen-netbench -p hafen-vmm --target aarch64-unknown-linux-musl --all-targets --locked -- -D warnings
       # Linux-only tests (cfg(target_os = "linux")) cannot run on the Mac, so they run here.
-      - run: cargo test -p hafen-init -p hafen-vmm --target aarch64-unknown-linux-musl --locked
+      - run: cargo test -p hafen-init -p hafen-netbench -p hafen-vmm --target aarch64-unknown-linux-musl --locked
       - run: cargo build -p hafen-init --target aarch64-unknown-linux-musl --profile dist --locked
       - run: file target/aarch64-unknown-linux-musl/dist/hafen-init | grep -q 'statically linked'
 

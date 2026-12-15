@@ -8,6 +8,7 @@ cargo run -p hafen-cli -- bench --list    # engines found, scenarios
 cargo run -p hafen-cli -- bench           # measure every reachable engine
 cargo xtask bench-vm                      # VM cold start and wake (signed, through hafen-vmm)
 bench/idle-memory.sh                      # hafend idle memory and CPU (signed release build)
+cargo xtask bench-net                     # host ↔ guest network throughput (NAT + DNAT, vsock)
 cargo run -p hafen-cli -- bench compare --base a.json --head b.json   # regression gate
 bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, then compare
 ```
@@ -18,10 +19,12 @@ bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, t
 - `vm.md`: VM cold start and wake: results, where the time goes, optimization leads
 - `idle-memory.sh`, `memory.md`: hafend's idle memory (footprint, RSS) and CPU with a running VM:
   script, results, where the memory goes
+- `network.md`: host ↔ guest network throughput: results, gap to the published-port SLO, leads
 - `sources.md`: origin of all third-party figures (vendor claims, version, hardware)
 - `hardware.md`: reference hardware of the benchmark runners
 - `results/`: local results (not versioned); pass `--output bench/results/<name>.json`
 
 The harness lives in `crates/hafen-cli/src/bench/`, the VM benchmark in
-`crates/hafen-vmm/benches/vm/`; both share `hafen_core::bench` (statistics, environment, format,
+`crates/hafen-vmm/benches/vm/`, the network benchmark in `crates/hafen-vmm/benches/net/` (guest
+side: `guest/hafen-netbench`); all share `hafen_core::bench` (statistics, environment, format,
 and the regression gate in `compare.rs` and `gate.rs`).

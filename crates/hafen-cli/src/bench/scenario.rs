@@ -119,16 +119,20 @@ async fn run_cli(cli: &Path, endpoint: &str, image: &str) -> anyhow::Result<Dura
 }
 
 /// SLOs from PLAN.md, chapter 4, that another entry point measures: `(metric, v1.0 target,
-/// command)`. The VM benchmark boots VMs through `hafen-vmm` directly, which needs the
-/// virtualization entitlement and must not be linked into the CLI (ADR-003).
+/// command)`. The VM and network benchmarks boot VMs through `hafen-vmm` directly, which needs
+/// the virtualization entitlement and must not be linked into the CLI (ADR-003).
 pub(crate) const ELSEWHERE: &[(&str, &str, &str)] = &[
     ("VM cold start to ready", "≤ 150 ms", "cargo xtask bench-vm"),
     ("Wake from sleep", "≤ 100 ms", "cargo xtask bench-vm"),
+    (
+        "Published-port throughput (host ↔ guest part, #22)",
+        "≥ 40 Gbit/s",
+        "cargo xtask bench-net",
+    ),
 ];
 
 /// SLOs from PLAN.md, chapter 4, that are not measured yet: `(metric, v1.0 target, issue)`.
 pub(crate) const PLANNED: &[(&str, &str, &str)] = &[
-    ("Published-port throughput", "≥ 40 Gbit/s", "#22"),
     ("Daemon RAM while the VM sleeps", "≤ 15 MB", "#79"),
     ("Idle CPU", "0.0 %", "#79"),
     ("Bind mount read, 1 GB (virtiofs)", "≥ 2 GB/s", "#43"),

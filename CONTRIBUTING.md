@@ -32,6 +32,7 @@ cargo xtask ci       # check everything CI checks
 | `cargo xtask initramfs` | Pack `hafen-init` into a test initramfs (cpio, built on the Mac); `hafend --initramfs <cpio>` boots it instead of the rootfs |
 | `cargo xtask vm-test [--kernel <Image>] [--rootfs <image>]` | Boot real VMs from the rootfs (and once from the initramfs) and talk to `hafen-init` over vsock, then run the signed `hafend` lifecycle test with `hafen status` (opt-in; default kernel `target/kernel/Image` from `cargo xtask kernel`, default rootfs `target/rootfs/rootfs.erofs` from `cargo xtask rootfs`, which is not rebuilt automatically) |
 | `cargo xtask bench-vm` | Measure VM cold start and wake through `hafen-vmm` (opt-in, signed; boots the rootfs, `--root initramfs` the initramfs; [bench/methodology.md](./bench/methodology.md), results in [bench/vm.md](./bench/vm.md)) |
+| `cargo xtask bench-net` | Measure host ↔ guest network throughput through `hafen-vmm` (opt-in, signed; virtio-net NAT with and without DNAT, vsock; boots the test-only `guest/hafen-netbench` initramfs; results in [bench/network.md](./bench/network.md)) |
 | `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny (not the VM boot test) |
 | `cargo xtask fmt` | Format |
 | `cd docs && npm ci && npm run dev` | Preview the documentation site (Node version in `docs/.nvmrc`, details in [docs/README.md](./docs/README.md)) |

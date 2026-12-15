@@ -45,6 +45,10 @@ Commands:
   bench-vm [--kernel <path>] [--rootfs <path>] [<benchmark options>]
                 Measure VM cold start and wake through hafen-vmm (signed, optimized build);
                 `cargo xtask bench-vm --help` lists the options, see bench/methodology.md
+  bench-net [--kernel <path>] [<benchmark options>]
+                Measure host ↔ guest network throughput (virtio-net NAT + DNAT, vsock) through
+                hafen-vmm, booting the test-only guest/hafen-netbench initramfs;
+                `cargo xtask bench-net --help` lists the options, see bench/network.md
 ";
 
 pub(crate) type Result<T = ()> = std::result::Result<T, String>;
@@ -60,7 +64,7 @@ fn main() -> ExitCode {
         Some("rootfs") => rootfs::rootfs(&args[1..]),
         Some("install-vm") => install::install_vm(&args[1..]),
         Some("sign") => sign(args.iter().any(|a| a == "--release")),
-        Some(command @ ("initramfs" | "vm-test" | "bench-vm" | "run-signed")) => {
+        Some(command @ ("initramfs" | "vm-test" | "bench-vm" | "bench-net" | "run-signed")) => {
             vm::main(command, &args[1..])
         }
         Some("-h" | "--help" | "help") | None => {
@@ -157,6 +161,8 @@ fn ci() -> Result {
         "clippy",
         "--package",
         "hafen-init",
+        "--package",
+        "hafen-netbench",
         "--package",
         "hafen-vmm",
         "--target",
