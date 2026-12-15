@@ -24,6 +24,16 @@ allow = [
   "Unicode-3.0",
   "Zlib",
 ]
+# Exact-version exceptions, one crate each, never a global allow. Both are pulled in by GPUI
+# 0.3.0 (PLAN.md 8.3) and cannot be avoided with its features; both are MPL-2.0 and used
+# unmodified. Where to get their source: crates/hafen-app/THIRD-PARTY-NOTICES.md.
+# - cbindgen: unconditional macOS build dependency of gpui_platform_apple (generates the Metal
+#   shaders' C header at build time); not linked into the binary.
+# - option-ext: dependency of `dirs`, used by GPUI's only macOS text system (zed-font-kit).
+exceptions = [
+  { crate = "cbindgen@0.28.0", allow = ["MPL-2.0"] },
+  { crate = "option-ext@0.2.0", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"

@@ -10,6 +10,26 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+alacritty_terminal.workspace = true
+async-channel.workspace = true
+gpui.workspace = true
+thiserror.workspace = true
+unicode-segmentation.workspace = true
+
+# v1.0 runs on macOS only (ADR-001): the platform backend and the status item are macOS-only, so
+# Linux builds of the workspace (guest jobs, cargo-deny's Linux graph) never pull in a windowing stack.
+[target.'cfg(target_os = "macos")'.dependencies]
+# Shaders compiled at startup: the Metal toolchain is a separate Xcode download (see README).
+gpui_platform = { workspace = true, features = ["runtime_shaders"] }
+tray-icon.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[features]
+# Offscreen renders of the app's own windows (`Window::render_to_image`) for visual review;
+# never part of a release build.
+render-snapshots = ["gpui/test-support", "gpui_platform/test-support"]
 
 [lints]
 workspace = true
