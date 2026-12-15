@@ -40,6 +40,11 @@ const MOBY_COMMIT: &str = "89c5e8fd66634b6128fc4c0e6f1236e2540e46e0";
 /// `GOTOOLCHAIN` and verifies it against the Go checksum database.
 const GO_VERSION: &str = "go1.24.9";
 
+/// How often one invocation's test binary is started again for the tests it did not reach
+/// after it died mid-run (a panic, `-test.timeout`, a stopped runner). Tests that started are
+/// never run again; what is left after the last restart is `blocked`.
+const MAX_RESTARTS: usize = 5;
+
 /// Docker CLI for the integration-cli tests (static Linux build, same release as Moby).
 const DOCKER_CLI_VERSION: &str = "28.5.2";
 const DOCKER_CLI_SHA256: [(&str, &str); 2] = [
@@ -109,7 +114,8 @@ Options of `run` (and `--area`/`--filter` for `list`):
                         /info, and always for Hafen)
   --no-stub             Do not stub missing setup endpoints; report them as blocking instead
   --no-build            Use the binaries of an earlier build
-  --timeout <DURATION>  Go test timeout per test binary run (default 60m)
+  --timeout <DURATION>  Go test timeout per test binary run (default 60m); a binary that dies
+                        early is started again for the tests it did not reach
   --out <DIR>           Run directory (default target/moby/runs/<date>)
   --publish             Also write docs/src/data/moby/latest.json and append history.jsonl
   --publish-reference   Write docs/src/data/moby/reference.json instead (reference engine run)
@@ -828,14 +834,9 @@ fn runner_docker(options: &Options) -> Command {
     command
 }
 
-/// Runs one invocation; streams its output into `log` and returns the records.
-fn run_invocation(
-    command: &mut Command,
-    inv: &Invocation,
-    package: &Package,
-    log: &Path,
-    src: &Path,
-) -> Result<Vec<Record>> {
+/// Runs one invocation; streams its output into `log` and returns its results and whether the
+/// binary exited successfully.
+fn run_invocation(command: &mut Command, inv: &Invocation, log: &Path) -> Result<gotest::Attempt> {
     let mut log_file =
         File::create(log).map_err(|e| format!("cannot create {}: {e}", log.display()))?;
     let mut child = command
@@ -868,18 +869,10 @@ fn run_invocation(
     let status = child
         .wait()
         .map_err(|e| format!("waiting for the tests: {e}"))?;
-    Ok(parser
-        .finish(status.success(), &inv.units)
-        .into_iter()
-        .map(|mut result| {
-            result.message = result.message.map(|m| scrub_paths(&m, src));
-            Record {
-                package: inv.package.clone(),
-                area: package.area_of(&result.name).to_owned(),
-                result,
-            }
-        })
-        .collect())
+    Ok((
+        parser.finish(status.success(), &inv.units),
+        status.success(),
+    ))
 }
 
 /// Removes machine-specific path prefixes from a message, so committed results carry no
@@ -1038,27 +1031,42 @@ fn run_tests(ctx: &RunContext<'_>, invocations: &[Invocation]) -> Result<Vec<Rec
     for (index, inv) in invocations.iter().enumerate() {
         let package = package_of(ctx.suite, &inv.package);
         eprintln!("→ {} ({} tests)", inv.package, inv.units.len());
-        let name = format!("hafen-moby-{}-{index}", std::process::id());
-        let mut command = test_command(
-            ctx.options,
-            ctx.dirs,
-            inv,
-            ctx.proxy_addr,
-            ctx.snapshotter,
-            &name,
-        );
-        let log = ctx.out.join(format!(
-            "{}-{index}.log",
-            package.binary().trim_end_matches(".test")
-        ));
-        records.extend(run_invocation(
-            &mut command,
-            inv,
-            package,
-            &log,
-            &ctx.dirs.src,
-        )?);
+        let results = gotest::run_until_covered(&inv.units, MAX_RESTARTS, |units, attempt| {
+            let run = inv.narrowed(units);
+            let suffix = if attempt == 0 {
+                format!("{index}")
+            } else {
+                format!("{index}.{attempt}")
+            };
+            let name = format!("hafen-moby-{}-{suffix}", std::process::id());
+            let mut command = test_command(
+                ctx.options,
+                ctx.dirs,
+                &run,
+                ctx.proxy_addr,
+                ctx.snapshotter,
+                &name,
+            );
+            let log = ctx.out.join(format!(
+                "{}-{suffix}.log",
+                package.binary().trim_end_matches(".test")
+            ));
+            run_invocation(&mut command, &run, &log)
+        })?;
+        records.extend(results.into_iter().map(|mut result| {
+            result.message = result.message.map(|m| scrub_paths(&m, &ctx.dirs.src));
+            Record {
+                package: inv.package.clone(),
+                area: package.area_of(&result.name).to_owned(),
+                result,
+            }
+        }));
     }
+    let selected: usize = invocations.iter().map(|inv| inv.units.len()).sum();
+    eprintln!(
+        "→ {} of {selected} selected tests have a result",
+        records.len()
+    );
     Ok(records)
 }
 
