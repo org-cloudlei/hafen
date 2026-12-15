@@ -12,12 +12,12 @@ use hafen_ui::actions::{
 };
 use hafen_ui::components::{
     Badge, Button, ButtonStyle, NavItem, NavList, NavSection, Switch, TabBar, Tone, card, field,
-    icon, key_hint, label, status_dot, step_index,
+    full_value, icon, key_hint, label, status_dot, step_index,
 };
 use hafen_ui::gpui::{
     AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    MouseButton, Role, SharedString, StatefulInteractiveElement, Subscription, Task, Window,
-    actions, div, prelude::*, px,
+    MouseButton, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Subscription, Task,
+    Window, actions, div, img, prelude::*, px,
 };
 use hafen_ui::icons::Icon;
 use hafen_ui::log_view::{Line, LogView};
@@ -127,20 +127,25 @@ pub(crate) struct Workspace {
     page: Page,
     nav_focus: FocusHandle,
     list_focus: FocusHandle,
+    list_scroll: ScrollHandle,
     tabs_focus: FocusHandle,
     selected: Option<String>,
     detail_tab: usize,
     /// The selected container's log while its Logs tab is open.
     live_log: Option<LiveLog>,
     log: Option<Entity<LogView>>,
-    filter: Entity<TextInput>,
+    inputs: Option<LabInputs>,
     terminal: Option<Entity<TerminalView>>,
-    name_input: Entity<TextInput>,
-    command_input: Entity<TextInput>,
     submitted: Option<String>,
     switch_on: bool,
     presses: u32,
     subscriptions: Vec<Subscription>,
+}
+
+struct LabInputs {
+    filter: Entity<TextInput>,
+    name: Entity<TextInput>,
+    command: Entity<TextInput>,
 }
 
 /// Where a log subscription stands.
@@ -209,26 +214,7 @@ impl Focusable for Workspace {
 
 impl Workspace {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
-        let filter = cx.new(|cx| {
-            TextInput::new("Filter log lines", "Filter lines (⌘F)", cx).with_icon(Icon::Search)
-        });
-        let name_input = cx.new(|cx| TextInput::new("Container name", "e.g. web-日本語", cx));
-        let command_input =
-            cx.new(|cx| TextInput::new("Command", "docker run --rm -it alpine sh", cx));
-        let mut subscriptions = vec![
-            cx.subscribe(&filter, |this, _, event: &TextInputEvent, cx| {
-                if let (TextInputEvent::Changed(text), Some(log)) = (event, &this.log) {
-                    let text = text.clone();
-                    log.update(cx, |log, cx| log.set_filter(&text, cx));
-                }
-            }),
-            cx.subscribe(&command_input, |this, _, event: &TextInputEvent, cx| {
-                if let TextInputEvent::Submitted(text) = event {
-                    this.submitted = Some(text.clone());
-                    cx.notify();
-                }
-            }),
-            cx.subscribe(&name_input, |_, _, _: &TextInputEvent, cx| cx.notify()),
+        let subscriptions = vec![
             cx.observe_global_in::<Shared>(window, |this, _, cx| {
                 this.keep_selection(cx);
                 cx.notify();
@@ -244,7 +230,6 @@ impl Workspace {
                 cx.notify();
             }),
         ];
-        subscriptions.shrink_to_fit();
         let nav_focus = cx.focus_handle().tab_stop(true);
         window.focus(&nav_focus, cx);
         let selected = Shared::get(cx)
@@ -256,21 +241,56 @@ impl Workspace {
         Self {
             page: Page::Overview,
             nav_focus,
+            list_scroll: ScrollHandle::new(),
             list_focus: cx.focus_handle().tab_stop(true),
             tabs_focus: cx.focus_handle().tab_stop(true),
             selected,
             detail_tab: 0,
             live_log: None,
             log: None,
-            filter,
+            inputs: None,
             terminal: None,
-            name_input,
-            command_input,
             submitted: None,
             switch_on: true,
             presses: 0,
             subscriptions,
         }
+    }
+
+    // Keep input entities and subscriptions out of the default launch path.
+    fn init_inputs(&mut self, cx: &mut Context<'_, Self>) {
+        let filter = cx.new(|cx| {
+            TextInput::new("Filter log lines", "Filter lines (⌘F)", cx).with_icon(Icon::Search)
+        });
+        let name_input = cx.new(|cx| TextInput::new("Container name", "e.g. web-日本語", cx));
+        let command_input =
+            cx.new(|cx| TextInput::new("Command", "docker run --rm -it alpine sh", cx));
+        self.subscriptions.extend([
+            cx.subscribe(&filter, |this, _, event: &TextInputEvent, cx| {
+                if let (TextInputEvent::Changed(text), Some(log)) = (event, &this.log) {
+                    let text = text.clone();
+                    log.update(cx, |log, cx| log.set_filter(&text, cx));
+                }
+            }),
+            cx.subscribe(&command_input, |this, _, event: &TextInputEvent, cx| {
+                if let TextInputEvent::Submitted(text) = event {
+                    this.submitted = Some(text.clone());
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&name_input, |_, _, _: &TextInputEvent, cx| cx.notify()),
+        ]);
+        self.inputs = Some(LabInputs {
+            filter,
+            name: name_input,
+            command: command_input,
+        });
+    }
+
+    fn inputs(&self) -> &LabInputs {
+        self.inputs
+            .as_ref()
+            .expect("show initializes lab inputs before rendering a lab page")
     }
 
     /// The stress-test log view, created on first use (generating 100,000 lines takes ~50 ms,
@@ -281,6 +301,28 @@ impl Workspace {
                 cx.new(|cx| LogView::new("Synthetic stress log", fixtures::stress_log(), cx))
             })
             .clone()
+    }
+
+    /// Menu entries carry full IDs. A stale click must never target a replacement by name.
+    pub(crate) fn reveal_container(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(index) = Shared::get(cx)
+            .snapshot
+            .containers
+            .as_deref()
+            .and_then(|list| list.iter().position(|c| c.id == id))
+        else {
+            return;
+        };
+        self.selected = Some(id.to_owned());
+        self.detail_tab = 0;
+        self.show(Page::Containers, window, cx);
+        window.focus(&self.list_focus, cx);
+        self.list_scroll.scroll_to_item(index);
     }
 
     /// Selects the container with this name and shows the given detail tab; its ID if found.
@@ -300,8 +342,7 @@ impl Workspace {
             .find(|c| c.name == name)?
             .id
             .clone();
-        self.show(Page::Containers, window, cx);
-        self.selected = Some(id.clone());
+        self.reveal_container(&id, window, cx);
         self.detail_tab = tab;
         cx.notify();
         Some(id)
@@ -310,6 +351,9 @@ impl Workspace {
     pub(crate) fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<'_, Self>) {
         if page.is_lab() && !Shared::get(cx).lab {
             return;
+        }
+        if matches!(page, Page::TextInput | Page::LogStress) && self.inputs.is_none() {
+            self.init_inputs(cx);
         }
         self.page = page;
         match page {
@@ -344,7 +388,7 @@ impl Workspace {
                     window.focus(&terminal.focus_handle(cx), cx);
                 }
             }
-            Page::TextInput => window.focus(&self.name_input.focus_handle(cx), cx),
+            Page::TextInput => window.focus(&self.inputs().name.focus_handle(cx), cx),
             Page::Overview | Page::Controls => window.focus(&self.nav_focus, cx),
         }
     }
@@ -355,6 +399,7 @@ impl Workspace {
         let list = snapshot.containers.as_deref().unwrap_or_default();
         if !list.iter().any(|c| Some(&c.id) == self.selected.as_ref()) {
             self.selected = list.first().map(|c| c.id.clone());
+            self.list_scroll.scroll_to_item(0);
         }
     }
 
@@ -375,20 +420,23 @@ impl Workspace {
             None => step_index(current, delta, list.len()),
         };
         self.selected = Some(list[next].id.clone());
+        self.list_scroll.scroll_to_item(next);
         cx.notify();
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one declarative element tree: brand, navigation, link footer"
-    )]
+    fn drag_area() -> Div {
+        div().on_mouse_down(MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+        })
+    }
+
     fn sidebar(&self, snapshot: &Snapshot, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let c = Theme::get(cx).colors.clone();
         let view = cx.entity().downgrade();
-        let containers_detail = snapshot
-            .containers
-            .as_ref()
-            .map(|list| SharedString::from(format!("{}/{}", snapshot.running(), list.len())));
         let item = |page: Page, detail: Option<SharedString>| NavItem {
             id: page.id().into(),
             label: page.title().into(),
@@ -397,11 +445,8 @@ impl Workspace {
             shortcut: Some(page.shortcut().into()),
         };
         let mut sections = vec![NavSection {
-            title: "Engine".into(),
-            items: vec![
-                item(Page::Overview, None),
-                item(Page::Containers, containers_detail),
-            ],
+            title: "".into(),
+            items: vec![item(Page::Overview, None), item(Page::Containers, None)],
         }];
         if Shared::get(cx).lab {
             sections.push(NavSection {
@@ -414,26 +459,16 @@ impl Workspace {
                 ],
             });
         }
-        let head = present::headline(snapshot);
-        let link_text: SharedString = match &snapshot.link {
-            Link::Connected => snapshot.engine.as_ref().map_or_else(
-                || "Connected".into(),
-                |e| format!("hafend {}", e.version).into(),
-            ),
-            Link::Connecting => "Connecting…".into(),
-            Link::Disconnected { retry_in, .. } => {
-                format!("Offline · retry in {} s", retry_in.as_secs()).into()
-            }
-        };
-        let link_tone = match snapshot.link {
-            Link::Connected => head.tone,
-            _ => Tone::Neutral,
+        let (link_text, link_tone) = match &snapshot.link {
+            Link::Connected => ("Connected", Tone::Success),
+            Link::Connecting => ("Connecting…", Tone::Neutral),
+            Link::Disconnected { .. } => ("Offline", Tone::Neutral),
         };
         div()
             .id("sidebar")
             .role(Role::Navigation)
             .aria_label("Sidebar")
-            .w(px(228.))
+            .w(px(184.))
             .flex_none()
             .h_full()
             .flex()
@@ -441,52 +476,19 @@ impl Workspace {
             .bg(c.surface)
             .border_r_1()
             .border_color(c.border)
-            .child(
-                // The title bar area: drag the window like a native title bar.
-                div().h(px(40.)).flex_none().on_mouse_down(
-                    MouseButton::Left,
-                    |event, window, _| {
-                        if event.click_count == 2 {
-                            window.titlebar_double_click();
-                        } else {
-                            window.start_window_move();
-                        }
-                    },
-                ),
-            )
+            .child(Self::drag_area().h(px(52.)).flex_none())
             .child(
                 div()
-                    .px(px(Spacing::LG))
-                    .pb(px(Spacing::SM))
-                    .flex()
-                    .items_center()
-                    .gap(px(Spacing::SM))
+                    .id("wordmark")
+                    .role(Role::Image)
+                    .aria_label("Hafen")
+                    .pl(px(14.))
+                    .pt(px(6.))
+                    .pb(px(Spacing::LG))
                     .child(
-                        div()
-                            .size(px(26.))
-                            .rounded(px(7.))
-                            .bg(c.accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(Icon::Harbor, 16., c.on_accent)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(Type::TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Hafen"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(Type::CAPTION))
-                                    .text_color(c.text_muted)
-                                    .child(head.title.clone()),
-                            ),
+                        img(hafen_ui::icons::wordmark(Theme::get(cx).mode))
+                            .w(px(92.))
+                            .h(px(25.)),
                     ),
             )
             .child(div().flex_1().px(px(Spacing::SM)).child(NavList::new(
@@ -513,7 +515,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(Spacing::SM))
-                    .text_size(px(Type::CAPTION))
+                    .text_size(px(12.))
                     .text_color(c.text_muted)
                     .child(status_dot(link_tone, cx))
                     .child(div().flex_1().child(link_text)),
@@ -578,198 +580,229 @@ impl Workspace {
             })
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one declarative element tree per daemon state"
-    )]
-    fn overview(snapshot: &Snapshot, cx: &mut Context<'_, Self>) -> AnyElement {
-        let c = Theme::get(cx).colors.clone();
-        let head = present::headline(snapshot);
-        let tone_color = head.tone.color(Theme::get(cx));
-        let disconnected = !matches!(snapshot.link, Link::Connected);
-        let field = |label: &str, value: SharedString| field(label, value, 120., cx);
-        let engine = snapshot.engine.as_ref();
-        let or_dash = |s: &str| -> SharedString {
-            if s.is_empty() {
-                "—".into()
-            } else {
-                SharedString::from(s.to_owned())
-            }
-        };
-        let mut body = div()
-            .id("overview")
-            .flex_1()
-            .overflow_y_scroll()
-            .px(px(Spacing::XL))
-            .pb(px(Spacing::XL))
+    fn toolbar(page: Page, snapshot: &Snapshot, cx: &App) -> Div {
+        let c = &Theme::get(cx).colors;
+        div()
             .flex()
-            .flex_col()
-            .gap(px(Spacing::LG))
+            .flex_none()
+            .h(px(52.))
+            .items_center()
+            .pl(px(20.))
+            .pr(px(Spacing::MD))
+            .border_b_1()
+            .border_color(c.border)
             .child(
-                div()
-                    .id("engine-state")
-                    .role(Role::Status)
-                    .aria_label(SharedString::from(format!(
-                        "{}. {}",
-                        head.title, head.detail
-                    )))
-                    .p(px(Spacing::XL))
-                    .rounded(px(Radius::LG))
-                    .bg(c.elevated)
-                    .border_1()
-                    .border_color(c.border)
+                Self::drag_area()
+                    .flex_1()
+                    .h_full()
                     .flex()
                     .items_center()
-                    .gap(px(Spacing::LG))
+                    .gap(px(Spacing::MD))
+                    .child(
+                        label("page-title", page.title())
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .text_size(px(Type::TITLE))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .when(
+                        page == Page::Containers
+                            && snapshot.link == Link::Connected
+                            && snapshot.containers_error.is_none()
+                            && snapshot
+                                .containers
+                                .as_ref()
+                                .is_some_and(|list| !list.is_empty()),
+                        |el| {
+                            el.child(
+                                label("counts", present::containers_line(snapshot))
+                                    .text_color(c.text_muted),
+                            )
+                        },
+                    ),
+            )
+            .child(Self::refresh_button(snapshot).style(ButtonStyle::Ghost))
+    }
+
+    fn engine_status(
+        snapshot: &Snapshot,
+        cx: &mut Context<'_, Self>,
+    ) -> hafen_ui::gpui::Stateful<Div> {
+        let c = Theme::get(cx).colors.clone();
+        let head = present::headline(snapshot);
+        div()
+            .id("engine-state")
+            .role(Role::Status)
+            .aria_label(format!("{}. {}", head.title, head.detail))
+            .flex()
+            .items_center()
+            .gap(px(Spacing::LG))
+            .child(img("hafen.png").size(px(80.)).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
                     .child(
                         div()
-                            .size(px(44.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(tone_color.opacity(0.14))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .child(icon(Icon::Harbor, 22., tone_color)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
+                            .gap(px(Spacing::SM))
                             .child(
                                 div()
-                                    .text_size(px(Type::TITLE + 3.))
+                                    .text_size(px(Type::HEADLINE))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(head.title.clone()),
+                                    .child(head.title),
                             )
-                            .child(
-                                label("headline-detail", head.detail.clone())
-                                    .text_color(c.text_muted),
-                            ),
+                            .child(status_dot(head.tone, cx)),
                     )
-                    .child(Self::refresh_button(snapshot).style(if disconnected {
-                        ButtonStyle::Primary
-                    } else {
-                        ButtonStyle::Secondary
-                    })),
-            );
-        if disconnected && engine.is_none() {
-            body = body.child(
-                card("start-daemon", "Start the engine", cx)
-                    .child(
-                        label(
-                            "start-intro",
-                            "Run this command in Terminal from your Hafen checkout.",
-                        )
-                        .text_color(c.text_muted),
+                    .child(label("headline-detail", head.detail).text_color(c.text_muted)),
+            )
+            .when(
+                snapshot.engine.is_some() && snapshot.link == Link::Connected,
+                |el| {
+                    let view = cx.entity().downgrade();
+                    el.child(
+                        Button::new("open-containers", "Show containers")
+                            .icon(Icon::Container)
+                            .shortcut("⌘2")
+                            .on_press(move |window, cx| {
+                                if let Some(view) = view.upgrade() {
+                                    view.update(cx, |this, cx| {
+                                        this.show(Page::Containers, window, cx);
+                                    });
+                                }
+                            }),
                     )
+                },
+            )
+    }
+
+    fn overview(snapshot: &Snapshot, cx: &mut Context<'_, Self>) -> AnyElement {
+        let c = Theme::get(cx).colors.clone();
+        let mut body = div()
+            .w_full()
+            .max_w(px(680.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(Spacing::XL))
+            .child(Self::engine_status(snapshot, cx));
+        if let Some(engine) = &snapshot.engine {
+            let section = |id, title: &'static str| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(c.border)
+                    .pt(px(Spacing::LG))
                     .child(
-                        label("start-command", START_HINT)
-                            .p(px(Spacing::MD))
-                            .rounded(px(Radius::MD))
-                            .bg(c.terminal_background)
-                            .border_1()
-                            .border_color(c.border)
-                            .font_family(Theme::get(cx).mono_font.clone())
-                            .text_size(px(Type::MONO)),
+                        label(id, title)
+                            .role(Role::Heading)
+                            .aria_level(2)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .pb(px(Spacing::XS)),
                     )
-                    .child(
-                        div()
-                            .text_size(px(Type::CAPTION))
-                            .text_color(c.text_faint)
-                            .child(format!("Socket: {}", snapshot.socket.display())),
-                    ),
-            );
-        }
-        if let Some(engine) = engine {
-            let stale = if disconnected { " (last known)" } else { "" };
+            };
+            let value = |name, text: &str| {
+                field(
+                    name,
+                    if text.is_empty() { "—" } else { text }.to_owned(),
+                    132.,
+                    cx,
+                )
+            };
+            body = body
+                .when(snapshot.link != Link::Connected, |el| {
+                    el.child(label("stale", "Last known engine details").text_color(c.warning))
+                })
+                .child(
+                    section("vm", "Virtual machine")
+                        .child(value("State", engine.vm.label()))
+                        .child(value("containerd", &engine.containerd_version))
+                        .child(value("Data disk", &engine.data_disk)),
+                )
+                .child(
+                    section("daemon", "Daemon")
+                        .child(value("Version", &engine.version))
+                        .child(value("Socket", &snapshot.socket.display().to_string()))
+                        .when_some(snapshot.docker_socket.as_ref(), |el, path| {
+                            el.child(value("Docker socket", &path.display().to_string()))
+                        })
+                        .child(value(
+                            "Last event",
+                            snapshot.last_event.as_deref().unwrap_or("—"),
+                        )),
+                );
+        } else if matches!(snapshot.link, Link::Disconnected { .. }) {
             body = body.child(
                 div()
                     .flex()
-                    .gap(px(Spacing::LG))
-                    .child(
-                        card("daemon", format!("Daemon{stale}"), cx)
-                            .flex_1()
-                            .child(field("Version", or_dash(&engine.version)))
-                            .child(field(
-                                "Socket",
-                                SharedString::from(snapshot.socket.display().to_string()),
-                            ))
-                            .child(field(
-                                "Last event",
-                                snapshot
-                                    .last_event
-                                    .clone()
-                                    .map_or_else(|| "—".into(), SharedString::from),
-                            )),
-                    )
-                    .child(
-                        card("vm", format!("Virtual machine{stale}"), cx)
-                            .flex_1()
-                            .child(field("State", engine.vm.label().into()))
-                            .child(field("containerd", or_dash(&engine.containerd_version)))
-                            .when(!engine.vm_error.is_empty(), |el| {
-                                el.child(field(
-                                    "Error",
-                                    SharedString::from(engine.vm_error.clone()),
-                                ))
-                            })
-                            .when(!engine.containerd_error.is_empty(), |el| {
-                                el.child(field(
-                                    "containerd error",
-                                    SharedString::from(engine.containerd_error.clone()),
-                                ))
-                            })
-                            .child(field(
-                                "Data disk",
-                                SharedString::from(engine.data_disk.clone()),
-                            )),
-                    ),
-            );
-            body = body.child(
-                card("containers-summary", "Containers", cx)
-                    .child(label("containers-line", present::containers_line(snapshot)))
-                    .child(
-                        div().flex().child(
-                            Button::new("open-containers", "Show containers")
-                                .icon(Icon::Container)
-                                .shortcut("⌘2")
-                                .on_press({
-                                    let view = cx.entity().downgrade();
-                                    move |window, cx| {
-                                        if let Some(view) = view.upgrade() {
-                                            view.update(cx, |this, cx| {
-                                                this.show(Page::Containers, window, cx);
-                                            });
-                                        }
-                                    }
-                                }),
-                        ),
-                    ),
+                    .flex_col()
+                    .gap(px(Spacing::MD))
+                    .border_t_1()
+                    .border_color(c.border)
+                    .pt(px(Spacing::XL))
+                    .child(label(
+                        "start-intro",
+                        "Run this command in Terminal from your Hafen checkout.",
+                    ))
+                    .child(Self::command_line(START_HINT, cx))
+                    .child(field(
+                        "Socket",
+                        snapshot.socket.display().to_string(),
+                        64.,
+                        cx,
+                    )),
             );
         }
         div()
+            .id("overview")
             .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .min_h_0()
-            .child(Self::header(
-                "Overview",
-                "The engine as hafend reports it",
-                vec![],
-                cx,
-            ))
+            .items_center()
+            .p(px(Spacing::XXL))
+            .child(div().flex_1())
             .child(body)
+            .child(div().flex_1().flex_grow(2.))
             .into_any_element()
+    }
+
+    fn command_line(command: &str, cx: &App) -> Div {
+        let c = &Theme::get(cx).colors;
+        let copied = command.to_owned();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(Spacing::MD))
+            .max_w_full()
+            .rounded(px(Radius::MD))
+            .bg(c.surface)
+            .p(px(Spacing::MD))
+            .child(
+                label("command", command.to_owned())
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(Theme::get(cx).mono_font.clone())
+                    .text_size(px(Type::MONO)),
+            )
+            .child(
+                Button::new("copy-command", "Copy")
+                    .description("Copy the command")
+                    .on_press(move |_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                    }),
+            )
     }
 
     /// The empty list with a copyable `docker run` against this engine's Docker socket.
     fn first_container(command: &str, cx: &mut Context<'_, Self>) -> AnyElement {
         let c = Theme::get(cx).colors.clone();
-        let mono = Theme::get(cx).mono_font.clone();
-        let copied = command.to_owned();
         div()
             .flex_1()
             .flex()
@@ -778,7 +811,7 @@ impl Workspace {
             .justify_center()
             .gap(px(Spacing::MD))
             .p(px(Spacing::XL))
-            .child(icon(Icon::Container, 28., c.text_faint))
+            .child(icon(Icon::Container, 44., c.accent))
             .child(
                 label("empty-title", "No containers yet")
                     .text_size(px(Type::TITLE))
@@ -787,43 +820,20 @@ impl Workspace {
             .child(
                 label(
                     "empty-detail",
-                    "Run one with the docker CLI against this engine:",
+                    "Run this command in Terminal to start an nginx container.",
                 )
                 .text_color(c.text_muted),
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(Spacing::SM))
-                    .max_w_full()
-                    .child(
-                        label("docker-example", command.to_owned())
-                            .min_w_0()
-                            .px(px(Spacing::MD))
-                            .py(px(Spacing::SM))
-                            .rounded(px(Radius::MD))
-                            .bg(c.terminal_background)
-                            .border_1()
-                            .border_color(c.border)
-                            .font_family(mono)
-                            .text_size(px(Type::MONO)),
-                    )
-                    .child(
-                        Button::new("copy-docker-example", "Copy")
-                            .description("Copy the docker command")
-                            .on_press(move |_, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                            }),
-                    ),
+                    .w_full()
+                    .max_w(px(610.))
+                    .child(Self::command_line(command, cx)),
             )
             .child(
-                label(
-                    "empty-hint",
-                    "Then open http://localhost:8080 (published on this Mac's loopback only).",
-                )
-                .text_size(px(Type::CAPTION))
-                .text_color(c.text_faint),
+                label("empty-hint", "Then open http://localhost:8080 on this Mac.")
+                    .text_size(px(Type::CAPTION))
+                    .text_color(c.text_faint),
             )
             .into_any_element()
     }
@@ -854,8 +864,11 @@ impl Workspace {
             .aria_position_in_set(index + 1)
             .aria_size_of_set(total)
             .when(selected, StatefulInteractiveElement::aria_active_descendant)
-            .px(px(Spacing::MD))
-            .py(px(Spacing::SM))
+            .px(px(Spacing::SM))
+            .h(px(56.))
+            .flex_none()
+            .border_2()
+            .border_color(hafen_ui::gpui::transparent_black())
             .flex()
             .items_center()
             .gap(px(Spacing::MD))
@@ -866,6 +879,7 @@ impl Workspace {
             .when(selected && keyboard_focus, |el| {
                 el.border_2().border_color(c.focus_ring)
             })
+            .active(|s| s.bg(c.selection))
             .child(status_dot(present::container_tone(container), cx))
             .child(
                 div()
@@ -876,17 +890,17 @@ impl Workspace {
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .truncate()
+                            .text_ellipsis_middle()
                             .child(container.name.clone()),
                     )
                     .child(
                         div()
                             .text_size(px(Type::CAPTION))
                             .text_color(c.text_muted)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(format!("{} · {}", container.image, container.status)),
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .child(container.image.clone()),
                     ),
             )
             .on_click(move |_, window, cx| {
@@ -911,17 +925,10 @@ impl Workspace {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let c = Theme::get(cx).colors.clone();
-        let subtitle = match &snapshot.link {
-            Link::Connected => present::containers_line(snapshot),
-            _ => "Not connected to hafend".to_owned(),
-        };
-        let header = Self::header(
-            "Containers",
-            subtitle,
-            vec![Self::refresh_button(snapshot).into_any_element()],
-            cx,
-        );
-        let list = snapshot.containers.clone().unwrap_or_default();
+        let list = snapshot.containers.as_deref().unwrap_or_default();
+        if snapshot.link != Link::Connected && list.is_empty() {
+            return Self::overview(snapshot, cx);
+        }
         let empty_state = |title: &str, detail: String| {
             div()
                 .flex_1()
@@ -931,24 +938,29 @@ impl Workspace {
                 .justify_center()
                 .gap(px(Spacing::SM))
                 .text_color(c.text_muted)
-                .child(icon(Icon::Container, 28., c.text_faint))
+                .child(icon(Icon::Container, 44., c.accent))
                 .child(
-                    div()
+                    label("empty-title", title.to_owned())
                         .text_size(px(Type::TITLE))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c.text)
-                        .child(title.to_owned()),
+                        .text_color(c.text),
                 )
-                .child(div().max_w(px(460.)).text_center().child(detail))
+                .child(
+                    label("empty-description", detail)
+                        .max_w(px(460.))
+                        .text_center(),
+                )
                 .into_any_element()
         };
         let content = if snapshot.containers.is_none() {
-            let detail = match (&snapshot.link, &snapshot.containers_error) {
-                (_, Some(error)) => format!("hafend could not list containers: {error}"),
-                (Link::Connected, None) => "Loading…".to_owned(),
-                _ => format!("Start hafend to see its containers: {START_HINT}"),
-            };
-            empty_state("No container data", detail)
+            match &snapshot.containers_error {
+                Some(error) => empty_state("Couldn’t load containers", error.clone()),
+                None => empty_state("Loading containers…", String::new()),
+            }
+        } else if let Some(error) = &snapshot.containers_error
+            && list.is_empty()
+        {
+            empty_state("Couldn’t refresh containers", error.clone())
         } else if list.is_empty() {
             let vm_running = snapshot
                 .engine
@@ -993,17 +1005,15 @@ impl Workspace {
             let detail = list
                 .iter()
                 .find(|c| Some(&c.id) == selected.as_ref())
-                .map(|container| self.container_detail(container, cx));
+                .map(|container| self.container_detail(container, snapshot, cx));
             div()
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .gap(px(Spacing::LG))
-                .px(px(Spacing::XL))
-                .pb(px(Spacing::XL))
                 .child(
                     div()
                         .id("container-list")
+                        .track_scroll(&self.list_scroll)
                         .role(Role::ListBox)
                         .aria_label("Containers")
                         .key_context("List")
@@ -1020,13 +1030,11 @@ impl Workspace {
                         .on_action(cx.listener(|this, _: &SelectLast, _, cx| {
                             this.select_container(0, Some(true), cx);
                         }))
-                        .w(px(320.))
+                        .w((window.viewport_size().width * 0.235).clamp(px(200.), px(360.)))
                         .flex_none()
                         .overflow_y_scroll()
-                        .p(px(Spacing::XS))
-                        .rounded(px(Radius::LG))
-                        .bg(c.elevated)
-                        .border_1()
+                        .p(px(Spacing::SM))
+                        .border_r_1()
                         .border_color(c.border)
                         .flex()
                         .flex_col()
@@ -1041,7 +1049,24 @@ impl Workspace {
             .flex()
             .flex_col()
             .min_h_0()
-            .child(header)
+            .when(!list.is_empty(), |el| {
+                let warning = if snapshot.link == Link::Connected {
+                    snapshot.containers_error.as_ref().map(|error| {
+                        format!("Showing the last known container states. Refresh failed: {error}")
+                    })
+                } else {
+                    Some("Offline. Showing the last known container states.".to_owned())
+                };
+                el.when_some(warning, |el, warning| {
+                    el.child(
+                        label("stale-list", warning)
+                            .role(Role::Alert)
+                            .text_color(c.warning)
+                            .px(px(Spacing::LG))
+                            .py(px(Spacing::SM)),
+                    )
+                })
+            })
             .child(content)
             .into_any_element()
     }
@@ -1169,7 +1194,7 @@ impl Workspace {
 
     /// Start, or Stop and Restart, for the selected container.
     fn container_actions(container: &Container, snapshot: &Snapshot) -> Div {
-        let connected = snapshot.link == Link::Connected;
+        let connected = snapshot.link == Link::Connected && snapshot.containers_error.is_none();
         let busy = snapshot.busy.get(&container.id).copied();
         let button = |op: Op, label: &'static str, icon_name: Icon, style: ButtonStyle| {
             let id = container.id.clone();
@@ -1267,9 +1292,13 @@ impl Workspace {
         clippy::too_many_lines,
         reason = "one declarative element tree: header, actions, tabs"
     )]
-    fn container_detail(&self, container: &Container, cx: &mut Context<'_, Self>) -> AnyElement {
+    fn container_detail(
+        &self,
+        container: &Container,
+        snapshot: &Snapshot,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
         let c = Theme::get(cx).colors.clone();
-        let snapshot = &Shared::get(cx).snapshot.clone();
         let view = cx.entity().downgrade();
         let tabs = TabBar::new(
             "container-tabs",
@@ -1300,10 +1329,9 @@ impl Workspace {
                 .role(Role::TabPanel)
                 .aria_label("Overview")
                 .p(px(Spacing::LG))
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(px(Spacing::SM))
-                .child(field("Name", container.name.clone()))
                 .child(field("ID", container.short_id().to_owned()))
                 .child(field("Image", container.image.clone()))
                 .child(field("Status", container.status.clone()))
@@ -1324,10 +1352,6 @@ impl Workspace {
             .min_w_0()
             .flex()
             .flex_col()
-            .rounded(px(Radius::LG))
-            .bg(c.elevated)
-            .border_1()
-            .border_color(c.border)
             .overflow_hidden()
             .child(
                 div()
@@ -1338,11 +1362,15 @@ impl Workspace {
                     .justify_between()
                     .gap(px(Spacing::MD))
                     .child(
-                        div()
+                        label("selected-name", container.name.clone())
+                            .tooltip(full_value(container.name.clone().into()))
+                            .role(Role::Heading)
+                            .aria_level(2)
                             .min_w_0()
+                            .truncate()
+                            .text_ellipsis_middle()
                             .text_size(px(Type::TITLE + 1.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(container.name.clone()),
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(Self::container_actions(container, snapshot)),
             )
@@ -1405,7 +1433,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(Spacing::MD))
-                    .child(div().w(px(360.)).child(self.filter.clone()))
+                    .child(div().w(px(360.)).child(self.inputs().filter.clone()))
                     .child(
                         div()
                             .text_size(px(Type::CAPTION))
@@ -1453,7 +1481,7 @@ impl Workspace {
 
     fn text_page(&self, cx: &mut Context<'_, Self>) -> AnyElement {
         let c = Theme::get(cx).colors.clone();
-        let name = self.name_input.read(cx).state().clone();
+        let name = self.inputs().name.read(cx).state().clone();
         let marked = name.marked.is_some();
         let label = |text: &str| {
             div()
@@ -1486,7 +1514,7 @@ impl Workspace {
                     .child(
                         card("fields", "Fields", cx)
                             .child(label("Container name"))
-                            .child(self.name_input.clone())
+                            .child(self.inputs().name.clone())
                             .child(
                                 div()
                                     .text_size(px(Type::CAPTION))
@@ -1499,7 +1527,7 @@ impl Workspace {
                                     )),
                             )
                             .child(label("Command (Return submits)"))
-                            .child(self.command_input.clone())
+                            .child(self.inputs().command.clone())
                             .when_some(self.submitted.clone(), |el, text| {
                                 el.child(
                                     div()
@@ -1678,7 +1706,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
                 this.show(Page::LogStress, window, cx);
-                window.focus(&this.filter.focus_handle(cx), cx);
+                if this.page == Page::LogStress {
+                    window.focus(&this.inputs().filter.focus_handle(cx), cx);
+                }
             }))
             .child(self.sidebar(&snapshot, cx))
             .child(
@@ -1691,21 +1721,12 @@ impl Render for Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .h(px(40.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .on_mouse_down(MouseButton::Left, |event, window, _| {
-                                if event.click_count == 2 {
-                                    window.titlebar_double_click();
-                                } else {
-                                    window.start_window_move();
-                                }
-                            }),
-                    )
+                    .when(!self.page.is_lab(), |el| {
+                        el.child(Self::toolbar(self.page, &snapshot, cx))
+                    })
+                    .when(self.page.is_lab(), |el| {
+                        el.child(Self::drag_area().h(px(40.)).flex_none())
+                    })
                     .child(page),
             )
     }
@@ -1798,9 +1819,8 @@ mod tests {
             cx.set_global(Theme::new(Mode::Light));
             hafen_ui::actions::bind_keys(cx);
             crate::app::bind_app_keys(lab, cx);
-            // The link dials a socket that does not exist; tests replace its snapshots.
-            let link = DaemonLink::spawn(PathBuf::from("/nonexistent/hafen-app-test.sock"), None)
-                .expect("spawn link");
+            // GPUI's deterministic scheduler must never be woken by a daemon thread.
+            let (link, _) = DaemonLink::isolated(snapshot.clone());
             cx.set_global(Shared {
                 link,
                 snapshot,
@@ -1862,6 +1882,7 @@ mod tests {
         let (_view, cx) = open(connected(), cx);
         let n = nodes(cx);
         assert!(has(&n, "Navigation", "Sidebar"));
+        assert!(has(&n, "Image", "Hafen"));
         assert!(has(&n, "ListBox", "Sections"));
         assert_eq!(selected(&n, "ListBoxOption"), ["Overview"]);
         assert!(has(&n, "Heading", "Overview"));
@@ -1915,6 +1936,82 @@ mod tests {
             selected(&n, "ListBoxOption")
                 .contains(&"db, nginx:alpine, Exited (0) 1 hour ago".to_owned()),
             "{n:?}"
+        );
+    }
+
+    #[hafen_ui::gpui::test]
+    fn keyboard_scrolls_to_the_selected_row(cx: &mut TestAppContext) {
+        let mut snapshot = connected();
+        snapshot.containers = Some(
+            (0..80)
+                .map(|i| container(&format!("{i:012x}"), &format!("service-{i}"), "running"))
+                .collect(),
+        );
+        let (view, cx) = open_with(snapshot, false, cx);
+        cx.simulate_keystrokes("cmd-2 tab tab end");
+        assert!(has(&nodes(cx), "Heading", "service-79"));
+        assert!(cx.update(|_, cx| view.read(cx).list_scroll.top_item()) > 0);
+        cx.simulate_keystrokes("home");
+        assert!(has(&nodes(cx), "Heading", "service-0"));
+        assert_eq!(cx.update(|_, cx| view.read(cx).list_scroll.top_item()), 0);
+    }
+
+    #[hafen_ui::gpui::test]
+    fn menu_selects_by_full_id_and_ignores_removed_containers(cx: &mut TestAppContext) {
+        let mut snapshot = connected();
+        let other = container("bbbb", "api", "running");
+        snapshot.containers.as_mut().unwrap()[1] = other.clone();
+        let (_, cx) = open_with(snapshot, false, cx);
+        let handle = cx.update(|window, _| window.window_handle().downcast::<Workspace>().unwrap());
+        for id in [other.id.as_str(), "aaaa", "removed"] {
+            cx.cx.update(|cx| {
+                crate::app::simulate_status_click(handle, &format!("container:{id}"), cx);
+            });
+            assert!(has(&nodes(cx), "Heading", "api"));
+            assert!(
+                selected(&nodes(cx), "ListBoxOption")
+                    .contains(&"api, nginx:alpine, Up 3 minutes".to_owned())
+            );
+        }
+    }
+
+    #[hafen_ui::gpui::test]
+    fn stale_lists_show_an_alert_and_skip_actions(cx: &mut TestAppContext) {
+        let mut snapshot = connected();
+        snapshot.containers_error = Some("unavailable".into());
+        let (_, cx) = open_with(snapshot, false, cx);
+        cx.simulate_keystrokes("cmd-2 tab tab tab right");
+        let n = nodes(cx);
+        assert!(has(
+            &n,
+            "Alert",
+            "Showing the last known container states. Refresh failed: unavailable"
+        ));
+        assert_eq!(selected(&n, "Tab"), ["Logs"]);
+    }
+
+    #[hafen_ui::gpui::test]
+    fn keyboard_operates_actions_and_switches_detail_tabs(cx: &mut TestAppContext) {
+        let (_, cx) = open_with(connected(), false, cx);
+        let (link, mut commands) = DaemonLink::isolated(connected());
+        cx.update(|_, cx| cx.global_mut::<Shared>().link = link);
+        cx.simulate_keystrokes("cmd-2 tab tab tab enter tab space");
+        for expected in [Op::Stop, Op::Restart] {
+            assert!(
+                matches!(commands.try_recv(), Ok(Command::Container { id, op })
+                if id == container("aaaa", "web", "running").id && op == expected)
+            );
+        }
+        cx.simulate_keystrokes("tab right");
+        assert_eq!(selected(&nodes(cx), "Tab"), ["Logs"]);
+        assert!(has(&nodes(cx), "TabPanel", "Logs"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Logs { .. })));
+        cx.simulate_keystrokes("left");
+        assert_eq!(selected(&nodes(cx), "Tab"), ["Overview"]);
+        cx.simulate_keystrokes("shift-tab shift-tab shift-tab down tab enter");
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::Container { id, op: Op::Start })
+            if id == container("bbbb", "db", "exited").id)
         );
     }
 

@@ -1,5 +1,5 @@
 //! Hafen's icon set: small line icons on a 16 px grid, embedded in the binary (no asset files to
-//! ship or load from disk). Drawn for Hafen; monochrome, tinted with the text color.
+//! ship or load from disk). Brand artwork keeps its original colors in both appearances.
 
 use std::borrow::Cow;
 
@@ -8,8 +8,6 @@ use gpui::{AssetSource, SharedString};
 /// An icon of the set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
-    /// Hafen's mark: a harbor basin with a quay.
-    Harbor,
     /// The engine overview.
     Gauge,
     /// Containers.
@@ -41,7 +39,6 @@ impl Icon {
     #[must_use]
     pub fn path(self) -> SharedString {
         SharedString::new_static(match self {
-            Self::Harbor => "icons/harbor.svg",
             Self::Gauge => "icons/gauge.svg",
             Self::Container => "icons/container.svg",
             Self::Flask => "icons/flask.svg",
@@ -62,14 +59,11 @@ const STROKE: &str = r#"fill="none" stroke="black" stroke-width="1.5" stroke-lin
 
 fn svg_for(path: &str) -> Option<String> {
     let body = match path {
-        "icons/harbor.svg" => {
-            r#"<path d="M2 4v6.5A3.5 3.5 0 0 0 5.5 14h5a3.5 3.5 0 0 0 3.5-3.5V4"/><path d="M5 9.5c1 .8 2 .8 3 0s2-.8 3 0"/><path d="M8 2v4.5"/>"#
-        }
         "icons/gauge.svg" => {
             r#"<path d="M2.5 11.5a5.5 5.5 0 1 1 11 0"/><path d="M8 11.5 10.5 7"/><circle cx="8" cy="11.5" r=".75"/>"#
         }
         "icons/container.svg" => {
-            r#"<rect x="2" y="4" width="12" height="9" rx="1.5"/><path d="M5 6.5v4M8 6.5v4M11 6.5v4"/><path d="M5.5 4V2.5h5V4"/>"#
+            r#"<path d="M8 1.5 14 4.7v6.6L8 14.5l-6-3.2V4.7L8 1.5ZM2 4.7 8 8l6-3.3M8 8v6.5M5 3.1l6 3.3"/>"#
         }
         "icons/flask.svg" => {
             r#"<path d="M6 2h4M6.5 2v4L3 12.5A1 1 0 0 0 3.9 14h8.2a1 1 0 0 0 .9-1.5L9.5 6V2"/><path d="M4.5 10h7"/>"#
@@ -100,12 +94,39 @@ fn svg_for(path: &str) -> Option<String> {
     ))
 }
 
+/// Original outlined wordmarks, displayed without a tint.
+#[must_use]
+pub fn wordmark(mode: crate::theme::Mode) -> &'static str {
+    match mode {
+        crate::theme::Mode::Light => "brand/logo-on-light.svg",
+        crate::theme::Mode::Dark => "brand/logo-on-dark.svg",
+    }
+}
+
+const BRAND: [(&str, &[u8]); 3] = [
+    (
+        "brand/logo-on-light.svg",
+        include_bytes!("../../../design/brand/logo-on-light.svg"),
+    ),
+    (
+        "brand/logo-on-dark.svg",
+        include_bytes!("../../../design/brand/logo-on-dark.svg"),
+    ),
+    (
+        "hafen.png",
+        include_bytes!("../../../design/app/Hafen.iconset/icon_128x128@2x.png"),
+    ),
+];
+
 /// The asset source with Hafen's icons; pass it to `Application::with_assets`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = BRAND.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
         Ok(svg_for(path).map(|svg| Cow::Owned(svg.into_bytes())))
     }
 
@@ -113,13 +134,13 @@ impl AssetSource for Assets {
         Ok(ALL
             .iter()
             .map(|icon| icon.path())
+            .chain(BRAND.iter().map(|(name, _)| SharedString::new_static(name)))
             .filter(|p| p.starts_with(path))
             .collect())
     }
 }
 
-const ALL: [Icon; 13] = [
-    Icon::Harbor,
+const ALL: [Icon; 12] = [
     Icon::Gauge,
     Icon::Container,
     Icon::Flask,
@@ -137,6 +158,26 @@ const ALL: [Icon; 13] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wordmarks_match_the_brand_kit_for_each_appearance() {
+        use crate::theme::Mode;
+        for (mode, original) in [
+            (
+                Mode::Light,
+                include_bytes!("../../../design/brand/logo-on-light.svg").as_slice(),
+            ),
+            (
+                Mode::Dark,
+                include_bytes!("../../../design/brand/logo-on-dark.svg").as_slice(),
+            ),
+        ] {
+            assert_eq!(
+                Assets.load(wordmark(mode)).unwrap().unwrap().as_ref(),
+                original
+            );
+        }
+    }
 
     #[test]
     fn every_icon_has_valid_svg() {

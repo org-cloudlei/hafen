@@ -1,6 +1,6 @@
 //! Design tokens: one Rust source for colors, spacing, radii and type (PLAN.md 7.4, 10).
 //!
-//! The palette is Hafen's own ("harbor"): deep sea blues, a teal accent and warm signal colors for
+//! The palette is Hafen's own ("harbor"): ink, blue and mint and warm signal colors for
 //! state. Every text/background pair used by the components meets WCAG AA (4.5:1 for body text);
 //! `tests::contrast_meets_wcag_aa` checks it, so a token change cannot silently break contrast.
 //!
@@ -131,7 +131,7 @@ pub struct Theme {
 
 impl Global for Theme {}
 
-/// A color from six hex digits ("0b6e78"). Tokens are literals, checked by the tests.
+/// A color from six hex digits ("005ddd"). Tokens are literals, checked by the tests.
 fn hex(digits: &str) -> Hsla {
     let value = u32::from_str_radix(digits, 16).expect("color tokens are six hex digits");
     rgb(value).into()
@@ -149,19 +149,19 @@ impl Theme {
     pub fn new(mode: Mode) -> Self {
         let colors = match mode {
             Mode::Light => Colors {
-                background: hex("f7f8fa"),
-                surface: hex("eef1f5"),
+                background: hex("ffffff"),
+                surface: hex("f1f3f6"),
                 elevated: hex("ffffff"),
                 hover: hex_alpha("0b2540", 0.06),
-                selected: hex_alpha("0e7c86", 0.14),
-                border: hex("d9dee6"),
-                text: hex("0f1b2a"),
+                selected: hex_alpha("005ddd", 0.14),
+                border: hex("e0e3e8"),
+                text: hex("061835"),
                 text_muted: hex("4a5668"),
-                text_faint: hex("6b7585"),
-                accent: hex("0b6e78"),
+                text_faint: hex("626b79"),
+                accent: hex("005ddd"),
                 on_accent: hex("ffffff"),
-                selection: hex_alpha("0e7c86", 0.25),
-                focus_ring: hex("0b6e78"),
+                selection: hex_alpha("005ddd", 0.25),
+                focus_ring: hex("005ddd"),
                 success: hex("1f7a3f"),
                 warning: hex("9a5b00"),
                 danger: hex("b3261e"),
@@ -170,24 +170,24 @@ impl Theme {
                 terminal_foreground: hex("1b2633"),
             },
             Mode::Dark => Colors {
-                background: hex("0d141d"),
-                surface: hex("111a25"),
-                elevated: hex("16212e"),
+                background: hex("202225"),
+                surface: hex("292c31"),
+                elevated: hex("202225"),
                 hover: hex_alpha("c8d6e8", 0.06),
-                selected: hex_alpha("3fc1c9", 0.16),
-                border: hex("223042"),
+                selected: hex_alpha("55f6d5", 0.16),
+                border: hex("383c42"),
                 text: hex("e6edf5"),
                 text_muted: hex("a3b1c2"),
                 text_faint: hex("8592a3"),
-                accent: hex("3fc1c9"),
-                on_accent: hex("06222a"),
-                selection: hex_alpha("3fc1c9", 0.30),
-                focus_ring: hex("5fd4db"),
+                accent: hex("55f6d5"),
+                on_accent: hex("061835"),
+                selection: hex_alpha("55f6d5", 0.30),
+                focus_ring: hex("55f6d5"),
                 success: hex("4cc38a"),
                 warning: hex("f0b45a"),
                 danger: hex("ff7b72"),
                 neutral: hex("8592a3"),
-                terminal_background: hex("0a1018"),
+                terminal_background: hex("191b1e"),
                 terminal_foreground: hex("dce4ee"),
             },
         };

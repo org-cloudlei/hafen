@@ -220,9 +220,9 @@ pub fn status_dot(tone: Tone, cx: &App) -> impl IntoElement {
         .size(px(8.))
         .flex_none()
         .rounded_full()
-        .bg(color)
+        .when(!matches!(tone, Tone::Neutral), |el| el.bg(color))
         .border_2()
-        .border_color(color.opacity(0.25))
+        .border_color(color)
 }
 
 /// A pill with a dot and a label ("Running", "Fixture data").
@@ -305,7 +305,32 @@ pub fn label(id: impl Into<ElementId>, text: impl Into<SharedString>) -> gpui::S
         .child(text)
 }
 
-/// A "Label   value" row in a card, read as "Label: value".
+struct FullValue(SharedString);
+
+impl Render for FullValue {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<'_, Self>) -> impl IntoElement {
+        let c = &Theme::get(cx).colors;
+        div()
+            .max_w(px(520.))
+            .px(px(Spacing::SM))
+            .py(px(Spacing::XS))
+            .bg(c.elevated)
+            .border_1()
+            .border_color(c.border)
+            .rounded(px(Radius::MD))
+            .shadow_sm()
+            .text_size(px(Type::BODY))
+            .text_color(c.text)
+            .child(self.0.clone())
+    }
+}
+
+/// Keep long values available at narrow widths without enlarging every row.
+pub fn full_value(value: SharedString) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    move |_, cx| cx.new(|_| FullValue(value.clone())).into()
+}
+
+/// A label and value row, read as "Label: value".
 pub fn field(
     label: &str,
     value: impl Into<SharedString>,
@@ -318,6 +343,7 @@ pub fn field(
         .id(ElementId::Name(format!("field-{label}").into()))
         .role(Role::Label)
         .aria_label(SharedString::from(format!("{label}: {value}")))
+        .when(value.len() > 24, |el| el.tooltip(full_value(value.clone())))
         .flex()
         .gap(px(Spacing::MD))
         .child(
@@ -327,7 +353,17 @@ pub fn field(
                 .text_color(c.text_muted)
                 .child(label.to_owned()),
         )
-        .child(div().flex_1().min_w_0().child(value))
+        .flex_none()
+        .items_center()
+        .py(px(Spacing::SM))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_ellipsis_middle()
+                .child(value),
+        )
 }
 
 /// A titled card on the elevated surface.
@@ -477,16 +513,18 @@ impl RenderOnce for NavList {
 
         let mut index = 0;
         for section in self.sections {
-            list = list.child(
-                div()
-                    .px(px(Spacing::SM))
-                    .pt(px(Spacing::MD))
-                    .pb(px(Spacing::XS))
-                    .text_size(px(Type::CAPTION))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c.text_faint)
-                    .child(section.title),
-            );
+            if !section.title.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(Spacing::SM))
+                        .pt(px(Spacing::MD))
+                        .pb(px(Spacing::XS))
+                        .text_size(px(Type::CAPTION))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.text_faint)
+                        .child(section.title),
+                );
+            }
             for item in section.items {
                 let i = index;
                 index += 1;
@@ -509,7 +547,9 @@ impl RenderOnce for NavList {
                             is_selected,
                             StatefulInteractiveElement::aria_active_descendant,
                         )
-                        .h(px(Type::ROW))
+                        .h(px(32.))
+                        .border_2()
+                        .border_color(gpui::transparent_black())
                         .px(px(Spacing::SM))
                         .flex()
                         .items_center()
@@ -522,14 +562,11 @@ impl RenderOnce for NavList {
                             el.bg(c.selected).font_weight(FontWeight::MEDIUM)
                         })
                         .when(!is_selected, |el| el.hover(|s| s.bg(c.hover)))
+                        .active(|s| s.bg(c.selection))
                         .when(is_selected && keyboard_focus, |el| {
                             el.border_2().border_color(c.focus_ring)
                         })
-                        .child(icon(
-                            item.icon,
-                            15.,
-                            if is_selected { c.accent } else { c.text_faint },
-                        ))
+                        .child(icon(item.icon, 16., c.accent))
                         .child(div().flex_1().child(item.label))
                         .when_some(item.detail, |el, detail| {
                             el.child(

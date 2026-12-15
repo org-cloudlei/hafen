@@ -26,12 +26,12 @@ pub(crate) fn headline(snapshot: &Snapshot) -> Headline {
             detail: format!("{reason}. Retrying in {} s.", retry_in.as_secs()),
             tone: Tone::Neutral,
         },
-        (Link::Connecting, None) => Headline {
+        (Link::Connecting, _) => Headline {
             title: "Connecting to hafend…".to_owned(),
             detail: snapshot.socket.display().to_string(),
             tone: Tone::Neutral,
         },
-        (Link::Connecting | Link::Connected, Some(engine)) => {
+        (Link::Connected, Some(engine)) => {
             let (title, tone) = match engine.vm {
                 Vm::Running if engine.containerd_error.is_empty() => {
                     ("Engine running", Tone::Success)
@@ -48,6 +48,8 @@ pub(crate) fn headline(snapshot: &Snapshot) -> Headline {
                 engine.vm_error.clone()
             } else if !engine.containerd_error.is_empty() {
                 format!("containerd: {}", engine.containerd_error)
+            } else if let Some(error) = &snapshot.containers_error {
+                format!("Couldn’t refresh containers: {error}")
             } else {
                 containers_line(snapshot)
             };

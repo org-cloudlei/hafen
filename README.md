@@ -60,6 +60,11 @@ run a container on Hafen without changing your Docker context:
 DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker run --rm alpine echo "Hello from Hafen"
 ```
 
+Use ⌘1 for the engine overview and ⌘2 for containers. Tab moves between the sidebar,
+toolbar, list, actions and detail tabs. Use ↑ and ↓ to select a container, Return or Space
+to activate a button, and ← and → to switch between Overview and Logs. ⌘R refreshes
+the current engine state or retries the connection.
+
 Closing the app leaves containers running. Press Ctrl-C in the terminal that started the
 daemon to shut it down. The next launch reuses the guest files and persistent data disk.
 

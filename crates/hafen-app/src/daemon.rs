@@ -289,6 +289,20 @@ pub(crate) struct DaemonLink {
 }
 
 impl DaemonLink {
+    /// An isolated command channel for GPUI tests and offscreen fixtures.
+    #[cfg(any(test, feature = "snapshots"))]
+    pub(crate) fn isolated(snapshot: Snapshot) -> (Self, mpsc::UnboundedReceiver<Command>) {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let (_, snapshots) = watch::channel(snapshot);
+        (
+            Self {
+                commands,
+                snapshots,
+            },
+            receiver,
+        )
+    }
+
     /// Starts the link thread for the daemon at `socket`.
     pub(crate) fn spawn(socket: PathBuf, docker_socket: Option<PathBuf>) -> std::io::Result<Self> {
         let (commands, command_rx) = mpsc::unbounded_channel();

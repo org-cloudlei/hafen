@@ -151,7 +151,7 @@ fn window_options(cx: &App) -> WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some("Hafen".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(14.))),
+            traffic_light_position: Some(point(px(18.), px(19.))),
         }),
         window_min_size: Some(size(px(860.), px(540.))),
         app_id: Some("dev.hafen.app".into()),
@@ -231,6 +231,12 @@ fn install_status_item(cx: &mut App) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn simulate_status_click(handle: WindowHandle<Workspace>, id: &str, cx: &mut App) {
+    cx.set_global(MainWindow(Some(handle)));
+    status_menu_clicked(id, cx);
+}
+
 fn status_menu_clicked(id: &str, cx: &mut App) {
     match id {
         "open" => open_main_window(cx, |_, _| {}),
@@ -238,11 +244,12 @@ fn status_menu_clicked(id: &str, cx: &mut App) {
         "reconnect" => Shared::send(Command::Reconnect, cx),
         "quit" => cx.quit(),
         other => {
-            if other.starts_with("container:") {
-                open_main_window(cx, |handle, cx| {
+            if let Some(id) = other.strip_prefix("container:") {
+                let id = id.to_owned();
+                open_main_window(cx, move |handle, cx| {
                     handle
                         .update(cx, |workspace, window, cx| {
-                            workspace.show(Page::Containers, window, cx);
+                            workspace.reveal_container(&id, window, cx);
                         })
                         .ok();
                 });
