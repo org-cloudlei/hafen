@@ -810,6 +810,8 @@ fn mounted_docker_socket_reaches_this_daemon() {
         "relay",
         &[],
     );
+    // Containerd can answer before DHCP has installed the resolver for the pull.
+    assert_network_configured(&daemon.log, &daemon.console);
     let socket = &daemon.docker_socket;
     let (code, body) = docker_request(
         socket,
