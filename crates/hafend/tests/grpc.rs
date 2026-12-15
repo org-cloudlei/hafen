@@ -29,6 +29,9 @@ fn hafend(socket: &Path) -> Command {
     command
         .arg("--socket")
         .arg(socket)
+        // Next to the gRPC socket, so parallel tests do not share the default.
+        .arg("--docker-socket")
+        .arg(socket.with_extension("docker.sock"))
         .env("HAFEN_LOG", "warn")
         .kill_on_drop(true);
     command
@@ -68,9 +71,12 @@ async fn serves_get_info_and_cleans_up() {
     assert_eq!(info.vm_state(), VmState::Disabled);
     assert_eq!(info.vm_error, "");
 
-    // SIGTERM → clean shutdown, socket is removed.
+    // SIGTERM → clean shutdown, both sockets are removed.
+    let docker_socket = socket.with_extension("docker.sock");
+    assert!(docker_socket.exists(), "Docker API socket was not created");
     terminate(daemon).await;
     assert!(!socket.exists(), "socket was not removed");
+    assert!(!docker_socket.exists(), "Docker API socket was not removed");
 }
 
 /// The environment `pid` runs with, as `ps` reports it (macOS: `-E`).

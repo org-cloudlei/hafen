@@ -64,6 +64,8 @@ pub(crate) struct VmStatus {
     pub(crate) phase: Phase,
     /// Why the VM is [`Phase::Failed`].
     pub(crate) error: Option<String>,
+    /// Guest kernel release (`uname -r`), while [`Phase::Running`] and if the guest reported it.
+    pub(crate) kernel_release: Option<String>,
 }
 
 impl VmStatus {
@@ -73,15 +75,34 @@ impl VmStatus {
     }
 
     fn new(phase: Phase) -> Self {
-        Self { phase, error: None }
+        Self {
+            phase,
+            error: None,
+            kernel_release: None,
+        }
+    }
+
+    fn running(guest: GuestInfo) -> Self {
+        Self {
+            kernel_release: guest.kernel_release,
+            ..Self::new(Phase::Running)
+        }
     }
 
     fn failed(error: String) -> Self {
         Self {
-            phase: Phase::Failed,
             error: Some(error),
+            ..Self::new(Phase::Failed)
         }
     }
+}
+
+/// What `hafen-init` reports once it answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GuestInfo {
+    pub(crate) init_version: String,
+    /// `None` if the guest could not say (the boot does not fail for it).
+    pub(crate) kernel_release: Option<String>,
 }
 
 /// Timeouts of the lifecycle.
@@ -115,8 +136,8 @@ pub(crate) trait GuestVm: Send + Sync + 'static {
     /// Blocks until the VM has stopped, without polling.
     fn wait_for_stop(&self) -> Result<StopReason, VmmError>;
 
-    /// Waits up to `timeout` until `hafen-init` answers; returns its version.
-    fn wait_for_guest(&self, timeout: Duration) -> anyhow::Result<String>;
+    /// Waits up to `timeout` until `hafen-init` answers; returns what it reports.
+    fn wait_for_guest(&self, timeout: Duration) -> anyhow::Result<GuestInfo>;
 
     /// Asks `hafen-init` to stop its processes (SIGTERM, `grace_period`, SIGKILL) and power off.
     /// Returns once the guest accepted, not when the VM has stopped.
@@ -136,9 +157,20 @@ impl<V: VirtualMachine + 'static> GuestVm for V {
         VirtualMachine::wait_for_stop(self, None)
     }
 
-    fn wait_for_guest(&self, timeout: Duration) -> anyhow::Result<String> {
-        let client = connect(self, timeout)?;
-        Ok(client.hello().init_version.clone())
+    fn wait_for_guest(&self, timeout: Duration) -> anyhow::Result<GuestInfo> {
+        let mut client = connect(self, timeout)?;
+        let init_version = client.hello().init_version.clone();
+        let kernel_release = match client.get_info() {
+            Ok(info) => Some(info.kernel_release).filter(|r| !r.is_empty()),
+            Err(error) => {
+                tracing::warn!(%error, "the guest did not report its kernel");
+                None
+            }
+        };
+        Ok(GuestInfo {
+            init_version,
+            kernel_release,
+        })
     }
 
     fn request_shutdown(&self, grace_period: Duration) -> anyhow::Result<()> {
@@ -242,13 +274,14 @@ async fn supervise<V, F>(
     };
     tokio::select! {
         result = guest => match result {
-            Ok(init_version) => {
+            Ok(guest) => {
                 tracing::info!(
-                    init_version,
+                    init_version = guest.init_version,
+                    kernel = guest.kernel_release.as_deref().unwrap_or("unknown"),
                     boot_ms = started.elapsed().as_millis(),
                     "VM running"
                 );
-                status.send_replace(VmStatus::new(Phase::Running));
+                status.send_replace(VmStatus::running(guest));
             }
             Err(error) => {
                 let error = format!("hafen-init did not answer: {error:#}");
@@ -473,12 +506,15 @@ mod tests {
             Ok(self.wait_until_stopped())
         }
 
-        fn wait_for_guest(&self, _timeout: Duration) -> anyhow::Result<String> {
+        fn wait_for_guest(&self, _timeout: Duration) -> anyhow::Result<GuestInfo> {
             if self.behavior.guest_silent {
                 self.wait_until_stopped();
                 anyhow::bail!("the VM stopped");
             }
-            Ok("0.0.0-test".into())
+            Ok(GuestInfo {
+                init_version: "0.0.0-test".into(),
+                kernel_release: Some("6.12.0-test".into()),
+            })
         }
 
         fn request_shutdown(&self, grace_period: Duration) -> anyhow::Result<()> {
@@ -515,8 +551,9 @@ mod tests {
     async fn boots_and_shuts_down_in_order() {
         let vm = FakeVm::new(Behavior::default());
         let (supervisor, mut status) = start(&vm);
-        wait_for(&mut status, Phase::Running).await;
+        let running = wait_for(&mut status, Phase::Running).await;
         assert!(vm.inner().started);
+        assert_eq!(running.kernel_release.as_deref(), Some("6.12.0-test"));
 
         supervisor.shutdown().await;
         assert_eq!(*status.borrow(), VmStatus::new(Phase::Stopped));

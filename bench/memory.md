@@ -107,3 +107,22 @@ for PLAN.md chapter 4 (to be decided, not changed here):
 
 "While the VM sleeps" cannot be measured yet: `hafend` does not put the VM to sleep (save state
 or pause). The running, idle VM measured here is the upper bound for it.
+
+## Docker Engine API socket (#37)
+
+`hafend` now also serves the Docker Engine API on a second Unix socket (hyper HTTP/1.1, one
+accept task, one task per connection; no timers). Same host and guest files as above, release
+builds of `origin/main` (246bc4b) and the branch, 3 runs per configuration, 60 s idle, base and
+branch running at the same time. Median, KiB:
+
+| VM | Build | phys_footprint | RSS | CPU in 60 s | Wakeups | Threads |
+|---|---|---|---|---|---|---|
+| running | main | 3536 | 19504 | 0 ms | 0 (one run: 1) | 4 |
+| running | with Docker API | 3520 | 19648 | 0 ms | 0 | 4 |
+| `--no-vm` | main | 1904 | 9248 | 0 ms | 0 | 1 |
+| `--no-vm` | with Docker API | 1904 | 9424 | 0 ms | 0 | 1 |
+
+The footprint is unchanged within the spread of the runs; RSS grows by about 150 KiB of clean
+code pages (hyper's HTTP/1 server). After 100 `docker info` and `docker version` calls against a
+daemon with a running VM, the footprint was 3.4 MiB again 60 s later, with no CPU time used
+while idle.

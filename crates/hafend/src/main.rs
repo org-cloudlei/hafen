@@ -1,22 +1,24 @@
 //! `hafend`: the Hafen daemon.
 //!
-//! Checks the host, boots the guest VM ([`vm`]), serves the gRPC API (`hafen.v1`) on a Unix
-//! socket, and on SIGINT/SIGTERM shuts the VM down in order before it exits. The Docker API
-//! follows in Phase 1 (see `PLAN.md`).
+//! Checks the host, boots the guest VM ([`vm`]), serves the gRPC API (`hafen.v1`) and the Docker
+//! Engine API ([`hafen_api_docker`]) on one Unix socket each, and on SIGINT/SIGTERM shuts the VM
+//! down in order before it exits. Both APIs keep answering until the VM has stopped.
 
 mod vm;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::Parser;
 use hafen_api::v1::system_service_server::{SystemService, SystemServiceServer};
 use hafen_api::v1::{GetInfoRequest, GetInfoResponse, VmState};
+use hafen_api_docker::{Api as DockerApi, Engine as DockerEngine, SystemState};
 use hafen_core::host::Host;
 use hafen_core::paths;
-use hafen_vmm::GuestRoot;
+use hafen_vmm::{BootConfig, ConsoleOutput, GuestRoot, KernelCmdline, VmConfig};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -39,6 +41,10 @@ struct Args {
     /// Path of the gRPC socket [default: ~/.hafen/run/hafend.sock].
     #[arg(long, env = paths::SOCKET_ENV)]
     socket: Option<PathBuf>,
+
+    /// Path of the Docker Engine API socket [default: ~/.hafen/run/docker.sock].
+    #[arg(long, env = paths::DOCKER_SOCKET_ENV)]
+    docker_socket: Option<PathBuf>,
 
     /// Run without a guest VM (only the API; for tests and development).
     #[arg(long)]
@@ -134,6 +140,27 @@ impl SystemService for System {
     }
 }
 
+/// The daemon as the Docker API sees it.
+#[derive(Debug)]
+struct Docker {
+    vm: watch::Receiver<VmStatus>,
+    /// CPUs and memory (bytes) of the VM; zero without one.
+    resources: (u32, u64),
+}
+
+impl DockerEngine for Docker {
+    fn system(&self) -> SystemState {
+        let status = self.vm.borrow();
+        SystemState {
+            vm_state: status.phase.to_string(),
+            vm_error: status.error.clone(),
+            kernel_version: status.kernel_release.clone(),
+            cpus: self.resources.0,
+            memory_bytes: self.resources.1,
+        }
+    }
+}
+
 /// Environment variable of the macOS allocator that makes it return freed pages to the system
 /// right away instead of keeping them dirty for reuse.
 const MALLOC_SPACE_EFFICIENT: &str = "MallocSpaceEfficient";
@@ -189,19 +216,49 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     host.check_supported()
         .context("this system is not supported")?;
 
-    let socket = match args.socket.clone() {
-        Some(path) => path,
-        None => paths::socket_path().context("could not determine the home directory")?,
-    };
+    let home = || anyhow::anyhow!("could not determine the home directory");
+    let socket = args
+        .socket
+        .clone()
+        .or_else(paths::socket_path)
+        .ok_or_else(home)?;
+    let docker_socket = args
+        .docker_socket
+        .clone()
+        .or_else(paths::docker_socket_path)
+        .ok_or_else(home)?;
     let vm_files = if args.no_vm {
         None
     } else {
         Some(VmFiles::from_args(&args)?)
     };
     let listener = bind(&socket).await?;
-    tracing::info!(version = hafen_core::VERSION, ?host, socket = %socket.display(), "hafend started");
+    let docker_listener = match bind(&docker_socket).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            remove_socket(&socket);
+            return Err(error);
+        }
+    };
+    tracing::info!(
+        version = hafen_core::VERSION,
+        ?host,
+        socket = %socket.display(),
+        docker_socket = %docker_socket.display(),
+        "hafend started"
+    );
 
     let (vm_status, vm_status_rx) = watch::channel(VmStatus::disabled());
+    let docker = DockerApi::new(
+        host,
+        Docker {
+            vm: vm_status_rx.clone(),
+            resources: vm_files.as_ref().map_or((0, 0), |files| {
+                let config = vm_config(files);
+                (config.cpus, config.memory_bytes())
+            }),
+        },
+    );
     let supervisor = vm_files.map(|files| {
         let timeouts = vm::Timeouts {
             boot: BOOT_TIMEOUT,
@@ -210,25 +267,59 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         vm::spawn(move || create_vm(&files), vm_status, timeouts)
     });
 
-    // The API keeps answering while the VM shuts down, so clients see `stopping`.
+    // The APIs keep answering while the VM shuts down, so clients see `stopping`.
+    let (stopped, stopped_rx) = watch::channel(false);
     let shutdown = async move {
         shutdown_signal().await;
         tracing::info!("shutting down");
         if let Some(supervisor) = supervisor {
             supervisor.shutdown().await;
         }
+        stopped.send_replace(true);
     };
+    let when_stopped = |mut stopped: watch::Receiver<bool>| async move {
+        // An error means the sender is gone: the shutdown ended without finishing.
+        let _ = stopped.wait_for(|stopped| *stopped).await;
+    };
+    // Also stops once `shutdown` is dropped, e.g. because the gRPC server failed.
+    let docker = tokio::spawn(hafen_api_docker::server::serve(
+        docker_listener,
+        Arc::new(docker),
+        when_stopped(stopped_rx),
+    ));
     let result = tonic::transport::Server::builder()
         .add_service(SystemServiceServer::new(System { vm: vm_status_rx }))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
         .await
         .context("gRPC server failed");
-
-    if let Err(e) = std::fs::remove_file(&socket) {
-        tracing::warn!(error = %e, "could not remove socket");
+    if let Err(error) = docker.await {
+        tracing::error!(%error, "Docker API server failed");
     }
+
+    remove_socket(&socket);
+    remove_socket(&docker_socket);
     tracing::info!("hafend stopped");
     result
+}
+
+fn remove_socket(socket: &Path) {
+    if let Err(e) = std::fs::remove_file(socket) {
+        tracing::warn!(error = %e, socket = %socket.display(), "could not remove socket");
+    }
+}
+
+/// The VM's configuration: the default resources, booting `files`.
+fn vm_config(files: &VmFiles) -> VmConfig {
+    let mut boot = BootConfig::new(&files.kernel);
+    // Among others, a kernel panic ends the VM at once (reported as an unexpected stop).
+    boot.cmdline = KernelCmdline::guest_defaults();
+    let mut config = VmConfig {
+        console: ConsoleOutput::File(files.console_log.clone()),
+        ..VmConfig::new(boot)
+    };
+    // The erofs image as `/dev/vda` (plus `root=`), or the initramfs.
+    files.root.apply(&mut config);
+    config
 }
 
 /// Creates the guest VM. Blocking.
@@ -236,8 +327,8 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
 fn create_vm(files: &VmFiles) -> anyhow::Result<hafen_vmm::vz::VzVm> {
     use std::os::unix::fs::DirBuilderExt as _;
 
+    use hafen_vmm::Hypervisor as _;
     use hafen_vmm::vz::VzHypervisor;
-    use hafen_vmm::{BootConfig, ConsoleOutput, Hypervisor as _, KernelCmdline, VmConfig};
 
     if let Some(dir) = files
         .console_log
@@ -254,15 +345,7 @@ fn create_vm(files: &VmFiles) -> anyhow::Result<hafen_vmm::vz::VzVm> {
     std::fs::File::create(&files.console_log)
         .with_context(|| format!("could not create {}", files.console_log.display()))?;
 
-    let mut boot = BootConfig::new(&files.kernel);
-    // Among others, a kernel panic ends the VM at once (reported as an unexpected stop).
-    boot.cmdline = KernelCmdline::guest_defaults();
-    let mut config = VmConfig {
-        console: ConsoleOutput::File(files.console_log.clone()),
-        ..VmConfig::new(boot)
-    };
-    // The erofs image as `/dev/vda` (plus `root=`), or the initramfs.
-    files.root.apply(&mut config);
+    let config = vm_config(files);
     tracing::info!(
         kernel = %files.kernel.display(),
         root = files.root.kind(),

@@ -13,6 +13,7 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 hafen-api.workspace = true
+hafen-api-docker.workspace = true
 hafen-core.workspace = true
 hafen-guest-api = { workspace = true, features = ["client"] }
 hafen-vmm.workspace = true
