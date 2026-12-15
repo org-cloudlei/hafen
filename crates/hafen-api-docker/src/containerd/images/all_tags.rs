@@ -15,12 +15,19 @@ use crate::registry::{Client, RegistryError};
 
 use super::{ContainerdImages, pull};
 
-/// Starts listing and pulling and returns the messages.
+/// Starts listing and pulling and returns the messages. Dropping the receiver (the client left,
+/// or a wrapper such as hafend's registry gate gave up) stops the listing or the running pull at
+/// once, not only at the next message.
 pub(super) fn start(images: ContainerdImages, request: PullRequest) -> PullStream {
     let (sender, receiver) = mpsc::channel(pull::BUFFER);
     tokio::spawn(async move {
         let name = request.reference.to_string();
-        if let Err(error) = run(&images, request, &sender).await {
+        let result = tokio::select! {
+            biased;
+            () = sender.closed() => return,
+            result = run(&images, request, &sender) => result,
+        };
+        if let Err(error) = result {
             tracing::info!(repository = name, %error, "pull of all tags failed");
             let _ = sender.send(Err(error)).await;
         }
@@ -165,5 +172,58 @@ mod tests {
         );
         let names: Vec<String> = references.iter().map(Reference::familiar).collect();
         assert_eq!(names, ["ghcr.io/o/a:v1", "ghcr.io/o/a:latest"]);
+    }
+
+    /// A registry that never answers: the dial blocks until it is dropped, and reports that.
+    struct Stalled {
+        dialed: tokio::sync::mpsc::UnboundedSender<()>,
+        dropped: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    struct OnDrop(std::sync::Arc<tokio::sync::Notify>);
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    impl crate::registry::Dialer for Stalled {
+        fn dial(
+            &self,
+            _: crate::registry::Target,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<crate::registry::Connection, String>> + Send + '_>,
+        > {
+            let guard = OnDrop(self.dropped.clone());
+            let _ = self.dialed.send(());
+            Box::pin(async move {
+                let _guard = guard;
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_stream_stops_the_tag_listing() {
+        let (dialed, mut dials) = tokio::sync::mpsc::unbounded_channel();
+        let dropped = std::sync::Arc::new(tokio::sync::Notify::new());
+        let containerd = hafen_containerd::Containerd::lazy(|| async {
+            Err(std::io::Error::other("no containerd in this test"))
+        });
+        let images = ContainerdImages::new(containerd, Vec::new()).with_registry(Stalled {
+            dialed,
+            dropped: dropped.clone(),
+        });
+        let request =
+            PullRequest::from_query(&[("fromImage".to_owned(), "ghcr.io/o/a".to_owned())], "")
+                .expect("valid");
+        assert!(request.all_tags());
+        let receiver = start(images, request);
+        dials.recv().await.expect("the listing dials the registry");
+        drop(receiver);
+        tokio::time::timeout(std::time::Duration::from_secs(2), dropped.notified())
+            .await
+            .expect("the stalled listing was dropped");
     }
 }
