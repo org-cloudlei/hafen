@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hafen_client::Client;
-use hafen_client::v1::{GetInfoRequest, ListContainersRequest, SubscribeEventsRequest, VmState};
+use hafen_client::v1::{
+    ContainerLogChunk, ContainerLogsRequest, GetInfoRequest, ListContainersRequest,
+    RestartContainerRequest, StartContainerRequest, StopContainerRequest, SubscribeEventsRequest,
+    VmState,
+};
 use hafen_core::state::{ContainerRow, Store};
 use tokio::process::{Child, Command};
 
@@ -392,4 +396,179 @@ async fn lists_stored_containers_without_a_vm() {
     );
 
     terminate(daemon, &socket).await;
+}
+
+/// Collects a log stream until it ends, as (stderr, text).
+async fn collect_logs(
+    client: &Client,
+    id: &str,
+    tail: u32,
+    follow: bool,
+) -> Result<Vec<(bool, String)>, tonic::Status> {
+    let mut stream = client
+        .containers()
+        .logs(ContainerLogsRequest {
+            id: id.to_owned(),
+            tail,
+            follow,
+        })
+        .await?
+        .into_inner();
+    let mut chunks = Vec::new();
+    while let Some(ContainerLogChunk { data, stderr }) =
+        tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .expect("the stream goes on or ends")?
+    {
+        chunks.push((stderr, String::from_utf8(data).expect("UTF-8")));
+    }
+    Ok(chunks)
+}
+
+/// The actions and the log stream over gRPC on stored containers, without a VM: the log is on
+/// the Mac, already-stopped is success, and every error has its code.
+#[tokio::test]
+async fn controls_and_logs_stored_containers_without_a_vm() {
+    let socket = socket_path("ctl");
+    let _ = std::fs::remove_dir_all(state_dir(&socket));
+    let log = state_dir(&socket).join("job-json.log");
+    {
+        let store = Store::open(&state_dir(&socket).join("hafen.db")).expect("state database");
+        let mut job = stored_container('d', "job", 1_764_000_000, "exited");
+        let mut config: serde_json::Value = serde_json::from_str(&job.config).expect("config");
+        config["LogPath"] = serde_json::json!(log);
+        job.config = config.to_string();
+        store.put_container(&job).expect("seed");
+        // No log path: the `none` driver.
+        store
+            .put_container(&stored_container('e', "quiet", 1_764_000_100, "exited"))
+            .expect("seed");
+    }
+    let line = |stream: &str, text: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({"log": text, "stream": stream, "time": "2026-12-15T09:30:00Z"})
+        )
+    };
+    std::fs::write(
+        &log,
+        [
+            line("stdout", "one\n"),
+            line("stderr", "two\n"),
+            line("stdout", "three"),
+        ]
+        .concat(),
+    )
+    .expect("write the log");
+    let daemon = hafend(&socket)
+        .arg("--no-vm")
+        .spawn()
+        .expect("start hafend");
+    let client = connect(&socket).await;
+
+    // The whole log in order, raw; an exited container is not followed.
+    let all = collect_logs(&client, "job", 0, true).await.expect("Logs");
+    assert_eq!(
+        all,
+        [
+            (false, "one\n".to_owned()),
+            (true, "two\n".to_owned()),
+            (false, "three".to_owned()),
+        ]
+    );
+    let tail = collect_logs(&client, &"d".repeat(12), 2, false)
+        .await
+        .expect("Logs by ID prefix");
+    assert_eq!(
+        tail,
+        [(true, "two\n".to_owned()), (false, "three".to_owned())]
+    );
+
+    let code =
+        |result: Result<Vec<(bool, String)>, tonic::Status>| result.expect_err("fails").code();
+    assert_eq!(
+        code(collect_logs(&client, "nope", 0, false).await),
+        tonic::Code::NotFound
+    );
+    assert_eq!(
+        code(collect_logs(&client, "", 0, false).await),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        code(collect_logs(&client, "quiet", 0, false).await),
+        tonic::Code::Unimplemented
+    );
+
+    check_actions_without_a_vm(&client).await;
+
+    terminate(daemon, &socket).await;
+}
+
+/// Start, Stop and Restart without a VM on the stored container `job` (exited) and unknown ones.
+async fn check_actions_without_a_vm(client: &Client) {
+    // Stopping a container that does not run succeeds, as `docker stop` does.
+    client
+        .containers()
+        .stop(StopContainerRequest {
+            id: "job".to_owned(),
+        })
+        .await
+        .expect("Stop of an exited container");
+    let mut containers = client.containers();
+    for result in [
+        containers
+            .start(StartContainerRequest {
+                id: "nope".to_owned(),
+            })
+            .await
+            .map(|_| ()),
+        containers
+            .stop(StopContainerRequest {
+                id: "nope".to_owned(),
+            })
+            .await
+            .map(|_| ()),
+        containers
+            .restart(RestartContainerRequest {
+                id: "nope".to_owned(),
+            })
+            .await
+            .map(|_| ()),
+    ] {
+        let status = result.expect_err("unknown container");
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+        assert_eq!(status.message(), "No such container: nope");
+    }
+    let empty = containers
+        .start(StartContainerRequest { id: String::new() })
+        .await
+        .expect_err("empty id");
+    assert_eq!(empty.code(), tonic::Code::InvalidArgument);
+    // Without a VM a start reaches the runtime and fails there; the container stays exited.
+    let start = containers
+        .start(StartContainerRequest {
+            id: "job".to_owned(),
+        })
+        .await
+        .expect_err("no VM");
+    assert_eq!(start.code(), tonic::Code::Internal, "{start:?}");
+    let restart = containers
+        .restart(RestartContainerRequest {
+            id: "job".to_owned(),
+        })
+        .await
+        .expect_err("no VM");
+    assert_eq!(restart.code(), tonic::Code::Internal, "{restart:?}");
+    let listed = containers
+        .list(ListContainersRequest { all: true })
+        .await
+        .expect("List")
+        .into_inner()
+        .containers;
+    assert!(
+        listed
+            .iter()
+            .any(|c| c.name == "job" && c.state == "exited"),
+        "{listed:?}"
+    );
 }

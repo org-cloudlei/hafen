@@ -346,6 +346,24 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         self.containers.summaries(all)
     }
 
+    /// `docker start` for Hafen's own API: `id` is a container's ID, a unique prefix of it or
+    /// its name. [`containers::Error::NotModified`] if it is running already.
+    pub async fn start_container(&self, id: &str) -> Result<(), containers::Error> {
+        self.containers.start(id).await
+    }
+
+    /// `docker stop` with the container's own stop signal and timeout (Docker's defaults).
+    /// [`containers::Error::NotModified`] if it is not running.
+    pub async fn stop_container(&self, id: &str) -> Result<(), containers::Error> {
+        self.containers.stop(id, None, None).await
+    }
+
+    /// `docker restart` with the container's own stop signal and timeout; starts a container
+    /// that is not running.
+    pub async fn restart_container(&self, id: &str) -> Result<(), containers::Error> {
+        self.containers.restart(id, None, None).await
+    }
+
     /// Reconciles the containers with the runtime, e.g. once the VM is up after a start of the
     /// daemon (see [`Containers::reconcile`]).
     pub async fn reconcile(&self) -> Result<Reconciled, containers::Error> {

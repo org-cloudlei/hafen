@@ -2,6 +2,7 @@
 //! SIGTERM shuts the guest down in order before the daemon exits. Images survive a restart of
 //! `hafend` on the persistent data disk, and containers run from them; containers themselves
 //! survive it in `hafend`'s state database, and `docker events` reports their lifecycle.
+//! `hafen.v1.ContainerService` starts, stops, restarts and streams the logs of a real container.
 //!
 //! Opt-in: needs a kernel, the root file system image, the data disk template, the self-test
 //! OCI image, the `hafen` CLI and the virtualization entitlement, so it is `#[ignore]`d and does
@@ -1398,4 +1399,248 @@ fn containers_survive_a_daemon_restart() {
         serde_json::json!([])
     );
     let _ = daemon.stop();
+}
+
+/// Receives log chunks from `stream` until `done` holds for the (stdout, stderr) text so far,
+/// checking each chunk's bounds; returns the chunks in order.
+async fn read_chunks_until(
+    stream: &mut tonic::Streaming<hafen_client::v1::ContainerLogChunk>,
+    done: impl Fn(&str, &str) -> bool,
+) -> Vec<(bool, String)> {
+    let mut chunks = Vec::new();
+    let (mut out, mut err) = (String::new(), String::new());
+    while !done(&out, &err) {
+        let chunk = tokio::time::timeout(Duration::from_secs(20), stream.message())
+            .await
+            .unwrap_or_else(|_| panic!("no log chunk within 20 s; so far {out:?} {err:?}"))
+            .expect("Logs")
+            .unwrap_or_else(|| panic!("the stream ended early: {out:?} {err:?}"));
+        assert!(!chunk.data.is_empty() && chunk.data.len() <= 16 << 10);
+        let text = String::from_utf8(chunk.data).expect("UTF-8");
+        if chunk.stderr { &mut err } else { &mut out }.push_str(&text);
+        chunks.push((chunk.stderr, text));
+    }
+    chunks
+}
+
+/// Docker's state token of container `name`, through `ContainerService.List`.
+async fn container_state(client: &hafen_client::Client, name: &str) -> String {
+    client
+        .containers()
+        .list(hafen_client::v1::ListContainersRequest { all: true })
+        .await
+        .expect("List")
+        .into_inner()
+        .containers
+        .into_iter()
+        .find(|c| c.name == name)
+        .expect("listed")
+        .state
+}
+
+/// The entries of a `json-file` log as (stderr, text), in file order.
+fn json_log_entries(path: &Path) -> Vec<(bool, String)> {
+    read(path)
+        .lines()
+        .map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line).expect("json-file line");
+            (
+                entry["stream"] == "stderr",
+                entry["log"].as_str().expect("log").to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// `hafen.v1.ContainerService` Start/Stop/Restart/Logs against a real container in the VM, the
+/// way the desktop app's buttons and log view use them.
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
+fn grpc_controls_and_streams_logs_of_a_real_container() {
+    const IMAGE: &str = "hafen.test/selftest:1";
+    let cli = hafen_cli();
+    let scratch = Scratch(env::temp_dir().join(format!("hafend-grpcctl-{}", std::process::id())));
+    fs::create_dir_all(&scratch.0).expect("create scratch dir");
+    let hafend = signed_hafend(&scratch.0);
+    let image = fs::read(env_path("HAFEN_TEST_IMAGE")).expect("read the self-test image");
+    let daemon = Daemon::start(&hafend, &cli, &scratch.0, "grpcctl", &[]);
+    let (code, body) = docker_request(
+        &daemon.docker_socket,
+        "POST",
+        "/v1.51/images/load?quiet=1",
+        Some(("application/x-tar", &image)),
+    );
+    assert_eq!(code, 200, "load: {}", String::from_utf8_lossy(&body));
+    // One line on each stream right away, then one each second; exits 0 on SIGTERM.
+    let script = "trap 'exit 0' TERM; i=0; while true; do echo out-$i; echo err-$i >&2; \
+                  i=$((i+1)); sleep 1; done";
+    let (code, created) = docker_json(
+        &daemon.docker_socket,
+        "POST",
+        "/v1.51/containers/create?name=grpcctl",
+        Some(&serde_json::json!({"Image": IMAGE, "Cmd": ["/bin/sh", "-c", script]})),
+    );
+    assert_eq!(code, 201, "create: {created}");
+    let id = created["Id"].as_str().expect("Id").to_owned();
+    let log_path = scratch
+        .0
+        .join("containers")
+        .join(&id)
+        .join(format!("{id}-json.log"));
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(exercise_container_service(&daemon.socket, &id, &log_path));
+
+    // Restarts append to the same log, which the Docker API reads the same way.
+    let entries = json_log_entries(&log_path);
+    let starts = entries.iter().filter(|e| e.1 == "out-0\n").count();
+    assert_eq!(starts, 3, "three runs: {entries:?}");
+    let (code, removed) = docker_request(
+        &daemon.docker_socket,
+        "DELETE",
+        &format!("/v1.51/containers/{id}"),
+        None,
+    );
+    assert_eq!(code, 204, "rm: {}", String::from_utf8_lossy(&removed));
+    daemon.stop();
+}
+
+/// Start, Stop, Restart and Logs of the running daemon on `socket` on container `grpcctl`
+/// (`id`, logging to `log_path`), created but not started.
+async fn exercise_container_service(socket: &Path, id: &str, log_path: &Path) {
+    use hafen_client::v1::{
+        ContainerLogsRequest, RestartContainerRequest, StartContainerRequest, StopContainerRequest,
+    };
+
+    let client = hafen_client::Client::connect(socket)
+        .await
+        .expect("connect");
+    let mut containers = client.containers();
+    // Start, twice: the second one is a no-op.
+    for _ in 0..2 {
+        containers
+            .start(StartContainerRequest {
+                id: "grpcctl".to_owned(),
+            })
+            .await
+            .expect("Start");
+    }
+    assert_eq!(container_state(&client, "grpcctl").await, "running");
+
+    check_follow_and_tail(&client, id, log_path).await;
+
+    // A follow ends with OK when the container stops.
+    let mut follow = containers
+        .logs(ContainerLogsRequest {
+            id: id.to_owned(),
+            tail: 1,
+            follow: true,
+        })
+        .await
+        .expect("Logs")
+        .into_inner();
+    let stopping = Instant::now();
+    containers
+        .stop(StopContainerRequest { id: id.to_owned() })
+        .await
+        .expect("Stop");
+    eprintln!("stopped after {:?}", stopping.elapsed());
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while follow.message().await.expect("Logs").is_some() {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the follow ended with the container");
+    assert_eq!(container_state(&client, "grpcctl").await, "exited");
+    containers
+        .stop(StopContainerRequest { id: id.to_owned() })
+        .await
+        .expect("Stop of a stopped container");
+
+    // Restart of a stopped container starts it; of a running one restarts it.
+    for _ in 0..2 {
+        containers
+            .restart(RestartContainerRequest {
+                id: "grpcctl".to_owned(),
+            })
+            .await
+            .expect("Restart");
+        assert_eq!(container_state(&client, "grpcctl").await, "running");
+    }
+    let unknown = containers
+        .start(StartContainerRequest {
+            id: "nope".to_owned(),
+        })
+        .await
+        .expect_err("unknown");
+    assert_eq!(unknown.code(), tonic::Code::NotFound);
+    containers
+        .stop(StopContainerRequest { id: id.to_owned() })
+        .await
+        .expect("Stop");
+}
+
+/// Logs of the running container `grpcctl` (`id`): a follow from the start of the log, cancelled
+/// by the client, then a tail.
+async fn check_follow_and_tail(client: &hafen_client::Client, id: &str, log_path: &Path) {
+    use hafen_client::v1::ContainerLogsRequest;
+
+    let mut containers = client.containers();
+    // Follow from the start of the log: both streams arrive in their order, raw.
+    let mut follow = containers
+        .logs(ContainerLogsRequest {
+            id: id.to_owned(),
+            tail: 0,
+            follow: true,
+        })
+        .await
+        .expect("Logs")
+        .into_inner();
+    let chunks = read_chunks_until(&mut follow, |out, err| {
+        out.contains("out-2\n") && err.contains("err-2\n")
+    })
+    .await;
+    let joined = |stderr: bool| -> String {
+        chunks
+            .iter()
+            .filter(|c| c.0 == stderr)
+            .map(|c| c.1.as_str())
+            .collect()
+    };
+    assert!(
+        joined(false).starts_with("out-0\nout-1\nout-2\n"),
+        "{chunks:?}"
+    );
+    assert!(
+        joined(true).starts_with("err-0\nerr-1\nerr-2\n"),
+        "{chunks:?}"
+    );
+    // The same sequence the engine logged, chunk for entry.
+    let entries = json_log_entries(log_path);
+    assert_eq!(chunks[..], entries[..chunks.len()], "engine order");
+    // Cancel while following (the client goes away).
+    drop(follow);
+
+    // A tail of the log as it is now, without following.
+    let mut tail = containers
+        .logs(ContainerLogsRequest {
+            id: "grpcctl".to_owned(),
+            tail: 2,
+            follow: false,
+        })
+        .await
+        .expect("Logs")
+        .into_inner();
+    let mut tailed = Vec::new();
+    while let Some(chunk) = tail.message().await.expect("Logs") {
+        tailed.push((chunk.stderr, String::from_utf8(chunk.data).expect("UTF-8")));
+    }
+    let entries = json_log_entries(log_path);
+    assert_eq!(tailed.len(), 2, "{tailed:?}");
+    assert!(
+        entries.windows(2).any(|w| w == tailed.as_slice()),
+        "{tailed:?}"
+    );
 }

@@ -8,8 +8,8 @@
 //! Containers are kept in the state database (`~/.hafen/state/hafen.db`, SQLite in WAL mode,
 //! [`hafen_core::state`]), loaded at start and reconciled with containerd whenever the VM comes
 //! up. Every change is published on one [`EventBus`], which both APIs stream (`GET /events`,
-//! `hafen.v1.EventService`). `hafen.v1.ContainerService` lists the Docker API's containers
-//! ([`containers`]).
+//! `hafen.v1.EventService`). `hafen.v1.ContainerService` lists, starts, stops and restarts the
+//! Docker API's containers and streams their logs ([`containers`]).
 
 mod containerd;
 mod containers;

@@ -12,13 +12,13 @@
 //! written as it is. `max-size` and `max-file` rotate the file (`<path>.1` is the newest rotated
 //! one); readers go through the rotated files first.
 //!
-//! Readers ([`Cursor`]) are plain synchronous file reads: the initial read runs on tokio's
-//! blocking pool, `--follow` reads what was appended whenever the writer reports new data
-//! ([`super::stdio::LogState`]); there is no polling.
+//! Readers ([`Cursor`]) are plain synchronous file reads on tokio's blocking pool: the initial
+//! read, then with `--follow` what was appended whenever the writer reports new data
+//! ([`super::stdio::LogState`]); there is no polling. `tail` counts the lines in a first pass
+//! and skips all but the last ones in a second, so a reader's memory does not grow with the log.
 
-use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write as _};
+use std::io::{self, Read, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +36,19 @@ pub const JSON_FILE: &str = "json-file";
 
 /// Longest message Moby's log copier writes in one piece.
 const MAX_MESSAGE: usize = 16 << 10;
+
+/// Most bytes of output in one [`LogChunk`]: Moby's longest message, so a chunk is usually one
+/// whole log entry.
+pub const LOG_CHUNK_MAX: usize = MAX_MESSAGE;
+
+/// A piece of a container's log as Hafen's own API sends it: raw output of one stream, without
+/// a stdcopy header or timestamp. Usually one line with its newline; a line longer than
+/// [`LOG_CHUNK_MAX`] comes in several chunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogChunk {
+    pub stream: OutputStream,
+    pub data: Bytes,
+}
 
 /// Read size when scanning log files.
 const READ_LEN: usize = 64 << 10;
@@ -466,6 +479,29 @@ fn read_lines(
     }
 }
 
+/// Counts the complete lines of `file` from its start and returns them with the bytes up to
+/// the end of the last one; leaves the file at its start again.
+fn count_lines(mut file: &File) -> io::Result<(u64, u64)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0; READ_LEN];
+    let (mut lines, mut offset, mut consumed) = (0, 0, 0);
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        for (i, _) in buf[..n].iter().enumerate().filter(|(_, b)| **b == b'\n') {
+            lines += 1;
+            consumed = offset + i as u64 + 1;
+        }
+        offset += n as u64;
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok((lines, consumed))
+}
+
 /// A reader of one container's log files.
 #[derive(Debug)]
 pub struct Cursor {
@@ -513,20 +549,34 @@ impl Cursor {
                 Err(error) => return Err(error),
             }
         }
-        let mut tail = options
-            .tail
-            .map(|n| (n, VecDeque::with_capacity(n.min(1024))));
-        let mut handle = |line: &[u8], cursor: &mut Self| -> bool {
-            match &mut tail {
-                Some((0, _)) => true,
-                Some((n, lines)) => {
-                    if lines.len() == *n {
-                        lines.pop_front();
-                    }
-                    lines.push_back(line.to_vec());
-                    true
+        // `tail`: count the lines first and skip all but the last ones, so memory stays the
+        // same whatever the tail and the log's size. The current file is read up to its last
+        // newline as counted; what is appended later is left to `read_new`.
+        let (mut skip, current_limit) = match options.tail {
+            None => (0, None),
+            Some(n) => {
+                let mut total = 0;
+                for file in &files {
+                    total += count_lines(file)?.0;
                 }
-                None => cursor.offer(line, emit),
+                let mut limit = 0;
+                if let Some(file) = &current {
+                    let (lines, consumed) = count_lines(file)?;
+                    total += lines;
+                    limit = consumed;
+                }
+                (
+                    total.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX)),
+                    Some(limit),
+                )
+            }
+        };
+        let mut handle = |line: &[u8], cursor: &mut Self| -> bool {
+            if skip > 0 {
+                skip -= 1;
+                true
+            } else {
+                cursor.offer(line, emit)
             }
         };
         for file in files {
@@ -537,17 +587,15 @@ impl Cursor {
         }
         if let Some(file) = &current {
             let mut pending = std::mem::take(&mut cursor.pending);
-            read_lines(file, &mut pending, |line| handle(line, &mut cursor))?;
+            match current_limit {
+                Some(limit) => read_lines(file.take(limit), &mut pending, |line| {
+                    handle(line, &mut cursor)
+                })?,
+                None => read_lines(file, &mut pending, |line| handle(line, &mut cursor))?,
+            };
             cursor.pending = pending;
         }
         cursor.file = current;
-        if let Some((_, lines)) = tail {
-            for line in lines {
-                if !cursor.offer(&line, emit) {
-                    break;
-                }
-            }
-        }
         Ok(cursor)
     }
 
@@ -789,6 +837,70 @@ mod tests {
             .map(|(_, log)| log)
             .collect();
         assert_eq!(texts, ["2\n", "3\n", "4\n"]);
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn tail_spans_rotated_files_and_leaves_a_partial_line_to_follow() {
+        let dir = temp_dir("tail");
+        let path = log_path(&dir, "abc");
+        let config = LogConfig {
+            driver: Driver::JsonFile,
+            max_size: Some(1),
+            max_file: 3,
+        };
+        let mut writer = LogWriter::open(path.clone(), config).expect("open");
+        let mut rotations = 0;
+        for text in ["1\n", "2\n", "3\n", "4\n"] {
+            if writer.write(&output(Stdout, text), at(1)).expect("write") {
+                rotations += 1;
+            }
+        }
+        let texts = |tail: usize| -> Vec<String> {
+            let options = LogOptions {
+                tail: Some(tail),
+                ..both()
+            };
+            read_all(&path, 3, options)
+                .into_iter()
+                .map(|(_, log)| log)
+                .collect()
+        };
+        assert_eq!(
+            texts(2),
+            ["3\n", "4\n"],
+            "across the rotated and the current file"
+        );
+        assert_eq!(texts(9), ["2\n", "3\n", "4\n"]);
+
+        // A line half written when the tail is read comes with the next read.
+        let line = r#"{"log":"5\n","stream":"stdout","time":"2026-12-15T09:30:00Z"}"#;
+        let (head, rest) = line.split_at(10);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open")
+            .write_all(head.as_bytes())
+            .expect("append");
+        let mut seen = Vec::new();
+        let mut emit = |entry: Entry| {
+            seen.push(String::from_utf8(entry.log).expect("UTF-8"));
+            true
+        };
+        let options = LogOptions {
+            tail: Some(1),
+            ..both()
+        };
+        let mut cursor =
+            Cursor::open(path.clone(), 3, rotations, options, &mut emit).expect("open");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open")
+            .write_all(format!("{rest}\n").as_bytes())
+            .expect("append");
+        cursor.read_new(rotations, &mut emit).expect("read new");
+        assert_eq!(seen, ["4\n", "5\n"]);
         fs::remove_dir_all(&dir).expect("clean up");
     }
 
