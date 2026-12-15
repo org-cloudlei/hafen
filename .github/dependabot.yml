@@ -30,3 +30,13 @@ updates:
       docs-deps:
         patterns: ["*"]
         update-types: [minor, patch]
+  # Base image of the guest rootfs build (guest/rootfs/Dockerfile). Its Rust version must match
+  # rust-toolchain.toml, which Dependabot does not update, so only digest updates of the same
+  # tag; the Guest rootfs workflow re-checks the build and its reproducibility.
+  - package-ecosystem: docker
+    directory: /guest/rootfs
+    schedule:
+      interval: monthly
+    ignore:
+      - dependency-name: rust
+        update-types: [version-update:semver-major, version-update:semver-minor, version-update:semver-patch]

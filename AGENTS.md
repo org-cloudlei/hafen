@@ -34,6 +34,7 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Benchmark installed engines | `cargo run -p hafen-cli -- bench` (methodology: `bench/methodology.md`) |
 | Build the guest init | `cargo xtask guest` → `target/aarch64-unknown-linux-musl/dist/hafen-init` |
 | Build the guest kernel | `cargo xtask kernel` → `target/kernel/Image` (needs Docker; `--verify` checks reproducibility) |
+| Build the guest root file system | `cargo xtask rootfs` → `target/rootfs/rootfs.erofs` (needs Docker; builds `hafen-init` inside; `--verify` checks reproducibility) |
 | Build the test initramfs | `cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio` |
 | Boot a real VM (opt-in) | `cargo xtask vm-test` (hafen-vmm boot test + signed `hafend` lifecycle test; kernel: `target/kernel/Image` from `cargo xtask kernel`, or `--kernel <Image>`) |
 | Benchmark VM cold start and wake | `cargo xtask bench-vm` (signed, through `hafen-vmm`; results in `bench/vm.md`) |
@@ -61,6 +62,7 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | `crates/hafen-ui` / `hafen-app` | GPUI components / desktop app | scaffold, GPUI not added yet |
 | `guest/hafen-init` | PID 1 inside the VM: mounts, reaping, signals, vsock control channel, power-off | boots in a VZ VM (`cargo xtask vm-test`) |
 | `guest/kernel` | Guest kernel: pinned Linux LTS, config fragments, reproducible Docker build (`README.md` there) | builds reproducibly, boots under VZ (`cargo xtask vm-test`) |
+| `guest/rootfs` | Root file system: read-only erofs image with `hafen-init`, mounted by the kernel as `root=/dev/vda`; reproducible Docker build (`README.md` there) | builds reproducibly; not yet booted by `hafend` or `vm-test` |
 | `xtask/` | Build automation, deliberately dependency-free | done |
 | `rfcs/` | RFC process and template | done |
 | `bench/` | Benchmark methodology, sources, reference hardware, VM boot results (`vm.md`) | started |
@@ -129,6 +131,7 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - `hafend` logs to stdout. A VM that cannot boot (missing kernel, unsigned binary) does not stop the daemon: `hafen status` shows `failed` with the reason. Use `--no-vm` for tests that only need the API.
 - `hafend` waits for VM events on a dedicated thread (`wait_for_stop`) and runs other blocking `hafen-vmm` and control-channel calls via `spawn_blocking`; never call them directly on the `current_thread` runtime.
 - `cargo xtask kernel` runs `docker build`; if your default buildx builder is broken or remote, pick a local one with `BUILDX_BUILDER=<name>` (e.g. `orbstack`, `desktop-linux`). Use `DOCKER=<path>` for a non-default `docker` binary.
+- The rootfs is read-only at run time: every mount point `hafen-init` uses must exist in the image (`guest/rootfs/scripts/build.sh`). Anything added to it needs a reason in `guest/rootfs/README.md`.
 - Kernel config changes go into `guest/kernel/config/*.config`. Kconfig silently drops options with unmet dependencies; `check-config.sh` turns that into a build error, so add the missing dependency to the fragment instead of ignoring it. Update the reference hash in `guest/kernel/README.md` after a change.
 
 ## What agents must not do

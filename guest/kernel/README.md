@@ -35,7 +35,7 @@ build on any difference. Everything is built in: no modules, no `modprobe` in th
 | `10-vz` | Virtualization.framework hardware: PCI (generic ECAM, MSI), virtio-pci and -mmio, virtio-blk, -net, -console (`hvc0`), -vsock, -balloon, -rng, virtiofs |
 | `20-init` | What `hafen-init` mounts and uses: proc, sysfs, devtmpfs, devpts, tmpfs, signalfd/epoll/eventfd, cgroup v2 |
 | `30-containers` | Namespaces, cgroup v2 controllers, seccomp, loop, tun |
-| `40-fs` | ext4, overlayfs |
+| `40-fs` | ext4, overlayfs, erofs (the read-only root file system from `guest/rootfs`) |
 | `50-net` | bridge, veth, macvlan, ipvlan, vxlan; conntrack, NAT, nftables, xtables (iptables-nft and iptables-legacy), IPVS, tc-BPF |
 | `60-bpf` | BPF syscall and JIT, cgroup BPF, XDP sockets, BTF, kprobes/uprobes/tracepoints/fentry |
 | `70-rosetta` | `binfmt_misc` for Rosetta |
@@ -66,7 +66,7 @@ started by hand) and uploads the Image as an artifact.
 Reference for Linux 6.18.68 with the config in this directory:
 
 ```
-0c352e46c48bb89e15534739fe12303db5e1a2028b42fdc90d2415212e37d6dd  Image
+58eff5005570dab91cb989be5e123d9905f8d5494fbc1228ec2e0c16cc4cee82  Image
 ```
 
 ## Numbers
@@ -75,7 +75,7 @@ Input for the cold start goal (#16, ≤ 150 ms):
 
 | Metric | Value |
 |---|---|
-| `Image` size (uncompressed) | 17.0 MiB (17 776 648 bytes) |
+| `Image` size (uncompressed) | 17.0 MiB (17 848 328 bytes) |
 | of that `.text` / `.BTF` | 8.2 MiB / 3.0 MiB |
 | Build time (M-series Mac, 18 jobs) | ~50 s |
 | Kernel boot to `Run /init as init process` (VZ, kernel clock) | median 62 ms (51–182 ms) |

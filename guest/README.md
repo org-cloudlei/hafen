@@ -9,4 +9,4 @@ Everything that runs in the Linux VM. Target architecture: `aarch64-unknown-linu
   - Log level via the kernel command line, e.g. `HAFEN_LOG=debug`.
   - Test in a real VM: `cargo xtask vm-test` (uses `target/kernel/Image` by default; packs it as `/init` into an initramfs, see `crates/hafen-vmm/README.md`).
 - `kernel/`: guest kernel (pinned Linux LTS, minimal config fragments, reproducible Docker build). Build: `cargo xtask kernel` → `target/kernel/Image`. Details in `kernel/README.md`.
-- `rootfs/`: minimal root file system (Phase 0)
+- `rootfs/`: minimal root file system: a read-only erofs image with `hafen-init` as `/sbin/init`, which the kernel mounts from the first disk (`root=/dev/vda rootfstype=erofs ro`). Build: `cargo xtask rootfs` → `target/rootfs/rootfs.erofs`. Details in `rootfs/README.md`.

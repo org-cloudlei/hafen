@@ -25,6 +25,7 @@ cargo xtask ci       # check everything CI checks
 | `cargo run -p hafen-cli -- bench` | Benchmark the installed engines ([bench/methodology.md](./bench/methodology.md)) |
 | `cargo xtask guest` | Build `hafen-init` as a static Linux binary for the guest VM |
 | `cargo xtask kernel [--verify]` | Build the guest kernel in Docker (OrbStack or Docker Desktop) → `target/kernel/Image`; `--verify` builds twice and compares |
+| `cargo xtask rootfs [--verify]` | Build the guest root file system in Docker → `target/rootfs/rootfs.erofs` (read-only erofs image with `hafen-init`); `--verify` builds twice and compares |
 | `cargo xtask initramfs` | Pack `hafen-init` into a test initramfs (cpio, built on the Mac) |
 | `cargo xtask vm-test [--kernel <Image>]` | Boot a real VM and talk to `hafen-init` over vsock, then run the signed `hafend` lifecycle test with `hafen status` (opt-in; default kernel `target/kernel/Image` from `cargo xtask kernel`) |
 | `cargo xtask bench-vm` | Measure VM cold start and wake through `hafen-vmm` (opt-in, signed; [bench/methodology.md](./bench/methodology.md), results in [bench/vm.md](./bench/vm.md)) |

@@ -14,19 +14,19 @@ use crate::{Result, root, run};
 const BUILD_IMAGE: &str = "hafen-kernel-build";
 
 /// The guest is arm64; on Apple Silicon and the ARM CI runner this runs natively.
-const PLATFORM: &str = "linux/arm64";
+pub(crate) const PLATFORM: &str = "linux/arm64";
 
-/// Parsed `cargo xtask kernel` options.
+/// Parsed options of `cargo xtask kernel` and `cargo xtask rootfs`.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Options {
+pub(crate) struct Options {
     /// Build twice and compare.
-    verify: bool,
-    /// Parallel make jobs; `None` means all CPUs of the Docker VM.
-    jobs: Option<u32>,
+    pub(crate) verify: bool,
+    /// Parallel jobs; `None` means all CPUs of the Docker VM.
+    pub(crate) jobs: Option<u32>,
 }
 
 impl Options {
-    fn parse(args: &[String]) -> Result<Self> {
+    pub(crate) fn parse(args: &[String]) -> Result<Self> {
         let mut options = Self::default();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -39,9 +39,7 @@ impl Options {
                         Some(jobs.ok_or_else(|| format!("invalid --jobs value `{value}`"))?);
                 }
                 other => {
-                    return Err(format!(
-                        "unknown kernel option `{other}` (see `cargo xtask help`)"
-                    ));
+                    return Err(format!("unknown option `{other}` (see `cargo xtask help`)"));
                 }
             }
         }
@@ -49,7 +47,7 @@ impl Options {
     }
 
     /// Job count of the `--verify` build: deliberately different from the first build.
-    fn second_jobs(&self) -> u32 {
+    pub(crate) fn second_jobs(&self) -> u32 {
         match self.jobs {
             Some(n) if n > 1 => n / 2,
             _ => 2,
@@ -136,12 +134,12 @@ fn build(out: &Path, cache: &Path, jobs: Option<u32>) -> Result {
     run(&docker(), &args)
 }
 
-fn docker() -> String {
+pub(crate) fn docker() -> String {
     env::var("DOCKER").unwrap_or_else(|_| "docker".into())
 }
 
 /// `uid:gid` of the current user, from `id(1)` (xtask has no dependencies, so no libc).
-fn current_user() -> Option<String> {
+pub(crate) fn current_user() -> Option<String> {
     let id = |flag: &str| -> Option<String> {
         let output = Command::new("id").arg(flag).output().ok()?;
         output
@@ -152,7 +150,7 @@ fn current_user() -> Option<String> {
     Some(format!("{}:{}", id("-u")?, id("-g")?))
 }
 
-fn read(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 

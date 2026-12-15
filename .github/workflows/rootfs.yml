@@ -1,0 +1,73 @@
+name: Guest rootfs
+
+# Builds the guest root file system twice and fails unless both images are bit-for-bit
+# identical. Runs when the rootfs or anything that ends up in it changes, or on demand.
+on:
+  push:
+    branches: [main]
+    paths:
+      - guest/rootfs/**
+      - guest/hafen-init/**
+      - crates/hafen-guest-api/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/config.toml
+      - xtask/src/rootfs.rs
+      - .github/workflows/rootfs.yml
+  pull_request:
+    paths:
+      - guest/rootfs/**
+      - guest/hafen-init/**
+      - crates/hafen-guest-api/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/config.toml
+      - xtask/src/rootfs.rs
+      - .github/workflows/rootfs.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned by commit SHA; Dependabot keeps them up to date.
+jobs:
+  build:
+    name: Build + reproducibility (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build twice and compare
+        run: cargo xtask rootfs --verify
+      - name: Summary
+        run: |
+          {
+            echo "### Guest rootfs"
+            echo '```'
+            cat target/rootfs/rootfs.erofs.sha256
+            echo '```'
+            echo "Image size: $(stat -c %s target/rootfs/rootfs.erofs) bytes"
+            echo '```'
+            cat target/rootfs/manifest.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-rootfs
+          path: |
+            target/rootfs/rootfs.erofs
+            target/rootfs/rootfs.erofs.sha256
+            target/rootfs/manifest.txt
+          if-no-files-found: error
+          retention-days: 14
