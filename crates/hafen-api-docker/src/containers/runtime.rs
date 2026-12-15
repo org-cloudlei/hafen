@@ -16,6 +16,7 @@
 //! | [`exec`](ContainerRuntime::exec) | stdio FIFOs in the guest, `tasks.Exec` (the container's process spec, changed) + `tasks.Start` |
 //! | [`wait_exec`](ContainerRuntime::wait_exec) | `tasks.Wait` + `tasks.DeleteProcess` |
 //! | [`resize`](ContainerRuntime::resize) | `tasks.ResizePty` |
+//! | [`list`](ContainerRuntime::list) | `containers.List` + `tasks.List` (reconciling after a restart) |
 //!
 //! Docker's semantics (names, state, conflicts, stop timeouts) live above it, in
 //! [`Containers`](super::Containers); the runtime keeps no Docker state.
@@ -111,6 +112,31 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
 
     /// Removes the container and its root file system. Only called without a task.
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// Every container the runtime has, with its task, to reconcile the stored containers with
+    /// it ([`Containers::reconcile`](super::Containers::reconcile)).
+    fn list(&self) -> impl Future<Output = Result<Vec<RuntimeContainer>, RuntimeError>> + Send {
+        std::future::ready(Err(RuntimeError::Failed(
+            "this runtime cannot list its containers".to_owned(),
+        )))
+    }
+}
+
+/// A container as the runtime has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeContainer {
+    pub id: String,
+    /// Its task, if it has one.
+    pub task: Option<TaskState>,
+}
+
+/// The state of a container's task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskState {
+    /// Created, running or paused: not exited.
+    Alive,
+    /// Exited with this code, not deleted yet.
+    Exited { code: i64, at: SystemTime },
 }
 
 /// A local image.

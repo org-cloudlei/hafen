@@ -4,6 +4,11 @@
 //! Engine API ([`hafen_api_docker`]) on one Unix socket each, and on SIGINT/SIGTERM shuts the VM
 //! down in order before it exits. Both APIs keep answering until the VM has stopped. containerd
 //! in the guest is reached through [`containerd`].
+//!
+//! Containers are kept in the state database (`~/.hafen/state/hafen.db`, SQLite in WAL mode,
+//! [`hafen_core::state`]), loaded at start and reconciled with containerd whenever the VM comes
+//! up. Every change is published on one [`EventBus`], which both APIs stream (`GET /events`,
+//! `hafen.v1.EventService`).
 
 mod containerd;
 mod data_disk;
@@ -23,23 +28,28 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::Parser;
+use hafen_api::v1::event_service_server::{EventService, EventServiceServer};
 use hafen_api::v1::system_service_server::{SystemService, SystemServiceServer};
-use hafen_api::v1::{GetInfoRequest, GetInfoResponse, VmState};
+use hafen_api::v1::{GetInfoRequest, GetInfoResponse, SubscribeEventsRequest, VmState};
 use hafen_api_docker::containerd::ContainerdRuntime;
 use hafen_api_docker::containerd::images::ContainerdImages;
 use hafen_api_docker::volumes::host::SharedDir;
-use hafen_api_docker::{Api as DockerApi, Engine as DockerEngine, SystemState};
+use hafen_api_docker::{
+    Api as DockerApi, Engine as DockerEngine, NoImageStore, Stores, SystemState,
+};
 use hafen_containerd::Containerd;
+use hafen_core::events::{EventBus, EventFilter, Window};
 use hafen_core::host::Host;
 use hafen_core::paths;
+use hafen_core::state::Store;
 use hafen_vmm::{
     BootConfig, ConsoleOutput, DiskConfig, GuestRoot, KernelCmdline, Network, SharedDirectory,
     VmConfig,
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
-use tokio_stream::wrappers::UnixListenerStream;
+use tokio::sync::{mpsc, watch};
+use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::{Request, Response, Status};
 use tracing_subscriber::EnvFilter;
 
@@ -74,6 +84,10 @@ struct Args {
     /// [default: ~/.hafen/containers].
     #[arg(long, env = paths::CONTAINERS_DIR_ENV)]
     containers_dir: Option<PathBuf>,
+    /// State database (SQLite; `-wal` and `-shm` files go next to it)
+    /// [default: ~/.hafen/state/hafen.db].
+    #[arg(long, env = paths::STATE_ENV)]
+    state: Option<PathBuf>,
 
     /// Run without a guest VM (only the API; for tests and development).
     #[arg(long)]
@@ -377,6 +391,81 @@ impl SystemService for System {
     }
 }
 
+/// Events streamed per gRPC subscriber before it misses some.
+const EVENT_STREAM_BUFFER: usize = 16;
+
+/// `hafen.v1.EventService`: the daemon's event bus.
+#[derive(Debug)]
+struct Events {
+    bus: EventBus,
+}
+
+/// An event as `hafen.v1` sends it.
+fn api_event(event: hafen_core::events::Event) -> hafen_api::v1::Event {
+    hafen_api::v1::Event {
+        r#type: event.kind.as_str().to_owned(),
+        action: event.action,
+        actor_id: event.actor_id,
+        attributes: event.attributes.into_iter().collect(),
+        scope: event.scope.to_owned(),
+        time_unix_nano: event.time_nano,
+    }
+}
+
+/// The window of a subscription; zero means unset.
+fn event_window(request: &SubscribeEventsRequest) -> Result<Window, Status> {
+    let set = |nanos: i64| (nanos != 0).then_some(nanos);
+    let window = Window {
+        since: set(request.since_unix_nano),
+        until: set(request.until_unix_nano),
+    };
+    if let (Some(since), Some(until)) = (window.since, window.until)
+        && since > until
+    {
+        return Err(Status::invalid_argument(
+            "since_unix_nano cannot be after until_unix_nano",
+        ));
+    }
+    Ok(window)
+}
+
+#[tonic::async_trait]
+impl EventService for Events {
+    type SubscribeStream = ReceiverStream<Result<hafen_api::v1::Event, Status>>;
+
+    async fn subscribe(
+        &self,
+        request: Request<SubscribeEventsRequest>,
+    ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let request = request.into_inner();
+        let window = event_window(&request)?;
+        let mut filter = EventFilter::default();
+        for entry in request.filters {
+            filter.add(entry.key, entry.value);
+        }
+        let (replay, mut subscription) = self.bus.subscribe(filter, window);
+        let (sender, receiver) = mpsc::channel(EVENT_STREAM_BUFFER);
+        tokio::spawn(async move {
+            for event in replay {
+                if sender.send(Ok(api_event(event))).await.is_err() {
+                    return;
+                }
+            }
+            loop {
+                let event = tokio::select! {
+                    event = subscription.next() => event,
+                    () = sender.closed() => None,
+                };
+                let Some(event) = event else { return };
+                if sender.send(Ok(api_event(event))).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(receiver)))
+    }
+}
+
 /// The daemon as the Docker API sees it.
 #[derive(Debug)]
 struct Docker {
@@ -505,12 +594,33 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         .clone()
         .or_else(paths::docker_socket_path)
         .ok_or_else(home)?;
-    let containers_dir = args
-        .containers_dir
-        .clone()
-        .or_else(paths::containers_dir)
-        .ok_or_else(home)?;
     let (vm_files, data_attachment) = vm_files(&args)?;
+    let (vm_status, vm_status_rx) = watch::channel(VmStatus::disabled());
+    // One containerd connection for the whole daemon; it dials through the VM while it runs.
+    let guest_link = containerd::GuestLink::default();
+    let containerd = containerd::connect(guest_link.clone());
+    let events = EventBus::new();
+    // Loaded before the sockets are bound, so a broken database leaves nothing behind.
+    let docker = open_docker_api(
+        &args,
+        host.clone(),
+        Docker {
+            vm: vm_status_rx.clone(),
+            resources: vm_resources(vm_files.as_ref()),
+        },
+        ContainerdRuntime::new(containerd.clone(), guest_link.clone()),
+        network::GuestNetwork::new(guest_link.clone()),
+        events.clone(),
+    )?;
+    let docker = Arc::new(
+        docker
+            .with_images(ContainerdImages::new(
+                containerd.clone(),
+                args.insecure_registries.clone(),
+            ))
+            .with_shares(shared_dirs(vm_files.as_ref())),
+    );
+    let info_link = guest_link.clone();
     let listener = bind(&socket).await?;
     let docker_listener = match bind(&docker_socket).await {
         Ok(listener) => listener,
@@ -526,27 +636,8 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         docker_socket = %docker_socket.display(),
         "hafend started"
     );
+    tokio::spawn(reconcile_on_boot(Arc::clone(&docker), vm_status_rx.clone()));
 
-    let (vm_status, vm_status_rx) = watch::channel(VmStatus::disabled());
-    // One containerd connection for the whole daemon; it dials through the VM while it runs.
-    let guest_link = containerd::GuestLink::default();
-    let containerd = containerd::connect(guest_link.clone());
-    let docker = DockerApi::with_network(
-        host,
-        Docker {
-            vm: vm_status_rx.clone(),
-            resources: vm_resources(vm_files.as_ref()),
-        },
-        ContainerdRuntime::new(containerd.clone(), guest_link.clone()),
-        network::GuestNetwork::new(guest_link.clone()),
-    )
-    .with_containers_dir(containers_dir)
-    .with_images(ContainerdImages::new(
-        containerd.clone(),
-        args.insecure_registries.clone(),
-    ))
-    .with_shares(shared_dirs(vm_files.as_ref()));
-    let info_link = guest_link.clone();
     let supervisor = vm_files.map(|files| spawn_vm(files, &args, vm_status, guest_link));
 
     // The APIs keep answering while the VM shuts down, so clients see `stopping`.
@@ -566,7 +657,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     // Also stops once `shutdown` is dropped, e.g. because the gRPC server failed.
     let docker = tokio::spawn(hafen_api_docker::server::serve(
         docker_listener,
-        Arc::new(docker),
+        docker,
         when_stopped(stopped_rx),
     ));
     let result = tonic::transport::Server::builder()
@@ -576,6 +667,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
             link: info_link,
             data_disk: data_attachment,
         }))
+        .add_service(EventServiceServer::new(Events { bus: events }))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
         .await
         .context("gRPC server failed");
@@ -635,6 +727,97 @@ fn attach_data_disk(args: &Args, files: &mut VmFiles) -> anyhow::Result<data_dis
             data_disk::Attachment::Failed { path, error }
         }
     })
+}
+
+/// The Docker API on the state database: opens it and loads the stored containers, whose
+/// directories (logs) are in `--containers-dir`.
+fn open_docker_api<R, N>(
+    args: &Args,
+    host: Host,
+    engine: Docker,
+    runtime: R,
+    driver: N,
+    events: EventBus,
+) -> anyhow::Result<DockerApi<Docker, R, NoImageStore, N>>
+where
+    R: hafen_api_docker::ContainerRuntime,
+    N: hafen_api_docker::networks::driver::NetworkDriver,
+{
+    let home = || anyhow::anyhow!("could not determine the home directory");
+    let containers_dir = args
+        .containers_dir
+        .clone()
+        .or_else(paths::containers_dir)
+        .ok_or_else(home)?;
+    let path = args
+        .state
+        .clone()
+        .or_else(paths::state_db_path)
+        .ok_or_else(home)?;
+    let store = Store::open(&path)
+        .with_context(|| format!("cannot open the state database {}", path.display()))?;
+    tracing::info!(path = %path.display(), "state database open");
+    DockerApi::with_state(
+        host,
+        engine,
+        runtime,
+        driver,
+        containers_dir,
+        Stores::database(Arc::new(store)),
+        events,
+    )
+    .map_err(|error| anyhow::anyhow!("cannot load the containers and networks: {error}"))
+}
+
+/// How often reconciling is tried after the VM came up (containerd may start a moment later).
+const RECONCILE_ATTEMPTS: u32 = 10;
+
+/// Reconciles the stored containers with containerd each time the VM is up.
+async fn reconcile_on_boot<E, R, I, N>(
+    api: Arc<DockerApi<E, R, I, N>>,
+    mut vm: watch::Receiver<VmStatus>,
+) where
+    E: DockerEngine,
+    R: hafen_api_docker::ContainerRuntime,
+    I: hafen_api_docker::ImageStore,
+    N: hafen_api_docker::networks::driver::NetworkDriver,
+{
+    loop {
+        if vm.wait_for(|s| s.phase == Phase::Running).await.is_err() {
+            return;
+        }
+        for attempt in 1..=RECONCILE_ATTEMPTS {
+            match api.reconcile().await {
+                Ok(report) => {
+                    tracing::info!(
+                        missing = report.missing.len(),
+                        unknown = report.unknown.len(),
+                        tasks_deleted = report.tasks_deleted.len(),
+                        stray_tasks = report.stray_tasks.len(),
+                        "containers reconciled with containerd"
+                    );
+                    let started = api.start_at_boot().await;
+                    if !started.is_empty() {
+                        tracing::info!(containers = ?started, "started by their restart policy");
+                    }
+                    break;
+                }
+                Err(error) if attempt < RECONCILE_ATTEMPTS => {
+                    tracing::debug!(%error, attempt, "cannot reconcile yet");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not reconcile the containers with containerd");
+                }
+            }
+            if vm.borrow().phase != Phase::Running {
+                break;
+            }
+        }
+        if vm.wait_for(|s| s.phase != Phase::Running).await.is_err() {
+            return;
+        }
+    }
 }
 
 fn remove_socket(socket: &Path) {

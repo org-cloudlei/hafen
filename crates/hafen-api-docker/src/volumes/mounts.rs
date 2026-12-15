@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::serde_util::null_default;
@@ -21,7 +21,7 @@ const PROPAGATIONS: [&str; 6] = [
 ];
 
 /// The kind of a mount.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MountType {
     Bind,
     Volume,
@@ -40,7 +40,7 @@ impl MountType {
 }
 
 /// What a mount is backed by in the guest, once resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Backing {
     /// Not resolved yet.
     Unresolved,
@@ -54,8 +54,9 @@ pub enum Backing {
     },
 }
 
-/// One mount of a container: Docker's `MountPoint` plus what Hafen needs to mount it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One mount of a container: Docker's `MountPoint` plus what Hafen needs to mount it (also kept
+/// in the state database with its container).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "mirrors Moby's MountPoint and mount options, whose flags are independent"

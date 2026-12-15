@@ -6,19 +6,42 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use hafen_core::state::{ContainerRow, Store};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
-/// A running `hafend --no-vm` with private sockets; stopped (SIGTERM) by [`Daemon::stop`].
+/// A running `hafend --no-vm` with private sockets and state; stopped (SIGTERM) by
+/// [`Daemon::stop`].
 struct Daemon {
     child: Child,
     socket: PathBuf,
     docker_socket: PathBuf,
 }
 
+/// A private state directory, removed when dropped.
+struct StateDir(PathBuf);
+
+impl StateDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("hafend-state-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.0.join("hafen.db")
+    }
+}
+
+impl Drop for StateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 impl Daemon {
-    async fn start(name: &str) -> Self {
+    async fn start(name: &str, state: &StateDir) -> Self {
         // Short paths: Unix sockets on macOS are limited to 104 bytes.
         let socket = PathBuf::from(format!("/tmp/hafend-{name}-{}.sock", std::process::id()));
         let docker_socket = socket.with_extension("docker.sock");
@@ -30,6 +53,8 @@ impl Daemon {
             .arg(&docker_socket)
             .arg("--containers-dir")
             .arg(socket.with_extension("containers"))
+            .arg("--state")
+            .arg(state.db())
             .env("HAFEN_LOG", "warn")
             .kill_on_drop(true)
             .spawn()
@@ -114,7 +139,8 @@ async fn request(socket: &Path, method: &str, path: &str) -> Reply {
 
 #[tokio::test]
 async fn serves_ping_version_info_and_negotiates() {
-    let daemon = Daemon::start("dapi").await;
+    let state = StateDir::new("dapi");
+    let daemon = Daemon::start("dapi", &state).await;
     let socket = &daemon.docker_socket;
 
     for method in ["GET", "HEAD"] {
@@ -226,7 +252,8 @@ async fn docker_cli_works_against_hafend() {
         eprintln!("skipped: no docker CLI found (set HAFEN_TEST_DOCKER)");
         return;
     };
-    let daemon = Daemon::start("dcli").await;
+    let state = StateDir::new("dcli");
+    let daemon = Daemon::start("dcli", &state).await;
     // A private config directory: no contexts, plugins or credentials of the user are used.
     let config = std::env::temp_dir().join(format!("hafen-docker-config-{}", std::process::id()));
     std::fs::create_dir_all(&config).expect("create docker config dir");
@@ -304,6 +331,129 @@ async fn docker_cli_works_against_hafend() {
     let stderr = String::from_utf8_lossy(&inspect.stderr);
     assert!(stderr.contains("No such container: nope"), "{stderr}");
 
+    // `docker events` with a window in the past: nothing happened, it ends at once.
+    let events = run(&["events", "--since", "10m", "--until", "0s"])
+        .output()
+        .await
+        .expect("run docker events");
+    assert!(
+        events.status.success(),
+        "docker events failed: {}",
+        String::from_utf8_lossy(&events.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&events.stdout), "");
+
     daemon.stop().await;
     let _ = std::fs::remove_dir_all(config);
+}
+
+/// A container row as `hafen-api-docker` stores it (`containers::store`): the configuration and
+/// the state as JSON documents.
+fn stored_container(id: char, name: &str, status: &str, exit_code: i64) -> ContainerRow {
+    let started = (status != "created").then_some(1_765_000_000_000_000_000_i64);
+    let finished = (status == "exited").then_some(1_765_000_060_000_000_000_i64);
+    ContainerRow {
+        id: id.to_string().repeat(64),
+        name: format!("/{name}"),
+        created_nanos: 1_764_000_000_000_000_000,
+        config: serde_json::json!({
+            "Command": {"path": "sleep", "args": ["60"]},
+            "Config": {"Image": "alpine", "Cmd": ["sleep", "60"], "Labels": {"app": name}},
+            "HostConfig": {"NetworkMode": "bridge"},
+            "ImageId": "sha256:0a1b",
+        })
+        .to_string(),
+        state: serde_json::json!({
+            "Status": status,
+            "Pid": if status == "running" { 42 } else { 0 },
+            "ExitCode": exit_code,
+            "StartedAt": started,
+            "FinishedAt": finished,
+        })
+        .to_string(),
+    }
+}
+
+/// Containers in the state database are served after a start of `hafend`, survive restarts,
+/// and a container whose task was lost with the daemon is reported as exited.
+#[tokio::test]
+async fn stored_containers_survive_restarts() {
+    let state = StateDir::new("drestart");
+    {
+        let store = Store::open(&state.db()).expect("create the state database");
+        for row in [
+            stored_container('a', "web", "running", 0),
+            stored_container('b', "job", "exited", 3),
+            stored_container('c', "fresh", "created", 0),
+        ] {
+            store.put_container(&row).expect("seed");
+        }
+    }
+
+    for round in 0..2 {
+        let daemon = Daemon::start("drestart", &state).await;
+        let list = request(&daemon.docker_socket, "GET", "/v1.51/containers/json?all=1").await;
+        assert_eq!(list.status, 200, "{list:?}");
+        let mut seen: Vec<(String, String, String)> = list
+            .json()
+            .as_array()
+            .expect("list")
+            .iter()
+            .map(|c| {
+                (
+                    c["Names"][0].as_str().expect("name").to_owned(),
+                    c["State"].as_str().expect("state").to_owned(),
+                    c["Labels"]["app"].as_str().expect("label").to_owned(),
+                )
+            })
+            .collect();
+        seen.sort();
+        let expected = [
+            ("/fresh", "created", "fresh"),
+            ("/job", "exited", "job"),
+            ("/web", "exited", "web"),
+        ]
+        .map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()));
+        assert_eq!(seen, expected, "round {round}");
+
+        let web = request(&daemon.docker_socket, "GET", "/v1.51/containers/web/json").await;
+        assert_eq!(web.status, 200, "{web:?}");
+        let web = web.json();
+        assert_eq!(web["State"]["Status"], "exited", "{web}");
+        assert_eq!(web["State"]["ExitCode"], 255, "lost with the daemon: {web}");
+        assert_eq!(web["State"]["Pid"], 0);
+        assert_eq!(web["Path"], "sleep");
+        let job = request(&daemon.docker_socket, "GET", "/v1.51/containers/job/json").await;
+        assert_eq!(job.json()["State"]["ExitCode"], 3);
+        let info = request(&daemon.docker_socket, "GET", "/v1.51/info").await;
+        assert_eq!(info.json()["Containers"], 3);
+
+        if let Some(docker) = docker_cli() {
+            let output = Command::new(&docker)
+                .args(["ps", "-a", "--format", "{{.Names}} {{.Status}}"])
+                .env(
+                    "DOCKER_HOST",
+                    format!("unix://{}", daemon.docker_socket.display()),
+                )
+                .env("DOCKER_CONFIG", state.0.join("docker-config"))
+                .env_remove("DOCKER_CONTEXT")
+                .env_remove("DOCKER_API_VERSION")
+                .output()
+                .await
+                .expect("run docker ps");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut lines: Vec<&str> = stdout.lines().collect();
+            lines.sort_unstable();
+            assert_eq!(lines.len(), 3, "{stdout}");
+            assert_eq!(lines[0], "fresh Created");
+            assert!(lines[1].starts_with("job Exited (3) "), "{stdout}");
+            assert!(lines[2].starts_with("web Exited (255) "), "{stdout}");
+        }
+        daemon.stop().await;
+    }
 }

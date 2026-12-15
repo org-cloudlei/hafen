@@ -25,12 +25,16 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
   are kept in Docker's `json-file` format under `~/.hafen/containers`.
   [Volumes, bind mounts and tmpfs mounts](../../reference/file-sharing/#volumes-bind-mounts-and-tmpfs)
   work too: `-v`, `--mount`, `--tmpfs`, `--volumes-from` and `docker volume create`, `ls`,
-  `inspect`, `rm` and `prune`.
+  `inspect`, `rm` and `prune`. `docker events` streams what happens to containers and images.
 - [Networking](../../reference/networking/): the default `bridge` network and user-defined
   networks (`docker network create`, `ls`, `inspect`, `rm`, `prune`, `connect`, `disconnect`),
   where containers reach each other by name through the embedded DNS server; `host`, `none`
   and `container:` networks; published ports (`-p`, `-P`, TCP and UDP) reachable from the Mac
   at `localhost`, and `docker port`.
+- Containers and networks survive a restart of `hafend`: the daemon keeps them in a database
+  on the Mac (`~/.hafen/state/hafen.db`), so `docker ps -a` lists them even before the VM is up.
+  Running containers stop with the daemon and are listed as exited afterwards; those with a
+  restart policy (`always`, `unless-stopped`, `on-failure`) start again once the VM is up.
 - [File sharing](../../reference/file-sharing/): `hafend` shares `/Users` with its VM over
   virtiofs and forwards file changes from the Mac as inotify events.
 - [Storage](../../reference/storage/): images and containerd's data live on a sparse data disk

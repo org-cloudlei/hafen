@@ -31,7 +31,7 @@ use hafen_containerd::Containerd;
 use hafen_containerd::services::containers::v1::container::Runtime;
 use hafen_containerd::services::containers::v1::{
     Container, CreateContainerRequest, DeleteContainerRequest, GetContainerRequest,
-    UpdateContainerRequest,
+    ListContainersRequest, UpdateContainerRequest,
 };
 use hafen_containerd::services::leases::v1::{
     CreateRequest as CreateLease, DeleteRequest as DeleteLease,
@@ -41,7 +41,7 @@ use hafen_containerd::services::snapshots::v1::{
 };
 use hafen_containerd::services::tasks::v1::{
     CloseIoRequest, CreateTaskRequest, DeleteProcessRequest, DeleteTaskRequest, ExecProcessRequest,
-    KillRequest, MetricsRequest, ResizePtyRequest, StartRequest, WaitRequest,
+    KillRequest, ListTasksRequest, MetricsRequest, ResizePtyRequest, StartRequest, WaitRequest,
 };
 use hafen_containerd::types::Mount;
 use prost::Message as _;
@@ -50,7 +50,8 @@ use tonic::{Code, Request, Status};
 
 use self::image::SNAPSHOTTER;
 use crate::containers::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, RuntimeError, Started, Stdio,
+    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, RuntimeContainer, RuntimeError,
+    Started, Stdio, TaskState,
 };
 use crate::containers::spec;
 use crate::containers::user::ProcessUser;
@@ -733,6 +734,57 @@ impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
             }
         }
         Ok(())
+    }
+
+    async fn list(&self) -> Result<Vec<RuntimeContainer>, RuntimeError> {
+        // Both are reads: retry across a reconnect.
+        let containers = self
+            .containerd
+            .retry(|c| async move { c.containers().list(ListContainersRequest::default()).await })
+            .await
+            .map_err(|status| failed(&status))?
+            .into_inner()
+            .containers;
+        let tasks = self
+            .containerd
+            .retry(|c| async move { c.tasks().list(ListTasksRequest::default()).await })
+            .await
+            .map_err(|status| failed(&status))?
+            .into_inner()
+            .tasks;
+        let mut tasks: HashMap<String, TaskState> = tasks
+            .into_iter()
+            // A task's ID is its container's (`container_id` may be empty).
+            .map(|task| {
+                let id = if task.container_id.is_empty() {
+                    task.id.clone()
+                } else {
+                    task.container_id.clone()
+                };
+                (id, task_state(&task))
+            })
+            .collect();
+        Ok(containers
+            .into_iter()
+            .map(|container| RuntimeContainer {
+                task: tasks.remove(&container.id),
+                id: container.id,
+            })
+            .collect())
+    }
+}
+
+/// A task as [`TaskState`]: stopped ones with their exit, everything else alive.
+fn task_state(task: &hafen_containerd::v1::types::Process) -> TaskState {
+    use hafen_containerd::v1::types::Status;
+
+    if task.status == Status::Stopped as i32 {
+        TaskState::Exited {
+            code: i64::from(task.exit_status),
+            at: system_time(task.exited_at.as_ref()),
+        }
+    } else {
+        TaskState::Alive
     }
 }
 

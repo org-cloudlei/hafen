@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hafen_client::Client;
-use hafen_client::v1::{GetInfoRequest, VmState};
+use hafen_client::v1::{GetInfoRequest, SubscribeEventsRequest, VmState};
 use tokio::process::{Child, Command};
 
 fn socket_path(name: &str) -> PathBuf {
@@ -34,12 +34,21 @@ fn hafend(socket: &Path) -> Command {
         .arg(socket.with_extension("docker.sock"))
         .arg("--containers-dir")
         .arg(socket.with_extension("containers"))
+        // A private state database, never the user's.
+        .arg("--state")
+        .arg(state_dir(socket).join("hafen.db"))
         .env("HAFEN_LOG", "warn")
         .kill_on_drop(true);
     command
 }
 
-async fn terminate(mut daemon: Child) {
+/// The private state directory of the daemon on `socket`.
+fn state_dir(socket: &Path) -> PathBuf {
+    socket.with_extension("state")
+}
+
+/// Stops the daemon on `socket` (SIGTERM) and removes its state.
+async fn terminate(mut daemon: Child, socket: &Path) {
     let pid = daemon.id().expect("pid").to_string();
     let status = std::process::Command::new("kill")
         .args(["-TERM", &pid])
@@ -51,6 +60,7 @@ async fn terminate(mut daemon: Child) {
         .expect("hafend did not stop within 5 s")
         .expect("wait");
     assert!(exit.success(), "hafend exited with {exit}");
+    let _ = std::fs::remove_dir_all(state_dir(socket));
 }
 
 #[tokio::test]
@@ -79,9 +89,53 @@ async fn serves_get_info_and_cleans_up() {
     // SIGTERM → clean shutdown, both sockets are removed.
     let docker_socket = socket.with_extension("docker.sock");
     assert!(docker_socket.exists(), "Docker API socket was not created");
-    terminate(daemon).await;
+    terminate(daemon, &socket).await;
     assert!(!socket.exists(), "socket was not removed");
     assert!(!docker_socket.exists(), "Docker API socket was not removed");
+}
+
+/// `EventService.Subscribe` streams until `until_unix_nano` and checks its window.
+#[tokio::test]
+async fn streams_events_until_the_window_ends() {
+    let socket = socket_path("events");
+    let daemon = hafend(&socket)
+        .arg("--no-vm")
+        .spawn()
+        .expect("start hafend");
+    let client = connect(&socket).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch");
+    let now = i64::try_from(now.as_nanos()).expect("fits");
+
+    let mut stream = client
+        .events()
+        .subscribe(SubscribeEventsRequest {
+            since_unix_nano: now - 60_000_000_000,
+            until_unix_nano: now + 300_000_000,
+            filters: Vec::new(),
+        })
+        .await
+        .expect("Subscribe")
+        .into_inner();
+    // Nothing happened, so the stream ends empty once `until` has passed.
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("the stream ends at until")
+        .expect("no error");
+    assert!(first.is_none(), "unexpected event {first:?}");
+
+    let error = client
+        .events()
+        .subscribe(SubscribeEventsRequest {
+            since_unix_nano: now,
+            until_unix_nano: now - 1,
+            filters: Vec::new(),
+        })
+        .await
+        .expect_err("since after until");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    terminate(daemon, &socket).await;
 }
 
 /// The environment `pid` runs with, as `ps` reports it (macOS: `-E`).
@@ -114,7 +168,7 @@ async fn runs_with_the_space_efficient_allocator() {
             environment.contains(expected),
             "expected {expected} in: {environment}"
         );
-        terminate(daemon).await;
+        terminate(daemon, &socket).await;
     }
 }
 
@@ -163,7 +217,7 @@ async fn expect_vm_failure(name: &str, vm_args: &[&std::ffi::OsStr], missing: &s
         info.vm_error
     );
 
-    terminate(daemon).await;
+    terminate(daemon, &socket).await;
     let _ = std::fs::remove_file(console);
     let _ = std::fs::remove_file(mac_file);
 }

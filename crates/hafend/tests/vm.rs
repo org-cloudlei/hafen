@@ -1,7 +1,7 @@
 //! End-to-end VM lifecycle: the signed `hafend` boots the guest, `hafen status` reports it, and
 //! SIGTERM shuts the guest down in order before the daemon exits. Images survive a restart of
-//! `hafend` on the persistent data disk, and containers run from them. (Docker's container
-//! records live in `hafend`'s memory until #45.)
+//! `hafend` on the persistent data disk, and containers run from them; containers themselves
+//! survive it in `hafend`'s state database, and `docker events` reports their lifecycle.
 //!
 //! Opt-in: needs a kernel, the root file system image, the data disk template, the self-test
 //! OCI image, the `hafen` CLI and the virtualization entitlement, so it is `#[ignore]`d and does
@@ -151,10 +151,15 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<std::proces
     None
 }
 
-/// Arguments that keep `hafend` off the user's files in `~/.hafen/vm`: a MAC address file and a
-/// data disk (cloned from the template `HAFEN_TEST_DATA_DISK`) in `scratch`.
+/// Arguments that keep `hafend` off the user's files in `~/.hafen`: a MAC address file, a
+/// data disk (cloned from the template `HAFEN_TEST_DATA_DISK`), the state database and the
+/// containers directory in `scratch`.
 fn private_files(scratch: &Path) -> Vec<std::ffi::OsString> {
     vec![
+        "--state".into(),
+        scratch.join("state").join("hafen.db").into(),
+        "--containers-dir".into(),
+        scratch.join("containers").into(),
         "--mac-file".into(),
         scratch.join("mac-address").into(),
         "--data-disk".into(),
@@ -277,8 +282,6 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
         .arg(&socket)
         .arg("--docker-socket")
         .arg(&docker_socket)
-        .arg("--containers-dir")
-        .arg(scratch.0.join("containers"))
         .arg("--kernel")
         .arg(&kernel)
         .arg("--rootfs")
@@ -402,6 +405,10 @@ fn boot_for_address(
         .arg(&console)
         .arg("--mac-file")
         .arg(mac_file)
+        .arg("--state")
+        .arg(scratch.join("state").join("hafen.db"))
+        .arg("--containers-dir")
+        .arg(scratch.join("containers"))
         .arg("--no-share")
         .arg("--no-data-disk")
         .env("HAFEN_LOG", "info")
@@ -777,4 +784,553 @@ fn images_survive_a_hafend_restart() {
         "{report}"
     );
     second.stop();
+}
+
+/// Name of the image in the self-test tar (`HAFEN_TEST_IMAGE`).
+const SELFTEST_IMAGE: &str = "hafen.test/selftest:1";
+/// From a running VM until the Docker API reaches containerd.
+const DOCKER_READY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Reads one HTTP/1.1 response: status and body (a chunked body raw, with its chunk lines). Ends
+/// at the end of the body (`Content-Length` or the last chunk), not at the end of the stream,
+/// so a kept-alive connection does not hang it.
+fn read_response(stream: &mut std::os::unix::net::UnixStream) -> (u16, String) {
+    use std::io::Read as _;
+
+    let mut raw = Vec::new();
+    let mut buffer = [0_u8; 16 << 10];
+    loop {
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            });
+            let chunked = head
+                .to_ascii_lowercase()
+                .contains("transfer-encoding: chunked");
+            let status: u16 = head
+                .split(' ')
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or_else(|| panic!("no status line: {text}"));
+            // `204` and `304` have no body.
+            let complete = matches!(status, 204 | 304)
+                || match length {
+                    Some(length) => body.len() >= length,
+                    None => {
+                        chunked && (body.starts_with("0\r\n") || body.contains("\r\n0\r\n\r\n"))
+                    }
+                };
+            if complete {
+                return (status, body.to_owned());
+            }
+        }
+        let read = stream.read(&mut buffer).expect("read");
+        assert!(
+            read > 0,
+            "connection closed early: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        raw.extend_from_slice(&buffer[..read]);
+    }
+}
+
+/// One request to the Docker API: status and body (chunked bodies are returned raw).
+fn docker_call(socket: &Path, method: &str, path: &str, body: Option<&[u8]>) -> (u16, String) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect Docker API");
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: docker\r\n");
+    if let Some(body) = body {
+        // Sent only after `100 Continue`, as curl does: `hafend` does not finish an upload
+        // whose body arrives together with the request head (also on main; see the PR).
+        let _ = write!(
+            head,
+            "Content-Type: application/x-tar\r\nContent-Length: {}\r\nExpect: 100-continue\r\n",
+            body.len()
+        );
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).expect("write");
+    if let Some(body) = body {
+        let mut interim = [0_u8; 64];
+        let read = std::io::Read::read(&mut stream, &mut interim).expect("read 100 Continue");
+        let interim = String::from_utf8_lossy(&interim[..read]);
+        assert!(interim.starts_with("HTTP/1.1 100 "), "{interim}");
+        stream.write_all(body).expect("write body");
+    }
+    read_response(&mut stream)
+}
+
+/// `POST path` with a JSON body; status and body.
+fn docker_post_json(socket: &Path, path: &str, json: &serde_json::Value) -> (u16, String) {
+    use std::io::Write as _;
+
+    let body = json.to_string();
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect Docker API");
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nContent-Type: \
+         application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("write");
+    read_response(&mut stream)
+}
+
+/// The JSON objects of a raw (chunked) `/events` body, one per line.
+fn event_lines(raw: &str) -> Vec<serde_json::Value> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('{'))
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// `(Action, name)` of container events.
+fn container_actions(events: &[serde_json::Value]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter(|e| e["Type"] == "container")
+        .map(|e| {
+            (
+                e["Action"].as_str().unwrap_or_default().to_owned(),
+                e["Actor"]["Attributes"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Streams `GET /events` on a thread until the daemon exits; the raw response.
+fn watch_events(socket: &Path) -> thread::JoinHandle<String> {
+    use std::io::{Read as _, Write as _};
+
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect Docker API");
+    stream
+        .write_all(b"GET /v1.51/events HTTP/1.1\r\nHost: docker\r\n\r\n")
+        .expect("write");
+    let watcher = thread::spawn(move || {
+        let mut raw = Vec::new();
+        // The stream ends when the daemon exits; how it ends does not matter.
+        let _ = stream.read_to_end(&mut raw);
+        String::from_utf8_lossy(&raw).into_owned()
+    });
+    // Subscribed once `/info` counts the listener.
+    let started = Instant::now();
+    while docker_get(socket, "/v1.51/info")["NEventsListener"] == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "no events listener"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    watcher
+}
+
+/// Unix time now as `seconds.nanoseconds`, as the docker CLI sends `since`/`until`.
+fn unix_now() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch");
+    format!("{}.{:09}", now.as_secs(), now.subsec_nanos())
+}
+
+/// A `hafend` with its own sockets, state database, console and log, booting the rootfs.
+struct StatefulDaemon {
+    child: Child,
+    socket: PathBuf,
+    docker_socket: PathBuf,
+    log: PathBuf,
+    console: PathBuf,
+}
+
+impl StatefulDaemon {
+    fn start(hafend: &Path, scratch: &Path, run: usize) -> Self {
+        let socket = PathBuf::from(format!("/tmp/hafend-st-{}.sock", std::process::id()));
+        let docker_socket = socket.with_extension("docker.sock");
+        let log = scratch.join(format!("hafend-{run}.log"));
+        let console = scratch.join(format!("console-{run}.log"));
+        let log_file = fs::File::create(&log).expect("create daemon log");
+        let child = Command::new(hafend)
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--docker-socket")
+            .arg(&docker_socket)
+            .arg("--kernel")
+            .arg(env_path("HAFEN_TEST_KERNEL"))
+            .arg("--rootfs")
+            .arg(env_path("HAFEN_TEST_ROOTFS"))
+            .arg("--console-log")
+            .arg(&console)
+            .args(private_files(scratch))
+            .arg("--no-share")
+            .env("HAFEN_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stderr(log_file.try_clone().expect("clone daemon log"))
+            .stdout(log_file)
+            .spawn()
+            .expect("start hafend");
+        let daemon = Self {
+            child,
+            socket,
+            docker_socket,
+            log,
+            console,
+        };
+        let started = Instant::now();
+        while std::os::unix::net::UnixStream::connect(&daemon.docker_socket).is_err() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "no Docker API socket\n{}",
+                daemon.logs()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        daemon
+    }
+
+    fn logs(&self) -> String {
+        logs(&self.log, &self.console)
+    }
+
+    /// Waits until the VM runs and containerd answers the Docker API.
+    fn wait_ready(&self) {
+        let started = Instant::now();
+        loop {
+            let info = docker_get(&self.docker_socket, "/v1.51/info");
+            if info["Labels"][0] == "com.hafen.vm.state=running" {
+                let (status, _) =
+                    docker_call(&self.docker_socket, "GET", "/v1.51/images/json", None);
+                if status == 200 {
+                    return;
+                }
+            }
+            assert!(
+                started.elapsed() < BOOT_TIMEOUT + DOCKER_READY_TIMEOUT,
+                "the Docker API did not reach containerd: {info}\n{}",
+                self.logs()
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn get(&self, path: &str) -> serde_json::Value {
+        docker_get(&self.docker_socket, path)
+    }
+
+    fn post(&self, path: &str) -> (u16, String) {
+        docker_call(&self.docker_socket, "POST", path, None)
+    }
+
+    fn load_image(&self, tar: &[u8]) {
+        let (status, body) = docker_call(
+            &self.docker_socket,
+            "POST",
+            "/v1.51/images/load?quiet=1",
+            Some(tar),
+        );
+        assert_eq!(status, 200, "load: {body}\n{}", self.logs());
+        assert!(body.contains(SELFTEST_IMAGE), "{body}");
+    }
+
+    /// SIGTERM, then waits for the orderly exit.
+    fn stop(mut self) -> String {
+        let kill = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(kill.success());
+        let Some(exit) = wait_with_timeout(&mut self.child, STOP_TIMEOUT) else {
+            let _ = self.child.kill();
+            panic!("hafend did not exit\n{}", self.logs());
+        };
+        assert!(exit.success(), "hafend exited with {exit}\n{}", self.logs());
+        assert!(!self.docker_socket.exists());
+        assert!(!self.socket.exists());
+        self.logs()
+    }
+}
+
+/// `docker …` against `socket` with a private configuration, if a docker CLI is installed
+/// (`HAFEN_TEST_DOCKER`, the `PATH` or `OrbStack`'s).
+fn docker_cli(socket: &Path, config: &Path) -> Option<Command> {
+    let on_path = env::var_os("PATH").and_then(|path| {
+        env::split_paths(&path)
+            .map(|dir| dir.join("docker"))
+            .find(|candidate| candidate.is_file())
+    });
+    let orbstack = env::home_dir()
+        .map(|home| home.join(".orbstack/bin/docker"))
+        .filter(|p| p.is_file());
+    let docker = env::var_os("HAFEN_TEST_DOCKER")
+        .map(PathBuf::from)
+        .or(on_path)
+        .or(orbstack)?;
+    let mut command = Command::new(docker);
+    command
+        .env("DOCKER_HOST", format!("unix://{}", socket.display()))
+        .env("DOCKER_CONFIG", config)
+        .env_remove("DOCKER_CONTEXT")
+        .env_remove("DOCKER_API_VERSION");
+    Some(command)
+}
+
+/// First run of the restart test: one container keeps running, one exits with 3; the event
+/// stream carries their lifecycle. Returns the running one's ID.
+fn first_run(hafend: &Path, scratch: &Path, tar: &[u8]) -> String {
+    let daemon = StatefulDaemon::start(hafend, scratch, 1);
+    daemon.wait_ready();
+    let events = watch_events(&daemon.docker_socket);
+    daemon.load_image(tar);
+    let keeper = serde_json::json!({
+        "Image": SELFTEST_IMAGE,
+        "Cmd": ["/bin/sh", "-c", "trap 'exit 7' TERM; sleep 600 & wait"],
+        "Labels": {"com.example.role": "keeper"},
+    });
+    let (status, body) = docker_post_json(
+        &daemon.docker_socket,
+        "/v1.51/containers/create?name=keeper",
+        &keeper,
+    );
+    assert_eq!(status, 201, "{body}");
+    let keeper_id = serde_json::from_str::<serde_json::Value>(&body).expect("json")["Id"]
+        .as_str()
+        .expect("Id")
+        .to_owned();
+    assert_eq!(daemon.post("/v1.51/containers/keeper/start").0, 204);
+    let quitter = serde_json::json!({"Image": SELFTEST_IMAGE, "Cmd": ["/bin/sh", "-c", "exit 3"]});
+    let (status, body) = docker_post_json(
+        &daemon.docker_socket,
+        "/v1.51/containers/create?name=quitter",
+        &quitter,
+    );
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(daemon.post("/v1.51/containers/quitter/start").0, 204);
+    let (status, body) = daemon.post("/v1.51/containers/quitter/wait");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"StatusCode\":3"), "{body}");
+    assert_eq!(
+        daemon.get("/v1.51/containers/keeper/json")["State"]["Status"],
+        "running"
+    );
+    let first_logs = daemon.stop();
+    eprintln!("first run:\n{first_logs}");
+
+    // The event stream ended with the daemon and carried the lifecycle.
+    let seen = container_actions(&event_lines(&events.join().expect("events thread")));
+    for expected in [
+        ("create", "keeper"),
+        ("start", "keeper"),
+        ("create", "quitter"),
+        ("start", "quitter"),
+        ("die", "quitter"),
+    ] {
+        assert!(
+            seen.contains(&(expected.0.to_owned(), expected.1.to_owned())),
+            "{expected:?} missing in {seen:?}"
+        );
+    }
+
+    keeper_id
+}
+
+/// Right after the restart, before the VM is up: both containers are listed as exited, with
+/// their exit codes and configuration.
+fn assert_stored_state(daemon: &StatefulDaemon) {
+    let list = daemon.get("/v1.51/containers/json?all=1");
+    let listed: Vec<(String, String)> = list
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|c| {
+            (
+                c["Names"][0].as_str().expect("name").to_owned(),
+                c["State"].as_str().expect("state").to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        listed.contains(&("/keeper".into(), "exited".into())),
+        "{list}"
+    );
+    assert!(
+        listed.contains(&("/quitter".into(), "exited".into())),
+        "{list}"
+    );
+    let keeper_state = daemon.get("/v1.51/containers/keeper/json")["State"].clone();
+    // Stopped by the guest's orderly shutdown (its TERM trap: 7), or lost with the VM (255).
+    let code = keeper_state["ExitCode"].as_i64().expect("ExitCode");
+    assert!(code == 7 || code == 255, "{keeper_state}");
+    assert_eq!(keeper_state["Running"], false);
+    assert_eq!(
+        daemon.get("/v1.51/containers/quitter/json")["State"]["ExitCode"],
+        3
+    );
+    assert_eq!(
+        daemon.get("/v1.51/containers/keeper/json")["Config"]["Labels"]["com.example.role"],
+        "keeper"
+    );
+}
+
+/// Once the VM is up again: the running container starts again (its image loaded again if the
+/// VM lost it). Returns the stream of events and when it began.
+fn start_again(
+    daemon: &StatefulDaemon,
+    tar: &[u8],
+    keeper_id: &str,
+) -> (thread::JoinHandle<String>, String) {
+    daemon.wait_ready();
+    let events = watch_events(&daemon.docker_socket);
+    let since = unix_now();
+    // The VM's containerd state is new (no data disk): the image must come back first.
+    let started = Instant::now();
+    while !read(&daemon.log).contains("containers reconciled with containerd") {
+        assert!(
+            started.elapsed() < DOCKER_READY_TIMEOUT,
+            "no reconciliation\n{}",
+            daemon.logs()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    let (status, body) = daemon.post("/v1.51/containers/keeper/start");
+    if status != 204 {
+        assert!(body.contains("No such image"), "{status} {body}");
+        daemon.load_image(tar);
+        let (status, body) = daemon.post("/v1.51/containers/keeper/start");
+        assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    }
+    let state = daemon.get(&format!("/v1.51/containers/{keeper_id}/json"))["State"].clone();
+    assert_eq!(state["Status"], "running", "{state}");
+
+    (events, since)
+}
+
+/// `docker ps`, and `docker events` while `docker stop` stops the container (through the API
+/// where no docker CLI is installed).
+fn stop_with_the_cli(daemon: &StatefulDaemon, docker_config: &Path, since: &str) {
+    if let Some(mut ps) = docker_cli(&daemon.docker_socket, docker_config) {
+        let output = ps
+            .args(["ps", "-a", "--format", "{{.Names}} {{.State}}"])
+            .output()
+            .expect("docker ps");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("keeper running"), "{stdout}");
+        assert!(stdout.contains("quitter exited"), "{stdout}");
+
+        let mut stream = docker_cli(&daemon.docker_socket, docker_config)
+            .expect("docker CLI")
+            .args([
+                "events",
+                "--format",
+                "{{json .}}",
+                "--filter",
+                "container=keeper",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("docker events");
+        thread::sleep(Duration::from_millis(500));
+        let stop = docker_cli(&daemon.docker_socket, docker_config)
+            .expect("docker CLI")
+            .args(["stop", "keeper"])
+            .output()
+            .expect("docker stop");
+        assert!(
+            stop.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+        thread::sleep(Duration::from_millis(500));
+        let _ = stream.kill();
+        let output = stream.wait_with_output().expect("docker events output");
+        let seen = container_actions(&event_lines(&String::from_utf8_lossy(&output.stdout)));
+        let actions: Vec<&str> = seen.iter().map(|(action, _)| action.as_str()).collect();
+        assert_eq!(actions, ["kill", "die", "stop"], "{seen:?}");
+
+        // Replayed: everything since the VM came up, ending at `until`.
+        let replay = docker_cli(&daemon.docker_socket, docker_config)
+            .expect("docker CLI")
+            .args([
+                "events",
+                "--since",
+                since,
+                "--until",
+                &unix_now(),
+                "--format",
+                "{{.Action}} {{.Actor.Attributes.name}}",
+            ])
+            .output()
+            .expect("docker events --since");
+        let stdout = String::from_utf8_lossy(&replay.stdout);
+        assert!(replay.status.success(), "{stdout}");
+        for line in ["start keeper", "kill keeper", "die keeper", "stop keeper"] {
+            assert!(
+                stdout.lines().any(|l| l == line),
+                "{line:?} missing in {stdout}"
+            );
+        }
+    } else {
+        eprintln!("no docker CLI: stopping through the API");
+        assert_eq!(daemon.post("/v1.51/containers/keeper/stop?t=5").0, 204);
+    }
+}
+
+/// Containers and their state survive a restart of `hafend` (and with it of the VM): a
+/// container that ran is listed as exited right after the restart, before the VM is up; after
+/// the VM is up, it starts again (created anew in containerd, whose state the VM without a data
+/// disk lost) once its image is back. `docker events` reports the lifecycle throughout.
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
+fn containers_survive_a_daemon_restart() {
+    let tar = fs::read(env_path("HAFEN_TEST_IMAGE")).expect("read the self-test image");
+    let scratch = Scratch(env::temp_dir().join(format!("hafend-state-vm-{}", std::process::id())));
+    fs::create_dir_all(&scratch.0).expect("create scratch dir");
+    let hafend = signed_hafend(&scratch.0);
+    let docker_config = scratch.0.join("docker-config");
+    fs::create_dir_all(&docker_config).expect("create docker config dir");
+
+    let keeper_id = first_run(&hafend, &scratch.0, &tar);
+
+    // Second run: the state is there before the VM is up.
+    let daemon = StatefulDaemon::start(&hafend, &scratch.0, 2);
+    assert_stored_state(&daemon);
+    let (events, since) = start_again(&daemon, &tar, &keeper_id);
+    stop_with_the_cli(&daemon, &docker_config, &since);
+    for name in ["keeper", "quitter"] {
+        let (status, body) = docker_call(
+            &daemon.docker_socket,
+            "DELETE",
+            &format!("/v1.51/containers/{name}"),
+            None,
+        );
+        assert_eq!(status, 204, "rm {name}: {body}");
+    }
+    let logs = daemon.stop();
+    eprintln!("second run:\n{logs}");
+    let seen = container_actions(&event_lines(&events.join().expect("events thread")));
+    for expected in [
+        ("start", "keeper"),
+        ("destroy", "keeper"),
+        ("destroy", "quitter"),
+    ] {
+        assert!(
+            seen.contains(&(expected.0.to_owned(), expected.1.to_owned())),
+            "{expected:?} missing in {seen:?}\n{logs}"
+        );
+    }
+
+    // A third start finds nothing.
+    let daemon = StatefulDaemon::start(&hafend, &scratch.0, 3);
+    assert_eq!(
+        daemon.get("/v1.51/containers/json?all=1"),
+        serde_json::json!([])
+    );
+    let _ = daemon.stop();
 }
