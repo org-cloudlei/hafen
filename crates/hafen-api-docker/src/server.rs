@@ -14,7 +14,7 @@ use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixListener;
 
-use crate::{Api, ApiRequest, ApiResponse, ContainerRuntime, Engine, ImageStore, Upload};
+use crate::{Api, ApiRequest, ApiResponse, ContainerRuntime, Engine, ImageStore, Upload, hijack};
 
 /// Largest request body read into memory (container configs are a few KiB).
 pub const MAX_BODY_BYTES: usize = 8 << 20;
@@ -52,7 +52,9 @@ pub async fn serve<E: Engine, R: ContainerRuntime, I: ImageStore>(
             let connection = http1::Builder::new()
                 // Header names as Moby writes them (`Api-Version`), for clients that care.
                 .title_case_headers(true)
-                .serve_connection(TokioIo::new(stream), service);
+                .serve_connection(TokioIo::new(stream), service)
+                // Attach and exec take the connection over (`hijack`).
+                .with_upgrades();
             if let Err(error) = connection.await {
                 tracing::debug!(%error, "Docker API connection ended with an error");
             }
@@ -62,8 +64,10 @@ pub async fn serve<E: Engine, R: ContainerRuntime, I: ImageStore>(
 
 async fn handle<E: Engine, R: ContainerRuntime, I: ImageStore>(
     api: &Api<E, R, I>,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
 ) -> ApiResponse {
+    let upgrade = hijack::requested(request.headers())
+        .then(|| hijack::Upgrade::new(hyper::upgrade::on(&mut request)));
     let (parts, body) = request.into_parts();
     let (path, query) = (
         parts.uri.path().to_owned(),
@@ -78,6 +82,7 @@ async fn handle<E: Engine, R: ContainerRuntime, I: ImageStore>(
             headers: parts.headers,
             body: hyper::body::Bytes::new(),
             upload: Some(Upload::from_body(body)),
+            upgrade,
         };
         return api.handle(request).await;
     }
@@ -107,6 +112,7 @@ async fn handle<E: Engine, R: ContainerRuntime, I: ImageStore>(
         headers: parts.headers,
         body,
         upload: None,
+        upgrade,
     };
     let method = request.method.clone();
     let path = request.path.clone();

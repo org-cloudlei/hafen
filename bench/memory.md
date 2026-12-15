@@ -150,3 +150,18 @@ second) into the guest. Without changes under `/Users` the bridge sleeps; each b
 `lstat` per path on the host and a `chmod` per path in the guest. 50 ms per minute is 0.08 % of
 one core. `--no-file-events` turns the bridge off; a later change could forward only paths the
 guest watches (the guest knows its inotify watches) instead of every change under the share.
+
+## Standard streams, logs and exec (#39)
+
+The stdio relay adds no work while idle: each running process has one vsock connection and two
+tokio tasks that wait on the socket, the log follower waits on a `watch` channel, and nothing uses
+a timer (only `docker logs --until` with `-f` sleeps until its deadline). Release build of the
+branch with its rootfs (`9db713f0…`) and kernel (`514b44c0…`) via `HAFEN_ROOTFS`/`HAFEN_KERNEL`,
+default configuration (`/Users` shared, bridge on), 3 runs, 60 s idle. KiB:
+
+| VM | Configuration | phys_footprint | RSS | CPU in 60 s | Wakeups | Threads |
+|---|---|---|---|---|---|---|
+| running | default | 3728 (3696–3744) | 20576 (20528–20672) | 30 ms (30–40) | 0 | 5 |
+
+About 80 KiB above the #43 measurement of the same configuration, within the 15 MB target. The
+CPU time is again the file change bridge forwarding changes other sessions made under `/Users`.

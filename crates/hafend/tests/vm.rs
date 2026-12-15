@@ -236,6 +236,8 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
         .arg(&socket)
         .arg("--docker-socket")
         .arg(&docker_socket)
+        .arg("--containers-dir")
+        .arg(scratch.0.join("containers"))
         .arg("--kernel")
         .arg(&kernel)
         .arg("--rootfs")

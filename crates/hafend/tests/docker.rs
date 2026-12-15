@@ -28,6 +28,8 @@ impl Daemon {
             .arg(&socket)
             .arg("--docker-socket")
             .arg(&docker_socket)
+            .arg("--containers-dir")
+            .arg(socket.with_extension("containers"))
             .env("HAFEN_LOG", "warn")
             .kill_on_drop(true)
             .spawn()

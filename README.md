@@ -83,8 +83,9 @@ Run the daemon with its VM (the kernel build needs Docker):
 cargo xtask install-vm                          # build kernel and rootfs, install into ~/.hafen/vm
 cargo xtask sign && target/debug/hafend         # boots the VM; Ctrl-C shuts it down in order
 cargo run -p hafen-cli -- status                # in a second terminal: daemon and VM state
-DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker version   # the Docker API (so far
-                                                                 # system + container endpoints)
+DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker run --rm alpine echo hi
+                                                # the Docker API: system, image and container
+                                                # endpoints with logs, attach and exec
 ```
 
 `hafend --kernel <Image> --rootfs <erofs>` boots other files, `--initramfs <cpio>` boots a test

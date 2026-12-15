@@ -6,17 +6,27 @@
 //! - `ignore-term`: ignores `SIGTERM` (and every signal but `SIGKILL`).
 //! - `missing`: cannot start (`executable file not found`).
 //! - `oom`: is killed by the OOM killer at once (exit 137, `oom_killed`).
+//! - `echo …`: writes its arguments and a newline to stdout, exits 0.
+//! - `warn …`: writes its arguments and a newline to stderr, exits 0.
+//! - `cat`: copies stdin to stdout until stdin closes, then exits 0.
 //!
-//! Every container sees the same root file system files ([`FakeRuntime::set_file`]).
+//! Exec'd processes understand the same commands. Every container sees the same root file system
+//! files ([`FakeRuntime::set_file`]).
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use tokio::sync::watch;
+use hyper::body::Bytes;
+use tokio::sync::{mpsc, watch};
 
-use super::runtime::{ContainerRuntime, CreateRequest, Exit, Image, ImageConfig, RuntimeError};
+use super::runtime::{
+    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, ImageConfig, Output, OutputStream,
+    ProcessIo, RuntimeError, Started, Stdio,
+};
 use super::signal::SIGKILL;
 use super::user::ProcessUser;
 
@@ -24,11 +34,35 @@ use super::user::ProcessUser;
 pub(crate) const IMAGE_ID: &str =
     "sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
 
+/// A directory for one test's container logs, removed when dropped.
+#[derive(Debug)]
+pub(crate) struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!("hafen-test-{}-{n}", std::process::id())))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Debug)]
 struct Task {
     /// `None` while running.
-    exit: watch::Sender<Option<Exit>>,
+    exit: Arc<watch::Sender<Option<Exit>>>,
     ignores_term: bool,
+    /// Keeps the output open while a process without output runs.
+    output: Option<mpsc::Sender<Output>>,
 }
 
 #[derive(Debug, Default)]
@@ -40,6 +74,14 @@ struct Inner {
     files: HashMap<String, Vec<u8>>,
     /// The user of each container's last start.
     users: HashMap<String, ProcessUser>,
+    /// How each container was started last.
+    stdio: HashMap<String, Stdio>,
+    /// Exec'd processes by exec ID.
+    execs: HashMap<String, Task>,
+    /// What each exec ran.
+    exec_processes: HashMap<String, ExecProcess>,
+    /// Terminal resizes: container, exec, width, height.
+    resizes: Vec<(String, Option<String>, u32, u32)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -79,18 +121,38 @@ impl FakeRuntime {
 
     /// Ends the process of `id` with `code`, as if it exited on its own.
     pub(crate) fn exit(&self, id: &str, code: i64) {
-        if let Some(task) = self.inner().tasks.get(id) {
+        if let Some(task) = self.inner().tasks.get_mut(id) {
             finish(task, code);
         }
     }
+
+    /// How container `id` was started last.
+    pub(crate) fn stdio(&self, id: &str) -> Option<Stdio> {
+        self.inner().stdio.get(id).copied()
+    }
+
+    /// What exec `exec_id` ran.
+    pub(crate) fn exec_process(&self, exec_id: &str) -> Option<ExecProcess> {
+        self.inner().exec_processes.get(exec_id).cloned()
+    }
+
+    /// Terminal resizes so far: container, exec, width, height.
+    pub(crate) fn resizes(&self) -> Vec<(String, Option<String>, u32, u32)> {
+        self.inner().resizes.clone()
+    }
 }
 
-fn finish(task: &Task, code: i64) {
+fn finish(task: &mut Task, code: i64) {
     end(task, code, false);
 }
 
-fn end(task: &Task, code: i64, oom_killed: bool) {
-    task.exit.send_if_modified(|exit| {
+fn end(task: &mut Task, code: i64, oom_killed: bool) {
+    task.output = None;
+    set_exit(&task.exit, code, oom_killed);
+}
+
+fn set_exit(exit: &watch::Sender<Option<Exit>>, code: i64, oom_killed: bool) {
+    exit.send_if_modified(|exit| {
         if exit.is_some() {
             return false;
         }
@@ -101,6 +163,90 @@ fn end(task: &Task, code: i64, oom_killed: bool) {
         });
         true
     });
+}
+
+/// Runs the fake process `args` with `stdio`: its task and its streams.
+fn spawn(args: &[String], stdio: Stdio) -> Result<(Task, ProcessIo), RuntimeError> {
+    let immediate_exit = match args[0].as_str() {
+        "missing" => {
+            return Err(RuntimeError::Failed(
+                "failed to create task: exec: \"missing\": executable file not found in $PATH"
+                    .to_owned(),
+            ));
+        }
+        "true" | "oom" | "echo" | "warn" => Some(0),
+        "exit" => Some(args[1].parse().expect("exit code")),
+        _ => None,
+    };
+    let (output, receiver) = mpsc::channel(64);
+    let (stdin_sender, input) = if stdio.stdin {
+        let (sender, receiver) = mpsc::channel::<Bytes>(16);
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
+    let line = || Bytes::from(format!("{}\n", args[1..].join(" ")));
+    let stream = if stdio.terminal {
+        OutputStream::Stdout
+    } else {
+        OutputStream::Stderr
+    };
+    match args[0].as_str() {
+        "echo" => {
+            let _ = output.try_send(Output {
+                stream: OutputStream::Stdout,
+                data: line(),
+            });
+        }
+        "warn" => {
+            let _ = output.try_send(Output {
+                stream,
+                data: line(),
+            });
+        }
+        _ => {}
+    }
+    let mut task = Task {
+        exit: Arc::new(watch::Sender::new(None)),
+        ignores_term: args[0] == "ignore-term",
+        output: Some(output),
+    };
+    if args[0] == "cat" {
+        let mut input = input.unwrap_or_else(|| mpsc::channel(1).1);
+        let output = task.output.take().expect("just set");
+        let exit = Arc::clone(&task.exit);
+        let mut exited = exit.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    data = input.recv() => {
+                        let Some(data) = data else { break };
+                        let chunk = Output { stream: OutputStream::Stdout, data };
+                        if output.send(chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    () = async {
+                        let _ = exited.wait_for(Option::is_some).await.map(drop);
+                    } => return,
+                }
+            }
+            drop(output);
+            set_exit(&exit, 0, false);
+        });
+    }
+    match (immediate_exit, args[0].as_str()) {
+        (Some(_), "oom") => end(&mut task, 128 + i64::from(SIGKILL), true),
+        (Some(code), _) => finish(&mut task, code),
+        (None, _) => {}
+    }
+    Ok((
+        task,
+        ProcessIo {
+            stdin: stdin_sender,
+            output: receiver,
+        },
+    ))
 }
 
 #[expect(
@@ -147,7 +293,12 @@ impl FakeRuntime {
             .collect())
     }
 
-    fn start_now(&self, id: &str, user: &ProcessUser) -> Result<u32, RuntimeError> {
+    fn start_now(
+        &self,
+        id: &str,
+        user: &ProcessUser,
+        stdio: Stdio,
+    ) -> Result<Started, RuntimeError> {
         let mut inner = self.inner();
         let request = inner
             .created
@@ -162,37 +313,60 @@ impl FakeRuntime {
         if inner.tasks.contains_key(id) {
             return Err(RuntimeError::Failed(format!("task {id} already exists")));
         }
-        let immediate_exit = match args[0].as_str() {
-            "missing" => {
-                return Err(RuntimeError::Failed(
-                    "failed to create task: exec: \"missing\": executable file not found in $PATH"
-                        .to_owned(),
-                ));
-            }
-            "true" | "oom" => Some(0),
-            "exit" => Some(args[1].parse().expect("exit code")),
-            _ => None,
-        };
-        let task = Task {
-            exit: watch::Sender::new(None),
-            ignores_term: args[0] == "ignore-term",
-        };
-        match (immediate_exit, args[0].as_str()) {
-            (Some(_), "oom") => end(&task, 128 + i64::from(SIGKILL), true),
-            (Some(code), _) => finish(&task, code),
-            (None, _) => {}
-        }
+        let (task, io) = spawn(&args, stdio)?;
         inner.users.insert(id.to_owned(), user.clone());
+        inner.stdio.insert(id.to_owned(), stdio);
         inner.tasks.insert(id.to_owned(), task);
         inner.next_pid += 1;
-        Ok(1000 + inner.next_pid)
+        Ok(Started {
+            pid: 1000 + inner.next_pid,
+            io,
+        })
+    }
+
+    fn exec_now(
+        &self,
+        id: &str,
+        exec_id: &str,
+        process: ExecProcess,
+        stdio: Stdio,
+    ) -> Result<Started, RuntimeError> {
+        let mut inner = self.inner();
+        if !inner
+            .tasks
+            .get(id)
+            .is_some_and(|task| task.exit.borrow().is_none())
+        {
+            return Err(RuntimeError::NotFound(format!("no running task for {id}")));
+        }
+        let (task, io) = spawn(&process.args, stdio)?;
+        inner.execs.insert(exec_id.to_owned(), task);
+        inner.exec_processes.insert(exec_id.to_owned(), process);
+        inner.next_pid += 1;
+        Ok(Started {
+            pid: 1000 + inner.next_pid,
+            io,
+        })
+    }
+
+    fn resize_now(
+        &self,
+        id: &str,
+        exec_id: Option<&str>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RuntimeError> {
+        self.inner()
+            .resizes
+            .push((id.to_owned(), exec_id.map(str::to_owned), width, height));
+        Ok(())
     }
 
     fn kill_now(&self, id: &str, signal: i32) -> Result<(), RuntimeError> {
-        let inner = self.inner();
+        let mut inner = self.inner();
         let task = inner
             .tasks
-            .get(id)
+            .get_mut(id)
             .filter(|task| task.exit.borrow().is_none())
             .ok_or_else(|| RuntimeError::NotFound(format!("no running task for {id}")))?;
         if signal == SIGKILL || !task.ignores_term {
@@ -245,8 +419,44 @@ impl ContainerRuntime for FakeRuntime {
         &self,
         id: &str,
         user: &ProcessUser,
-    ) -> impl Future<Output = Result<u32, RuntimeError>> + Send {
-        std::future::ready(self.start_now(id, user))
+        stdio: Stdio,
+    ) -> impl Future<Output = Result<Started, RuntimeError>> + Send {
+        std::future::ready(self.start_now(id, user, stdio))
+    }
+
+    fn exec(
+        &self,
+        id: &str,
+        exec_id: &str,
+        process: ExecProcess,
+        stdio: Stdio,
+    ) -> impl Future<Output = Result<Started, RuntimeError>> + Send {
+        std::future::ready(self.exec_now(id, exec_id, process, stdio))
+    }
+
+    async fn wait_exec(&self, _id: &str, exec_id: &str) -> Result<Exit, RuntimeError> {
+        let mut exit = self
+            .inner()
+            .execs
+            .get(exec_id)
+            .ok_or_else(|| RuntimeError::NotFound(format!("no exec {exec_id}")))?
+            .exit
+            .subscribe();
+        let exit = exit
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| RuntimeError::Failed("exec deleted while running".to_owned()))?;
+        Ok(exit.expect("waited for an exit"))
+    }
+
+    fn resize(
+        &self,
+        id: &str,
+        exec_id: Option<&str>,
+        width: u32,
+        height: u32,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(self.resize_now(id, exec_id, width, height))
     }
 
     fn kill(&self, id: &str, signal: i32) -> impl Future<Output = Result<(), RuntimeError>> + Send {

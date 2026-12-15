@@ -1,9 +1,10 @@
 //! The container endpoints on containerd in a real VM: boots the rootfs, imports the self-test
 //! image through containerd's transfer service, then runs containers through [`Api::handle`]
 //! with [`ContainerdRuntime`]: create, start, inspect, list, stop (SIGTERM, then SIGKILL),
-//! kill, wait, restart, rm, and checks Docker's isolation and spec defaults by exit codes (the
-//! standard streams are not connected yet, #39), users resolved from the image's `/etc/passwd`
-//! and `/etc/group` (read by `hafen-init`) and OOM kills.
+//! kill, wait, restart, rm, and checks Docker's isolation and spec defaults by exit codes , users resolved from the image's `/etc/passwd`
+//! and `/etc/group` (read by `hafen-init`) and OOM kills. The standard streams go through the API
+//! served on a socket, as the docker CLI uses them: attach (multiplexed and with a terminal,
+//! upgraded), logs after the exit, exec with stdin and exit code, terminal size and detach keys.
 //!
 //! Opt-in: needs a kernel, the rootfs with its self-test image and the virtualization
 //! entitlement, so it is `#[ignore]`d. Run it with `cargo xtask vm-test` (after
@@ -19,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hafen_api_docker::containerd::{ContainerdRuntime, GuestFiles};
+use hafen_api_docker::containerd::{ContainerdRuntime, Guest};
 use hafen_api_docker::{Api, ApiRequest, Engine, SystemState};
 use hafen_containerd::Containerd;
 use hafen_containerd::services::streaming::v1::StreamInit;
@@ -29,9 +30,9 @@ use hafen_containerd::types::transfer::{
 };
 use hafen_containerd::types::{Mount, Platform};
 use hafen_guest_api::CONTAINERD_PORT;
-use hafen_guest_api::CONTROL_PORT;
 use hafen_guest_api::client::{AttemptError, ControlClient, RetryPolicy};
 use hafen_guest_api::v1::{RootfsMount, ShutdownAction};
+use hafen_guest_api::{CONTROL_PORT, STDIO_PORT};
 use hafen_vmm::vz::{VzHypervisor, VzVm};
 use hafen_vmm::{
     BootConfig, ConsoleOutput, GuestRoot, Hypervisor, KernelCmdline, StopReason, VirtualMachine,
@@ -41,6 +42,8 @@ use http_body_util::BodyExt as _;
 use hyper::{Method, StatusCode};
 use prost::Message as _;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -70,9 +73,9 @@ impl Engine for Running {
 
 /// Reads root file system files through a control connection per request, as `hafend` does.
 #[derive(Clone)]
-struct Guest(Arc<VzVm>);
+struct TestGuest(Arc<VzVm>);
 
-impl GuestFiles for Guest {
+impl Guest for TestGuest {
     async fn read_rootfs_files(
         &self,
         mounts: Vec<Mount>,
@@ -100,9 +103,22 @@ impl GuestFiles for Guest {
         .await
         .map_err(|error| error.to_string())?
     }
+
+    async fn connect_stdio(&self) -> Result<tokio::net::UnixStream, String> {
+        let vm = Arc::clone(&self.0);
+        let stream = tokio::task::spawn_blocking(move || vm.connect_vsock(STDIO_PORT))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        let socket = std::os::unix::net::UnixStream::from(OwnedFd::from(stream));
+        socket
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        tokio::net::UnixStream::from_std(socket).map_err(|error| error.to_string())
+    }
 }
 
-type TestApi = Api<Running, ContainerdRuntime<Guest>>;
+type TestApi = Api<Running, ContainerdRuntime<TestGuest>>;
 
 /// A containerd connection through the VM's vsock, as `hafend` dials it.
 fn containerd(vm: Arc<VzVm>) -> Containerd {
@@ -624,11 +640,17 @@ async fn runs_docker_containers_on_containerd() {
     import(&containerd, tar).await;
     eprintln!("imported {IMAGE} in {:?}", imported.elapsed());
 
-    let api = Api::new(
-        hafen_core::host::Host::detect(),
-        Running,
-        ContainerdRuntime::new(containerd.clone(), Guest(Arc::clone(&vm))),
+    let containers_dir =
+        env::temp_dir().join(format!("hafen-containerd-ctrs-{}", std::process::id()));
+    let api = Arc::new(
+        Api::new(
+            hafen_core::host::Host::detect(),
+            Running,
+            ContainerdRuntime::new(containerd.clone(), TestGuest(Arc::clone(&vm))),
+        )
+        .with_containers_dir(containers_dir.clone()),
     );
+    let server = Served::start(Arc::clone(&api));
 
     // An unknown image: 404 as Docker words it, so the CLI would pull.
     let (status, body) = call(
@@ -642,6 +664,7 @@ async fn runs_docker_containers_on_containerd() {
     lifecycle(&api).await;
     spec_and_exit_codes(&api).await;
     users_and_oom(&api).await;
+    standard_streams(&api, &server.socket).await;
 
     // Nothing left behind in containerd.
     let (_, list) = call(&api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;
@@ -656,17 +679,7 @@ async fn runs_docker_containers_on_containerd() {
     assert!(left.is_empty(), "containers left in containerd: {left:?}");
 
     // A container still running at shutdown is stopped by the guest.
-    // PID 1 of a container ignores SIGTERM without a handler: trap it.
-    create(
-        &api,
-        "left",
-        json!({"Cmd": ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.1; done"]}),
-    )
-    .await;
-    assert_eq!(
-        post(&api, "/containers/left/start").await.0,
-        StatusCode::NO_CONTENT
-    );
+    start_trapping(&api, &server.socket, "left").await;
     tokio::task::spawn_blocking(move || {
         control
             .shutdown(ShutdownAction::PowerOff, Duration::from_secs(10))
@@ -687,6 +700,317 @@ async fn runs_docker_containers_on_containerd() {
     let log = console_log();
     assert!(log.contains("containers stopped"), "{log}");
     let _ = std::fs::remove_file(&console);
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(&containers_dir);
+}
+
+/// Starts a container that exits on SIGTERM, once its trap is set.
+async fn start_trapping(api: &TestApi, socket: &std::path::Path, name: &str) {
+    // PID 1 of a container ignores SIGTERM without a handler: trap it, and shut down only once
+    // the trap is set.
+    create(
+        api,
+        name,
+        json!({"Cmd": ["sh", "-c", "trap 'exit 0' TERM; echo trapped; while true; do sleep 0.1; done"]}),
+    )
+    .await;
+    let mut attached = hijack(
+        socket,
+        &format!("POST /v1.51/containers/{name}/attach?stream=1&stdout=1"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        post(api, &format!("/containers/{name}/start")).await.0,
+        StatusCode::NO_CONTENT
+    );
+    read_until(&mut attached, "trapped").await;
+}
+
+/// The API served on a socket, for the upgraded connections.
+struct Served {
+    socket: PathBuf,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Served {
+    fn start(api: Arc<TestApi>) -> Self {
+        // Short path: Unix sockets on macOS are limited to 104 bytes.
+        let socket = PathBuf::from(format!("/tmp/hafen-ctrd-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind the API socket");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(hafen_api_docker::server::serve(listener, api, async move {
+            let _ = stopped.await;
+        }));
+        Self { socket, stop, task }
+    }
+
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        self.task.await.expect("server");
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// Sends `request` (a method and target) on a new connection to `socket` with an upgrade and
+/// `body` as JSON; returns the stream after a `101 UPGRADED` head.
+async fn hijack(socket: &std::path::Path, request: &str, body: &str) -> UnixStream {
+    let mut stream = UnixStream::connect(socket).await.expect("connect");
+    let head = format!(
+        "{request} HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.expect("write");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.expect("response head"));
+    }
+    let head = String::from_utf8(head).expect("UTF-8");
+    assert!(
+        head.starts_with("HTTP/1.1 101 UPGRADED\r\n"),
+        "{request}: {head}"
+    );
+    stream
+}
+
+async fn read_to_end(stream: &mut UnixStream) -> Vec<u8> {
+    let mut read = Vec::new();
+    tokio::time::timeout(STOP_TIMEOUT, stream.read_to_end(&mut read))
+        .await
+        .unwrap_or_else(|_| panic!("the stream ends; got {:?}", String::from_utf8_lossy(&read)))
+        .expect("read");
+    read
+}
+
+/// Reads until `needle` came (terminal output has no frames to count).
+async fn read_until(stream: &mut UnixStream, needle: &str) -> String {
+    let mut read = Vec::new();
+    let mut buf = [0; 4096];
+    while !String::from_utf8_lossy(&read).contains(needle) {
+        let n = tokio::time::timeout(STOP_TIMEOUT, stream.read(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("no {needle:?} in {:?}", String::from_utf8_lossy(&read)))
+            .expect("read");
+        assert_ne!(
+            n,
+            0,
+            "ended before {needle:?}: {:?}",
+            String::from_utf8_lossy(&read)
+        );
+        read.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8_lossy(&read).into_owned()
+}
+
+/// The frames of a multiplexed stream as (stream, text), joined per stream.
+fn streams_of(bytes: &[u8]) -> (String, String) {
+    let (frames, rest) = hafen_api_docker::stdcopy::demultiplex(bytes);
+    assert_eq!(rest, b"", "a partial frame");
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    for (stream, data) in frames {
+        let text = String::from_utf8(data).expect("UTF-8");
+        match stream {
+            1 => stdout.push_str(&text),
+            2 => stderr.push_str(&text),
+            other => panic!("stream {other}"),
+        }
+    }
+    (stdout, stderr)
+}
+
+async fn raw_body(api: &TestApi, target: &str) -> Vec<u8> {
+    let response = api.handle(ApiRequest::new(Method::GET, target)).await;
+    assert_eq!(response.status(), StatusCode::OK, "{target}");
+    response
+        .into_body()
+        .collect()
+        .await
+        .expect("infallible")
+        .to_bytes()
+        .to_vec()
+}
+
+async fn remove(api: &TestApi, name: &str) {
+    let (status, body) = call(
+        api,
+        ApiRequest::new(Method::DELETE, &format!("/containers/{name}?force=1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "rm {name}: {body}");
+}
+
+/// `docker run`, `logs`, `exec`, `run -it` and detaching, through the socket at `socket`.
+async fn standard_streams(api: &TestApi, socket: &std::path::Path) {
+    run_and_logs(api, socket).await;
+    execs(api, socket).await;
+    terminals(api, socket).await;
+}
+
+/// `docker run` without a terminal and `docker logs` after it.
+async fn run_and_logs(api: &TestApi, socket: &std::path::Path) {
+    // `docker run`: attach first, then start; output on both streams and the exit code.
+    create(
+        api,
+        "output",
+        json!({"Cmd": ["sh", "-c", "echo out; echo err >&2; exit 3"]}),
+    )
+    .await;
+    let mut attached = hijack(
+        socket,
+        "POST /v1.51/containers/output/attach?stream=1&stdout=1&stderr=1",
+        "",
+    )
+    .await;
+    assert_eq!(
+        post(api, "/containers/output/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let output = read_to_end(&mut attached).await;
+    assert_eq!(
+        streams_of(&output),
+        ("out\n".to_owned(), "err\n".to_owned())
+    );
+    let (_, waited) = post(api, "/containers/output/wait").await;
+    assert_eq!(waited["StatusCode"], 3);
+
+    // `docker logs` after the exit: the same, from the json-file log on the host.
+    let logs = raw_body(api, "/containers/output/logs?stdout=1&stderr=1").await;
+    assert_eq!(streams_of(&logs), ("out\n".to_owned(), "err\n".to_owned()));
+    let only_err = raw_body(api, "/containers/output/logs?stderr=1&tail=1").await;
+    assert_eq!(streams_of(&only_err), (String::new(), "err\n".to_owned()));
+    remove(api, "output").await;
+}
+
+/// `docker exec -i`, and an exec that cannot start.
+async fn execs(api: &TestApi, socket: &std::path::Path) {
+    // `docker exec -i`: stdin until EOF, the container's environment, the exit code.
+    create(
+        api,
+        "execs",
+        json!({"Cmd": ["sleep", "60"], "Env": ["FROM_IMAGE_RUN=yes"]}),
+    )
+    .await;
+    assert_eq!(
+        post(api, "/containers/execs/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, created) = call(
+        api,
+        ApiRequest::new(Method::POST, "/containers/execs/exec").json(&json!({
+            "Cmd": ["sh", "-c", "echo $FROM_IMAGE_RUN $EXTRA $(id -u); cat; exit 5"],
+            "Env": ["EXTRA=more"],
+            "User": "65534",
+            "AttachStdin": true, "AttachStdout": true, "AttachStderr": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let exec_id = created["Id"].as_str().expect("Id");
+    let mut exec = hijack(
+        socket,
+        &format!("POST /v1.51/exec/{exec_id}/start"),
+        r#"{"Detach":false,"Tty":false}"#,
+    )
+    .await;
+    exec.write_all(b"from stdin\n").await.expect("write");
+    exec.shutdown().await.expect("half-close");
+    let output = read_to_end(&mut exec).await;
+    assert_eq!(
+        streams_of(&output),
+        ("yes more 65534\nfrom stdin\n".to_owned(), String::new())
+    );
+    let (status, inspected) = call(
+        api,
+        ApiRequest::new(Method::GET, &format!("/exec/{exec_id}/json")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(inspected["ExitCode"], 5, "{inspected}");
+    assert_eq!(inspected["Running"], false);
+
+    // A command that does not exist: 127, as Docker reports it.
+    let (_, created) = call(
+        api,
+        ApiRequest::new(Method::POST, "/containers/execs/exec")
+            .json(&json!({"Cmd": ["no-such-command"], "AttachStdout": true})),
+    )
+    .await;
+    let exec_id = created["Id"].as_str().expect("Id");
+    let mut exec = hijack(socket, &format!("POST /v1.51/exec/{exec_id}/start"), "{}").await;
+    let output = read_to_end(&mut exec).await;
+    assert!(!output.is_empty(), "an error message");
+    let (_, inspected) = call(
+        api,
+        ApiRequest::new(Method::GET, &format!("/exec/{exec_id}/json")),
+    )
+    .await;
+    assert_eq!(inspected["ExitCode"], 127, "{inspected}");
+    remove(api, "execs").await;
+}
+
+/// `docker run -it`, `docker attach` and the detach keys.
+async fn terminals(api: &TestApi, socket: &std::path::Path) {
+    // `docker run -it`: a terminal of the client's size, input echoed, raw output.
+    create(
+        api,
+        "terminal",
+        json!({
+            "Cmd": ["sh", "-c", "[ -t 0 ] && [ -t 1 ] && echo is-a-tty; stty size; read line; echo got:$line; exit 4"],
+            "Tty": true, "OpenStdin": true, "StdinOnce": true, "AttachStdin": true,
+            "HostConfig": {"ConsoleSize": [33, 101]},
+        }),
+    )
+    .await;
+    let mut terminal = hijack(
+        socket,
+        "POST /v1.51/containers/terminal/attach?stream=1&stdin=1&stdout=1&stderr=1",
+        "",
+    )
+    .await;
+    assert_eq!(
+        post(api, "/containers/terminal/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let seen = read_until(&mut terminal, "33 101").await;
+    assert!(seen.contains("is-a-tty\r\n"), "{seen:?}");
+    terminal.write_all(b"typed\r").await.expect("write");
+    let rest = String::from_utf8_lossy(&read_to_end(&mut terminal).await).into_owned();
+    assert!(rest.contains("got:typed"), "{rest:?}");
+    let (_, waited) = post(api, "/containers/terminal/wait").await;
+    assert_eq!(waited["StatusCode"], 4);
+    remove(api, "terminal").await;
+
+    // Detach keys (ctrl-p,ctrl-q) leave the container running; a resize reaches it.
+    create(
+        api,
+        "detach",
+        json!({
+            "Cmd": ["sh", "-c", "while read line; do stty size; done"],
+            "Tty": true, "OpenStdin": true, "AttachStdin": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        post(api, "/containers/detach/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, _) = post(api, "/containers/detach/resize?h=50&w=150").await;
+    assert_eq!(status, StatusCode::OK);
+    let mut terminal = hijack(
+        socket,
+        "POST /v1.51/containers/detach/attach?stream=1&stdin=1&stdout=1",
+        "",
+    )
+    .await;
+    terminal.write_all(b"\r").await.expect("write");
+    read_until(&mut terminal, "50 150").await;
+    terminal.write_all(b"\x10\x11").await.expect("detach keys");
+    read_to_end(&mut terminal).await;
+    assert_eq!(inspect(api, "detach").await["State"]["Running"], true);
+    remove(api, "detach").await;
 }
 
 /// Waits until containerd in the guest answers, at most `CONTAINERD_TIMEOUT` after boot.

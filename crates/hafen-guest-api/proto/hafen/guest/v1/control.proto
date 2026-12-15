@@ -312,3 +312,31 @@ enum ErrorCode {
   // The guest could not carry out a valid request (e.g. the kernel rejected the ruleset).
   ERROR_CODE_INTERNAL = 5;
 }
+
+// --- Standard streams of container processes (`STDIO_PORT`) -----------------------------------
+//
+// Not part of the control channel: every connection to `STDIO_PORT` carries the standard streams
+// of one process (a container's init process or an exec). The host sends `StdioOpen` as the
+// first frame (length-prefixed like control messages); the guest creates the FIFOs and answers
+// with `StdioReady`. The host passes the paths to containerd (`tasks.Create`/`tasks.Exec`), whose
+// shim opens them in the guest. After that both directions carry chunks: an 8-byte header
+// (stream, three zero bytes, big-endian length; the layout of Docker's stdcopy) and the data.
+// The host sends stdin (stream 0; an empty chunk closes stdin), the guest stdout (1) and stderr
+// (2). Once the process side closed every output FIFO, the guest closes the connection. If the
+// host closes it, the guest removes the FIFOs (output still in flight is lost).
+
+message StdioOpen {
+  // Create a stdin FIFO (the process reads `/dev/null` otherwise).
+  bool stdin = 1;
+  // The process gets a terminal: output arrives on stdout only, there is no stderr FIFO.
+  bool terminal = 2;
+}
+
+message StdioReady {
+  // FIFO paths in the guest; empty when not created.
+  string stdin = 1;
+  string stdout = 2;
+  string stderr = 3;
+  // Set if the guest could not create the FIFOs; the connection closes after this frame.
+  string error = 4;
+}

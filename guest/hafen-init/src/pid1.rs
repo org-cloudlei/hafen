@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use hafen_guest_api::v1::{GuestMessage, HostMessage};
-use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT, FrameDecoder, encode_frame};
+use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT, FrameDecoder, STDIO_PORT, encode_frame};
 use nix::errno::Errno;
 use nix::libc::VMADDR_CID_ANY;
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
@@ -74,6 +74,7 @@ use crate::rootfs;
 use crate::service;
 use crate::shares::{Mounter, Share, Shares};
 use crate::shutdown::{PowerAction, ShutdownPlan};
+use crate::stdio::Sessions;
 use crate::supervisor::{self, Supervised};
 
 /// More concurrent control connections than hafend ever needs; extra ones are closed at once.
@@ -82,6 +83,10 @@ const MAX_CONNECTIONS: usize = 8;
 /// More concurrent connections to containerd than hafend ever opens (it keeps one HTTP/2
 /// connection and dials again when that breaks); extra ones are closed at once.
 const MAX_CONTAINERD_RELAYS: usize = 16;
+
+/// More concurrent stdio sessions (one per running container process with connected streams)
+/// than a developer machine runs; extra ones are closed at once.
+const MAX_STDIO_SESSIONS: usize = 1024;
 
 /// How long to wait for processes to die after SIGKILL before powering off anyway (processes
 /// stuck in uninterruptible sleep never die).
@@ -143,12 +148,19 @@ fn run() -> Result<PowerAction> {
         .inspect(|_| info!(port = CONTAINERD_PORT, "forwarding to containerd's socket"))
         .inspect_err(|error| error!(%error, port = CONTAINERD_PORT, "cannot listen on vsock"))
         .ok();
+    // Without it, containers run but their standard streams cannot be connected.
+    let stdio_listener = listen_vsock(STDIO_PORT)
+        .inspect(|_| info!(port = STDIO_PORT, "relaying standard streams of containers"))
+        .inspect_err(|error| error!(%error, port = STDIO_PORT, "cannot listen on vsock"))
+        .ok();
 
     let mut init = Init {
         signals,
         listener: Some(listener),
         containerd_listener,
         relays: Relays::new("containerd", MAX_CONTAINERD_RELAYS),
+        stdio_listener,
+        stdio: Sessions::new(MAX_STDIO_SESSIONS),
         connections: Vec::new(),
         ports: PortForwarding::new(NftFirewall::new()),
         shares: Shares::new(Virtiofs),
@@ -289,6 +301,10 @@ struct Init {
     containerd_listener: Option<OwnedFd>,
     /// The running forwards to containerd.
     relays: Relays,
+    /// vsock listener for the standard streams of container processes ([`crate::stdio`]);
+    /// `None` if it could not be created or a shutdown has started.
+    stdio_listener: Option<OwnedFd>,
+    stdio: Sessions,
     connections: Vec<Connection>,
     /// Published ports; applied to `nf_tables` on every change.
     ports: PortForwarding<NftFirewall>,
@@ -318,9 +334,14 @@ impl Init {
                     .map(|c| PollFd::new(c.as_fd(), PollFlags::POLLIN)),
             );
             // Last, so the connections keep their indices whether it exists or not.
-            if let Some(forward) = &self.containerd_listener {
+            let forward = self.containerd_listener.as_ref().map(|forward| {
                 fds.push(PollFd::new(forward.as_fd(), PollFlags::POLLIN));
-            }
+                fds.len() - 1
+            });
+            let stdio = self.stdio_listener.as_ref().map(|stdio| {
+                fds.push(PollFd::new(stdio.as_fd(), PollFlags::POLLIN));
+                fds.len() - 1
+            });
             match poll(&mut fds, PollTimeout::NONE) {
                 Ok(_) | Err(Errno::EINTR) => {}
                 Err(error) => return Err(error).context("poll failed"),
@@ -345,8 +366,11 @@ impl Init {
             if ready[1] {
                 self.accept_connections();
             }
-            if ready.get(3 + connections) == Some(&true) {
+            if forward.is_some_and(|index| ready[index]) {
                 self.accept_containerd_connections();
+            }
+            if stdio.is_some_and(|index| ready[index]) {
+                self.accept_stdio_connections();
             }
         }
     }
@@ -483,10 +507,33 @@ impl Init {
 
     /// Closes the control channel, stops the containers, then sends SIGTERM to every other
     /// process and waits for the rest of the grace period.
+    /// Accepts connections for standard streams; each gets its own session thread.
+    fn accept_stdio_connections(&mut self) {
+        let Some(listener) = &self.stdio_listener else {
+            return;
+        };
+        loop {
+            match accept4(listener.as_fd(), SockFlag::SOCK_CLOEXEC) {
+                Ok(fd) => {
+                    if let Err(error) = self.stdio.spawn(fd) {
+                        warn!(%error, "dropping a stdio connection");
+                    }
+                }
+                Err(Errno::EAGAIN) => return,
+                Err(Errno::EINTR | Errno::ECONNABORTED) => {}
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    return;
+                }
+            }
+        }
+    }
+
     fn stop_processes(mut self, plan: ShutdownPlan) -> Result<()> {
         let start = Instant::now();
         self.listener = None;
         self.containerd_listener = None;
+        self.stdio_listener = None;
         self.connections.clear();
         self.containerd.stop();
         info!(?plan, "stopping all processes");

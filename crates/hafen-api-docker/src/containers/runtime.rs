@@ -8,11 +8,14 @@
 //! | [`image`](ContainerRuntime::image) | `images.Get` + the image config from the content store |
 //! | [`create`](ContainerRuntime::create) | `snapshots.Prepare` (from the image's chain ID) + `containers.Create` |
 //! | [`read_files`](ContainerRuntime::read_files) | `snapshots.Mounts` + the guest reads the files (`ReadRootfsFiles`) |
-//! | [`start`](ContainerRuntime::start) | the user into the spec (`containers.Update`), `tasks.Create` (rootfs mounts of the snapshot) + `tasks.Start` |
+//! | [`start`](ContainerRuntime::start) | the user into the spec (`containers.Update`), stdio FIFOs in the guest, `tasks.Create` (rootfs mounts of the snapshot) + `tasks.Start` |
 //! | [`kill`](ContainerRuntime::kill) | `tasks.Kill` (the init process only) |
 //! | [`wait`](ContainerRuntime::wait) | `tasks.Wait`, then `tasks.Metrics` for the cgroup's OOM kills |
 //! | [`delete_task`](ContainerRuntime::delete_task) | `tasks.Delete` |
 //! | [`remove`](ContainerRuntime::remove) | `containers.Delete` + `snapshots.Remove` |
+//! | [`exec`](ContainerRuntime::exec) | stdio FIFOs in the guest, `tasks.Exec` (the container's process spec, changed) + `tasks.Start` |
+//! | [`wait_exec`](ContainerRuntime::wait_exec) | `tasks.Wait` + `tasks.DeleteProcess` |
+//! | [`resize`](ContainerRuntime::resize) | `tasks.ResizePty` |
 //!
 //! Docker's semantics (names, state, conflicts, stop timeouts) live above it, in
 //! [`Containers`](super::Containers); the runtime keeps no Docker state.
@@ -21,7 +24,9 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::SystemTime;
 
+use hyper::body::Bytes;
 use serde::Deserialize;
+use tokio::sync::mpsc;
 
 use super::user::ProcessUser;
 
@@ -52,14 +57,42 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         paths: &[&str],
     ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, RuntimeError>> + Send;
 
-    /// Starts the container's init process as `user` and returns its PID (in the guest). Sets
-    /// `HOME` to the user's home unless the environment has it. On failure, no task is left
-    /// behind, so `start` can be called again.
+    /// Starts the container's init process as `user` with its standard streams connected as
+    /// `stdio` asks, and returns its PID (in the guest) and streams. Sets `HOME` to the user's
+    /// home unless the environment has it. On failure, no task is left behind, so `start` can be
+    /// called again.
     fn start(
         &self,
         id: &str,
         user: &ProcessUser,
-    ) -> impl Future<Output = Result<u32, RuntimeError>> + Send;
+        stdio: Stdio,
+    ) -> impl Future<Output = Result<Started, RuntimeError>> + Send;
+
+    /// Starts `process` in the running container `id` under the ID `exec_id` (`docker exec`).
+    /// The process inherits the rest of the container's process spec (capabilities, limits).
+    fn exec(
+        &self,
+        id: &str,
+        exec_id: &str,
+        process: ExecProcess,
+        stdio: Stdio,
+    ) -> impl Future<Output = Result<Started, RuntimeError>> + Send;
+
+    /// Waits until the exec'd process `exec_id` exits, then removes it.
+    fn wait_exec(
+        &self,
+        id: &str,
+        exec_id: &str,
+    ) -> impl Future<Output = Result<Exit, RuntimeError>> + Send;
+
+    /// Resizes the terminal of the init process (`exec_id` `None`) or of an exec'd process.
+    fn resize(
+        &self,
+        id: &str,
+        exec_id: Option<&str>,
+        width: u32,
+        height: u32,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
     /// Sends `signal` to the init process. [`RuntimeError::NotFound`] if the container has no
     /// running task.
@@ -122,6 +155,74 @@ pub struct CreateRequest {
     pub spec: serde_json::Value,
     /// Labels of the container, for containerd's container record.
     pub labels: BTreeMap<String, String>,
+}
+
+/// Which standard streams of a process to connect. Output is always connected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stdio {
+    /// Connect stdin (`OpenStdin`); without it the process reads `/dev/null`.
+    pub stdin: bool,
+    /// Give the process a terminal: stdout and stderr arrive merged as [`OutputStream::Stdout`].
+    pub terminal: bool,
+}
+
+/// One of a process's output streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+impl OutputStream {
+    /// The name in Docker's `json-file` logs.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+/// A piece of a process's output, as it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    pub stream: OutputStream,
+    pub data: Bytes,
+}
+
+/// The connected standard streams of a started process.
+#[derive(Debug)]
+pub struct ProcessIo {
+    /// The process's stdin, if connected. Its end (`EOF`) reaches the process once every clone of
+    /// the sender is dropped.
+    pub stdin: Option<mpsc::Sender<Bytes>>,
+    /// The output until the process side has closed it (normally: the process exited). Dropping
+    /// the receiver discards further output; the process never notices.
+    pub output: mpsc::Receiver<Output>,
+}
+
+/// A started process.
+#[derive(Debug)]
+pub struct Started {
+    /// Its PID in the guest.
+    pub pid: u32,
+    pub io: ProcessIo,
+}
+
+/// What [`ContainerRuntime::exec`] runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecProcess {
+    pub args: Vec<String>,
+    /// The complete environment; `HOME` is added from `user` unless it is set.
+    pub env: Vec<String>,
+    pub cwd: String,
+    pub user: ProcessUser,
+    pub terminal: bool,
+    /// The terminal's initial `[height, width]`.
+    pub console_size: Option<[u32; 2]>,
+    /// Every capability instead of the container's (`docker exec --privileged`).
+    pub privileged: bool,
 }
 
 /// How a task ended.

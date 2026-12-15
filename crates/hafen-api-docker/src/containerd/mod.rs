@@ -4,16 +4,20 @@
 //! `runc`, ADR-006).
 //!
 //! The root file system lives only in the guest: the process user is resolved from its
-//! `/etc/passwd` and `/etc/group`, which [`GuestFiles`] reads there (`hafen-init`'s
+//! `/etc/passwd` and `/etc/group`, which [`Guest`] reads there (`hafen-init`'s
 //! `ReadRootfsFiles`). OOM kills come from the task's cgroup (`memory.events`, through
 //! `tasks.Metrics`) after it exited and before it is deleted.
 //!
-//! Standard streams are not connected yet (logs and attach: #39); the shim gives the process
-//! `/dev/null`.
+//! Standard streams: containerd's shim connects a process to FIFOs, which only the guest can
+//! create. Every started process (init or exec) gets its own connection to `hafen-init`'s
+//! `STDIO_PORT` ([`Guest::connect_stdio`], [`stdio`]), which creates the FIFOs and relays them;
+//! their paths go into `tasks.Create`/`tasks.Exec`. containerd's streaming service is not
+//! involved: the shim only speaks FIFOs (or log binaries) to its clients.
 
 pub mod image;
 pub mod images;
 pub mod reference;
+pub mod stdio;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -32,7 +36,8 @@ use hafen_containerd::services::snapshots::v1::{
     MountsRequest, PrepareSnapshotRequest, RemoveSnapshotRequest,
 };
 use hafen_containerd::services::tasks::v1::{
-    CreateTaskRequest, DeleteTaskRequest, KillRequest, MetricsRequest, StartRequest, WaitRequest,
+    CloseIoRequest, CreateTaskRequest, DeleteProcessRequest, DeleteTaskRequest, ExecProcessRequest,
+    KillRequest, MetricsRequest, ResizePtyRequest, StartRequest, WaitRequest,
 };
 use hafen_containerd::types::Mount;
 use prost::Message as _;
@@ -40,7 +45,10 @@ use serde_json::{Value, json};
 use tonic::{Code, Request, Status};
 
 use self::image::SNAPSHOTTER;
-use crate::containers::runtime::{ContainerRuntime, CreateRequest, Exit, Image, RuntimeError};
+use crate::containers::runtime::{
+    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, RuntimeError, Started, Stdio,
+};
+use crate::containers::spec;
 use crate::containers::user::ProcessUser;
 
 /// The shim every container runs under.
@@ -49,14 +57,17 @@ pub const RUNTIME: &str = "io.containerd.runc.v2";
 /// Type URL of an OCI runtime spec in containerd's `Container.spec`.
 const SPEC_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 
+/// Type URL of an OCI process spec in `tasks.Exec`.
+const PROCESS_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/1/Process";
+
 /// Metadata header that puts a request under a lease.
 const LEASE_HEADER: &str = "containerd-lease";
 
 /// Type URL of cgroup v2 statistics in `tasks.Metrics`.
 const CGROUP_V2_METRICS: &str = "io.containerd.cgroups.v2.Metrics";
 
-/// Reads files from a container's root file system in the guest.
-pub trait GuestFiles: Send + Sync + 'static {
+/// What the runtime needs from the guest besides containerd.
+pub trait Guest: Send + Sync + 'static {
     /// Reads `paths` from the root file system that `mounts` (from `snapshots.Mounts`) make up.
     /// One entry per path, `None` for a missing one. The error text is shown to the client.
     fn read_rootfs_files(
@@ -64,6 +75,10 @@ pub trait GuestFiles: Send + Sync + 'static {
         mounts: Vec<Mount>,
         paths: Vec<String>,
     ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, String>> + Send;
+
+    /// A new connection to `hafen-init`'s `STDIO_PORT`, for one process's standard streams. The
+    /// error text is shown to the client.
+    fn connect_stdio(&self) -> impl Future<Output = Result<tokio::net::UnixStream, String>> + Send;
 }
 
 /// Containers on containerd.
@@ -73,7 +88,7 @@ pub struct ContainerdRuntime<G> {
     guest: G,
 }
 
-impl<G: GuestFiles> ContainerdRuntime<G> {
+impl<G: Guest> ContainerdRuntime<G> {
     #[must_use]
     pub fn new(containerd: Containerd, guest: G) -> Self {
         Self { containerd, guest }
@@ -285,14 +300,53 @@ impl<G: GuestFiles> ContainerdRuntime<G> {
             })
     }
 
-    async fn start_task(&self, id: &str, user: &ProcessUser) -> Result<u32, RuntimeError> {
+    /// What closes a process's stdin once the client's input ended: `tasks.CloseIO`, since the
+    /// shim keeps the FIFO open for writing itself.
+    fn close_stdin(&self, id: &str, exec_id: &str) -> impl Future<Output = ()> + Send + 'static {
+        let containerd = self.containerd.clone();
+        let request = CloseIoRequest {
+            container_id: id.to_owned(),
+            exec_id: exec_id.to_owned(),
+            stdin: true,
+        };
+        async move {
+            if let Err(status) = containerd.tasks().close_io(request).await {
+                tracing::debug!(error = %status.message(), "cannot close the process's stdin");
+            }
+        }
+    }
+
+    /// FIFOs in the guest for one process, and the relay that serves them.
+    async fn open_stdio(&self, stdio: Stdio) -> Result<(stdio::Paths, stdio::Relay), RuntimeError> {
+        let connection = self
+            .guest
+            .connect_stdio()
+            .await
+            .map_err(RuntimeError::Failed)?;
+        stdio::open(connection, stdio)
+            .await
+            .map_err(RuntimeError::Failed)
+    }
+
+    async fn start_task(
+        &self,
+        id: &str,
+        user: &ProcessUser,
+        stdio: Stdio,
+    ) -> Result<Started, RuntimeError> {
         self.apply_user(id, user).await?;
         let mounts = self.mounts(id).await?;
+        // Dropping the relay on an error closes the connection, which removes the FIFOs.
+        let (paths, relay) = self.open_stdio(stdio).await?;
         self.containerd
             .tasks()
             .create(CreateTaskRequest {
                 container_id: id.to_owned(),
                 rootfs: mounts,
+                stdin: paths.stdin,
+                stdout: paths.stdout,
+                stderr: paths.stderr,
+                terminal: stdio.terminal,
                 ..CreateTaskRequest::default()
             })
             .await
@@ -306,13 +360,98 @@ impl<G: GuestFiles> ContainerdRuntime<G> {
             })
             .await
         {
-            Ok(started) => Ok(started.into_inner().pid),
+            Ok(started) => Ok(Started {
+                pid: started.into_inner().pid,
+                io: relay.start(self.close_stdin(id, "")),
+            }),
             Err(status) => {
                 // Leave no task behind, so the container can be started again.
                 let _ = self.delete_task_inner(id).await;
                 Err(convert(&status))
             }
         }
+    }
+
+    /// The container's OCI spec, as stored in containerd.
+    async fn spec(&self, id: &str) -> Result<Value, RuntimeError> {
+        let container = self
+            .containerd
+            .retry(|c| async move {
+                c.containers()
+                    .get(GetContainerRequest { id: id.to_owned() })
+                    .await
+            })
+            .await
+            .map_err(|status| convert(&status))?
+            .into_inner()
+            .container
+            .ok_or_else(|| RuntimeError::NotFound(format!("container {id} not found")))?;
+        let any = container
+            .spec
+            .ok_or_else(|| RuntimeError::Failed(format!("container {id} has no spec")))?;
+        serde_json::from_slice(&any.value)
+            .map_err(|error| RuntimeError::Failed(format!("invalid spec of {id}: {error}")))
+    }
+
+    async fn exec_process(
+        &self,
+        id: &str,
+        exec_id: &str,
+        process: ExecProcess,
+        stdio: Stdio,
+    ) -> Result<Started, RuntimeError> {
+        let spec = self.spec(id).await?;
+        let process = exec_spec(spec, &process);
+        let value = serde_json::to_vec(&process).map_err(|error| {
+            RuntimeError::Failed(format!("cannot encode the process spec: {error}"))
+        })?;
+        let (paths, relay) = self.open_stdio(stdio).await?;
+        self.containerd
+            .tasks()
+            .exec(ExecProcessRequest {
+                container_id: id.to_owned(),
+                stdin: paths.stdin,
+                stdout: paths.stdout,
+                stderr: paths.stderr,
+                terminal: stdio.terminal,
+                spec: Some(prost_types::Any {
+                    type_url: PROCESS_TYPE_URL.to_owned(),
+                    value,
+                }),
+                exec_id: exec_id.to_owned(),
+            })
+            .await
+            .map_err(|status| convert(&status))?;
+        match self
+            .containerd
+            .tasks()
+            .start(StartRequest {
+                container_id: id.to_owned(),
+                exec_id: exec_id.to_owned(),
+            })
+            .await
+        {
+            Ok(started) => Ok(Started {
+                pid: started.into_inner().pid,
+                io: relay.start(self.close_stdin(id, exec_id)),
+            }),
+            Err(status) => {
+                let _ = self.delete_process(id, exec_id).await;
+                Err(convert(&status))
+            }
+        }
+    }
+
+    async fn delete_process(&self, id: &str, exec_id: &str) -> Result<(), RuntimeError> {
+        self.containerd
+            .tasks()
+            .delete_process(DeleteProcessRequest {
+                container_id: id.to_owned(),
+                exec_id: exec_id.to_owned(),
+            })
+            .await
+            .map(drop)
+            .map_err(|status| convert(&status))
     }
 
     async fn delete_task_inner(&self, id: &str) -> Result<(), RuntimeError> {
@@ -329,12 +468,45 @@ impl<G: GuestFiles> ContainerdRuntime<G> {
 
 /// `spec` with `process.user` set to `user` and `HOME` added unless the environment has it.
 fn with_user(mut spec: Value, user: &ProcessUser) -> Value {
+    let process = spec["process"].take();
+    spec["process"] = process_with_user(process, user);
+    spec
+}
+
+/// The process spec of an exec: the container's `process`, with the exec's command,
+/// environment, directory, user and terminal (and every capability for `--privileged`).
+fn exec_spec(mut spec: Value, exec: &ExecProcess) -> Value {
+    let mut process = spec["process"].take();
+    if !process.is_object() {
+        process = json!({});
+    }
+    process["args"] = json!(exec.args);
+    process["env"] = json!(exec.env);
+    process["cwd"] = json!(exec.cwd);
+    process["terminal"] = json!(exec.terminal);
+    match exec.console_size {
+        Some(size) if exec.terminal => process["consoleSize"] = spec::console_size_spec(size),
+        _ => {
+            if let Some(process) = process.as_object_mut() {
+                process.remove("consoleSize");
+            }
+        }
+    }
+    if exec.privileged {
+        let all = spec::all_capabilities();
+        process["capabilities"] = json!({"bounding": all, "effective": all, "permitted": all});
+    }
+    process_with_user(process, &exec.user)
+}
+
+/// `process` with `user` set to `user` and `HOME` added unless the environment has it.
+fn process_with_user(mut process: Value, user: &ProcessUser) -> Value {
     let mut process_user = json!({"uid": user.uid, "gid": user.gid});
     if !user.additional_gids.is_empty() {
         process_user["additionalGids"] = json!(user.additional_gids);
     }
-    spec["process"]["user"] = process_user;
-    let env = &mut spec["process"]["env"];
+    process["user"] = process_user;
+    let env = &mut process["env"];
     if !env.is_array() {
         *env = json!([]);
     }
@@ -345,7 +517,7 @@ fn with_user(mut spec: Value, user: &ProcessUser) -> Value {
     {
         env.push(json!(format!("HOME={}", user.home)));
     }
-    spec
+    process
 }
 
 /// The part of containerd's cgroup v2 statistics (`io.containerd.cgroups.v2.Metrics` from
@@ -396,7 +568,7 @@ fn system_time(timestamp: Option<&prost_types::Timestamp>) -> SystemTime {
         .unwrap_or_else(SystemTime::now)
 }
 
-impl<G: GuestFiles> ContainerRuntime for ContainerdRuntime<G> {
+impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
     async fn image(&self, reference: &str) -> Result<Option<Image>, RuntimeError> {
         match image::resolve(&self.containerd, reference).await {
             Ok(Some(resolved)) => resolved.to_image().map(Some).map_err(RuntimeError::Failed),
@@ -421,8 +593,68 @@ impl<G: GuestFiles> ContainerRuntime for ContainerdRuntime<G> {
             .map_err(RuntimeError::Failed)
     }
 
-    async fn start(&self, id: &str, user: &ProcessUser) -> Result<u32, RuntimeError> {
-        self.start_task(id, user).await
+    async fn start(
+        &self,
+        id: &str,
+        user: &ProcessUser,
+        stdio: Stdio,
+    ) -> Result<Started, RuntimeError> {
+        self.start_task(id, user, stdio).await
+    }
+
+    async fn exec(
+        &self,
+        id: &str,
+        exec_id: &str,
+        process: ExecProcess,
+        stdio: Stdio,
+    ) -> Result<Started, RuntimeError> {
+        self.exec_process(id, exec_id, process, stdio).await
+    }
+
+    async fn wait_exec(&self, id: &str, exec_id: &str) -> Result<Exit, RuntimeError> {
+        let exit = self
+            .containerd
+            .retry(|c| async move {
+                c.tasks()
+                    .wait(WaitRequest {
+                        container_id: id.to_owned(),
+                        exec_id: exec_id.to_owned(),
+                    })
+                    .await
+            })
+            .await
+            .map_err(|status| convert(&status))?
+            .into_inner();
+        match self.delete_process(id, exec_id).await {
+            Ok(()) | Err(RuntimeError::NotFound(_)) => {}
+            Err(error) => tracing::debug!(exec = exec_id, %error, "cannot delete the exec"),
+        }
+        Ok(Exit {
+            code: i64::from(exit.exit_status),
+            at: system_time(exit.exited_at.as_ref()),
+            oom_killed: false,
+        })
+    }
+
+    async fn resize(
+        &self,
+        id: &str,
+        exec_id: Option<&str>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RuntimeError> {
+        self.containerd
+            .tasks()
+            .resize_pty(ResizePtyRequest {
+                container_id: id.to_owned(),
+                exec_id: exec_id.unwrap_or_default().to_owned(),
+                width,
+                height,
+            })
+            .await
+            .map(drop)
+            .map_err(|status| convert(&status))
     }
 
     async fn kill(&self, id: &str, signal: i32) -> Result<(), RuntimeError> {

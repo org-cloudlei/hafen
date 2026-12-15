@@ -56,6 +56,11 @@ struct Args {
     #[arg(long, env = paths::DOCKER_SOCKET_ENV)]
     docker_socket: Option<PathBuf>,
 
+    /// Directory with one subdirectory per container, holding its `json-file` log
+    /// [default: ~/.hafen/containers].
+    #[arg(long, env = paths::CONTAINERS_DIR_ENV)]
+    containers_dir: Option<PathBuf>,
+
     /// Run without a guest VM (only the API; for tests and development).
     #[arg(long)]
     no_vm: bool,
@@ -400,6 +405,11 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         .clone()
         .or_else(paths::docker_socket_path)
         .ok_or_else(home)?;
+    let containers_dir = args
+        .containers_dir
+        .clone()
+        .or_else(paths::containers_dir)
+        .ok_or_else(home)?;
     let vm_files = if args.no_vm {
         None
     } else {
@@ -436,6 +446,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         },
         ContainerdRuntime::new(containerd.clone(), guest_link.clone()),
     )
+    .with_containers_dir(containers_dir)
     .with_images(ContainerdImages::new(
         containerd.clone(),
         args.insecure_registries.clone(),

@@ -112,6 +112,19 @@ pub struct SpecInput<'a> {
     pub args: &'a [String],
 }
 
+/// `HostConfig.ConsoleSize` (`[height, width]`), if set.
+#[must_use]
+pub fn console_size(host: &HostConfig) -> Option<[u32; 2]> {
+    let size: [u32; 2] = serde_json::from_value(host.extra.get("ConsoleSize")?.clone()).ok()?;
+    (size != [0, 0]).then_some(size)
+}
+
+/// The OCI `process.consoleSize` of `[height, width]`.
+#[must_use]
+pub fn console_size_spec([height, width]: [u32; 2]) -> Value {
+    json!({"height": height, "width": width})
+}
+
 /// The container's OCI runtime spec.
 #[must_use]
 pub fn build(input: &SpecInput<'_>) -> Value {
@@ -144,14 +157,14 @@ pub fn build(input: &SpecInput<'_>) -> Value {
         (MASKED_PATHS, READONLY_PATHS)
     };
 
-    json!({
+    let mut spec = json!({
         "ociVersion": "1.2.0",
         "process": {
             "terminal": config.tty,
             // Resolved from the container's own files at every start (`user::resolve`).
             "user": {"uid": 0, "gid": 0},
             "args": argv,
-            "env": env(config, hostname),
+            "env": env(config, hostname, config.tty, &[]),
             "cwd": cwd,
             "capabilities": {
                 "bounding": capabilities,
@@ -180,7 +193,14 @@ pub fn build(input: &SpecInput<'_>) -> Value {
             "maskedPaths": masked,
             "readonlyPaths": readonly,
         },
-    })
+    });
+    // The terminal's size from the start, as Moby sets it, so the first output fits.
+    if config.tty
+        && let Some(size) = console_size(host)
+    {
+        spec["process"]["consoleSize"] = console_size_spec(size);
+    }
+    spec
 }
 
 /// Docker's default mounts: `/proc`, `/dev` and friends, `/sys`, cgroups and `/dev/shm`.
@@ -258,19 +278,33 @@ fn mount(destination: &str, kind: &str, source: &str, options: &[&str]) -> Value
 /// and (with a TTY) `TERM`, each replaced in place by the config's variable of the same name,
 /// then the config's other variables. `HOME` is left to the OCI runtime, which sets it from the
 /// user's `/etc/passwd` entry.
-fn env(config: &Config, hostname: &str) -> Vec<String> {
+fn env(config: &Config, hostname: &str, tty: bool, extra: &[String]) -> Vec<String> {
     let key = |var: &str| var.split_once('=').map_or(var, |(k, _)| k).to_owned();
     let mut env = vec![DEFAULT_PATH_ENV.to_owned(), format!("HOSTNAME={hostname}")];
-    if config.tty {
+    if tty {
         env.push("TERM=xterm".to_owned());
     }
-    for var in &config.env {
+    for var in config.env.iter().chain(extra) {
         match env.iter_mut().find(|existing| key(existing) == key(var)) {
             Some(existing) => existing.clone_from(var),
             None => env.push(var.clone()),
         }
     }
     env
+}
+
+/// The environment of a process `docker exec` starts in a container with `config` (Moby's
+/// `CreateDaemonEnvironment` for the exec's terminal, then the container's variables, then the
+/// exec's own).
+#[must_use]
+pub fn process_env(config: &Config, tty: bool, extra: &[String]) -> Vec<String> {
+    env(config, &config.hostname, tty, extra)
+}
+
+/// Every capability, for `docker exec --privileged`.
+#[must_use]
+pub fn all_capabilities() -> Vec<String> {
+    ALL_CAPABILITIES.iter().map(|&cap| cap.to_owned()).collect()
 }
 
 /// Capabilities after `--privileged`, `--cap-add` and `--cap-drop` (`ALL` allowed in both;
@@ -450,6 +484,16 @@ mod tests {
         );
         assert_eq!(spec["process"]["terminal"], true);
         assert_eq!(spec["process"]["cwd"], "/srv");
+        assert_eq!(spec["process"]["consoleSize"], Value::Null);
+
+        let mut host = HostConfig::default();
+        host.extra
+            .insert("ConsoleSize".to_owned(), json!([33, 101]));
+        let sized = self::spec(&config, &host);
+        assert_eq!(
+            sized["process"]["consoleSize"],
+            json!({"height": 33, "width": 101})
+        );
     }
 
     #[test]

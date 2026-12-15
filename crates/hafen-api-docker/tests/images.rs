@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hafen_api_docker::containerd::images::ContainerdImages;
-use hafen_api_docker::containerd::{ContainerdRuntime, GuestFiles};
+use hafen_api_docker::containerd::{ContainerdRuntime, Guest};
 use hafen_api_docker::{Api, ApiRequest, Engine, SystemState, Upload};
 use hafen_containerd::Containerd;
 use hafen_guest_api::client::{AttemptError, ControlClient, RetryPolicy};
@@ -64,12 +64,18 @@ impl Engine for Running {
 /// Containers here never start, so nothing reads their root file systems.
 struct NoFiles;
 
-impl GuestFiles for NoFiles {
+impl Guest for NoFiles {
     fn read_rootfs_files(
         &self,
         _mounts: Vec<hafen_containerd::types::Mount>,
         _paths: Vec<String>,
     ) -> impl std::future::Future<Output = Result<Vec<Option<Vec<u8>>>, String>> + Send {
+        std::future::ready(Err("not needed by the image test".to_owned()))
+    }
+
+    fn connect_stdio(
+        &self,
+    ) -> impl std::future::Future<Output = Result<tokio::net::UnixStream, String>> + Send {
         std::future::ready(Err("not needed by the image test".to_owned()))
     }
 }

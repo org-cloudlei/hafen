@@ -13,6 +13,8 @@ publish.workspace = true
 base64.workspace = true
 hafen-containerd.workspace = true
 hafen-core.workspace = true
+# Messages and chunk framing of the guest's stdio port (`containerd::stdio`).
+hafen-guest-api.workspace = true
 # HTTP/1.1 server; hyper is in the graph through tonic already, these only enable features.
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
@@ -22,7 +24,7 @@ prost-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 # Status and request metadata of containerd calls; already a dependency of hafen-containerd.
 tonic.workspace = true
 tracing.workspace = true

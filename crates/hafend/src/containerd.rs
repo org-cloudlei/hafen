@@ -7,20 +7,22 @@
 //! runs, requests fail at once with `Unavailable`.
 //!
 //! [`GuestLink`] is how the handle finds the VM: the supervisor ([`crate::vm`]) attaches the VM
-//! when it is running and detaches it when it stops. It also reads files from container root
-//! file systems for the Docker API ([`GuestFiles`]): one control connection per request.
+//! when it is running and detaches it when it stops. It also serves the Docker API's other
+//! guest needs ([`Guest`]): reading files from container root file systems (one control
+//! connection per request) and connecting containers' standard streams ([`STDIO_PORT`], one
+//! connection per process).
 
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use hafen_api_docker::containerd::GuestFiles;
+use hafen_api_docker::containerd::Guest;
 use hafen_containerd::Containerd;
 use hafen_containerd::types::Mount;
 use hafen_guest_api::client::ControlClient;
 use hafen_guest_api::v1::RootfsMount;
-use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT};
+use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT, STDIO_PORT};
 use hafen_vmm::{VmmError, VsockStream};
 use tokio::net::UnixStream;
 
@@ -66,19 +68,19 @@ impl GuestLink {
             .clone()
     }
 
-    /// A connection to containerd in the guest. The blocking vsock connect runs on tokio's
-    /// blocking pool.
-    async fn dial(&self) -> io::Result<UnixStream> {
+    /// A connection to `port` in the guest, `what` naming the service in errors. The blocking
+    /// vsock connect runs on tokio's blocking pool.
+    async fn dial(&self, port: u32, what: &str) -> io::Result<UnixStream> {
         let vm = self
             .current()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the VM is not running"))?;
-        let stream = tokio::task::spawn_blocking(move || vm.connect_port(CONTAINERD_PORT))
+        let stream = tokio::task::spawn_blocking(move || vm.connect_port(port))
             .await
             .map_err(io::Error::other)?
             .map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::ConnectionRefused,
-                    format!("cannot reach containerd in the VM: {error}"),
+                    format!("cannot reach {what} in the VM: {error}"),
                 )
             })?;
         // The backend hands over a connected stream socket.
@@ -91,7 +93,7 @@ impl GuestLink {
 /// How long reading root file system files may take, handshake included.
 const READ_FILES_TIMEOUT: Duration = Duration::from_secs(10);
 
-impl GuestFiles for GuestLink {
+impl Guest for GuestLink {
     async fn read_rootfs_files(
         &self,
         mounts: Vec<Mount>,
@@ -124,13 +126,19 @@ impl GuestFiles for GuestLink {
         .await
         .map_err(|error| error.to_string())?
     }
+
+    async fn connect_stdio(&self) -> Result<UnixStream, String> {
+        self.dial(STDIO_PORT, "the stdio relay")
+            .await
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// The daemon's containerd handle, dialing through `link`. Must be called inside the runtime.
 pub(crate) fn connect(link: GuestLink) -> Containerd {
     Containerd::lazy(move || {
         let link = link.clone();
-        async move { link.dial().await }
+        async move { link.dial(CONTAINERD_PORT, "containerd").await }
     })
 }
 
@@ -162,12 +170,18 @@ mod tests {
     #[tokio::test]
     async fn dials_containerds_port_through_the_attached_vm() {
         let link = GuestLink::default();
-        let error = link.dial().await.expect_err("no VM yet");
+        let error = link
+            .dial(CONTAINERD_PORT, "containerd")
+            .await
+            .expect_err("no VM yet");
         assert_eq!(error.kind(), io::ErrorKind::NotConnected);
 
         let vm = Arc::new(Pairs::default());
         link.attach(Arc::clone(&vm) as Arc<dyn VsockConnect>);
-        let mut stream = link.dial().await.expect("dial");
+        let mut stream = link
+            .dial(CONTAINERD_PORT, "containerd")
+            .await
+            .expect("dial");
         assert_eq!(vm.port.load(Ordering::SeqCst), CONTAINERD_PORT);
 
         // The stream is usable from tokio.
@@ -181,7 +195,10 @@ mod tests {
         assert_eq!(&buf, b"pong");
 
         link.detach();
-        assert!(link.dial().await.is_err(), "detached");
+        assert!(
+            link.dial(CONTAINERD_PORT, "containerd").await.is_err(),
+            "detached"
+        );
     }
 
     #[tokio::test]

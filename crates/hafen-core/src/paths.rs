@@ -11,6 +11,9 @@ pub const SOCKET_ENV: &str = "HAFEN_SOCKET";
 /// Environment variable that overrides the Docker API socket path (tests, multiple instances).
 pub const DOCKER_SOCKET_ENV: &str = "HAFEN_DOCKER_SOCKET";
 
+/// Environment variable that overrides the containers directory (tests, multiple instances).
+pub const CONTAINERS_DIR_ENV: &str = "HAFEN_CONTAINERS_DIR";
+
 /// Maximum length of a Unix socket path on macOS (`sun_path`), including the NUL byte.
 pub const MAX_SOCKET_PATH: usize = 104;
 
@@ -36,6 +39,16 @@ pub fn docker_socket_path() -> Option<PathBuf> {
     match std::env::var_os(DOCKER_SOCKET_ENV) {
         Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
         _ => home_dir().map(|h| h.join("run").join("docker.sock")),
+    }
+}
+
+/// Directory with one subdirectory per container (its `json-file` log):
+/// `$HAFEN_CONTAINERS_DIR` or `~/.hafen/containers`.
+#[must_use]
+pub fn containers_dir() -> Option<PathBuf> {
+    match std::env::var_os(CONTAINERS_DIR_ENV) {
+        Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
+        _ => home_dir().map(|h| h.join("containers")),
     }
 }
 
