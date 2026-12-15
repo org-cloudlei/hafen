@@ -16,6 +16,7 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+use std::cell::Cell;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -92,29 +93,32 @@ impl Drop for Scratch {
 /// Opens a control connection, retrying while the guest boots. A backend error means the guest
 /// does not listen yet; anything else (or a VM that is no longer running) ends the retries.
 fn connect(vm: &impl VirtualMachine) -> ControlClient<VsockStream> {
-    connect_counting(vm).0
+    ControlClient::connect(&policy(), attempt(vm, &Cell::new(0)))
+        .unwrap_or_else(|error| panic!("no control connection: {error:?}"))
 }
 
-/// Like [`connect`], also counting the streams the framework handed out: more than one means a
-/// connection was closed or stayed silent before `Hello` and had to be replaced.
-fn connect_counting(vm: &impl VirtualMachine) -> (ControlClient<VsockStream>, u32) {
-    let mut streams = 0;
-    let policy = RetryPolicy {
+fn policy() -> RetryPolicy {
+    RetryPolicy {
         timeout: BOOT_TIMEOUT,
         ..RetryPolicy::default()
-    };
-    let client = ControlClient::connect(&policy, || match vm.connect_vsock(CONTROL_PORT) {
+    }
+}
+
+/// One connection attempt for [`ControlClient::connect`], counting the streams in `streams`.
+fn attempt<'a>(
+    vm: &'a impl VirtualMachine,
+    streams: &'a Cell<u32>,
+) -> impl FnMut() -> Result<VsockStream, AttemptError> + 'a {
+    move || match vm.connect_vsock(CONTROL_PORT) {
         Ok(stream) => {
-            streams += 1;
+            streams.set(streams.get() + 1);
             Ok(stream)
         }
         Err(error @ VmmError::Backend { .. }) if vm.state() == VmState::Running => {
             Err(AttemptError::retry(error))
         }
         Err(error) => Err(AttemptError::fatal(error)),
-    })
-    .unwrap_or_else(|error| panic!("no control connection: {error:?}"));
-    (client, streams)
+    }
 }
 
 fn console_log(path: &Path) -> String {
@@ -408,8 +412,14 @@ fn saves_and_restores_a_vm() {
         vm.restore_state(&state).expect("restore state");
         assert_eq!(vm.state(), VmState::Paused, "a restored VM starts paused");
         vm.resume().expect("resume");
-        let mut client = connect(&vm);
-        let after = client.get_info().expect("get_info after restore").uptime_ms;
+        let streams = Cell::new(0);
+        let mut client = ControlClient::connect(&policy(), attempt(&vm, &streams))
+            .expect("connect after restore");
+        // The first request after a restore may need a new connection (see below).
+        let after = client
+            .call_or_reconnect(&policy(), attempt(&vm, &streams), ControlClient::get_info)
+            .expect("get_info after restore")
+            .uptime_ms;
         assert!(
             after >= before,
             "the guest kept running from its saved state"
@@ -419,11 +429,14 @@ fn saves_and_restores_a_vm() {
     }
 }
 
-/// Regression test for #98: right after a restore, the guest kernel resets its vsock transport,
-/// and a connection it accepted just before that dies without the host noticing, so `Hello`
-/// never came (in about 1 of 10 restores). `ControlClient` must notice such a connection at once
-/// (probe) or after its short per-attempt timeout and reconnect. Every round boots a fresh VM,
-/// saves it right after closing the control connection, restores it and reconnects.
+/// Regression test for #98 and its late variant: right after a restore, the guest kernel resets
+/// its vsock transport. A connection it accepted just before that dies without the host noticing,
+/// so `Hello` never came (in about 1 of 10 restores); `ControlClient::connect` must notice such a
+/// connection at once (probe) or after its short per-attempt timeout and reconnect. The kernel can
+/// also handle the reset only after it greeted the connection, so the first request finds it
+/// closed (about 1 in 100 restores with containerd in the guest); `call_or_reconnect` repeats the
+/// request on a new connection. Every round boots a fresh VM, saves it right after closing the
+/// control connection, restores it, reconnects and pings.
 #[test]
 #[ignore = "needs the entitlement (cargo xtask vm-test)"]
 fn wakes_from_a_fresh_save_every_time() {
@@ -437,11 +450,12 @@ fn wakes_from_a_fresh_save_every_time() {
         ..config(&rootfs(), debug_cmdline())
     };
     let mut retried = 0;
+    let mut reconnected = 0;
     let mut slowest = Duration::ZERO;
     for round in 1..=ROUNDS {
         let vm = hypervisor.create_vm(&config).expect("create VM");
         vm.start().expect("start");
-        let (mut client, _) = connect_counting(&vm);
+        let mut client = connect(&vm);
         client.ping().expect("ping");
         // Close and save at once, as the benchmark does: the guest may not have seen the close.
         drop(client);
@@ -453,26 +467,46 @@ fn wakes_from_a_fresh_save_every_time() {
         vm.restore_state(&state).expect("restore state");
         vm.resume().expect("resume");
         let woke = Instant::now();
-        let (mut client, streams) = connect_counting(&vm);
+        let streams = Cell::new(0);
+        let mut client = ControlClient::connect(&policy(), attempt(&vm, &streams))
+            .unwrap_or_else(|error| panic!("round {round}: no control connection: {error:?}"));
         let took = woke.elapsed();
-        client.ping().expect("ping after restore");
+        let at_hello = streams.get();
+        client
+            .call_or_reconnect(&policy(), attempt(&vm, &streams), ControlClient::ping)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "round {round}: ping after restore: {error}\n--- console ---\n{}",
+                    console_log(&console)
+                )
+            });
+        let pinged = woke.elapsed();
         drop(client);
         vm.stop().expect("stop after restore");
-        slowest = slowest.max(took);
-        if streams > 1 {
-            retried += 1;
-            // hafen-init's view: the connection it could not greet, then the one that worked.
+        slowest = slowest.max(pinged);
+        if streams.get() > 1 {
+            // hafen-init's view: the connection that was reset, then the one that worked.
             let log = console_log(&console);
             let init: Vec<&str> = log.lines().filter(|l| l.contains("hafen_init")).collect();
+            let what = if at_hello > 1 {
+                retried += 1;
+                format!("Hello after {took:?} on connection {at_hello}")
+            } else {
+                reconnected += 1;
+                format!("first ping reconnected, answered after {pinged:?}")
+            };
             eprintln!(
-                "round {round}: Hello after {took:?} on connection {streams}; hafen-init:\n{}",
+                "round {round}: {what}; hafen-init:\n{}",
                 init[init.len().saturating_sub(4)..].join("\n")
             );
         }
     }
-    eprintln!("{ROUNDS} rounds, {retried} needed another connection, slowest wake {slowest:?}");
+    eprintln!(
+        "{ROUNDS} rounds, {retried} needed another connection before Hello, {reconnected} for \
+         the first ping, slowest wake to ping {slowest:?}"
+    );
     // Before the fix such a round waited the whole 30 s timeout. A reconnect costs about 2 ms
-    // (probe) or the 100 ms per-attempt timeout; allow for a loaded host.
+    // (probe or closed connection) or the 100 ms per-attempt timeout; allow for a loaded host.
     assert!(
         slowest < Duration::from_secs(1),
         "a restored guest answers within 1 s, slowest took {slowest:?}"

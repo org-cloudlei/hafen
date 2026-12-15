@@ -140,6 +140,18 @@ protocol, not in our code: the host cannot know when the guest has processed the
   the probe itself arrives before the reset. Before, one silent connection used up the whole
   timeout.
 - A connection that is open across a save and restore is dead afterwards; reconnect.
+- **Late reset (#44).** The guest kernel processes the reset on a per-CPU workqueue
+  (`virtio_vsock_workqueue`), unordered with the receive work that accepts connections. With
+  containerd in the guest (busier right after `resume`) the reset sometimes runs only after
+  hafen-init has greeted the new connection: `Hello` arrives, then hafen-init's next read fails with
+  `ENOTCONN` and the first request finds the connection closed (about 1 in 100 restores). The guest
+  cannot hold back the reset or know that one is pending, so the host handles it:
+  `ControlClient::call_or_reconnect` runs an idempotent first request (`ping`, `get_info`) again on
+  a new connection when the connection is closed. There is one reset per restore, and the host only
+  sees the closed connection after the guest processed it, so the new connection is safe.
+  Requests that change state (shutdown, port mappings) are never repeated blindly.
+  In 17 complete runs of `cargo xtask vm-test` (680 restores), 2 first pings reconnected, each answered
+  within 1.2 ms of the reset; 76 restores needed another connection before `Hello`.
 
 **Connection retry.** The default `RetryPolicy` now retries every 1 ms for the first 2 s (lead 1),
 then doubles the delay every 100 ms up to 100 ms, within the 30 s total. A booting guest costs

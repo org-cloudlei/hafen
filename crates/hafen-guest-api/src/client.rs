@@ -13,7 +13,8 @@
 //! How to obtain a stream is the caller's business: [`ControlClient::connect`] takes a closure
 //! that makes one attempt and retries it ([`RetryPolicy`]: every millisecond while the guest
 //! boots, slower later) until the guest answers with `Hello` or the timeout runs out. A
-//! connection on which `Hello` does not come in time is dropped and retried.
+//! connection on which `Hello` does not come in time is dropped and retried. Right after a VM
+//! was restored, make the first request through [`ControlClient::call_or_reconnect`].
 //!
 //! ```no_run
 //! use std::os::unix::net::UnixStream;
@@ -65,7 +66,9 @@ pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 /// with RST, which closes the host's end, so the probe turns the silent connection into a closed
 /// one that [`ControlClient::connect`] retries at once. If the probe itself arrives before the
 /// reset, it is lost with the connection; the per-attempt `Hello` timeout
-/// ([`RetryPolicy::hello_timeout`]) catches that case.
+/// ([`RetryPolicy::hello_timeout`]) catches that case. If the guest handles the reset only after
+/// it sent `Hello`, the first request finds the connection closed instead;
+/// [`ControlClient::call_or_reconnect`] retries such a request on a new connection.
 const PROBE: [u8; 4] = [0; 4];
 
 /// Default time a request may take until its response arrives.
@@ -370,6 +373,44 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
                 // An envelope variant from a newer guest: not for us.
                 None => {}
             }
+        }
+    }
+
+    /// Runs `call` on this connection. If the connection turns out to be closed, connects again
+    /// as [`connect`](Self::connect) does, replaces this connection with the new one and runs
+    /// `call` once more. Any other result, and the result of the second run, is returned as is.
+    ///
+    /// `call` must be **idempotent**: [`ping`](Self::ping), [`get_info`](Self::get_info),
+    /// [`list_port_mappings`](Self::list_port_mappings). A closed connection does not tell
+    /// whether the guest carried out the request before it went away, so never pass
+    /// [`shutdown`](Self::shutdown) or the calls that add or remove port mappings.
+    ///
+    /// This is how to make the first request after a VM was restored from a saved state. The
+    /// guest kernel resets its vsock transport then (`VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`) and
+    /// handles that event on a per-CPU workqueue, unordered with the receive work that accepts
+    /// new connections. A connection made right after the resume can therefore be accepted and
+    /// greeted with `Hello` first and reset afterwards, silently (see [`PROBE`]): `connect`
+    /// succeeds, and the first request finds the connection closed. The reset happens once per
+    /// restore and before the host can see the closed connection, so the next connection is
+    /// not affected.
+    pub fn call_or_reconnect<T, F, C>(
+        &mut self,
+        policy: &RetryPolicy,
+        connect: F,
+        mut call: C,
+    ) -> Result<T, ClientError>
+    where
+        F: FnMut() -> Result<S, AttemptError>,
+        C: FnMut(&mut Self) -> Result<T, ClientError>,
+    {
+        match call(self) {
+            Err(ClientError::Closed) => {
+                let mut fresh = Self::connect(policy, connect)?;
+                fresh.set_request_timeout(self.request_timeout)?;
+                *self = fresh;
+                call(self)
+            }
+            other => other,
         }
     }
 
@@ -1151,6 +1192,109 @@ mod tests {
         guest.join().expect("guest thread");
         assert!(matches!(client.ping(), Err(ClientError::Closed)));
         assert!(matches!(client.get_info(), Err(ClientError::Closed)));
+    }
+
+    /// The restore race: the guest greets the connection, then its kernel resets it, so the
+    /// first request finds it closed. The request runs again on a new connection.
+    #[test]
+    fn call_or_reconnect_retries_on_a_new_connection_after_a_late_reset() {
+        let policy = fast(Duration::from_secs(5));
+        let mut attempts = 0;
+        let mut guests = Vec::new();
+        let mut attempt = || {
+            attempts += 1;
+            let reset = attempts == 1;
+            let (host, guest) = spawn_guest(move |guest| {
+                guest.hello(PROTOCOL_VERSION);
+                if reset {
+                    // Drop the connection without answering, like the reset.
+                    let _ = guest.request();
+                } else {
+                    guest.serve();
+                }
+            });
+            guests.push(guest);
+            Ok(host)
+        };
+        let mut client = ControlClient::connect(&policy, &mut attempt).expect("connect");
+        client.set_request_timeout(SHORT * 3).expect("timeout");
+        let info = client
+            .call_or_reconnect(&policy, &mut attempt, ControlClient::get_info)
+            .expect("get_info on the second connection");
+        assert_eq!(info.uptime_ms, 42);
+        assert_eq!(
+            client.request_timeout,
+            SHORT * 3,
+            "the timeout carries over"
+        );
+        client.ping().expect("the new connection stays in use");
+        drop(client);
+        assert_eq!(attempts, 2);
+        for guest in guests {
+            guest.join().expect("guest thread");
+        }
+    }
+
+    #[test]
+    fn call_or_reconnect_reconnects_only_once() {
+        let policy = fast(Duration::from_secs(5));
+        let mut attempts = 0;
+        let mut guests = Vec::new();
+        let mut attempt = || {
+            attempts += 1;
+            let (host, guest) = spawn_guest(|guest| {
+                guest.hello(PROTOCOL_VERSION);
+                let _ = guest.request();
+            });
+            guests.push(guest);
+            Ok(host)
+        };
+        let mut client = ControlClient::connect(&policy, &mut attempt).expect("connect");
+        let result = client.call_or_reconnect(&policy, &mut attempt, ControlClient::ping);
+        assert!(matches!(result, Err(ClientError::Closed)), "{result:?}");
+        assert_eq!(attempts, 2);
+        for guest in guests {
+            guest.join().expect("guest thread");
+        }
+    }
+
+    #[test]
+    fn call_or_reconnect_keeps_the_connection_on_other_errors() {
+        let (host, guest) = spawn_guest(|guest| {
+            guest.hello(PROTOCOL_VERSION);
+            let first = guest.request().expect("first request");
+            guest.respond(first.id, error_kind(ErrorCode::Internal, "no"));
+            // Answer the second one too late.
+            let second = guest.request().expect("second request");
+            let third = guest.request().expect("third request");
+            guest.respond(second.id, response::Kind::Ping(PingResponse {}));
+            guest.respond(third.id, response::Kind::Ping(PingResponse {}));
+            guest.serve();
+        });
+        let mut client = handshake(host).expect("handshake");
+        client.set_request_timeout(SHORT).expect("timeout");
+        let policy = fast(Duration::from_secs(5));
+        let mut attempts = 0;
+        let mut attempt = || -> Result<UnixStream, AttemptError> {
+            attempts += 1;
+            Err(AttemptError::fatal("must not reconnect"))
+        };
+        let result = client.call_or_reconnect(&policy, &mut attempt, ControlClient::ping);
+        assert!(
+            matches!(&result, Err(ClientError::Guest(e)) if e.code == GuestErrorCode::Internal),
+            "{result:?}"
+        );
+        let result = client.call_or_reconnect(&policy, &mut attempt, ControlClient::ping);
+        assert!(matches!(result, Err(ClientError::Timeout(_))), "{result:?}");
+        client
+            .set_request_timeout(Duration::from_secs(5))
+            .expect("timeout");
+        client
+            .call_or_reconnect(&policy, &mut attempt, ControlClient::ping)
+            .expect("ping on the same connection");
+        drop(client);
+        assert_eq!(attempts, 0);
+        guest.join().expect("guest thread");
     }
 
     #[test]
