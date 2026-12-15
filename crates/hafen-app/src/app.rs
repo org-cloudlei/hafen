@@ -297,7 +297,7 @@ pub(crate) fn run(options: Options) -> ExitCode {
             Mode::StartupProbe => startup_probe(handle, started, started_unix, cx),
             Mode::BenchScroll { seconds } => bench_scroll(handle, seconds, cx),
             #[cfg(feature = "snapshots")]
-            Mode::Snapshots { dir } => crate::snapshots::render(handle, dir, cx),
+            Mode::Snapshots { dir, act } => crate::snapshots::render(handle, dir, act, cx),
             #[cfg(not(feature = "snapshots"))]
             Mode::Snapshots { .. } => cx.quit(),
         });

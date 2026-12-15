@@ -5,6 +5,8 @@
 //! Phase 0 spike's test surfaces (PLAN.md 8.3) and are labelled as such: the 100,000-line log is a
 //! synthetic fixture, the terminal is a local shell on the Mac.
 
+use std::time::SystemTime;
+
 use hafen_ui::actions::{
     FocusNext, FocusPrevious, SelectFirst, SelectLast, SelectNext, SelectPrevious,
 };
@@ -161,6 +163,34 @@ struct LiveLog {
     /// The container was seen not running since the subscription: when it runs again, the log
     /// is read again (a finished stream does not follow a restart).
     seen_stopped: bool,
+    /// When the stream ended. A fast restart may never show the container stopped, so a
+    /// snapshot taken after this that shows it running counts as a new run, too.
+    ended_at: Option<SystemTime>,
+}
+
+impl LiveLog {
+    fn rerun(&self, running: bool, updated: Option<SystemTime>) -> bool {
+        rerun_log(
+            self.state != LogState::Streaming,
+            self.seen_stopped,
+            self.ended_at,
+            running,
+            updated,
+        )
+    }
+}
+
+/// Whether a log must be read again: its stream `ended` and the container now runs a new
+/// process (it was seen stopped, or a snapshot `updated` after the end shows it running).
+fn rerun_log(
+    ended: bool,
+    seen_stopped: bool,
+    ended_at: Option<SystemTime>,
+    running: bool,
+    updated: Option<SystemTime>,
+) -> bool {
+    let new_run = seen_stopped || matches!((ended_at, updated), (Some(end), Some(at)) if at > end);
+    ended && running && new_run
 }
 
 impl std::fmt::Debug for Workspace {
@@ -251,6 +281,30 @@ impl Workspace {
                 cx.new(|cx| LogView::new("Synthetic stress log", fixtures::stress_log(), cx))
             })
             .clone()
+    }
+
+    /// Selects the container with this name and shows the given detail tab; its ID if found.
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn show_container(
+        &mut self,
+        name: &str,
+        tab: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<String> {
+        let id = Shared::get(cx)
+            .snapshot
+            .containers
+            .as_deref()?
+            .iter()
+            .find(|c| c.name == name)?
+            .id
+            .clone();
+        self.show(Page::Containers, window, cx);
+        self.selected = Some(id.clone());
+        self.detail_tab = tab;
+        cx.notify();
+        Some(id)
     }
 
     pub(crate) fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -1014,12 +1068,13 @@ impl Workspace {
             return;
         };
         let running = container.is_running();
+        let updated = Shared::get(cx).snapshot.updated;
         match &mut self.live_log {
             Some(live) if live.id == container.id => {
                 if !running {
                     live.seen_stopped = true;
                 }
-                if live.state != LogState::Streaming && running && live.seen_stopped {
+                if live.rerun(running, updated) {
                     let view = live.view.clone();
                     self.subscribe_logs(&container, Some(view), cx);
                 }
@@ -1091,6 +1146,7 @@ impl Workspace {
             _task: task,
             state: LogState::Streaming,
             seen_stopped: !container.is_running(),
+            ended_at: None,
         });
     }
 
@@ -1106,6 +1162,7 @@ impl Workspace {
             && let Some(live) = self.live_log.as_mut().filter(|l| &l.view == view)
         {
             live.state = end;
+            live.ended_at = Some(SystemTime::now());
             cx.notify();
         }
     }
@@ -1679,6 +1736,23 @@ mod tests {
             .to_owned(),
             ports: vec!["127.0.0.1:8080->80/tcp".to_owned()],
         }
+    }
+
+    #[test]
+    fn a_log_is_read_again_only_for_a_new_run() {
+        let end = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let before = Some(end - Duration::from_secs(1));
+        let after = Some(end + Duration::from_secs(1));
+        // Still streaming: never.
+        assert!(!rerun_log(false, true, None, true, after));
+        // Ended, container seen stopped and running again.
+        assert!(rerun_log(true, true, Some(end), true, before));
+        // A fast restart: never seen stopped, but a refresh after the end shows it running.
+        assert!(rerun_log(true, false, Some(end), true, after));
+        // The last refresh predates the end: it says nothing about a new run.
+        assert!(!rerun_log(true, false, Some(end), true, before));
+        // Not running: wait for the next start.
+        assert!(!rerun_log(true, true, Some(end), false, after));
     }
 
     fn connected() -> Snapshot {

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use hafen_ui::gpui::{App, AsyncApp, WindowHandle};
 use hafen_ui::theme::{Mode, Theme};
 
-use crate::daemon::{Container, Engine, Link, Snapshot, Vm};
+use crate::daemon::{Command, Container, Engine, Link, Op, Snapshot, Vm};
 use crate::shared::Shared;
 use crate::workspace::{Page, Workspace};
 
@@ -188,10 +188,22 @@ fn disconnected(socket: &Path) -> Snapshot {
     snapshot
 }
 
-/// Renders every scene into `dir` and quits.
-pub(crate) fn render(handle: WindowHandle<Workspace>, dir: PathBuf, cx: &mut App) {
+/// Renders every scene into `dir` (then, with `act`, that container's lifecycle) and quits.
+pub(crate) fn render(
+    handle: WindowHandle<Workspace>,
+    dir: PathBuf,
+    act: Option<String>,
+    cx: &mut App,
+) {
     cx.spawn(async move |cx| {
-        let code = match render_all(handle, &dir, cx).await {
+        let mut result = render_all(handle, &dir, cx).await;
+        if let (Ok(written), Some(name)) = (&mut result, act) {
+            match act_on(handle, &dir, &name, cx).await {
+                Ok(more) => written.extend(more),
+                Err(error) => result = Err(error),
+            }
+        }
+        let code = match result {
             Ok(written) => {
                 for path in written {
                     println!("{}", path.display());
@@ -246,21 +258,146 @@ async fn render_all(
                 })
                 .map_err(|e| e.to_string())
         })?;
-        // Two display frames at least, plus time for the first glyph rasterization.
+        written.push(capture(handle, dir, name, cx).await?);
+    }
+    Ok(written)
+}
+
+/// Waits for the frame to settle and writes it to `dir/name.png`.
+async fn capture(
+    handle: WindowHandle<Workspace>,
+    dir: &Path,
+    name: &str,
+    cx: &mut AsyncApp,
+) -> Result<PathBuf, String> {
+    // Two display frames at least, plus time for the first glyph rasterization.
+    cx.background_executor()
+        .timer(Duration::from_millis(350))
+        .await;
+    let image = cx.update(|cx| {
+        handle
+            .update(cx, |_, window, _| window.render_to_image())
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    })?;
+    let path = dir.join(format!("{name}.png"));
+    image
+        .save(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Copies the link's latest snapshot into the window (render mode does not follow it by itself).
+fn follow_once(handle: WindowHandle<Workspace>, cx: &mut AsyncApp) {
+    cx.update(|cx| {
+        let snapshot = Shared::get(cx).link.current();
+        let shared = cx.global_mut::<Shared>();
+        shared.snapshot = snapshot;
+        shared.lab = false;
+        cx.set_global(Theme::new(Mode::Light));
+        handle.update(cx, |_, window, _| window.refresh()).ok();
+    });
+}
+
+/// Polls the link (render mode only) until `done` holds for container `id`, at most `limit`.
+async fn wait_until(
+    handle: WindowHandle<Workspace>,
+    id: &str,
+    limit: Duration,
+    done: impl Fn(&Snapshot, Option<&Container>) -> bool,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        follow_once(handle, cx);
+        let snapshot = cx.update(|cx| Shared::get(cx).snapshot.clone());
+        let container = snapshot
+            .containers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|c| c.id == id);
+        if done(&snapshot, container) {
+            return Ok(());
+        }
+        if started.elapsed() > limit {
+            return Err(format!("timed out waiting for container {id}"));
+        }
         cx.background_executor()
-            .timer(Duration::from_millis(350))
+            .timer(Duration::from_millis(100))
             .await;
-        let image = cx.update(|cx| {
+    }
+}
+
+/// Stops, starts and restarts container `name` through the link (the same commands the buttons
+/// send) and renders the Overview and Logs tabs on the way.
+async fn act_on(
+    handle: WindowHandle<Workspace>,
+    dir: &Path,
+    name: &str,
+    cx: &mut AsyncApp,
+) -> Result<Vec<PathBuf>, String> {
+    let mut written = Vec::new();
+    follow_once(handle, cx);
+    let show = |tab: usize, cx: &mut AsyncApp| -> Result<String, String> {
+        cx.update(|cx| {
             handle
-                .update(cx, |_, window, _| window.render_to_image())
+                .update(cx, |workspace, window, cx| {
+                    workspace.show_container(name, tab, window, cx)
+                })
                 .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())
-        })?;
-        let path = dir.join(format!("{name}.png"));
-        image
-            .save(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        written.push(path);
+                .ok_or_else(|| format!("no container named {name}"))
+        })
+    };
+    let id = show(0, cx)?;
+    let busy = |s: &Snapshot, _: Option<&Container>| s.busy.contains_key(&id);
+    let idle = |s: &Snapshot, _: Option<&Container>| !s.busy.contains_key(&id);
+    // Sends `op` as the button does, and returns once the link reports it done.
+    let run = async |op: Op, cx: &mut AsyncApp| -> Result<(), String> {
+        let command = Command::Container { id: id.clone(), op };
+        cx.update(|cx| Shared::send(command, cx));
+        // A fast operation may finish between two looks: then the wait for `busy` times out.
+        let _ = wait_until(handle, &id, Duration::from_secs(2), busy, cx).await;
+        wait_until(handle, &id, Duration::from_secs(30), idle, cx).await
+    };
+    let running = |_: &Snapshot, c: Option<&Container>| c.is_some_and(Container::is_running);
+    let pause = Duration::from_millis(1500);
+
+    wait_until(handle, &id, Duration::from_secs(10), running, cx).await?;
+    written.push(capture(handle, dir, "act-1-running-overview", cx).await?);
+    show(1, cx)?;
+    cx.background_executor().timer(pause).await;
+    follow_once(handle, cx);
+    written.push(capture(handle, dir, "act-2-running-logs", cx).await?);
+
+    let stop = Command::Container {
+        id: id.clone(),
+        op: Op::Stop,
+    };
+    cx.update(|cx| Shared::send(stop, cx));
+    wait_until(handle, &id, Duration::from_secs(5), busy, cx).await?;
+    written.push(capture(handle, dir, "act-3-stopping", cx).await?);
+    wait_until(handle, &id, Duration::from_secs(30), idle, cx).await?;
+    cx.background_executor().timer(pause).await;
+    follow_once(handle, cx);
+    written.push(capture(handle, dir, "act-4-stopped-logs", cx).await?);
+    show(0, cx)?;
+    written.push(capture(handle, dir, "act-5-stopped-overview", cx).await?);
+
+    show(1, cx)?;
+    run(Op::Start, cx).await?;
+    wait_until(handle, &id, Duration::from_secs(10), running, cx).await?;
+    cx.background_executor().timer(pause).await;
+    follow_once(handle, cx);
+    written.push(capture(handle, dir, "act-6-started-logs", cx).await?);
+
+    run(Op::Restart, cx).await?;
+    wait_until(handle, &id, Duration::from_secs(10), running, cx).await?;
+    cx.background_executor().timer(pause).await;
+    follow_once(handle, cx);
+    written.push(capture(handle, dir, "act-7-restarted-logs", cx).await?);
+    if let Some((_, message)) = cx.update(|cx| Shared::get(cx).snapshot.action_error.clone()) {
+        return Err(format!("an operation failed: {message}"));
     }
     Ok(written)
 }

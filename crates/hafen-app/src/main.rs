@@ -10,7 +10,9 @@
 //!                                    spike lab pages (synthetic log, terminal, text input, controls)
 //! hafen-app --bench-scroll           (implies --lab) scroll the 100,000-line fixture, print frame statistics, quit
 //! hafen-app --startup-probe          print the time to the first frame as JSON, quit
-//! hafen-app --snapshots DIR          render the window offscreen to PNGs, quit (feature `snapshots`)
+//! hafen-app --snapshots DIR [--act NAME]
+//!                                    render the window offscreen to PNGs, quit (feature `snapshots`);
+//!                                    --act also stops, starts and restarts container NAME
 //! ```
 
 // The engine logic below is platform-neutral and tested everywhere; the window only exists on macOS.
@@ -44,7 +46,8 @@ pub enum Mode {
     /// Prints the time to the first frame and quits.
     StartupProbe,
     /// Renders the window offscreen into PNG files in the directory and quits.
-    Snapshots { dir: PathBuf },
+    /// With `act`, it then stops, starts and restarts that container and renders each state.
+    Snapshots { dir: PathBuf, act: Option<String> },
 }
 
 /// Parsed command line.
@@ -90,6 +93,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, Str
         lab: false,
     };
     let mut seconds = 8;
+    let mut act = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -101,6 +105,10 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, Str
                     Some(args.next().ok_or("--docker-socket needs a path")?.into());
             }
             "--lab" => options.lab = true,
+            "--act" if cfg!(feature = "snapshots") => {
+                let name = args.next().ok_or("--act needs a container name")?;
+                act = Some(name);
+            }
             "--bench-scroll" => options.mode = Mode::BenchScroll { seconds: 0 },
             "--seconds" => {
                 seconds = args
@@ -113,6 +121,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, Str
             "--snapshots" if cfg!(feature = "snapshots") => {
                 options.mode = Mode::Snapshots {
                     dir: args.next().ok_or("--snapshots needs a directory")?.into(),
+                    act: None,
                 };
             }
             "-h" | "--help" => return Err(USAGE.to_owned()),
@@ -123,6 +132,11 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, Str
     }
     if let Mode::BenchScroll { seconds: s } = &mut options.mode {
         *s = seconds;
+    }
+    if let Mode::Snapshots { act: a, .. } = &mut options.mode {
+        *a = act;
+    } else if act.is_some() {
+        return Err("--act needs --snapshots".to_owned());
     }
     Ok(options)
 }
