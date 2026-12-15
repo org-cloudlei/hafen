@@ -9,6 +9,7 @@ cargo run -p hafen-cli -- bench           # measure every reachable engine
 cargo xtask bench-vm                      # VM cold start and wake (signed, through hafen-vmm)
 bench/idle-memory.sh                      # hafend idle memory and CPU (signed release build)
 cargo xtask bench-net                     # host ↔ guest network throughput (NAT + DNAT, vsock)
+python3 bench/container-net.py <guest-ip> # published TCP ports (setup in network.md)
 cargo xtask bench-fs                      # virtiofs bind mounts: 1 GiB read, npm-like workload
 cargo run -p hafen-cli -- bench compare --base a.json --head b.json   # regression gate
 bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, then compare

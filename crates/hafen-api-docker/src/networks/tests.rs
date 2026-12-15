@@ -18,6 +18,7 @@ const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2
 fn predefined_networks_like_docker() {
     let networks = Networks::new();
     let bridge = networks.inspect("bridge").expect("bridge");
+    assert_eq!(bridge["Options"][OPT_MTU], "65535");
     assert_eq!(bridge["Driver"], "bridge");
     assert_eq!(
         bridge["IPAM"]["Config"],
@@ -39,7 +40,7 @@ fn predefined_networks_like_docker() {
             gateway: Ipv4Addr::new(172, 17, 0, 1),
             internal: false,
             masquerade: true,
-            mtu: 1500,
+            mtu: 65_535,
         }]
     );
     for name in PREDEFINED {
@@ -53,6 +54,7 @@ fn creates_networks_from_the_default_pools() {
     let id = create(&networks, json!({"Name": "n1", "Labels": {"a": "1"}})).expect("created");
     let n1 = networks.get("n1").expect("by name");
     assert_eq!(n1.id, id);
+    assert_eq!(n1.mtu, 65_535);
     assert_eq!(networks.get(&id[..6]).expect("by prefix").name, "n1");
     assert_eq!(n1.bridge, format!("br-{}", &id[..12]));
     let view = networks.inspect("n1").expect("inspect");

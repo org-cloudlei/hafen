@@ -10,10 +10,10 @@ The v1.0 path (PLAN.md, chapter 9) and which parts this benchmark covers:
 
 | Hop | v1.0 design | Today | Measured |
 |---|---|---|---|
-| 1. Client on the Mac → port | `localhost:<port>` or the guest/container IP, no user-space proxy; route helper (#18) | guest IP: no proxy. `localhost`/LAN: `hafend`'s user-space forwarder (#42), a fallback until the vmnet entitlement (#19) and the helper (#18, #20) exist | `bench-net`: no (guest IP); hand measurement below: yes |
+| 1. Client on the Mac → port | `localhost:<port>` or the guest/container IP, no user-space proxy; route helper (#18) | guest IP: no proxy. `localhost`/LAN: `hafend`'s user-space forwarder (#42), a fallback until the vmnet entitlement (#19) and the helper (#18, #20) exist | `bench-net`: no (guest IP); container variant below: yes |
 | 2. Host ↔ guest link | vmnet (bridged/host mode, #18) | `Network::Nat`: virtio-net behind `VZNATNetworkDeviceAttachment` (vmnet shared mode), new in this change | **yes** |
 | 3. Guest kernel: DNAT | nftables DNAT, `hafen-init` (#21) | exists (`AddPortMappings`) | **yes** (`tcp-dnat` vs `tcp-direct`) |
-| 4. Guest bridge + veth → container network namespace | Docker's bridge network | exists (#42: `hafen-init` bridges, veth pairs, DNAT to the container) | `bench-net`: no; hand measurement below: yes |
+| 4. Guest bridge + veth → container network namespace | Docker's bridge network | exists (#42: `hafen-init` bridges, veth pairs, DNAT to the container) | `bench-net`: no; container variant below: yes |
 | 5. Server | the container's process | `hafen-netbench` (test-only) on the guest's own address | stand-in |
 
 So the `bench-net` numbers below are an **upper bound for hops 2 + 3**. Hops 1 and 4 add work
@@ -106,6 +106,8 @@ per-sample costs (slow start, the confirmation round trip) weigh less.
 
 ## Published ports into a container (#42)
 
+Historical baseline with MTU 1500. See the [follow-up measurements](#published-port-upload-after-142) for the current defaults.
+
 A hand measurement of the full path, until `bench-net` has a container path (lead 6). Setup: a
 signed debug `hafend` with the default VM (2 vCPUs, rootfs), M-series reference Mac; in the guest
 an `alpine` container with `socat -b 1048576` as sink (`TCP-LISTEN … OPEN:/dev/null`) and source
@@ -137,7 +139,66 @@ Findings:
 - The Python client is a weak load generator; the baseline row shows it reaches ≥ 70 Gbit/s, so it
   does not explain the container numbers.
 
-## Gap to the SLO: what the final path adds (#18)
+## Published-port upload after #142
+
+VZ delivers IPv4 datagrams much larger than the uplink's nominal MTU during a Mac upload.
+With a 1500-byte bridge, Linux fragments them on the way to the container. In an exploratory
+two-second upload/download pair, the guest's `Ip: FragCreates` in `/proc/net/snmp` increased
+by 3,531,125. Enabling GRO on the container veth alone left upload near 19 Gbit/s.
+
+Hafen now sets the bridge and both ends of each veth pair to MTU 65535 by default. This fits
+a complete IPv4 datagram. The container's default route gets an unlocked MTU of 1500 when
+the interface MTU exceeds the VZ uplink's. Same-subnet traffic can use the full link MTU.
+An explicit `com.docker.network.driver.mtu` still takes precedence on the link. Setting it to
+1500 reproduces the fragmentation cost. Rebuild both the daemon and the guest rootfs.
+
+Measured 2026-12-15 on the M5 Pro above, macOS 27.2, two vCPUs, signed debug daemon,
+Linux 6.18.68 (Image SHA-256 `514b44c0…`), disposable rootfs boots without shares or data disk. Alternated baseline
+`f56c2aa` and the change three times. Each cell is the median of three two-second samples
+after a warm-up pair, one stream to the guest IP, in Gbit/s.
+
+| Round | Upload before | Upload after | Download before | Download after |
+|---|---:|---:|---:|---:|
+| 1 | 18.40 | 42.38 | 64.08 | 61.10 |
+| 2 | 20.58 | 79.21 | 95.63 | 70.98 |
+| 3 | 20.81 | 84.36 | 71.89 | 71.62 |
+| Median of boot medians | 20.58 | 79.21 | 71.89 | 70.98 |
+
+Every changed boot median cleared 40 Gbit/s. The first round overlapped builds and VM tests.
+One upload sample there reached only 29.65 Gbit/s. Including warm-ups, the guest created
+12.3–14.0 million IPv4 fragments per baseline boot and zero on each changed boot. Download
+medians differed by −1.3% overall, small relative to the variation between boots.
+
+To check boot-to-boot variation, a separate run used two user-defined networks on the
+same changed VM. One specified MTU 1500 and one used the new default. Seven pairs after
+warm-up, alternating order, gave median upload 20.33 → 56.26 Gbit/s and download
+70.39 → 98.97 Gbit/s. Different containers can land on different vCPUs, so this check
+does not establish a download speedup.
+
+Idle check with `bench/idle-memory.sh`, signed release binaries, three simultaneous pairs
+of 60-second runs with distinct MAC files. Median daemon physical footprint went from
+4272 to 4048 KiB. Median CPU time was 110 ms on both sides, with zero reported idle wakeups.
+An earlier unpaired run during development ranged from 3968 to 6656 KiB. These are local
+measurements, below the sample count for the formal regression gate.
+
+### Reproduce the container variant
+
+Use a disposable Hafen daemon and set `DOCKER_HOST` to its Docker socket. Load an arm64
+Alpine image containing socat (here tagged `h142bench:local`) into that daemon. Use the
+guest IP from the console's `network configured` line. The benchmark counts application
+bytes, waits for the upload sink to close, and excludes the first pair from the medians.
+The source serves zeros continuously, so run this only on a trusted network and remove
+the container afterwards.
+
+```sh
+docker run -d --name netbench -p 127.0.0.1:15001:15001 -p 127.0.0.1:15002:15002 h142bench:local sh -c '
+  socat -u -b 1048576 TCP-LISTEN:15001,reuseaddr,fork OPEN:/dev/null &
+  exec socat -u -b 1048576 OPEN:/dev/zero TCP-LISTEN:15002,reuseaddr,fork'
+python3 bench/container-net.py "$GUEST_IP" --samples 3 --seconds 2
+docker rm -f netbench
+```
+
+## What the final path adds (#18)
 
 The SLO is measured from a client on the Mac to a server in a container. Compared with this
 benchmark that adds:
@@ -150,21 +211,14 @@ benchmark that adds:
    bridged or host mode instead of VZ's NAT. Both go through vmnet and VZ's virtio-net; we expect
    the same order of magnitude, but this has to be measured once the entitlement is granted.
 3. **Container networking (hop 4).** DNAT to a container address routes the packet over the
-   guest's bridge and a veth pair into the container's network namespace: two more devices per
-   packet in the guest and a namespace crossing. On the 2-vCPU upload path, which is already
-   bound by one vCPU, this lowers the single-stream number: measured since #42 at ≈ 17 Gbit/s
-   upload (above). Add a `tcp-container` path to this benchmark (lead 6).
+   guest's bridge and a veth pair into the container's network namespace. The container variant
+   above includes this path. The initramfs benchmark still ends in the guest namespace.
 4. **A real server** (e.g. nginx, a Node service) does more per byte than `hafen-netbench`, which
    only reads or writes a buffer.
 
-Hops 2 + 3 alone have margin (download ≥ 140, upload ≥ 50 in the worst mode), but with hop 4 the
-upload into a container drops to ≈ 17 Gbit/s (#42 measurement above): the SLO is **not met** for
-uploads until lead 7 is resolved.
-
 ## Optimization leads
 
-None of these is applied (AGENTS.md: each needs its own change with this benchmark before and
-after).
+Further changes need separate before/after measurements.
 
 | # | Lead | Where | Expected effect / notes |
 |---|---|---|---|
@@ -173,8 +227,8 @@ after).
 | 3 | Check the guest's virtio-net offloads (TSO/GSO/GRO, checksum) and MTU | guest, VZ | VZ's NAT runs at MTU 1500; larger frames would cut per-packet cost. In the bindings we use (`objc2-virtualization` 0.3.2) only `VZFileHandleNetworkDeviceAttachment` has an MTU setting, not the NAT or vmnet attachments |
 | 4 | Socket buffer sizes / congestion control (BBR vs CUBIC) in the guest | guest sysctl | single-stream upload; probably small |
 | 5 | Keep published ports off vsock | design | vsock is 10–25× slower (above); already the plan (no user-space proxy) |
-| 6 | Add hops 1 and 4 to this benchmark | this benchmark | container veth path exists since #42 (hand measurement above); `pf` redirect (#18) still missing |
-| 7 | Recover the upload loss on the container path (≈ 70–85 → 17 Gbit/s) | guest (`hafen-init` bridge/veth setup, sysctl) | check GRO on `eth0` and the bridge, TSO/GSO and checksum offloads on the veth pair, `net.netfilter` conntrack cost; the SLO depends on it |
+| 6 | Add hops 1 and 4 to this benchmark | this benchmark | container variant covers hop 4; `pf` redirect (#18) still missing |
+| 7 | Avoid IPv4 fragmentation on published uploads | bridge and veth MTU, container default route | implemented in #142, measured above |
 
 ## Reproduce
 

@@ -31,7 +31,7 @@ pub const MAX_ENDPOINTS: usize = 64;
 /// Upper bound for the size of one container file (`hosts`, `resolv.conf`, `hostname`).
 pub const MAX_FILE_LEN: usize = 64 << 10;
 
-/// Default MTU of bridges and veth pairs (VZ's NAT runs at 1500).
+/// Wire fallback for a zero MTU, also the MTU of the VZ NAT uplink.
 pub const DEFAULT_MTU: u32 = 1500;
 
 /// An IPv4 network in CIDR notation; the address is the network address.
@@ -287,6 +287,14 @@ pub struct Sandbox {
     pub dns_upstream: Vec<SocketAddr>,
 }
 
+/// Only traffic leaving the subnet needs to fit the VZ NAT uplink.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DefaultRoute {
+    pub interface: String,
+    pub gateway: Ipv4Addr,
+    pub mtu: Option<u32>,
+}
+
 impl Sandbox {
     /// Parses and checks a sandbox from the host against the configured `bridges`.
     ///
@@ -380,14 +388,16 @@ impl Sandbox {
     }
 
     /// The interface and gateway of the default route, if any.
-    fn default_route(&self, bridges: &BTreeMap<String, Bridge>) -> Option<(String, Ipv4Addr)> {
+    fn default_route(&self, bridges: &BTreeMap<String, Bridge>) -> Option<DefaultRoute> {
         self.endpoints
             .iter()
             .find(|e| e.default_route)
             .and_then(|e| {
-                bridges
-                    .get(&e.bridge)
-                    .map(|bridge| (e.interface.clone(), bridge.gateway))
+                bridges.get(&e.bridge).map(|bridge| DefaultRoute {
+                    interface: e.interface.clone(),
+                    gateway: bridge.gateway,
+                    mtu: (bridge.mtu > DEFAULT_MTU).then_some(DEFAULT_MTU),
+                })
             })
     }
 }
@@ -469,11 +479,7 @@ pub trait NetSystem {
     /// Deletes a veth pair by its host side.
     fn remove_endpoint(&mut self, host_veth: &str) -> Result<(), String>;
     /// Sets (or with `None` removes) the default route in the namespace of `id`.
-    fn set_default_route(
-        &mut self,
-        id: &str,
-        route: Option<(&str, Ipv4Addr)>,
-    ) -> Result<(), String>;
+    fn set_default_route(&mut self, id: &str, route: Option<&DefaultRoute>) -> Result<(), String>;
     /// Writes the container's files (in place: they are bind-mounted).
     fn write_files(&mut self, id: &str, files: &Files) -> Result<(), String>;
     /// Removes the container's files.
@@ -492,7 +498,7 @@ struct Applied {
     sandbox: Sandbox,
     /// Endpoints that exist, in creation order.
     endpoints: Vec<Endpoint>,
-    route: Option<(String, Ipv4Addr)>,
+    route: Option<DefaultRoute>,
     dns: bool,
 }
 
@@ -647,7 +653,7 @@ impl<S: NetSystem> Networking<S> {
             if applied
                 .route
                 .as_ref()
-                .is_some_and(|(interface, _)| *interface == old.interface)
+                .is_some_and(|route| route.interface == old.interface)
             {
                 system
                     .set_default_route(id, None)
@@ -674,7 +680,7 @@ impl<S: NetSystem> Networking<S> {
         let route = sandbox.default_route(bridges);
         if route != applied.route {
             system
-                .set_default_route(id, route.as_ref().map(|(i, g)| (i.as_str(), *g)))
+                .set_default_route(id, route.as_ref())
                 .map_err(NetError::System)?;
             applied.route = route;
         }
@@ -829,10 +835,12 @@ mod tests {
         fn set_default_route(
             &mut self,
             id: &str,
-            route: Option<(&str, Ipv4Addr)>,
+            route: Option<&DefaultRoute>,
         ) -> Result<(), String> {
             self.call(match route {
-                Some((interface, gateway)) => {
+                Some(DefaultRoute {
+                    interface, gateway, ..
+                }) => {
                     format!("route {} via {gateway} dev {interface}", &id[..2])
                 }
                 None => format!("route {} none", &id[..2]),
@@ -1012,6 +1020,31 @@ mod tests {
             Err(NetError::Invalid(_))
         ));
         assert_eq!(net.system.calls, Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_large_links_need_an_uplink_mtu_on_the_default_route() {
+        for (mtu, expected) in [
+            (0, None),
+            (1280, None),
+            (1500, None),
+            (9000, Some(1500)),
+            (65_535, Some(1500)),
+        ] {
+            let mut net = Networking::new(Fake::default());
+            let mut bridge = network("br-a", "172.18.0.0/16", "172.18.0.1");
+            bridge.mtu = mtu;
+            net.configure_networks(&[bridge]).expect("network");
+            net.configure_sandbox(&sandbox(
+                ID,
+                vec![endpoint("br-a", "eth0", "172.18.0.2/16", true)],
+            ))
+            .expect("sandbox");
+            assert_eq!(
+                net.sandboxes[ID].route.as_ref().expect("route").mtu,
+                expected
+            );
+        }
     }
 
     #[test]

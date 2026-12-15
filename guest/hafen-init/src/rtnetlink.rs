@@ -52,6 +52,8 @@ const IFA_BROADCAST: u16 = 4;
 
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
+const RTA_METRICS: u16 = 8;
+const RTAX_MTU: u16 = 2;
 const RT_TABLE_MAIN: u8 = 254;
 const RTPROT_BOOT: u8 = 3;
 const RT_SCOPE_UNIVERSE: u8 = 0;
@@ -243,7 +245,7 @@ fn default_route_header() -> [u8; 12] {
 
 /// Sets the default route to `gateway` through interface `index`, replacing any other.
 #[must_use]
-pub fn replace_default_route(seq: u32, gateway: Ipv4Addr, index: u32) -> Vec<u8> {
+pub fn replace_default_route(seq: u32, gateway: Ipv4Addr, index: u32, mtu: Option<u32>) -> Vec<u8> {
     let mut message = Message::new(
         RTM_NEWROUTE,
         NLM_F_CREATE | NLM_F_REPLACE,
@@ -252,6 +254,12 @@ pub fn replace_default_route(seq: u32, gateway: Ipv4Addr, index: u32) -> Vec<u8>
     );
     message.attr(RTA_GATEWAY, &gateway.octets());
     message.attr_u32(RTA_OIF, index);
+    if let Some(mtu) = mtu {
+        // Leave the metric unlocked so path MTU discovery can lower it further.
+        let metrics = message.begin(RTA_METRICS, true);
+        message.attr_u32(RTAX_MTU, mtu);
+        message.end(metrics);
+    }
     message.finish()
 }
 
@@ -429,7 +437,7 @@ mod tests {
     #[test]
     fn default_route() {
         let message = decode(
-            &replace_default_route(6, Ipv4Addr::new(172, 18, 0, 1), 2),
+            &replace_default_route(6, Ipv4Addr::new(172, 18, 0, 1), 2, None),
             12,
         );
         assert_eq!(message.kind, RTM_NEWROUTE);
@@ -444,6 +452,14 @@ mod tests {
                 Attr::Value(RTA_GATEWAY, vec![172, 18, 0, 1]),
                 Attr::Value(RTA_OIF, ne(2)),
             ]
+        );
+        let capped = decode(
+            &replace_default_route(7, Ipv4Addr::new(172, 18, 0, 1), 2, Some(1500)),
+            12,
+        );
+        assert_eq!(
+            capped.attrs[2],
+            Attr::Nested(RTA_METRICS, vec![Attr::Value(RTAX_MTU, ne(1500))])
         );
         let delete = decode(&delete_default_route(8), 12);
         assert_eq!(delete.kind, RTM_DELROUTE);
