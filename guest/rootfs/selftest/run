@@ -58,7 +58,7 @@ if ctr images ls -q | grep -qx "$IMAGE"; then
     # Containers survive a reboot too (their tasks do not): remove the one this script left
     # running at the end of the previous boot.
     if ctr containers ls -q | grep -qx stopper; then
-        ctr containers rm stopper
+        ctr containers rm stopper filtered-stopper
         say "ok: removed the container left from the previous boot"
     fi
 else
@@ -76,6 +76,22 @@ expect "network namespace" lo \
     "$(ctr run --rm "$IMAGE" net sh -c 'ls /sys/class/net | tr "\n" " " | sed "s/ $//"')"
 expect "seccomp filter" 2 \
     "$(ctr run --rm --seccomp "$IMAGE" seccomp sh -c 'grep ^Seccomp: /proc/self/status | cut -f2')"
+
+# Docker's default seccomp profile as Hafen puts it into the spec of a container with the
+# default capabilities (seccomp-default.json, kept current by a hafen-api-docker test): youki
+# enforces it, so `unshare` (allowed only with CAP_SYS_ADMIN) fails with EPERM, while the same
+# call works without a filter.
+PROFILE=/run/selftest/seccomp-default.json
+expect "Docker's default seccomp profile is applied" 2 \
+    "$(ctr run --rm --seccomp --seccomp-profile "$PROFILE" "$IMAGE" docker-seccomp \
+        sh -c 'grep ^Seccomp: /proc/self/status | cut -f2')"
+expect "default profile blocks unshare with EPERM" \
+    "unshare: unshare(0x10000000): Operation not permitted" \
+    "$(ctr run --rm --seccomp --seccomp-profile "$PROFILE" "$IMAGE" docker-unshare \
+        sh -c 'unshare -U true 2>&1; echo "exit $?"' | head -1)"
+expect "unconfined allows unshare" "exit 0" \
+    "$(ctr run --rm "$IMAGE" unconfined-unshare sh -c 'unshare -U true 2>&1; echo "exit $?"')"
+
 status=0
 ctr run --rm "$IMAGE" exit3 sh -c 'exit 3' || status=$?
 expect "exit status" 3 "$status"
@@ -109,6 +125,23 @@ wait_for "sleeper to stop" task_is sleeper STOPPED
 ctr task rm sleeper
 ctr container rm sleeper
 say "ok: container stopped and removed"
+
+# Left running for the shutdown, under Docker's default seccomp profile: it must still end on
+# hafen-init's SIGTERM ("containers stopped", not the kill after the grace period). Its PID 1
+# ignores SIGTERM until the trap is set (PID namespace init), so wait for the handler.
+ctr run -d --seccomp --seccomp-profile "$PROFILE" "$IMAGE" filtered-stopper sh -c \
+    'trap "exit 0" TERM; while :; do sleep 0.2; done'
+wait_for "filtered-stopper to run" task_is filtered-stopper RUNNING
+sigterm_trapped() {
+    pid=$(ctr task ls | awk -v n="$1" '$1 == n { print $2 }')
+    # SIGTERM is bit 14 of SigCgt: the 4th hex digit from the right is 4-7 or c-f.
+    case "$(awk '/^SigCgt:/ { print substr($2, length($2) - 3, 1) }' "/proc/$pid/status")" in
+    [4567cdef]) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+wait_for "filtered-stopper to trap SIGTERM" sigterm_trapped filtered-stopper
+say "ok: filtered container trapped SIGTERM"
 
 # Left running for the shutdown: it reports SIGTERM on the console.
 ctr run -d --log-uri file:///dev/console "$IMAGE" stopper sh -c \

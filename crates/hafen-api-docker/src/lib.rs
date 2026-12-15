@@ -360,7 +360,11 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
                 "\"{platform}\": unsupported platform: Hafen runs linux/{GO_ARCH} containers"
             )));
         }
-        let (id, warnings) = self.containers.create(query.get("name"), body).await?;
+        let kernel = self.engine.system().kernel_version;
+        let (id, warnings) = self
+            .containers
+            .create(query.get("name"), body, kernel.as_deref())
+            .await?;
         Ok(json_response(
             StatusCode::CREATED,
             &json!({"Id": id, "Warnings": warnings}),
@@ -527,7 +531,11 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
             containerd_commit: Commit::default(),
             runc_commit: Commit::default(),
             init_commit: Commit::default(),
-            security_options: Vec::new(),
+            // Every container gets Docker's default seccomp profile and its own cgroup namespace.
+            security_options: vec![
+                "name=seccomp,profile=builtin".to_owned(),
+                "name=cgroupns".to_owned(),
+            ],
             cdi_spec_dirs: Vec::new(),
             warnings,
         }

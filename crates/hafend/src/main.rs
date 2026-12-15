@@ -7,6 +7,10 @@
 
 mod containerd;
 mod data_disk;
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "only the macOS VM backend sets a MAC address")
+)]
 mod mac;
 mod vm;
 
@@ -153,6 +157,10 @@ struct VmFiles {
     root: GuestRoot,
     console_log: PathBuf,
     /// Where the guest's MAC address is kept.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "only the macOS VM backend sets a MAC address")
+    )]
     mac_file: PathBuf,
     shares: Vec<HostShare>,
     /// The prepared data disk image ([`data_disk::prepare`]), attached writable after the root.
@@ -724,7 +732,7 @@ impl vm::GuestVm for NoVm {
     fn wait_for_stop(&self) -> Result<hafen_vmm::StopReason, hafen_vmm::VmmError> {
         match *self {}
     }
-    fn wait_for_guest(&self, _: Duration) -> anyhow::Result<String> {
+    fn wait_for_guest(&self, _: Duration) -> anyhow::Result<vm::GuestInfo> {
         match *self {}
     }
     fn request_shutdown(&self, _: Duration) -> anyhow::Result<()> {

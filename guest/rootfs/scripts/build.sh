@@ -125,6 +125,7 @@ erofs "$tree" "$BUILD/rootfs.erofs" hafen-rootfs "$ROOTFS_UUID"
 selftest="$BUILD/selftest"
 mkdir -p "$selftest/bin" "$selftest/images"
 install -m 0755 "$ROOTFS/selftest/run" "$selftest/run"
+install -m 0644 "$ROOTFS/selftest/seccomp-default.json" "$selftest/seccomp-default.json"
 install -m 0755 /bin/busybox "$selftest/bin/busybox"
 for applet in $(/bin/busybox --list); do
     [ "$applet" = busybox ] || ln -s busybox "$selftest/bin/$applet"

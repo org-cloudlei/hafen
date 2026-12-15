@@ -861,3 +861,114 @@ async fn wrong_methods_and_unknown_actions() {
     let (status, _) = h.post("/containers/x/pause/now").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn security_options_shape_the_spec() {
+    let h = harness();
+    let spec = |id: &str| h.runtime.created(id).expect("created").spec;
+
+    // Docker's default profile unless told otherwise; `SecurityOpt` comes back as sent.
+    let id = h.create("", json!({"Image": "alpine"})).await;
+    let seccomp = &spec(&id)["linux"]["seccomp"];
+    assert_eq!(seccomp["defaultAction"], "SCMP_ACT_ERRNO");
+    assert_eq!(
+        seccomp["architectures"],
+        json!(["SCMP_ARCH_AARCH64", "SCMP_ARCH_ARM"])
+    );
+    assert_eq!(spec(&id)["process"]["noNewPrivileges"], false);
+    assert_eq!(
+        h.inspect(&id).await["HostConfig"]["SecurityOpt"],
+        Value::Null
+    );
+
+    for (security_opt, privileged) in [(json!(["seccomp=unconfined"]), false), (json!(null), true)]
+    {
+        let id = h
+            .create(
+                "",
+                json!({"Image": "alpine", "HostConfig": {
+                    "SecurityOpt": security_opt, "Privileged": privileged,
+                }}),
+            )
+            .await;
+        assert!(
+            spec(&id)["linux"].get("seccomp").is_none(),
+            "{security_opt} privileged={privileged}"
+        );
+    }
+
+    // A profile file as the CLI sends it (its content), and `no-new-privileges`.
+    let profile = r#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["keyctl"],"action":"SCMP_ACT_ERRNO"}]}"#;
+    let options = json!([format!("seccomp={profile}"), "no-new-privileges"]);
+    let id = h
+        .create(
+            "",
+            json!({"Image": "alpine", "HostConfig": {"SecurityOpt": options}}),
+        )
+        .await;
+    assert_eq!(
+        spec(&id)["linux"]["seccomp"],
+        json!({
+            "defaultAction": "SCMP_ACT_ALLOW",
+            "syscalls": [{"names": ["keyctl"], "action": "SCMP_ACT_ERRNO"}],
+        })
+    );
+    assert_eq!(spec(&id)["process"]["noNewPrivileges"], true);
+    assert_eq!(h.inspect(&id).await["HostConfig"]["SecurityOpt"], options);
+
+    // CAP_SYS_ADMIN unlocks `mount` in the default profile.
+    let allows_mount = |spec: &Value| {
+        spec["linux"]["seccomp"]["syscalls"]
+            .as_array()
+            .expect("syscalls")
+            .iter()
+            .any(|s| {
+                s["names"]
+                    .as_array()
+                    .expect("names")
+                    .contains(&json!("mount"))
+            })
+    };
+    assert!(!allows_mount(&spec(&id_of(&h, json!({})).await)));
+    assert!(allows_mount(&spec(
+        &id_of(&h, json!({"CapAdd": ["SYS_ADMIN"]})).await
+    )));
+}
+
+async fn id_of(h: &Harness, host_config: Value) -> String {
+    h.create("", json!({"Image": "alpine", "HostConfig": host_config}))
+        .await
+}
+
+#[tokio::test]
+async fn invalid_security_options_are_rejected() {
+    let h = harness();
+    for (options, expected) in [
+        (json!(["bogus"]), r#"invalid --security-opt 1: "bogus""#),
+        (json!(["bogus=1"]), r#"invalid --security-opt 2: "bogus=1""#),
+        (
+            json!([
+                r#"seccomp={"defaultAction":"SCMP_ACT_ERRNO","architectures":["SCMP_ARCH_AARCH64"],"archMap":[{"architecture":"SCMP_ARCH_AARCH64"}]}"#
+            ]),
+            "both 'architectures' and 'archMap' are specified in the seccomp profile, use either 'architectures' or 'archMap'",
+        ),
+        (
+            json!(["seccomp=/no/such/file.json"]),
+            "Decoding seccomp profile failed: ",
+        ),
+    ] {
+        let (status, body) = h
+            .call(
+                ApiRequest::new(Method::POST, "/containers/create?name=bad").json(&json!({
+                    "Image": "alpine",
+                    "HostConfig": {"SecurityOpt": options},
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{options}");
+        assert!(message(&body).starts_with(expected), "{}", message(&body));
+    }
+    // Nothing was created, and the name is still free.
+    assert_eq!(h.names("?all=1").await, Vec::<String>::new());
+    h.create("bad", json!({"Image": "alpine"})).await;
+}
