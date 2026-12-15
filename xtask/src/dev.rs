@@ -2,7 +2,6 @@
 //! Get the guest files from this checkout so a build cannot replace installed VM images.
 
 use std::env;
-use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt as _;
@@ -17,7 +16,7 @@ const APP: &str = "target/Hafen.app";
 const PLIST: &str = include_str!("../../crates/hafen-app/Info.plist");
 
 /// Ad-hoc signing is sufficient for a development build. Only hafend needs entitlements.
-fn bundle(binary: &Path, app: &Path) -> Result {
+fn bundle(binary: &Path, app: &Path, notices: &Path) -> Result {
     let contents = app.join("Contents");
     let macos = contents.join("MacOS");
     let resources = contents.join("Resources");
@@ -26,10 +25,13 @@ fn bundle(binary: &Path, app: &Path) -> Result {
     }
     let info = PLIST.replace("@VERSION@", env!("CARGO_PKG_VERSION"));
     fs::write(contents.join("Info.plist"), info).map_err(|e| format!("writing Info.plist: {e}"))?;
-    install::install_atomically(
-        &root().join("design/app/Hafen.icns"),
-        &resources.join("Hafen.icns"),
-    )?;
+    for (source, name) in [
+        (root().join("design/app/Hafen.icns"), "Hafen.icns"),
+        (root().join("LICENSE"), "LICENSE"),
+        (notices.to_owned(), "THIRD-PARTY-NOTICES.md"),
+    ] {
+        install::install_atomically(&source, &resources.join(name))?;
+    }
     // Replace the binary by rename. A previous instance can still be using the old executable.
     install::install_atomically(binary, &macos.join("Hafen"))?;
     let app = app.to_str().ok_or("app bundle path is not UTF-8")?;
@@ -68,17 +70,15 @@ fn listening(path: &Path) -> Result<bool> {
 }
 
 fn open(socket: &Path) -> Result {
-    let mut address = OsString::from("HAFEN_SOCKET=");
-    address.push(socket);
     let mut command = Command::new("/usr/bin/open");
     if env::var_os("HAFEN_SOCKET").is_some() {
         // A running app connected to another socket must keep its own connection.
         command.arg("-n");
     }
     let status = command
-        .arg("--env")
-        .arg(address)
         .arg(root().join(APP))
+        .args(["--args", "--socket"])
+        .arg(socket)
         .status()
         .map_err(|e| format!("opening Hafen.app: {e}"))?;
     if !status.success() {
@@ -111,14 +111,33 @@ pub(crate) fn start(args: &[String]) -> Result {
     };
     let socket = socket_path("HAFEN_SOCKET", "hafend.sock")?;
     let docker = socket_path("HAFEN_DOCKER_SOCKET", "docker.sock")?;
+    if socket == docker {
+        return Err("HAFEN_SOCKET and HAFEN_DOCKER_SOCKET need separate paths".into());
+    }
     let mut build = vec!["build", "--locked", "-p", "hafen-app", "-p", "hafen-cli"];
     if profile == "release" {
         build.push("--release");
     }
     cargo(&build)?;
     let bin = root().join("target").join(profile);
-    bundle(&bin.join("hafen-app"), &root().join(APP))?;
+    bundle(
+        &bin.join("hafen-app"),
+        &root().join(APP),
+        &root().join("crates/hafen-app/THIRD-PARTY-NOTICES.md"),
+    )?;
     if listening(&socket)? {
+        // A live listener alone does not establish that it is Hafen.
+        let status = Command::new(bin.join("hafen"))
+            .arg("status")
+            .env("HAFEN_SOCKET", &socket)
+            .status()
+            .map_err(|e| format!("checking the existing daemon: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "no responding Hafen daemon at {}",
+                socket.display()
+            ));
+        }
         eprintln!(
             "→ connecting to the existing daemon at {}",
             socket.display()
@@ -205,10 +224,17 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let app = dir.join("Hafen.app");
         let binary = env::current_exe().unwrap();
-        bundle(&binary, &app).unwrap();
-        bundle(&binary, &app).unwrap();
+        let notices = dir.join("notices.md");
+        fs::write(&notices, "license and source").unwrap();
+        bundle(&binary, &app, &notices).unwrap();
+        bundle(&binary, &app, &notices).unwrap();
         assert!(app.join("Contents/MacOS/Hafen").is_file());
         assert!(app.join("Contents/Resources/Hafen.icns").is_file());
+        assert!(app.join("Contents/Resources/LICENSE").is_file());
+        assert_eq!(
+            fs::read_to_string(app.join("Contents/Resources/THIRD-PARTY-NOTICES.md")).unwrap(),
+            "license and source"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }
