@@ -38,7 +38,7 @@ fuzz_target!(|data: &[u8]| {
     if requests.is_empty() {
         return;
     }
-    // Container logs go to a directory of this process, emptied before each input and after it,
+    // Remove this input's private log directory
     // once the API and the runtime with its log writers are gone.
     let dir = ContainersDir::new();
     let api = Arc::new(

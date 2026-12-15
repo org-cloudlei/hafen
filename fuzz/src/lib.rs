@@ -640,39 +640,32 @@ fn stream(messages: Vec<Result<JsonMessage, ImageError>>) -> PullStream {
     receiver
 }
 
-/// The containers directory (`json-file` logs) of the fuzz process: one per process under the
-/// system's temporary directory, so parallel fuzzers (`-jobs`, `-fork`) do not share it.
-#[must_use]
-pub fn containers_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("hafen-fuzz-containers-{}", std::process::id()))
-}
-
-/// Empties [`containers_dir`] when dropped, so every input starts without logs and a long run
-/// does not fill the disk with one log per created container.
+/// A fresh log directory for one input. Only remove directories we created, even if a PID
+/// is reused after a crash or several workers share a temporary directory.
 #[derive(Debug)]
 pub struct ContainersDir(PathBuf);
 
 impl ContainersDir {
-    /// The directory of this process, emptied now in case a crashed input left files.
     #[must_use]
     pub fn new() -> Self {
-        let dir = Self(containers_dir());
-        dir.clear();
-        dir
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let temp = std::env::temp_dir();
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = temp.join(format!("hafen-fuzz-containers-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("cannot create {}: {e}", dir.display()),
+            }
+        }
     }
 
     #[must_use]
     pub fn path(&self) -> PathBuf {
         self.0.clone()
-    }
-
-    fn clear(&self) {
-        // Missing is fine; anything else would let logs pile up, which a fuzzer must notice.
-        match std::fs::remove_dir_all(&self.0) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!("cannot empty {}: {error}", self.0.display()),
-        }
     }
 }
 
@@ -684,7 +677,8 @@ impl Default for ContainersDir {
 
 impl Drop for ContainersDir {
     fn drop(&mut self) {
-        self.clear();
+        std::fs::remove_dir_all(&self.0)
+            .unwrap_or_else(|e| panic!("cannot remove {}: {e}", self.0.display()));
     }
 }
 
