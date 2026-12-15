@@ -1,9 +1,12 @@
-//! `hafen bench`: runs the SLO suite (PLAN.md, chapters 4 and 12) against every reachable engine.
+//! `hafen bench`: runs the SLO suite (PLAN.md, chapters 4 and 12) against every reachable engine;
+//! `hafen bench compare` applies the regression gate (ADR-010) to two sets of result files
+//! ([`compare`]).
 //!
 //! Layout: pure logic ([`stats`], [`report`], [`scenario::schedule`], engine resolution in
 //! [`engine`]) is unit-tested; this module wires it to the system. Methodology:
 //! `bench/methodology.md`.
 
+mod compare;
 mod docker;
 mod engine;
 mod report;
@@ -37,7 +40,11 @@ const GATE_MIN_ITERATIONS: u32 = 30;
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub(crate) struct BenchArgs {
+    #[command(subcommand)]
+    command: Option<BenchCommand>,
+
     /// Engines to benchmark (repeatable or comma-separated): a known engine (docker-desktop,
     /// orbstack, kiri, colima, podman), `context:<name>`, or `[name=]unix:///path/docker.sock`.
     /// Default: every known engine; those not installed or not running are skipped.
@@ -90,8 +97,22 @@ pub(crate) struct BenchArgs {
     list: bool,
 }
 
+#[derive(Debug, clap::Subcommand)]
+enum BenchCommand {
+    /// Compare result files of two revisions with the statistical regression gate (ADR-010).
+    ///
+    /// Mann-Whitney U test plus effect size per engine and scenario. Blocks if the head is
+    /// slower with p < 0.01 and by more than 5 %; warns if only one holds. Prints Markdown, or
+    /// JSON with `--json`. Exit codes: 0 no regression (warnings included), 1 regression,
+    /// 2 usage error, 3 a file is unreadable or not a hafen-bench v1 document.
+    Compare(compare::CompareArgs),
+}
+
 /// Runs `hafen bench`.
 pub(crate) fn run(args: &BenchArgs, json: bool) -> anyhow::Result<ExitCode> {
+    if let Some(BenchCommand::Compare(compare)) = &args.command {
+        return compare::run(compare, json);
+    }
     let home = std::env::home_dir().context("could not determine the home directory")?;
     let candidates = match candidates(&args.engines, &home) {
         Ok(c) => c,

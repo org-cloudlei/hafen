@@ -7,13 +7,18 @@ its Docker API: the competition first, then Hafen itself. Regression gate: PLAN.
 cargo run -p hafen-cli -- bench --list    # engines found, scenarios
 cargo run -p hafen-cli -- bench           # measure every reachable engine
 cargo xtask bench-vm                      # VM cold start and wake (signed, through hafen-vmm)
+cargo run -p hafen-cli -- bench compare --base a.json --head b.json   # regression gate
+bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, then compare
 ```
 
-- `methodology.md`: how and what is measured, options, result format (schema v1)
+- `methodology.md`: how and what is measured, options, result format (schema v1), regression
+  gate (statistics, CI, runner setup)
+- `gate.sh`: the regression gate's measuring script (CI workflows `bench.yml`, `bench-trend.yml`)
 - `vm.md`: VM cold start and wake: results, where the time goes, optimization leads
 - `sources.md`: origin of all third-party figures (vendor claims, version, hardware)
 - `hardware.md`: reference hardware of the benchmark runners
 - `results/`: local results (not versioned); pass `--output bench/results/<name>.json`
 
 The harness lives in `crates/hafen-cli/src/bench/`, the VM benchmark in
-`crates/hafen-vmm/benches/vm/`; both share `hafen_core::bench` (statistics, environment, format).
+`crates/hafen-vmm/benches/vm/`; both share `hafen_core::bench` (statistics, environment, format,
+and the regression gate in `compare.rs` and `gate.rs`).

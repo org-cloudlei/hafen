@@ -38,7 +38,8 @@ enum Command {
     /// Benchmark container engines such as Docker Desktop or `OrbStack` through their Docker API.
     ///
     /// Exit codes: 0 success, 1 a scenario failed, 2 usage error, 3 a requested engine is not
-    /// available or no engine is reachable.
+    /// available or no engine is reachable. `hafen bench compare` compares two runs with the
+    /// statistical regression gate.
     Bench(bench::BenchArgs),
 }
 

@@ -1,8 +1,11 @@
 //! Building blocks shared by every benchmark that writes a `hafen-bench` result document:
 //! `hafen bench` (Docker API scenarios) and the VM benchmark of `hafen-vmm`
-//! (`cargo xtask bench-vm`). The schema and the methodology are in `bench/methodology.md`.
+//! (`cargo xtask bench-vm`), and the regression gate that compares two runs ([`gate`]). The
+//! schema and the methodology are in `bench/methodology.md`.
 
+pub mod compare;
 pub mod env;
+pub mod gate;
 pub mod stats;
 
 use std::time::{SystemTime, UNIX_EPOCH};
