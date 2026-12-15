@@ -6,7 +6,6 @@
 //! in the guest is reached through [`containerd`].
 
 mod containerd;
-mod runtime;
 mod vm;
 
 use std::os::unix::fs::PermissionsExt as _;
@@ -18,6 +17,7 @@ use anyhow::{Context as _, bail};
 use clap::Parser;
 use hafen_api::v1::system_service_server::{SystemService, SystemServiceServer};
 use hafen_api::v1::{GetInfoRequest, GetInfoResponse, VmState};
+use hafen_api_docker::containerd::ContainerdRuntime;
 use hafen_api_docker::{Api as DockerApi, Engine as DockerEngine, SystemState};
 use hafen_containerd::Containerd;
 use hafen_core::host::Host;
@@ -421,7 +421,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
                 (config.cpus, config.memory_bytes())
             }),
         },
-        runtime::NotConnected,
+        ContainerdRuntime::new(containerd.clone()),
     );
     let supervisor = vm_files.map(|files| spawn_vm(files, &args, vm_status, guest_link));
 

@@ -29,9 +29,11 @@ const KERNEL: &str = "target/kernel/Image";
 const ROOTFS: &str = "target/rootfs/rootfs.erofs";
 /// The container self-test images `cargo xtask rootfs` writes next to the rootfs, and the
 /// variables the VM test reads them from.
-const SELFTEST_IMAGES: [(&str, &str); 2] = [
+const SELFTEST_IMAGES: [(&str, &str); 3] = [
     ("HAFEN_TEST_SELFTEST", "selftest.erofs"),
     ("HAFEN_TEST_DATA_DISK", "selftest-data.ext4"),
+    // The OCI image inside the self-test disk, for tests that import it through containerd.
+    ("HAFEN_TEST_IMAGE", "selftest.tar"),
 ];
 /// `e_machine` of aarch64 ELF files.
 const EM_AARCH64: u16 = 183;
@@ -312,8 +314,13 @@ fn vm_test(kernel: Option<String>, rootfs: Option<String>) -> Result {
     let fsbench = fsbench_initramfs()?;
     // The hafend test drives the `hafen` CLI from the same build.
     run(Command::new(cargo_program()).args(["build", "--package", "hafen-cli", "--locked"]))?;
-    // hafen-vmm boots VMs in the test binary itself; hafend's test signs its own copy of hafend.
-    for (package, test) in [("hafen-vmm", "boot"), ("hafend", "vm")] {
+    // hafen-vmm and hafen-api-docker boot VMs in the test binary itself; hafend's test signs its
+    // own copy of hafend.
+    for (package, test) in [
+        ("hafen-vmm", "boot"),
+        ("hafen-api-docker", "containerd"),
+        ("hafend", "vm"),
+    ] {
         run(signed
             .cargo(&[
                 "test",

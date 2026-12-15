@@ -84,7 +84,7 @@ cargo xtask install-vm                          # build kernel and rootfs, insta
 cargo xtask sign && target/debug/hafend         # boots the VM; Ctrl-C shuts it down in order
 cargo run -p hafen-cli -- status                # in a second terminal: daemon and VM state
 DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker version   # the Docker API (so far
-                                                                 # /_ping, /version, /info)
+                                                                 # system + container endpoints)
 ```
 
 `hafend --kernel <Image> --rootfs <erofs>` boots other files, `--initramfs <cpio>` boots a test

@@ -15,6 +15,7 @@
 #![cfg_attr(test, recursion_limit = "256")]
 
 pub mod body;
+pub mod containerd;
 pub mod containers;
 pub mod query;
 pub mod server;
