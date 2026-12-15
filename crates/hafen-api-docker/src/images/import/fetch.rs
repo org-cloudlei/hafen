@@ -81,7 +81,10 @@ pub async fn start(url: &str, messages: Messages) -> Result<Archive, ImageError>
         .take()
         .ok_or_else(|| ImageError::Internal("curl has no output".into()))?;
     let mut first = Vec::with_capacity(READ_SIZE);
-    let read = stdout.read_buf(&mut first).await;
+    let read = tokio::select! {
+        () = messages.closed() => return Err(ImageError::Internal("the client went away".into())),
+        read = stdout.read_buf(&mut first) => read,
+    };
     if !matches!(read, Ok(n) if n > 0) {
         // Nothing came: either an error or an empty file.
         let error = finish(child, url).await.err();
@@ -113,7 +116,17 @@ pub async fn start(url: &str, messages: Messages) -> Result<Archive, ImageError>
                 return;
             }
             let mut buffer = Vec::with_capacity(READ_SIZE);
-            match stdout.read_buf(&mut buffer).await {
+            let read = tokio::select! {
+                () = sender.closed() => return,
+                () = messages.closed() => {
+                    // Dropping the sender alone signals EOF. Do not commit partial data.
+                    drop(child);
+                    let _ = sender.send(Err("the client went away".into())).await;
+                    return;
+                }
+                read = stdout.read_buf(&mut buffer) => read,
+            };
+            match read {
                 Ok(0) => break,
                 Ok(n) => {
                     done = done.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
@@ -256,6 +269,71 @@ mod tests {
             last.progress_detail.and_then(|d| d.current),
             Some(i64::try_from(body.len()).expect("small"))
         );
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_stalled_downloads() {
+        if !std::path::Path::new(CURL).exists() {
+            return;
+        }
+        for started in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let url = format!(
+                "http://{}/rootfs.tar",
+                listener.local_addr().expect("address")
+            );
+            let (sender, mut messages) = mpsc::channel(4);
+            let download = tokio::spawn(async move { start(&url, sender).await });
+            let limit = std::time::Duration::from_secs(5);
+            let (mut client, _) = tokio::time::timeout(limit, listener.accept())
+                .await
+                .expect("curl connected")
+                .expect("accept");
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(client.read_buf(&mut request).await.expect("request") > 0);
+            }
+            if started {
+                client
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n")
+                    .await
+                    .expect("headers");
+                client
+                    .write_all(&vec![42; 32768])
+                    .await
+                    .expect("first bytes");
+                tokio::time::timeout(limit, messages.recv())
+                    .await
+                    .expect("progress")
+                    .expect("message")
+                    .expect("ok");
+            }
+            drop(messages);
+            let result = tokio::time::timeout(limit, download)
+                .await
+                .expect("download returned")
+                .expect("download task");
+            if started {
+                let archive = result.expect("partial download");
+                assert!(
+                    tokio::time::timeout(limit, collect(archive))
+                        .await
+                        .expect("download stopped")
+                        .is_err(),
+                    "never accept a truncated archive"
+                );
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(
+                tokio::time::timeout(limit, client.read_u8())
+                    .await
+                    .expect("curl stopped")
+                    .expect_err("connection closed")
+                    .kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
     }
 
     #[tokio::test]

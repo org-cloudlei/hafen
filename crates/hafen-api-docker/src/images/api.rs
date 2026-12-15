@@ -254,7 +254,16 @@ async fn streamed(mut messages: PullStream, events: EventBus, done: Done) -> Api
                 return;
             }
         }
-        while let Some(message) = messages.recv().await {
+        loop {
+            // A download can stall indefinitely between progress reports. Stop it even when
+            // there is no next send on which to observe a disconnected client.
+            let message = tokio::select! {
+                () = sender.closed() => return,
+                next = messages.recv() => match next {
+                    Some(message) => message,
+                    None => break,
+                },
+            };
             let (line, last) = match message {
                 Ok(message) => {
                     note(&message);
@@ -409,6 +418,26 @@ mod tests {
             );
             assert_eq!(event.attributes["name"], expected);
         }
+    }
+
+    #[tokio::test]
+    async fn disconnect_between_progress_messages_stops_the_producer() {
+        let (sender, receiver) = mpsc::channel(1);
+        sender
+            .send(Ok(JsonMessage::status("Downloading")))
+            .await
+            .expect("first message");
+        let mut response = streamed(receiver, EventBus::new(), Done::Import).await;
+        response
+            .body_mut()
+            .frame()
+            .await
+            .expect("progress")
+            .expect("data");
+        drop(response);
+        tokio::time::timeout(std::time::Duration::from_secs(2), sender.closed())
+            .await
+            .expect("the client left during a stalled download");
     }
 
     #[tokio::test]
