@@ -32,6 +32,10 @@ message GetInfoResponse {
   // containerd's supervision by the guest init, while the VM is running and the guest answered;
   // unset otherwise.
   GuestService containerd = 8;
+  // Absolute path of this daemon's Docker API socket on the Mac. Empty on older daemons
+  // or if the path cannot be represented as UTF-8. Clients can connect to a custom gRPC
+  // endpoint, so they cannot infer this path from their own environment.
+  string docker_socket = 9;
 }
 
 // The data disk image on the host and the file system on it in the guest.

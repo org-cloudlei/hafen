@@ -10,7 +10,7 @@ Every command accepts the global `--json` flag and then prints machine-readable 
 |---|---|---|
 | `hafen version` | Print the CLI version. | `0` |
 | `hafen doctor` | Check whether this system can run Hafen (macOS version, architecture) and the [data disk](../storage/). | `0` supported, `1` not supported or the data disk is broken |
-| `hafen status` | Show whether the `hafend` daemon is running, its version, the VM state, the version of containerd in the VM (with its restarts) and the [data disk](../storage/) with its usage. | `0` running, `1` not reachable |
+| `hafen status` | Show whether `hafend` is running, its version and Docker socket, the VM state, containerd version and restarts, and [data disk](../storage/) usage. | `0` running, `1` not reachable |
 | `hafen bench` | Benchmark container engines through their Docker Engine API. | `0` success, `1` a scenario failed, `2` usage error, `3` a requested engine is not available or no engine is reachable |
 | `hafen bench compare` | Compare two benchmark runs with the statistical regression gate (Mann-Whitney U test plus effect size). Prints Markdown. | `0` no regression (warnings included), `1` regression, `2` usage error, `3` a result file is unreadable or invalid |
 
@@ -44,6 +44,10 @@ docker version
 docker info
 ```
 
+For a daemon with a custom socket, `hafen status` shows its Docker endpoint.
+`hafen status --json` returns the absolute path in `docker_socket` without the
+`unix://` prefix. The field is `null` if the daemon is unreachable or does not report it.
+
 It supports API versions **1.44 to 1.51**; clients negotiate the version through `/_ping` and
 then prefix every path with it (`/v1.51/info`). A version outside that range gets
 `400 Bad Request` with a Docker-style JSON error (`{"message": "client version 1.99 is too new.
@@ -53,7 +57,7 @@ Maximum supported API version is 1.51"}`).
 |---|---|
 | `GET`/`HEAD /_ping` | Works: `OK`, with the `Api-Version`, `Ostype` and `Docker-Experimental` headers. |
 | `GET /version` | Works: Hafen version, API versions, `linux`/`arm64`, the guest kernel once the VM runs. |
-| `GET /info` | Works: VM CPUs and memory, guest kernel, VM state as label `com.hafen.vm.state`, a warning while the VM is not running. Container and image counts are `0` until containers can run. |
+| `GET /info` | Reports VM CPUs and memory, guest kernel, VM state as label `com.hafen.vm.state`, a warning while the VM is not running, and container counts. The image count is still `0`. Use `docker image ls` to list images. |
 | `POST /auth` | `docker login`: checks the credentials with the registry from inside the VM (containerd's registry client, so the same network, CA bundle and `--insecure-registry` settings as pulls) and answers `Login Succeeded`; wrong credentials get `401` with Docker's message. Hafen never stores credentials: the CLI keeps them in its configuration or credential helper and sends them with every pull. |
 | `POST /images/create` | `docker pull`: pulls through containerd in the VM (layers in parallel) and streams Docker's progress messages. Credentials come from the `X-Registry-Auth` header the CLI fills from its configuration and credential helpers. Pulling all tags (`docker pull --all-tags`) is not supported. With `fromSrc` instead of `fromImage`: `docker import`, a root file system tarball (`-` for the request body, the CLI sends a file or stdin there; otherwise a URL `hafend` downloads with the Mac's `curl`, HTTP and HTTPS only) becomes a single-layer image. gzip and zstd tarballs are stored as sent, plain, xz and bzip2 ones as gzip; containerd in the VM computes the digests and unpacks the layer. `changes` takes Moby's `--change` instructions (`CMD`, `ENTRYPOINT`, `ENV`, `EXPOSE`, `HEALTHCHECK`, `LABEL`, `ONBUILD`, `STOPSIGNAL`, `USER`, `VOLUME`, `WORKDIR`), `message` the history comment (default `Imported from …`), `platform` the image's platform (default `linux/arm64/v8`); the image ID is the last message. |
 | `POST /images/load` | `docker load`: imports a `docker save` or OCI archive and prints `Loaded image: …`. |

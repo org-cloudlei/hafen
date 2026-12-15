@@ -318,6 +318,7 @@ fn noisy_paths() -> Vec<PathBuf> {
 #[derive(Debug)]
 struct System {
     vm: watch::Receiver<VmStatus>,
+    docker_socket: String,
     containerd: Containerd,
     /// Asks `hafen-init` for its state (containerd's supervision, the data disk).
     link: containerd::GuestLink,
@@ -387,6 +388,7 @@ impl SystemService for System {
         };
         Ok(Response::new(GetInfoResponse {
             version: hafen_core::VERSION.to_owned(),
+            docker_socket: self.docker_socket.clone(),
             vm_running,
             vm_state: vm_state.into(),
             vm_error,
@@ -698,6 +700,10 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     let grpc = tonic::transport::Server::builder()
         .add_service(SystemServiceServer::new(System {
             vm: vm_status_rx,
+            docker_socket: std::path::absolute(&docker_socket)
+                .ok()
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .unwrap_or_default(),
             containerd,
             link: info_link,
             data_disk: data_attachment,

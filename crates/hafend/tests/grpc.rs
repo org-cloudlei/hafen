@@ -93,6 +93,7 @@ async fn serves_get_info_and_cleans_up() {
 
     // SIGTERM → clean shutdown, both sockets are removed.
     let docker_socket = socket.with_extension("docker.sock");
+    assert_eq!(Path::new(&info.docker_socket), docker_socket);
     assert!(docker_socket.exists(), "Docker API socket was not created");
     terminate(daemon, &socket).await;
     assert!(!socket.exists(), "socket was not removed");
