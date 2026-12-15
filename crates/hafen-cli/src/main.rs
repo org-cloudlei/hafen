@@ -63,6 +63,7 @@ struct DoctorReport {
 struct StatusReport {
     running: bool,
     socket: String,
+    docker_socket: Option<String>,
     daemon_version: Option<String>,
     vm_running: Option<bool>,
     /// `disabled`, `starting`, `running`, `stopping`, `stopped` or `failed`.
@@ -196,6 +197,7 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
             running: true,
             socket: socket.display().to_string(),
             vm_state: Some(vm_state_name(&info)),
+            docker_socket: Some(info.docker_socket).filter(|path| !path.is_empty()),
             vm_error: Some(info.vm_error).filter(|e| !e.is_empty()),
             containerd_version: Some(info.containerd_version).filter(|v| !v.is_empty()),
             containerd_error: Some(info.containerd_error).filter(|e| !e.is_empty()),
@@ -209,6 +211,7 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
             running: false,
             socket: socket.display().to_string(),
             daemon_version: None,
+            docker_socket: None,
             vm_running: None,
             vm_state: None,
             vm_error: None,
@@ -223,6 +226,9 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if let Some(version) = &report.daemon_version {
         println!("hafend:  ✅ running (version {version})");
+        if let Some(path) = &report.docker_socket {
+            println!("Docker:  unix://{path}");
+        }
         let vm = report.vm_state.unwrap_or("unknown");
         match &report.vm_error {
             Some(error) => println!("VM:      ❌ {vm}: {error}"),
