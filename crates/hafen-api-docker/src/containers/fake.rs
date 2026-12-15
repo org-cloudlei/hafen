@@ -5,6 +5,9 @@
 //! - `true`: exits 0 at once; `exit N`: exits with `N` at once.
 //! - `ignore-term`: ignores `SIGTERM` (and every signal but `SIGKILL`).
 //! - `missing`: cannot start (`executable file not found`).
+//! - `oom`: is killed by the OOM killer at once (exit 137, `oom_killed`).
+//!
+//! Every container sees the same root file system files ([`FakeRuntime::set_file`]).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -15,6 +18,7 @@ use tokio::sync::watch;
 
 use super::runtime::{ContainerRuntime, CreateRequest, Exit, Image, ImageConfig, RuntimeError};
 use super::signal::SIGKILL;
+use super::user::ProcessUser;
 
 /// Image ID of every image the fake knows.
 pub(crate) const IMAGE_ID: &str =
@@ -33,6 +37,9 @@ struct Inner {
     tasks: HashMap<String, Task>,
     removed: Vec<String>,
     next_pid: u32,
+    files: HashMap<String, Vec<u8>>,
+    /// The user of each container's last start.
+    users: HashMap<String, ProcessUser>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -53,6 +60,18 @@ impl FakeRuntime {
         self.inner().tasks.contains_key(id)
     }
 
+    /// Puts a file into every container's root file system.
+    pub(crate) fn set_file(&self, path: &str, content: &str) {
+        self.inner()
+            .files
+            .insert(path.to_owned(), content.as_bytes().to_vec());
+    }
+
+    /// The user container `id` was started as last.
+    pub(crate) fn started_as(&self, id: &str) -> Option<ProcessUser> {
+        self.inner().users.get(id).cloned()
+    }
+
     /// IDs passed to `remove`, in order.
     pub(crate) fn removed(&self) -> Vec<String> {
         self.inner().removed.clone()
@@ -67,6 +86,10 @@ impl FakeRuntime {
 }
 
 fn finish(task: &Task, code: i64) {
+    end(task, code, false);
+}
+
+fn end(task: &Task, code: i64, oom_killed: bool) {
     task.exit.send_if_modified(|exit| {
         if exit.is_some() {
             return false;
@@ -74,7 +97,7 @@ fn finish(task: &Task, code: i64) {
         *exit = Some(Exit {
             code,
             at: SystemTime::now(),
-            oom_killed: false,
+            oom_killed,
         });
         true
     });
@@ -109,7 +132,22 @@ impl FakeRuntime {
         Ok(())
     }
 
-    fn start_now(&self, id: &str) -> Result<u32, RuntimeError> {
+    fn read_files_now(
+        &self,
+        id: &str,
+        paths: &[&str],
+    ) -> Result<Vec<Option<Vec<u8>>>, RuntimeError> {
+        let inner = self.inner();
+        if !inner.created.contains_key(id) {
+            return Err(RuntimeError::NotFound(format!("container {id} not found")));
+        }
+        Ok(paths
+            .iter()
+            .map(|path| inner.files.get(*path).cloned())
+            .collect())
+    }
+
+    fn start_now(&self, id: &str, user: &ProcessUser) -> Result<u32, RuntimeError> {
         let mut inner = self.inner();
         let request = inner
             .created
@@ -131,7 +169,7 @@ impl FakeRuntime {
                         .to_owned(),
                 ));
             }
-            "true" => Some(0),
+            "true" | "oom" => Some(0),
             "exit" => Some(args[1].parse().expect("exit code")),
             _ => None,
         };
@@ -139,9 +177,12 @@ impl FakeRuntime {
             exit: watch::Sender::new(None),
             ignores_term: args[0] == "ignore-term",
         };
-        if let Some(code) = immediate_exit {
-            finish(&task, code);
+        match (immediate_exit, args[0].as_str()) {
+            (Some(_), "oom") => end(&task, 128 + i64::from(SIGKILL), true),
+            (Some(code), _) => finish(&task, code),
+            (None, _) => {}
         }
+        inner.users.insert(id.to_owned(), user.clone());
         inner.tasks.insert(id.to_owned(), task);
         inner.next_pid += 1;
         Ok(1000 + inner.next_pid)
@@ -192,8 +233,20 @@ impl ContainerRuntime for FakeRuntime {
         std::future::ready(self.create_now(request))
     }
 
-    fn start(&self, id: &str) -> impl Future<Output = Result<u32, RuntimeError>> + Send {
-        std::future::ready(self.start_now(id))
+    fn read_files(
+        &self,
+        id: &str,
+        paths: &[&str],
+    ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, RuntimeError>> + Send {
+        std::future::ready(self.read_files_now(id, paths))
+    }
+
+    fn start(
+        &self,
+        id: &str,
+        user: &ProcessUser,
+    ) -> impl Future<Output = Result<u32, RuntimeError>> + Send {
+        std::future::ready(self.start_now(id, user))
     }
 
     fn kill(&self, id: &str, signal: i32) -> impl Future<Output = Result<(), RuntimeError>> + Send {

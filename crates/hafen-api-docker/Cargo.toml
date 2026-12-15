@@ -16,6 +16,7 @@ hafen-core.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util.workspace = true
+prost.workspace = true
 prost-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,7 +30,6 @@ tracing.workspace = true
 # The VM test (`tests/containerd.rs`, `cargo xtask vm-test`) boots the guest and imports an image.
 hafen-guest-api = { workspace = true, features = ["client"] }
 hafen-vmm.workspace = true
-prost.workspace = true
 tokio-stream.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
 

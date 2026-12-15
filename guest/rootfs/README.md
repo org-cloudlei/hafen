@@ -181,7 +181,7 @@ reports containerd's state, PID, restart count and last exit.
 
 | Image | Contents |
 |---|---|
-| `selftest.erofs` | `run` (the test script, `selftest/run`), busybox (static, Debian `busybox-static`) as its shell, `ctr` from the same containerd release, and a tiny OCI image `hafen.test/selftest:1` (busybox on one uncompressed layer, built by `scripts/oci-image.sh` with fixed timestamps) |
+| `selftest.erofs` | `run` (the test script, `selftest/run`), busybox (static, Debian `busybox-static`) as its shell, `ctr` from the same containerd release, and a tiny OCI image `hafen.test/selftest:1` (busybox, `/etc/passwd` and `/etc/group` on one uncompressed layer, built by `scripts/oci-image.sh` with fixed timestamps) |
 | `selftest-data.ext4` | An empty 1 GiB sparse ext4 file system for `hafen.data=` |
 | `selftest.tar` | The same OCI image `hafen.test/selftest:1` as a plain OCI archive, for host-side tests that import it through containerd's transfer service (`crates/hafen-api-docker/tests/containerd.rs`) |
 
@@ -205,7 +205,8 @@ Two drivers boot it:
   `crates/hafen-vmm/tests/boot.rs` does the same under Virtualization.framework (two boots with
   a data disk); `vm-test` passes the images from `target/rootfs/`. It also runs
   `runs_docker_containers_on_containerd` in `crates/hafen-api-docker/tests/containerd.rs`,
-  which imports `selftest.tar` over vsock and drives the Docker container endpoints.
+  which imports `selftest.tar` over vsock and drives the Docker container endpoints (users
+  resolved from the image's `/etc/passwd` and `/etc/group`, an OOM kill included).
 
 ## Files
 

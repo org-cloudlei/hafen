@@ -112,19 +112,6 @@ pub struct SpecInput<'a> {
     pub args: &'a [String],
 }
 
-/// A Docker user (`uid`, `uid:gid`, `name`, `name:group`) as numbers, if it is numeric.
-/// `None` means it names a user or group only the container's `/etc/passwd` can resolve.
-#[must_use]
-pub fn numeric_user(user: &str) -> Option<(u32, u32)> {
-    if user.is_empty() {
-        return Some((0, 0));
-    }
-    let (uid, gid) = user.split_once(':').unwrap_or((user, ""));
-    let uid = uid.parse().ok()?;
-    let gid = if gid.is_empty() { 0 } else { gid.parse().ok()? };
-    Some((uid, gid))
-}
-
 /// The container's OCI runtime spec.
 #[must_use]
 pub fn build(input: &SpecInput<'_>) -> Value {
@@ -140,7 +127,6 @@ pub fn build(input: &SpecInput<'_>) -> Value {
     } else {
         &config.hostname
     };
-    let (uid, gid) = numeric_user(&config.user).unwrap_or((0, 0));
 
     let argv: Vec<&str> = std::iter::once(path)
         .chain(args.iter().map(String::as_str))
@@ -162,7 +148,8 @@ pub fn build(input: &SpecInput<'_>) -> Value {
         "ociVersion": "1.2.0",
         "process": {
             "terminal": config.tty,
-            "user": {"uid": uid, "gid": gid},
+            // Resolved from the container's own files at every start (`user::resolve`).
+            "user": {"uid": 0, "gid": 0},
             "args": argv,
             "env": env(config, hostname),
             "cwd": cwd,
@@ -462,17 +449,7 @@ mod tests {
             json!([DEFAULT_PATH_ENV, "HOSTNAME=web", "TERM=xterm"])
         );
         assert_eq!(spec["process"]["terminal"], true);
-        assert_eq!(spec["process"]["user"], json!({"uid": 1000, "gid": 1000}));
         assert_eq!(spec["process"]["cwd"], "/srv");
-    }
-
-    #[test]
-    fn users() {
-        assert_eq!(numeric_user(""), Some((0, 0)));
-        assert_eq!(numeric_user("1000"), Some((1000, 0)));
-        assert_eq!(numeric_user("1000:50"), Some((1000, 50)));
-        assert_eq!(numeric_user("node"), None);
-        assert_eq!(numeric_user("1000:staff"), None);
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //! image through containerd's transfer service, then runs containers through [`Api::handle`]
 //! with [`ContainerdRuntime`]: create, start, inspect, list, stop (SIGTERM, then SIGKILL),
 //! kill, wait, restart, rm, and checks Docker's isolation and spec defaults by exit codes (the
-//! standard streams are not connected yet, #39).
+//! standard streams are not connected yet, #39), users resolved from the image's `/etc/passwd`
+//! and `/etc/group` (read by `hafen-init`) and OOM kills.
 //!
 //! Opt-in: needs a kernel, the rootfs with its self-test image and the virtualization
 //! entitlement, so it is `#[ignore]`d. Run it with `cargo xtask vm-test` (after
@@ -18,19 +19,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hafen_api_docker::containerd::ContainerdRuntime;
+use hafen_api_docker::containerd::{ContainerdRuntime, GuestFiles};
 use hafen_api_docker::{Api, ApiRequest, Engine, SystemState};
 use hafen_containerd::Containerd;
 use hafen_containerd::services::streaming::v1::StreamInit;
 use hafen_containerd::services::transfer::v1::TransferRequest;
-use hafen_containerd::types::Platform;
 use hafen_containerd::types::transfer::{
     Data, ImageImportStream, ImageReference, ImageStore, UnpackConfiguration, WindowUpdate,
 };
+use hafen_containerd::types::{Mount, Platform};
 use hafen_guest_api::CONTAINERD_PORT;
 use hafen_guest_api::CONTROL_PORT;
 use hafen_guest_api::client::{AttemptError, ControlClient, RetryPolicy};
-use hafen_guest_api::v1::ShutdownAction;
+use hafen_guest_api::v1::{RootfsMount, ShutdownAction};
 use hafen_vmm::vz::{VzHypervisor, VzVm};
 use hafen_vmm::{
     BootConfig, ConsoleOutput, GuestRoot, Hypervisor, KernelCmdline, StopReason, VirtualMachine,
@@ -67,7 +68,41 @@ impl Engine for Running {
     }
 }
 
-type TestApi = Api<Running, ContainerdRuntime>;
+/// Reads root file system files through a control connection per request, as `hafend` does.
+#[derive(Clone)]
+struct Guest(Arc<VzVm>);
+
+impl GuestFiles for Guest {
+    async fn read_rootfs_files(
+        &self,
+        mounts: Vec<Mount>,
+        paths: Vec<String>,
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        let vm = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let stream = vm
+                .connect_vsock(CONTROL_PORT)
+                .map_err(|error| error.to_string())?;
+            let mut client = ControlClient::handshake(stream, Duration::from_secs(5))
+                .map_err(|error| error.to_string())?;
+            let mounts = mounts
+                .into_iter()
+                .map(|mount| RootfsMount {
+                    r#type: mount.r#type,
+                    source: mount.source,
+                    options: mount.options,
+                })
+                .collect();
+            client
+                .read_rootfs_files(mounts, paths)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+type TestApi = Api<Running, ContainerdRuntime<Guest>>;
 
 /// A containerd connection through the VM's vsock, as `hafend` dials it.
 fn containerd(vm: Arc<VzVm>) -> Containerd {
@@ -465,6 +500,87 @@ async fn spec_and_exit_codes(api: &TestApi) {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// Users and groups from the image's `/etc/passwd` and `/etc/group`, as Docker resolves them,
+/// and an OOM kill in `State.OOMKilled`.
+async fn users_and_oom(api: &TestApi) {
+    let checks = [
+        // root: its groups from /etc/group, HOME from /etc/passwd.
+        (
+            "root",
+            r#"[ "$(id -u):$(id -g)" = 0:0 ] && [ "$(id -G)" = "0 10" ] && [ "$HOME" = /root ]"#,
+            json!({}),
+        ),
+        (
+            "named",
+            r#"[ "$(id -u):$(id -g)" = 1000:1000 ] && [ "$(id -G)" = "1000 10 50" ] && [ "$HOME" = /home/app ]"#,
+            json!({"User": "app"}),
+        ),
+        (
+            "named-group",
+            r#"[ "$(id -u):$(id -g)" = 1000:50 ] && [ "$(id -G)" = 50 ]"#,
+            json!({"User": "app:staff"}),
+        ),
+        (
+            "uid-with-entry",
+            r#"[ "$(id -u):$(id -g)" = 65534:65534 ] && [ "$HOME" = /nonexistent ]"#,
+            json!({"User": "65534"}),
+        ),
+        (
+            "group-add",
+            r#"[ "$(id -G)" = "65534 50 4242" ]"#,
+            json!({"User": "nobody", "HostConfig": {"GroupAdd": ["staff", "4242"]}}),
+        ),
+        (
+            "home-from-env",
+            r#"[ "$HOME" = /data ]"#,
+            json!({"User": "app", "Env": ["HOME=/data"]}),
+        ),
+    ];
+    for (name, script, config) in checks {
+        assert_eq!(
+            run_script(api, name, script, config).await,
+            0,
+            "{name}: {script}"
+        );
+    }
+
+    // An unknown user fails the start, with Docker's message.
+    create(api, "stranger", json!({"User": "stranger"})).await;
+    let (status, body) = post(api, "/containers/stranger/start").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        body["message"],
+        "unable to find user stranger: no matching entries in passwd file"
+    );
+    let (status, _) = call(api, ApiRequest::new(Method::DELETE, "/containers/stranger")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // `tail` buffers /dev/zero until the memory limit's OOM killer ends it.
+    create(
+        api,
+        "hog",
+        json!({"Cmd": ["tail", "/dev/zero"], "HostConfig": {"Memory": 16_777_216}}),
+    )
+    .await;
+    assert_eq!(
+        post(api, "/containers/hog/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, waited) = post(api, "/containers/hog/wait").await;
+    assert_eq!(waited["StatusCode"], 137, "{waited}");
+    let state = inspect(api, "hog").await["State"].clone();
+    assert_eq!(state["OOMKilled"], true, "{state}");
+    let (status, _) = call(api, ApiRequest::new(Method::DELETE, "/containers/hog")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // A process that just exits was not OOM-killed.
+    create(api, "calm", json!({"Cmd": ["true"]})).await;
+    post(api, "/containers/calm/start").await;
+    post(api, "/containers/calm/wait").await;
+    assert_eq!(inspect(api, "calm").await["State"]["OOMKilled"], false);
+    let (status, _) = call(api, ApiRequest::new(Method::DELETE, "/containers/calm")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
 #[tokio::test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 async fn runs_docker_containers_on_containerd() {
@@ -511,7 +627,7 @@ async fn runs_docker_containers_on_containerd() {
     let api = Api::new(
         hafen_core::host::Host::detect(),
         Running,
-        ContainerdRuntime::new(containerd.clone()),
+        ContainerdRuntime::new(containerd.clone(), Guest(Arc::clone(&vm))),
     );
 
     // An unknown image: 404 as Docker words it, so the CLI would pull.
@@ -525,6 +641,7 @@ async fn runs_docker_containers_on_containerd() {
 
     lifecycle(&api).await;
     spec_and_exit_codes(&api).await;
+    users_and_oom(&api).await;
 
     // Nothing left behind in containerd.
     let (_, list) = call(&api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;

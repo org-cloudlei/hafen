@@ -69,6 +69,7 @@ use crate::mounts::{
 use crate::netlink::NftFirewall;
 use crate::ports::PortForwarding;
 use crate::relay::Relays;
+use crate::rootfs;
 use crate::service;
 use crate::shares::{Mounter, Share, Shares};
 use crate::shutdown::{PowerAction, ShutdownPlan};
@@ -544,9 +545,13 @@ fn serve_connection(
 ) -> io::Result<Flow> {
     let received = connection.receive()?;
     for message in received.messages {
-        let Some(handled) =
-            control::handle(message, || guest_info(containerd.clone()), ports, shares)
-        else {
+        let Some(handled) = control::handle(
+            message,
+            || guest_info(containerd.clone()),
+            ports,
+            shares,
+            rootfs::read,
+        ) else {
             trace!("ignoring host message without a request (the host's probe)");
             continue;
         };

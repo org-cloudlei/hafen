@@ -421,7 +421,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
                 (config.cpus, config.memory_bytes())
             }),
         },
-        ContainerdRuntime::new(containerd.clone()),
+        ContainerdRuntime::new(containerd.clone(), guest_link.clone()),
     );
     let supervisor = vm_files.map(|files| spawn_vm(files, &args, vm_status, guest_link));
 

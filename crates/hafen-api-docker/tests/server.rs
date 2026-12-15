@@ -8,6 +8,7 @@ use std::future::Future;
 use hafen_api_docker::containers::runtime::{
     ContainerRuntime, CreateRequest, Exit, Image, RuntimeError,
 };
+use hafen_api_docker::containers::user::ProcessUser;
 use hafen_api_docker::{Api, Engine, SystemState, server};
 use hafen_core::host::Host;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -38,7 +39,18 @@ impl ContainerRuntime for NoImages {
     fn create(&self, _: CreateRequest) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(Err(unsupported()))
     }
-    fn start(&self, _: &str) -> impl Future<Output = Result<u32, RuntimeError>> + Send {
+    fn read_files(
+        &self,
+        _: &str,
+        _: &[&str],
+    ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+    fn start(
+        &self,
+        _: &str,
+        _: &ProcessUser,
+    ) -> impl Future<Output = Result<u32, RuntimeError>> + Send {
         std::future::ready(Err(unsupported()))
     }
     fn kill(&self, _: &str, _: i32) -> impl Future<Output = Result<(), RuntimeError>> + Send {

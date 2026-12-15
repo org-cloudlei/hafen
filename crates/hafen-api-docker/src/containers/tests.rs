@@ -5,6 +5,7 @@ use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::fake::{FakeRuntime, IMAGE_ID};
+use super::user::ProcessUser;
 use crate::{Api, ApiRequest, Engine, SystemState};
 
 struct Running;
@@ -180,7 +181,6 @@ async fn create_and_inspect() {
     assert_eq!(created.image.id, IMAGE_ID);
     assert_eq!(created.spec["process"]["args"], json!(["sleep", "60"]));
     assert_eq!(created.spec["hostname"], &id[..12]);
-    assert_eq!(created.user, None);
     assert!(!h.runtime.has_task(id));
 }
 
@@ -311,18 +311,82 @@ async fn create_warns_about_what_is_ignored() {
 }
 
 #[tokio::test]
-async fn named_users_are_left_to_the_runtime() {
+async fn users_are_resolved_from_the_containers_files_at_every_start() {
     let h = harness();
-    for (user, expected) in [
-        ("node", Some("node")),
-        ("1000", Some("1000")),
-        ("1000:1000", None),
-        ("", None),
+    h.runtime.set_file(
+        "/etc/passwd",
+        "root:x:0:0:root:/root:/bin/sh\nnode:x:1000:1000::/home/node:/bin/sh\n",
+    );
+    h.runtime.set_file(
+        "/etc/group",
+        "root:x:0:root\nnode:x:1000:\nusers:x:100:node\n",
+    );
+    let user = |uid, gid, additional_gids: &[u32], home: &str| ProcessUser {
+        uid,
+        gid,
+        additional_gids: additional_gids.to_vec(),
+        home: home.to_owned(),
+    };
+    for (spec, group_add, expected) in [
+        ("", json!(null), user(0, 0, &[0], "/root")),
+        ("node", json!(null), user(1000, 1000, &[100], "/home/node")),
+        (
+            "node:root",
+            json!(["users", "7"]),
+            user(1000, 0, &[100, 7], "/home/node"),
+        ),
+        ("4242", json!(null), user(4242, 0, &[], "/")),
     ] {
-        let id = h.create("", json!({"Image": "alpine", "User": user})).await;
-        let created = h.runtime.created(&id).expect("created");
-        assert_eq!(created.user.as_deref(), expected, "{user}");
+        let id = h
+            .create(
+                "",
+                json!({"Image": "alpine", "User": spec, "HostConfig": {"GroupAdd": group_add}}),
+            )
+            .await;
+        assert_eq!(
+            h.post(&format!("/containers/{id}/start")).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(h.runtime.started_as(&id), Some(expected), "{spec}");
+        // Config.User stays as given.
+        assert_eq!(h.inspect(&id).await["Config"]["User"], spec);
     }
+
+    // An unknown user fails the start (not the create), as in Docker.
+    let id = h
+        .create("nobody", json!({"Image": "alpine", "User": "nobody"}))
+        .await;
+    let (status, body) = h.post("/containers/nobody/start").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        body["message"],
+        "unable to find user nobody: no matching entries in passwd file"
+    );
+    let state = &h.inspect(&id).await["State"];
+    assert_eq!(state["Status"], "created");
+    assert_eq!(state["ExitCode"], 128);
+    assert!(!h.runtime.has_task(&id));
+}
+
+#[tokio::test]
+async fn oom_kills_are_reported_until_the_next_start() {
+    let h = harness();
+    h.create("hog", json!({"Image": "alpine", "Cmd": ["oom"]}))
+        .await;
+    h.post("/containers/hog/start").await;
+    assert_eq!(
+        h.wait("hog", "not-running").await.1,
+        json!({"StatusCode": 137})
+    );
+    let state = &h.inspect("hog").await["State"];
+    assert_eq!(state["OOMKilled"], true);
+    assert_eq!(state["ExitCode"], 137);
+    assert_eq!(state["Status"], "exited");
+
+    // A normal exit clears it.
+    h.run("fine", &["true"]).await;
+    h.wait("fine", "not-running").await;
+    assert_eq!(h.inspect("fine").await["State"]["OOMKilled"], false);
 }
 
 #[tokio::test]

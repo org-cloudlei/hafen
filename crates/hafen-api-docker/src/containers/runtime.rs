@@ -7,9 +7,10 @@
 //! |---|---|
 //! | [`image`](ContainerRuntime::image) | `images.Get` + the image config from the content store |
 //! | [`create`](ContainerRuntime::create) | `snapshots.Prepare` (from the image's chain ID) + `containers.Create` |
-//! | [`start`](ContainerRuntime::start) | `tasks.Create` (rootfs mounts of the snapshot) + `tasks.Start` |
+//! | [`read_files`](ContainerRuntime::read_files) | `snapshots.Mounts` + the guest reads the files (`ReadRootfsFiles`) |
+//! | [`start`](ContainerRuntime::start) | the user into the spec (`containers.Update`), `tasks.Create` (rootfs mounts of the snapshot) + `tasks.Start` |
 //! | [`kill`](ContainerRuntime::kill) | `tasks.Kill` (the init process only) |
-//! | [`wait`](ContainerRuntime::wait) | `tasks.Wait` |
+//! | [`wait`](ContainerRuntime::wait) | `tasks.Wait`, then `tasks.Metrics` for the cgroup's OOM kills |
 //! | [`delete_task`](ContainerRuntime::delete_task) | `tasks.Delete` |
 //! | [`remove`](ContainerRuntime::remove) | `containers.Delete` + `snapshots.Remove` |
 //!
@@ -21,6 +22,8 @@ use std::future::Future;
 use std::time::SystemTime;
 
 use serde::Deserialize;
+
+use super::user::ProcessUser;
 
 /// The container runtime in the guest.
 ///
@@ -41,20 +44,30 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         request: CreateRequest,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
-    /// Starts the container's init process and returns its PID (in the guest). On failure, no
-    /// task is left behind, so `start` can be called again.
-    ///
-    /// When [`CreateRequest::user`] was set, the runtime resolves it in the container's root file
-    /// system (`/etc/passwd`, `/etc/group`) and sets `process.user` before the task is created,
-    /// as containerd's `oci.WithUser` does.
-    fn start(&self, id: &str) -> impl Future<Output = Result<u32, RuntimeError>> + Send;
+    /// Reads files from the container's root file system (absolute paths, symbolic links
+    /// resolved inside it). One entry per path, `None` for a missing one.
+    fn read_files(
+        &self,
+        id: &str,
+        paths: &[&str],
+    ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, RuntimeError>> + Send;
+
+    /// Starts the container's init process as `user` and returns its PID (in the guest). Sets
+    /// `HOME` to the user's home unless the environment has it. On failure, no task is left
+    /// behind, so `start` can be called again.
+    fn start(
+        &self,
+        id: &str,
+        user: &ProcessUser,
+    ) -> impl Future<Output = Result<u32, RuntimeError>> + Send;
 
     /// Sends `signal` to the init process. [`RuntimeError::NotFound`] if the container has no
     /// running task.
     fn kill(&self, id: &str, signal: i32) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
     /// Waits until the task started last exits; returns at once if it has exited already but was
-    /// not deleted yet.
+    /// not deleted yet. Reports whether the kernel's OOM killer killed a process of the
+    /// container while it ran.
     fn wait(&self, id: &str) -> impl Future<Output = Result<Exit, RuntimeError>> + Send;
 
     /// Deletes the exited task, so the container can be started again.
@@ -104,11 +117,9 @@ pub struct CreateRequest {
     pub image: Image,
     /// The image reference as the client gave it (containerd's `Container.Image`).
     pub image_reference: String,
-    /// The OCI runtime spec, complete except for a named [`user`](Self::user).
+    /// The OCI runtime spec, complete except for the process user, which
+    /// [`start`](ContainerRuntime::start) sets.
     pub spec: serde_json::Value,
-    /// A user given by name (`node`, `www-data:www-data`) that only the container's own
-    /// `/etc/passwd` can resolve. `None` if `spec` already has the final numeric user.
-    pub user: Option<String>,
     /// Labels of the container, for containerd's container record.
     pub labels: BTreeMap<String, String>,
 }
@@ -119,7 +130,8 @@ pub struct Exit {
     /// Exit code; `128 + n` for a process killed by signal `n`, as Docker reports it.
     pub code: i64,
     pub at: SystemTime,
-    /// Whether the kernel's OOM killer ended it.
+    /// Whether the kernel's OOM killer killed a process of the container while it ran (Docker's
+    /// `State.OOMKilled`).
     pub oom_killed: bool,
 }
 

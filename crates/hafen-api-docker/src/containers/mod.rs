@@ -14,6 +14,7 @@ pub mod names;
 pub mod runtime;
 pub mod signal;
 pub mod spec;
+pub mod user;
 mod views;
 
 use std::collections::HashMap;
@@ -365,16 +366,11 @@ impl<R: ContainerRuntime> Containers<R> {
             path: &command.path,
             args: &command.args,
         });
-        // A numeric `uid:gid` is final; anything else needs the container's `/etc/passwd`.
-        let final_user = config.user.is_empty()
-            || (config.user.contains(':') && spec::numeric_user(&config.user).is_some());
-        let user = (!final_user).then(|| config.user.clone());
         let request = CreateRequest {
             id: id.clone(),
             image_reference: config.image.clone(),
             image: image.clone(),
             spec,
-            user,
             labels: config.labels.clone(),
         };
         if let Err(error) = self.runtime.create(request).await {
@@ -417,9 +413,52 @@ impl<R: ContainerRuntime> Containers<R> {
         }
     }
 
+    /// The process user, resolved from the container's own `/etc/passwd` and `/etc/group` at
+    /// every start, as Docker does.
+    async fn process_user(&self, container: &Container) -> Result<user::ProcessUser, String> {
+        let files = self
+            .runtime
+            .read_files(container.id(), &["/etc/passwd", "/etc/group"])
+            .await
+            .map_err(|error| format!("cannot read the container's users: {error}"))?;
+        let text = |index: usize| {
+            files
+                .get(index)
+                .and_then(Option::as_deref)
+                .map(String::from_utf8_lossy)
+        };
+        let group_add: Vec<String> = container
+            .record
+            .host_config
+            .extra
+            .get("GroupAdd")
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |groups| {
+                groups
+                    .iter()
+                    .filter_map(|group| group.as_str().map(str::to_owned))
+                    .collect()
+            });
+        user::resolve(
+            &container.record.config.user,
+            &group_add,
+            text(0).as_deref(),
+            text(1).as_deref(),
+        )
+        .map_err(|error| error.to_string())
+    }
+
     /// Starts the task and the exit monitor. The caller holds the operation lock.
     async fn start_locked(self: &Arc<Self>, container: &Arc<Container>) -> Result<(), Error> {
-        match self.runtime.start(container.id()).await {
+        let started = match self.process_user(container).await {
+            Ok(user) => self
+                .runtime
+                .start(container.id(), &user)
+                .await
+                .map_err(|error| error.to_string()),
+            Err(message) => Err(message),
+        };
+        match started {
             Ok(pid) => {
                 container.state.send_modify(|state| {
                     state.status = Status::Running;
@@ -433,9 +472,8 @@ impl<R: ContainerRuntime> Containers<R> {
                 tokio::spawn(Arc::clone(self).monitor(Arc::clone(container)));
                 Ok(())
             }
-            Err(error) => {
+            Err(message) => {
                 // Moby's exit codes for a process that could not be started.
-                let message = error.to_string();
                 let lower = message.to_ascii_lowercase();
                 let code = if lower.contains("not found") || lower.contains("no such file") {
                     127
