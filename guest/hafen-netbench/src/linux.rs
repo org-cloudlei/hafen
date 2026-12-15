@@ -19,8 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nix::libc;
 use nix::net::if_::if_nameindex;
 use nix::sys::socket::{
-    AddressFamily, Backlog, SockFlag, SockType, VsockAddr, accept, bind, listen, setsockopt,
-    socket, sockopt,
+    AddressFamily, Backlog, SockFlag, SockType, SockaddrIn, VsockAddr, accept, bind, listen,
+    setsockopt, socket, sockopt,
 };
 use nix::unistd::{ForkResult, Pid, execv, fork, getpid};
 
@@ -270,10 +270,25 @@ fn interface() -> Result<String, String> {
 
 /// DISCOVER → OFFER → REQUEST → ACK, retried until [`DHCP_TIMEOUT`].
 fn lease(name: &str, mac: [u8; 6]) -> Result<dhcp::Reply, String> {
-    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, dhcp::CLIENT_PORT))
-        .map_err(|e| format!("DHCP socket: {e}"))?;
-    setsockopt(&socket, sockopt::BindToDevice, &OsString::from(name))
-        .map_err(|e| format!("DHCP socket on {name}: {e}"))?;
+    // `SO_REUSEADDR` and the device before `bind`, as hafen-init's uplink does: both clients
+    // bind port 68 at the same time, and without the option on both, whichever binds second
+    // fails with `EADDRINUSE`.
+    let error = |e: nix::errno::Errno| format!("DHCP socket on {name}: {e}");
+    let fd = socket(
+        AddressFamily::Inet,
+        SockType::Datagram,
+        SockFlag::SOCK_CLOEXEC,
+        None,
+    )
+    .map_err(error)?;
+    setsockopt(&fd, sockopt::ReuseAddr, &true).map_err(error)?;
+    setsockopt(&fd, sockopt::BindToDevice, &OsString::from(name)).map_err(error)?;
+    bind(
+        fd.as_raw_fd(),
+        &SockaddrIn::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, dhcp::CLIENT_PORT)),
+    )
+    .map_err(error)?;
+    let socket = UdpSocket::from(fd);
     socket
         .set_broadcast(true)
         .and_then(|()| socket.set_read_timeout(Some(DHCP_RETRY)))
