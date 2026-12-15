@@ -357,6 +357,17 @@ dependencies = [
 [[package]]
 name = "hafen-api-docker"
 version = "0.0.0"
+dependencies = [
+ "hafen-core",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "hafen-app"
@@ -481,6 +492,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hafen-api",
+ "hafen-api-docker",
  "hafen-client",
  "hafen-core",
  "hafen-guest-api",

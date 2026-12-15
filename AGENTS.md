@@ -33,6 +33,7 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Install the guest files for `hafend` | `cargo xtask install-vm` (builds kernel + rootfs, installs them atomically into `~/.hafen/vm`; `--no-build` installs the existing `target/` files, `--kernel`/`--rootfs <path>` given ones) |
 | Measure hafend's idle memory and CPU | `cargo xtask sign --release && bench/idle-memory.sh` (VM running, 60 s idle; results in `bench/memory.md`) |
 | Query the daemon and VM state | `cargo run -p hafen-cli -- status` |
+| Use the `docker` CLI against `hafend` | `DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker version` (`docker info` too; never change the user's docker contexts for this) |
 | Benchmark installed engines | `cargo run -p hafen-cli -- bench` (methodology: `bench/methodology.md`) |
 | Compare two benchmark runs (regression gate, ADR-010) | `cargo run -p hafen-cli -- bench compare --base <FILE>… --head <FILE>…` |
 | Run the regression gate on two checkouts | `bench/gate.sh <base> <head> <out-dir>` (alternating `bench-vm` rounds, then `bench compare`) |
@@ -55,12 +56,12 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Path | Contents | Status |
 |---|---|---|
 | `crates/hafen-core` | Engine core, state, events, host detection (`host.rs`), paths (`paths.rs`), shared benchmark statistics, result format and regression gate (`bench/`) | started |
-| `crates/hafend` | Daemon (tokio, current_thread); serves gRPC on `~/.hafen/run/hafend.sock`; owns the guest VM (`src/vm.rs`: boot, stop detection, orderly shutdown), booted from kernel + `rootfs.erofs` | `GetInfo` with VM state; VM lifecycle works |
+| `crates/hafend` | Daemon (tokio, current_thread); serves gRPC on `~/.hafen/run/hafend.sock` and the Docker API on `~/.hafen/run/docker.sock`; owns the guest VM (`src/vm.rs`: boot, stop detection, orderly shutdown), booted from kernel + `rootfs.erofs` | `GetInfo` with VM state; Docker system endpoints; VM lifecycle works |
 | `crates/hafen-cli` | CLI `hafen` (clap), JSON output via `--json`; benchmark harness in `src/bench/` | `version`, `doctor`, `status`, `bench`, `bench compare` |
 | `crates/hafen-api` | gRPC API, `proto/hafen/v1/*.proto`, codegen via `protox` (no `protoc` needed) | `SystemService` |
 | `crates/hafen-client` | gRPC client over the Unix socket, used by app, CLI, TUI, MCP | works |
 | `crates/hafen-guest-api` | Control protocol hafend ↔ hafen-init: `proto/hafen/guest/v1/control.proto`, length-prefixed frames over vsock; host-side `ControlClient` (connect with retry, typed calls) behind feature `client` | `Ping`, `GetInfo`, `Shutdown`, port mappings; client works |
-| `crates/hafen-api-docker` | Docker Engine API (Moby-compatible) | scaffold |
+| `crates/hafen-api-docker` | Docker Engine API (Moby-compatible): pure request → response mapping (`Api`), JSON shapes (`types.rs`), version negotiation (`version.rs`, API 1.44–1.51), hyper HTTP/1.1 server on a Unix socket; daemon state through the `Engine` trait | `/_ping`, `/version`, `/info`; everything else `404` |
 | `crates/hafen-vmm` | `Hypervisor`/`VirtualMachine` traits (platform-independent), Virtualization.framework backend (`vz`, objc2); `GuestRoot` (erofs root disk or initramfs); `Network::Nat` (virtio-net behind VZ's NAT); VM cold start/wake benchmark in `benches/vm/`, network throughput benchmark in `benches/net/` | boots `hafen-init` from the erofs disk, vsock, NAT network, pause/resume and save/restore work |
 | `crates/hafen-net` / `-fs` / `-dns` / `-k8s` / `-mcp` | Networking, file system, domains/CA, Kubernetes, MCP | scaffold |
 | `crates/hafen-helper` | Minimal privileged helper | scaffold |
@@ -139,6 +140,8 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - `cargo xtask guest` needs `cargo-zigbuild` and `zig` (`brew bundle`). CI builds natively on an ARM Linux runner instead.
 - `docs/` is a Node project, not part of the Cargo workspace or `cargo xtask ci`; CI builds it in its own job. Its `.npmrc` sets `ignore-scripts` and `save-exact`; add npm dependencies with an exact version and check their license (same allow-list spirit as `deny.toml`). Link between pages with relative links (`../cli/`), since the site may be served under a base path.
 - Unix socket paths on macOS are limited to 104 bytes; `hafend` refuses longer paths.
+- `hafend` binds two sockets: gRPC (`--socket`, `HAFEN_SOCKET`) and the Docker API (`--docker-socket`, `HAFEN_DOCKER_SOCKET`). Tests and scripts that start their own `hafend` must set both, or they collide with a running daemon on `~/.hafen/run/docker.sock`.
+- Raise `hafen_api_docker::version::MAX_VERSION` only together with the JSON changes of that Moby API version; clients send the negotiated version on every request and expect its shapes.
 - The regression gate workflows (`bench.yml`, `bench-trend.yml`) need a self-hosted Apple Silicon runner and stay skipped until the repository variable `HAFEN_BENCH_RUNNER` names its label; they are not part of `CI ok`. Never let them run fork pull requests.
 - `hafend` logs to stdout. A VM that cannot boot (missing kernel, unsigned binary) does not stop the daemon: `hafen status` shows `failed` with the reason. Use `--no-vm` for tests that only need the API.
 - `hafend` waits for VM events on a dedicated thread (`wait_for_stop`) and runs other blocking `hafen-vmm` and control-channel calls via `spawn_blocking`; never call them directly on the `current_thread` runtime.

@@ -13,13 +13,15 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 - `hafen doctor`: checks whether the system is supported.
 - `hafen status`: queries the `hafend` daemon over its gRPC API.
 - `hafen bench`: benchmarks installed container engines through their Docker API.
+- The Docker Engine API on `~/.hafen/run/docker.sock`: `docker version` and `docker info` work
+  against `hafend`. Containers, images and everything else are not there yet.
 - Underneath: a minimal guest kernel and init process that boot in a Virtualization.framework VM
   in development tests. They are not wired into the daemon yet.
 
 ## Not available yet
 
 - An installer or Homebrew cask.
-- Running containers: the Docker Engine API, containerd and the runtime in the VM.
+- Running containers: the rest of the Docker Engine API, containerd and the runtime in the VM.
 - Networking, local domains, file sharing, Kubernetes, the desktop app and the MCP server.
 
 ## Planned for v1.0

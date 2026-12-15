@@ -21,6 +21,23 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
 /// From SIGTERM until `hafend` has exited.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// `GET path` on the Docker API socket; the JSON body of a `200` response.
+fn docker_get(socket: &Path, path: &str) -> serde_json::Value {
+    use std::io::{Read as _, Write as _};
+
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect Docker API");
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read");
+    let (head, body) = raw.split_once("\r\n\r\n").expect("header end");
+    assert!(head.starts_with("HTTP/1.1 200 "), "GET {path}: {raw}");
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("GET {path}: {e}: {body}"))
+}
+
 fn env_path(name: &str) -> PathBuf {
     let Some(path) = env::var_os(name) else {
         panic!("{name} is not set; run this test via `cargo xtask vm-test`")
@@ -130,12 +147,15 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
     let daemon_log = scratch.0.join("hafend.log");
     // Short path: Unix sockets on macOS are limited to 104 bytes.
     let socket = PathBuf::from(format!("/tmp/hafend-vm-{}.sock", std::process::id()));
+    let docker_socket = socket.with_extension("docker.sock");
 
     // hafend logs to stdout.
     let log_file = fs::File::create(&daemon_log).expect("create daemon log");
     let mut daemon = Command::new(&hafend)
         .arg("--socket")
         .arg(&socket)
+        .arg("--docker-socket")
+        .arg(&docker_socket)
         .arg("--kernel")
         .arg(&kernel)
         .arg("--rootfs")
@@ -176,6 +196,17 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("VM:      running"), "{text}");
 
+    // The Docker API reports the running guest, including the kernel it booted.
+    let info = docker_get(&docker_socket, "/v1.47/info");
+    assert_eq!(info["Labels"][0], "com.hafen.vm.state=running", "{info}");
+    assert_eq!(info["Warnings"], serde_json::json!([]), "{info}");
+    let kernel = info["KernelVersion"].as_str().unwrap_or_default();
+    assert!(!kernel.is_empty(), "no guest kernel in /info: {info}");
+    assert_eq!(
+        docker_get(&docker_socket, "/version")["KernelVersion"],
+        kernel
+    );
+
     // SIGTERM → Shutdown over the control channel → the guest powers off → hafend exits.
     let stopping = Instant::now();
     let kill = Command::new("kill")
@@ -209,6 +240,7 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
         "booted from the root file system image\n{all}"
     );
     assert!(!socket.exists(), "socket was removed");
+    assert!(!docker_socket.exists(), "Docker API socket was removed");
     let after = status_json(&cli, &socket);
     assert_eq!(after["running"], false, "{after}");
     eprintln!("{all}");

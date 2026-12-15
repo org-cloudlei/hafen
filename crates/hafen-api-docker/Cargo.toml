@@ -10,6 +10,19 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+hafen-core.workspace = true
+# HTTP/1.1 server; hyper is in the graph through tonic already, these only enable features.
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
 
 [lints]
 workspace = true

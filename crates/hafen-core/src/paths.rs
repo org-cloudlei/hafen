@@ -8,6 +8,9 @@ use std::path::PathBuf;
 /// Environment variable that overrides the socket path (tests, multiple instances).
 pub const SOCKET_ENV: &str = "HAFEN_SOCKET";
 
+/// Environment variable that overrides the Docker API socket path (tests, multiple instances).
+pub const DOCKER_SOCKET_ENV: &str = "HAFEN_DOCKER_SOCKET";
+
 /// Maximum length of a Unix socket path on macOS (`sun_path`), including the NUL byte.
 pub const MAX_SOCKET_PATH: usize = 104;
 
@@ -23,6 +26,16 @@ pub fn socket_path() -> Option<PathBuf> {
     match std::env::var_os(SOCKET_ENV) {
         Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
         _ => home_dir().map(|h| h.join("run").join("hafend.sock")),
+    }
+}
+
+/// Path of `hafend`'s Docker Engine API socket: `$HAFEN_DOCKER_SOCKET` or
+/// `~/.hafen/run/docker.sock` (use it as `DOCKER_HOST=unix://…`).
+#[must_use]
+pub fn docker_socket_path() -> Option<PathBuf> {
+    match std::env::var_os(DOCKER_SOCKET_ENV) {
+        Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
+        _ => home_dir().map(|h| h.join("run").join("docker.sock")),
     }
 }
 

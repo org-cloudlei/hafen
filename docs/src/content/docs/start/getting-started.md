@@ -67,6 +67,18 @@ cargo run -p hafen-cli -- status
 the daemon does not start a VM yet, so the VM is always reported as stopped. The command exits
 with `1` if the daemon is not reachable.
 
+## Use the `docker` CLI: the Docker Engine API
+
+`hafend` also serves the Docker Engine API, on `~/.hafen/run/docker.sock` (or
+`$HAFEN_DOCKER_SOCKET`). So far it answers `docker version` and `docker info`:
+
+```sh
+DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker info
+```
+
+Setting `DOCKER_HOST` for one command leaves your docker contexts alone. Details:
+[CLI reference](../../reference/cli/#docker-engine-api).
+
 ## Benchmark installed engines: `hafen bench`
 
 `hafen bench` measures container engines that are already installed on your Mac, such as

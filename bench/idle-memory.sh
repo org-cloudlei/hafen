@@ -44,7 +44,7 @@ hafen=target/debug/hafen
 
 work=$(mktemp -d /tmp/hafen-idle.XXXXXX) # short: socket paths are limited to 104 bytes
 socket=$work/hafend.sock
-args=(--socket "$socket" "${no_vm[@]}")
+args=(--socket "$socket" --docker-socket "$work/docker.sock" "${no_vm[@]}")
 [[ ${#no_vm[@]} -eq 0 ]] && args+=(--console-log "$work/console.log")
 HAFEN_LOG=${HAFEN_LOG:-info} env -u MallocNanoZone "$hafend" "${args[@]}" >"$work/hafend.log" 2>&1 &
 pid=$!
