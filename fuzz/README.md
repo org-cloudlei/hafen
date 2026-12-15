@@ -61,6 +61,7 @@ the control frames `hafend` and `hafen-init` exchange, DHCP offers and ACKs as V
    (container logs), point it at a directory the harness empties after every input
    (`ContainersDir`), so long runs do not fill the disk.
 2. Add seeds in `seeds/<name>/` and the target to the matrix in `.github/workflows/fuzz.yml`.
+   The xtask unit tests check that the nightly matrix lists every target exactly once.
 3. A parser private to its crate gets a small hook behind `#[cfg(fuzzing)]` there (see
    `crates/hafen-api-docker/src/fuzzing.rs`), not a public API.
 4. Run it for a few minutes. Fix every crash in the parser itself, with a regression unit test
