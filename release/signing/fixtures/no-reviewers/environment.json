@@ -1,0 +1,1 @@
+{"name":"apple-signing","can_admins_bypass":false,"protection_rules":[{"id":2,"type":"branch_policy"}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
