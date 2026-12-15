@@ -32,6 +32,7 @@ const ORDERED: &[&str] = &[
     "selftest: ok: youki manages the running container",
     "ended, restarting",
     "selftest: ok: containerd restarted by hafen-init, the container kept running",
+    "selftest: ok: filtered container trapped SIGTERM",
     "selftest: container stopper running",
     "selftest: PASS",
     "selftest passed",
