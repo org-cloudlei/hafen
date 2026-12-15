@@ -8,10 +8,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use hafen_ui::gpui::{App, AsyncApp, WindowHandle};
+use hafen_ui::gpui::{App, AsyncApp, WindowHandle, px, size};
 use hafen_ui::theme::{Mode, Theme};
 
-use crate::daemon::{Command, Container, Engine, Link, Op, Snapshot, Vm};
+use crate::daemon::{Command, Container, DaemonLink, Engine, Link, LogEvent, Op, Snapshot, Vm};
 use crate::shared::Shared;
 use crate::workspace::{Page, Workspace};
 
@@ -91,6 +91,36 @@ const SCENES: &[(&str, Source, Page, Mode)] = &[
     ),
     (
         "fixture-containers-dark",
+        Source::Fixture,
+        Page::Containers,
+        Mode::Dark,
+    ),
+    (
+        "fixture-logs-light",
+        Source::Fixture,
+        Page::Containers,
+        Mode::Light,
+    ),
+    (
+        "fixture-logs-dark",
+        Source::Fixture,
+        Page::Containers,
+        Mode::Dark,
+    ),
+    (
+        "fixture-narrow-containers-light",
+        Source::Fixture,
+        Page::Containers,
+        Mode::Light,
+    ),
+    (
+        "fixture-narrow-overview-dark",
+        Source::Fixture,
+        Page::Overview,
+        Mode::Dark,
+    ),
+    (
+        "fixture-wide-containers-dark",
         Source::Fixture,
         Page::Containers,
         Mode::Dark,
@@ -231,9 +261,27 @@ async fn render_all(
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let live = wait_for_link(cx).await;
     let socket = live.socket.clone();
+    let real_link = cx.update(|cx| Shared::get(cx).link.clone());
+    let (isolated, mut commands) = DaemonLink::isolated(fixture(&socket));
+    // Keep streams open while rendering both appearances. No fixture ID reaches the daemon.
+    let _streams = cx.spawn(async move |_| {
+        let mut streams = Vec::new();
+        while let Some(command) = commands.recv().await {
+            if let Command::Logs { events, .. } = command {
+                for (stderr, data) in [
+                    (false, "/docker-entrypoint.sh: Configuration complete; ready for start up\n"),
+                    (true, "1#1: using the \"epoll\" event method\n1#1: start worker processes\n"),
+                    (false, "172.17.0.1 - \"GET / HTTP/1.1\" 200 615\n172.17.0.1 - \"GET /favicon.ico HTTP/1.1\" 404 153\n"),
+                ] {
+                    events.send(LogEvent::Chunk { data: data.as_bytes().to_vec(), stderr }).ok();
+                }
+                streams.push(events);
+            }
+        }
+    });
     let mut written = Vec::new();
     for (name, source, page, mode) in SCENES {
-        let snapshot = match source {
+        let mut snapshot = match source {
             Source::Live => live.clone(),
             Source::Fixture => fixture(&socket),
             Source::FixtureEmpty => {
@@ -245,21 +293,62 @@ async fn render_all(
             }
             Source::Disconnected => disconnected(&socket),
         };
+        let narrow = name.contains("-narrow-");
+        if narrow {
+            snapshot.socket = "/tmp/hafen-development/workspaces/isolated-engine-for-integration-tests/containers/run/hafend.sock".into();
+            if let Some(first) = snapshot
+                .containers
+                .as_mut()
+                .and_then(|list| list.first_mut())
+            {
+                first.name = "checkout-service-production-europe-west-replica-008".into();
+                first.image =
+                    "registry.example.com/checkout/frontend/release:2026.12.15-arm64".into();
+            }
+        }
         cx.update(|cx| {
             let shared = cx.global_mut::<Shared>();
+            shared.link = if matches!(source, Source::Live) {
+                real_link.clone()
+            } else {
+                isolated.clone()
+            };
             shared.snapshot = snapshot;
             // Engine scenes show the default app; only lab scenes show the lab pages.
             shared.lab = page.is_lab();
             cx.set_global(Theme::new(*mode));
             handle
                 .update(cx, |workspace, window, cx| {
-                    workspace.show(*page, window, cx);
+                    let (width, height) = if narrow {
+                        (860., 540.)
+                    } else if name.contains("-wide-") {
+                        (1440., 900.)
+                    } else {
+                        (1180., 760.)
+                    };
+                    window.resize(size(px(width), px(height)));
+                    if matches!(source, Source::Fixture) && *page == Page::Containers {
+                        let selected = if narrow {
+                            "checkout-service-production-europe-west-replica-008"
+                        } else {
+                            "web"
+                        };
+                        workspace.show_container(
+                            selected,
+                            usize::from(name.starts_with("fixture-logs-")),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        workspace.show(*page, window, cx);
+                    }
                     window.refresh();
                 })
                 .map_err(|e| e.to_string())
         })?;
         written.push(capture(handle, dir, name, cx).await?);
     }
+    cx.update(|cx| cx.global_mut::<Shared>().link = real_link);
     Ok(written)
 }
 

@@ -55,7 +55,7 @@ Notes:
 | Log view with 100,000 lines ≥ 60 fps | Must | met | Table above. |
 | Embedded terminal (`alacritty_terminal`) | Must | met | Lab page with a local shell in a PTY; tests run a program and send input through the session. |
 | Cold start ≤ 300 ms, idle RAM ≤ 80 MB | Must | RAM met; start-up met warm, not on a first launch | Table above. |
-| Dark/light and accent color follow the system | Should | partly | Light/dark follows `WindowAppearance` live; the accent is Hafen's own teal, not the system accent. |
+| Dark/light and accent color follow the system | Should | partly | Light/dark follows `WindowAppearance` live; the app uses Hafen blue and mint as accents. System accent matching remains open. |
 | Native app menu bar, window restoration, notifications | Should | partly | Native menus (Hafen with Services, Edit, View, Window). No window restoration or notifications yet. |
 | Localization (Fluent) | Should | not started | |
 
@@ -89,6 +89,62 @@ button and the menu passed to `tray-icon`, invokes Refresh through AppKit and ch
 action ID. This is a functional check. Visual inspection in both appearances is still useful.
 The signed bundle was launched twice against one test VM. The container stayed up when the app
 quit and accepted an exec command after the app reopened.
+
+## Mac workspace review
+
+The engine pages use a draggable toolbar and a sidebar with the original light and dark
+wordmarks from `design/brand`. The app tile retains its transparent margins. Overview groups
+the VM and daemon fields. Containers uses an adaptive list beside the selected container.
+Long names, images and socket paths keep both ends visible. Hover over the detail heading
+or a long field for the full value. Stale data is labeled and lifecycle actions are disabled
+while disconnected or after a failed list refresh.
+
+Design references include Apple's [Mac guidance](https://developer.apple.com/design/human-interface-guidelines/designing-for-macos),
+[sidebars](https://developer.apple.com/design/human-interface-guidelines/sidebars),
+[toolbars](https://developer.apple.com/design/human-interface-guidelines/toolbars),
+[buttons](https://developer.apple.com/design/human-interface-guidelines/buttons),
+[typography](https://developer.apple.com/design/human-interface-guidelines/typography),
+[keyboards](https://developer.apple.com/design/human-interface-guidelines/keyboards),
+[accessibility](https://developer.apple.com/design/human-interface-guidelines/accessibility)
+and [Dark Mode](https://developer.apple.com/design/human-interface-guidelines/dark-mode).
+
+For a visual check without a running daemon, use a temporary socket directory.
+
+```sh
+dir=$(mktemp -d /tmp/hafen-ui.XXXXXX)
+cargo run -p hafen-app --features snapshots -- --snapshots target/app-renders \
+  --socket "$dir/hafend.sock" --docker-socket "$dir/docker.sock"
+rmdir "$dir"
+```
+
+Compare `fixture-overview-*`, `fixture-containers-*`, `fixture-logs-*`,
+`fixture-empty-containers-*` and `disconnected-overview-*` in both appearances.
+The narrow scenes request 860 × 540 points with long values. The wide scene requests
+1440 × 900. GPUI renders the window content only. Native traffic lights and the menu bar
+need a separate visual check. The fixture log sends stdout and stderr through an isolated
+channel and the normal line assembler. It never sends synthetic IDs to the real daemon.
+
+GPUI tests exercise list scrolling with Home and End, tab selection, and the Start, Stop
+and Restart commands with Return and Space. A simulated menu click selects the second
+container by full ID and ignores missing or partial IDs. The brand test checks the embedded
+bytes against both source SVGs.
+
+### Release checks during the design pass
+
+Two builds used isolated offline sockets while other builds ran on the Mac. The second
+included the long-value tooltips. Each scroll phase ran for eight seconds at 120 Hz with
+100,000 lines. These samples predate integration of the separate menu template change.
+
+| Build | First launch after build | Warm median (6 launches) | Smooth | Random jumps |
+|---|---:|---:|---:|---:|
+| Initial | 383.2 ms | 169.8 ms | 119.7 fps | 119.2 fps |
+| With tooltips | 148.3 ms | 168.8 ms | 118.6 fps | 119.6 fps |
+
+The latter run had p99 frame times of 11.80 ms and 8.37 ms, with four and one frames
+over 16.7 ms respectively. The spike measured 119.8 fps in both phases with a live VM.
+The startup samples measure main to first frame. One exceeded 300 ms, and neither build
+was tested after a reboot. Idle memory was not remeasured.
+
 
 ## Manual steps left
 
