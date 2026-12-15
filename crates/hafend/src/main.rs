@@ -134,13 +134,56 @@ impl SystemService for System {
     }
 }
 
-// One thread is enough while the daemon only coordinates. Target: ≤ 15 MB RAM when idle.
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
+/// Environment variable of the macOS allocator that makes it return freed pages to the system
+/// right away instead of keeping them dirty for reuse.
+const MALLOC_SPACE_EFFICIENT: &str = "MallocSpaceEfficient";
+
+fn main() -> anyhow::Result<()> {
+    let reexec_error = use_space_efficient_malloc();
+    // One thread is enough while the daemon only coordinates. Target: ≤ 15 MB RAM when idle.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the tokio runtime")?
+        .block_on(run(reexec_error))
+}
+
+/// Starts `hafend` again (same process, same arguments) with [`MALLOC_SPACE_EFFICIENT`] set,
+/// unless it is set already; the allocator only reads it at process start.
+///
+/// Creating a Virtualization.framework VM allocates and frees a few MB inside the framework (it
+/// reads the disk image to probe its format, among others). The default allocator keeps those
+/// pages dirty, so they stay in the daemon's footprint (about 10 MB idle instead of 3.5 MB, see
+/// `bench/memory.md`). The daemon allocates little after the boot, so the slower reuse costs
+/// nothing measurable. `MallocSpaceEfficient=0` turns it off.
+///
+/// Returns only if `exec` failed (or was not needed), with the error to log.
+fn use_space_efficient_malloc() -> Option<std::io::Error> {
+    use std::os::unix::process::CommandExt as _;
+
+    if !cfg!(target_os = "macos") || std::env::var_os(MALLOC_SPACE_EFFICIENT).is_some() {
+        return None;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => return Some(error),
+    };
+    let mut args = std::env::args_os();
+    let mut command = std::process::Command::new(exe);
+    if let Some(arg0) = args.next() {
+        command.arg0(arg0);
+    }
+    Some(command.args(args).env(MALLOC_SPACE_EFFICIENT, "1").exec())
+}
+
+async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     let args = Args::parse();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_new(&args.log).context("invalid log filter")?)
         .init();
+    if let Some(error) = reexec_error {
+        tracing::warn!(%error, "could not restart with {MALLOC_SPACE_EFFICIENT}=1; idle memory is higher");
+    }
 
     let host = Host::detect();
     host.check_supported()

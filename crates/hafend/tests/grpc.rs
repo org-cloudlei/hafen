@@ -73,6 +73,40 @@ async fn serves_get_info_and_cleans_up() {
     assert!(!socket.exists(), "socket was not removed");
 }
 
+/// The environment `pid` runs with, as `ps` reports it (macOS: `-E`).
+fn environment_of(pid: u32) -> String {
+    let output = std::process::Command::new("ps")
+        .args(["-E", "-ww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// `hafend` restarts itself with the space-efficient allocator (see `bench/memory.md`), keeping
+/// its process ID, and leaves an explicit choice alone.
+#[tokio::test]
+async fn runs_with_the_space_efficient_allocator() {
+    for (name, preset, expected) in [
+        ("malloc", None, "MallocSpaceEfficient=1"),
+        ("malloc-off", Some("0"), "MallocSpaceEfficient=0"),
+    ] {
+        let socket = socket_path(name);
+        let mut command = hafend(&socket);
+        command.arg("--no-vm").env_remove("MallocSpaceEfficient");
+        if let Some(value) = preset {
+            command.env("MallocSpaceEfficient", value);
+        }
+        let daemon = command.spawn().expect("start hafend");
+        let _client = connect(&socket).await;
+        let environment = environment_of(daemon.id().expect("pid"));
+        assert!(
+            environment.contains(expected),
+            "expected {expected} in: {environment}"
+        );
+        terminate(daemon).await;
+    }
+}
+
 /// Starts `hafend` with `vm_args`, waits until the API reports the VM as failed and checks that
 /// the error names `missing` (or missing virtualization).
 async fn expect_vm_failure(name: &str, vm_args: &[&std::ffi::OsStr], missing: &str) {

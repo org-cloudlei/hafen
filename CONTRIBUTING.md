@@ -21,12 +21,14 @@ cargo xtask ci       # check everything CI checks
 |---|---|
 | `cargo build` | Build host crates (default members, without guest and xtask) |
 | `cargo run -p hafen-cli -- doctor` | Run the CLI |
-| `cargo xtask sign && target/debug/hafend` then `cargo run -p hafen-cli -- status` | Start the daemon (boots the VM from `~/.hafen/vm`, see README) and query it over gRPC |
+| `cargo xtask sign && target/debug/hafend` then `cargo run -p hafen-cli -- status` | Start the daemon (boots the VM from `~/.hafen/vm`, installed by `cargo xtask install-vm`) and query it over gRPC |
 | `cargo run -p hafen-cli -- bench` | Benchmark the installed engines ([bench/methodology.md](./bench/methodology.md)) |
 | `cargo run -p hafen-cli -- bench compare --base <FILE>… --head <FILE>…` | Compare two runs with the statistical regression gate (ADR-010, [bench/methodology.md](./bench/methodology.md#regression-gate)) |
 | `cargo xtask guest` | Build `hafen-init` as a static Linux binary for the guest VM |
 | `cargo xtask kernel [--verify]` | Build the guest kernel in Docker (OrbStack or Docker Desktop) → `target/kernel/Image`; `--verify` builds twice and compares |
 | `cargo xtask rootfs [--verify]` | Build the guest root file system in Docker → `target/rootfs/rootfs.erofs` (read-only erofs image with `hafen-init`); `--verify` builds twice and compares |
+| `cargo xtask install-vm [--no-build]` | Build kernel and rootfs (as above) and install them atomically into `~/.hafen/vm`, where `hafend` boots them from; `--no-build` installs the existing `target/` files, `--kernel`/`--rootfs <path>` install given files, `--dir <path>` another directory. Restart a running `hafend` afterwards |
+| `bench/idle-memory.sh [--no-vm] [<hafend>]` | Idle memory (`phys_footprint`, RSS) and CPU of a signed `hafend` with a running VM after 60 s (`cargo xtask sign --release` first); results in `bench/memory.md` |
 | `cargo xtask initramfs` | Pack `hafen-init` into a test initramfs (cpio, built on the Mac); `hafend --initramfs <cpio>` boots it instead of the rootfs |
 | `cargo xtask vm-test [--kernel <Image>] [--rootfs <image>]` | Boot real VMs from the rootfs (and once from the initramfs) and talk to `hafen-init` over vsock, then run the signed `hafend` lifecycle test with `hafen status` (opt-in; default kernel `target/kernel/Image` from `cargo xtask kernel`, default rootfs `target/rootfs/rootfs.erofs` from `cargo xtask rootfs`, which is not rebuilt automatically) |
 | `cargo xtask bench-vm` | Measure VM cold start and wake through `hafen-vmm` (opt-in, signed; boots the rootfs, `--root initramfs` the initramfs; [bench/methodology.md](./bench/methodology.md), results in [bench/vm.md](./bench/vm.md)) |

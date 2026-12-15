@@ -3,6 +3,7 @@
 //! Everything CI does can be run locally with the same commands.
 
 mod cpio;
+mod install;
 mod vm;
 
 use std::env;
@@ -28,6 +29,10 @@ Commands:
   rootfs [--verify] [--jobs N]
                 Build the guest root file system in Docker → target/rootfs/rootfs.erofs
                 (hafen-init on a read-only erofs image); --verify as for kernel
+  install-vm [--no-build] [--kernel <path>] [--rootfs <path>] [--dir <path>]
+                Build kernel and rootfs (as above) and install them atomically into ~/.hafen/vm,
+                where hafend boots them from; --no-build installs the existing target/kernel/Image
+                and target/rootfs/rootfs.erofs, --kernel/--rootfs install the given files instead
   sign [--release]
                 Ad-hoc sign hafend with entitlements (required for Virtualization.framework)
   initramfs [--init <path>]
@@ -53,6 +58,7 @@ fn main() -> ExitCode {
         Some("guest") => guest(),
         Some("kernel") => kernel::kernel(&args[1..]),
         Some("rootfs") => rootfs::rootfs(&args[1..]),
+        Some("install-vm") => install::install_vm(&args[1..]),
         Some("sign") => sign(args.iter().any(|a| a == "--release")),
         Some(command @ ("initramfs" | "vm-test" | "bench-vm" | "run-signed")) => {
             vm::main(command, &args[1..])

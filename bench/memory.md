@@ -1,0 +1,109 @@
+# hafend idle memory: results and analysis
+
+Results of `bench/idle-memory.sh` (#100). SLO (PLAN.md, chapter 4): daemon RAM **≤ 15 MB**
+(stretch ≤ 8 MB), idle CPU **0.0 %** with no timer wakeups above 1/s.
+
+```sh
+cargo xtask install-vm --no-build    # or without --no-build: builds kernel and rootfs first
+cargo xtask sign --release
+bench/idle-memory.sh                 # target/release/hafend, VM running, 60 s idle → JSON
+bench/idle-memory.sh target/debug/hafend
+bench/idle-memory.sh --no-vm         # baseline without Virtualization.framework
+MallocSpaceEfficient=0 bench/idle-memory.sh   # without the allocator setting below
+```
+
+## What is measured
+
+The script starts `hafend` on a private socket, waits until `hafen status` reports the VM as
+`running`, lets it idle for 60 s (`--idle`), then reads:
+
+- **`phys_footprint`** (`footprint`): memory the process owns, dirty plus compressed. This is
+  what Activity Monitor shows as "Memory" and what the kernel's memory-pressure handling
+  (jetsam) acts on.
+- **RSS** (`ps`): resident pages. On macOS it also counts clean pages of the system frameworks
+  that every process maps from the shared cache, and malloc pages that were handed back to the
+  kernel as reusable but are not reclaimed yet. It overstates what the daemon costs the system.
+- CPU time (`ps`, 10 ms resolution) and idle wakeups (`top`) during the idle period, thread
+  count, and the boot time `hafend` logs.
+
+## Run
+
+| | |
+|---|---|
+| Date | 2026-12-15, 11:00–11:30 UTC |
+| Host | Mac17,9, Apple M5 Pro, 64 GiB, macOS 27.2.1, on AC power, other sessions open |
+| Guest | kernel `Image` SHA-256 `9277fae0…`, `rootfs.erofs` SHA-256 `a348c380…` (900 KiB), 2 vCPUs, 1024 MiB |
+| hafend | signed (`cargo xtask sign [--release]`), `HAFEN_LOG=info` |
+| Runs | 3 per configuration, idle 60 s; several configurations ran at the same time |
+
+## Results
+
+Median of 3 runs, in MiB (spread of the footprint: ≤ 0.1 MiB with the space-efficient allocator, up to 1 MiB with the default one):
+
+| Build | Allocator | VM | phys_footprint | RSS | CPU in 60 s | Wakeups | Threads |
+|---|---|---|---|---|---|---|---|
+| release | default (`MallocSpaceEfficient=0`) | running | 9.8 | 20.1 | 0–10 ms | 0 | 4 |
+| release | **space-efficient (new default)** | running | **3.4** | 19.0 | 0 ms | 0 | 4 |
+| debug | default | running | 10.4 | 21.9 | 0 ms | 0 | 4 |
+| debug | space-efficient | running | 3.5 | 20.2 | 0 ms | 0 | 4 |
+| release | space-efficient | `--no-vm` | 1.8 | 9.0 | 0 ms | 0 | 1 |
+
+CPU time has a 10 ms resolution; one tick in 60 s appeared in two of the default-allocator runs
+(≤ 0.02 %). The footprint is flat over time: sampled from 2 s to 300 s after the start, it stays
+at 9.6–9.7 MiB with the default allocator; with the space-efficient one it drops from 8.0 to
+3.5 MiB about 10 s after the boot (when tokio's idle blocking threads exit) and stays there.
+
+The target applies to the **release** build (shipped builds use the `dist` profile, which
+inherits from `release`). Debug and release differ by 0.1 MiB footprint and 1.2 MiB RSS (more
+code pages), so a debug measurement is a valid upper bound.
+
+## Where the memory goes
+
+Without a VM (`--no-vm`), tokio, tonic, tracing and the binary itself need 1.8 MiB footprint.
+Booting a VM adds about 8 MiB, almost all of it inside Virtualization.framework:
+
+- The live heap after the boot is only about 860 KiB (`heap`, `vmmap` "MALLOC ZONE" table). With
+  the default allocator the zone holds 8 MiB, **90 % of it free but dirty**: memory the framework
+  allocated while creating the VM and freed again. One example from `MallocStackLogging`:
+  `VZDiskImageStorageDeviceAttachment` probes the disk image format through DiskImages2, which
+  reads the image file (`-[NSConcreteFileHandle readDataOfLength:]`) twice, each into its own
+  4 MiB allocator segment.
+- The allocator keeps freed pages dirty for reuse, so they stay in the footprint.
+  `malloc_zone_pressure_relief` released 0 bytes (tried and dropped). With
+  `MallocSpaceEfficient=1` the allocator returns freed pages to the kernel; they are then
+  "reclaimable" (about 5 MiB) instead of dirty.
+- Thread stacks: 96–144 KiB dirty in total (main thread, `hafen-vm-watch`, framework dispatch
+  threads). The blocking-pool threads used for the boot exit after tokio's 10 s keep-alive.
+  Smaller stacks or a smaller blocking pool would save nothing measurable.
+- Page tables 0.4 MiB, `__DATA_DIRTY` of the loaded frameworks 0.4 MiB, malloc metadata 0.5 MiB.
+
+RSS with the space-efficient allocator (one run, `footprint` categories: RSS 18.3 MiB) splits into
+the 3.4 MiB footprint, 5.2 MiB of reclaimable malloc pages (counted until the kernel takes them
+back) and 9.8 MiB of clean pages: the text and constant data of Virtualization.framework and what it links (Foundation,
+Network, CoreGraphics, SkyLight, …), which are shared with every other process that uses them,
+plus mapped files such as the ICU data. Even without a VM, RSS is 9.0 MiB for a 1.8 MiB footprint.
+
+## Change in #100
+
+`hafend` re-executes itself once at start with `MallocSpaceEfficient=1` unless the variable is
+already set (`crates/hafend/src/main.rs`); the allocator only reads it at process start. The
+footprint drops from 9.8 to 3.4 MiB, below the stretch target of 8 MB. Cost: one extra `exec`
+at daemon start. VM boot time through `hafend`, 10 interleaved runs each: median 137 ms
+(default) vs. 140 ms (space-efficient), within the noise of the runs (131–174 ms). The daemon
+allocates little once the VM is up, so slower reuse of freed memory does not matter.
+`MallocSpaceEfficient=0` turns it off.
+
+## RSS vs. the 15 MB target
+
+RSS **cannot** reach ≤ 15 MB with a running VM: about 10 MiB are clean framework pages shared
+with other processes, and the rest depends on when the kernel reclaims reusable pages. Neither is
+under the daemon's control, and neither is memory the daemon costs the system. Proposed wording
+for PLAN.md chapter 4 (to be decided, not changed here):
+
+> **Daemon RAM** while the VM sleeps (and while it idles): ≤ 15 MB **physical footprint**
+> (`phys_footprint`, as reported by `footprint` and Activity Monitor), release build, measured
+> with `bench/idle-memory.sh` after ≥ 60 s idle. RSS is not used: on macOS it counts shared
+> framework pages and reusable malloc pages.
+
+"While the VM sleeps" cannot be measured yet: `hafend` does not put the VM to sleep (save state
+or pause). The running, idle VM measured here is the upper bound for it.
