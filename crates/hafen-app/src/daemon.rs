@@ -404,6 +404,17 @@ fn connect_reason(error: &hafen_client::Error) -> String {
     error.to_string()
 }
 
+/// The Docker socket for examples: the one the daemon reports (`GetInfo.docker_socket`), or, from
+/// daemons that do not report it, the app's own guess. A reported path that is not a usable
+/// socket yields none, never the guess, which could belong to another Docker daemon.
+fn docker_socket_for(reported: &str, fallback: Option<&Path>) -> Option<PathBuf> {
+    if reported.is_empty() {
+        usable_socket(fallback)
+    } else {
+        usable_socket(Some(Path::new(reported)))
+    }
+}
+
 /// The socket, if it exists and is a socket (hafend may have been started with another one).
 fn usable_socket(path: Option<&Path>) -> Option<PathBuf> {
     use std::os::unix::fs::FileTypeExt as _;
@@ -431,7 +442,7 @@ async fn refresh(
         .containers()
         .list(ListContainersRequest { all: true })
         .await;
-    let docker_socket = usable_socket(docker_socket);
+    let docker_socket = docker_socket_for(&info.docker_socket, docker_socket);
     snapshots.send_modify(|s| {
         s.link = Link::Connected;
         s.engine = Some(engine);
@@ -678,6 +689,34 @@ mod tests {
         assert_eq!(Vm::from_info(&GetInfoResponse::default()), Vm::Unknown);
         assert!(Vm::Starting.is_transitional());
         assert!(!Vm::Running.is_transitional());
+    }
+
+    #[test]
+    fn the_daemons_docker_socket_wins_over_the_guess() {
+        let dir = std::env::temp_dir().join(format!("hafen-app-ds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let served = dir.join("served.sock");
+        let guessed = dir.join("guessed.sock");
+        let _a = std::os::unix::net::UnixListener::bind(&served).expect("bind");
+        let _b = std::os::unix::net::UnixListener::bind(&guessed).expect("bind");
+        let file = dir.join("file");
+        std::fs::write(&file, b"").expect("file");
+        let reported = served.to_str().expect("utf-8");
+        assert_eq!(
+            docker_socket_for(reported, Some(&guessed)),
+            Some(served.clone())
+        );
+        // Older daemons report nothing: the guess, if it is a socket.
+        assert_eq!(docker_socket_for("", Some(&guessed)), Some(guessed.clone()));
+        assert_eq!(docker_socket_for("", Some(&file)), None);
+        assert_eq!(docker_socket_for("", None), None);
+        // A reported path that is not a socket never falls back to the guess.
+        let missing = dir.join("missing.sock");
+        assert_eq!(
+            docker_socket_for(missing.to_str().expect("utf-8"), Some(&guessed)),
+            None
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
