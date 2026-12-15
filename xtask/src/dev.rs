@@ -272,7 +272,10 @@ mod tests {
         bundle(&binary, &app, &notices).unwrap();
         bundle(&binary, &app, &notices).unwrap();
         assert!(app.join("Contents/MacOS/Hafen").is_file());
-        assert!(app.join("Contents/Resources/Hafen.icns").is_file());
+        assert_eq!(
+            fs::read(app.join("Contents/Resources/Hafen.icns")).unwrap(),
+            fs::read(root().join("design/app/Hafen.icns")).unwrap()
+        );
         assert!(app.join("Contents/Resources/LICENSE").is_file());
         assert_eq!(
             fs::read_to_string(app.join("Contents/Resources/THIRD-PARTY-NOTICES.md")).unwrap(),

@@ -22,6 +22,13 @@ unicode-segmentation.workspace = true
 # Shaders compiled at startup: the Metal toolchain is a separate Xcode download (see README).
 gpui_platform = { workspace = true, features = ["runtime_shaders"] }
 tray-icon.workspace = true
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = [
+    "NSApplication", "NSBitmapImageRep", "NSButton", "NSCell", "NSControl", "NSImage",
+    "NSImageRep", "NSMenu", "NSMenuItem",
+    "NSResponder", "NSStatusBarButton", "NSStatusItem", "NSView",
+] }
+objc2-foundation = { workspace = true, features = ["NSData", "NSGeometry"] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
@@ -30,6 +37,10 @@ gpui = { workspace = true, features = ["test-support"] }
 # Offscreen renders of the app's own windows (`Window::render_to_image`) for visual review;
 # never part of a release build.
 render-snapshots = ["gpui/test-support", "gpui_platform/test-support"]
+
+[[example]]
+name = "status_item"
+required-features = ["render-snapshots"]
 
 [lints]
 workspace = true

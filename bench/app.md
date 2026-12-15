@@ -10,6 +10,7 @@ cargo build --release -p hafen-app
 target/release/hafen-app --startup-probe            # main → first frame, JSON
 target/release/hafen-app --bench-scroll --seconds 8 # 100,000-line log, smooth and jump phases
 cargo run -p hafen-app --features snapshots -- --snapshots target/app-renders [--socket PATH] [--act NAME]
+cargo run -p hafen-ui --example status_item --features render-snapshots
 ```
 
 ## Measurements
@@ -49,7 +50,7 @@ Notes:
 |---|---|---|---|
 | VoiceOver operates sidebar, lists, buttons, tabs and logs | Must | automated only | AccessKit roles and labels on every control and every text a user must hear; `workspace::tests` read the tree (`debug_a11y_tree_json`) and activate controls through it. Not yet tried with VoiceOver itself. |
 | Full keyboard navigation, visible focus | Must | met (automated) | Tab/⇧Tab, arrows, Home/End and ⌘↑/⌘↓ in the sidebar, lists and tabs, ⌘1/⌘2 for the pages (⌘3–⌘6 for the lab pages with `--lab`), Return/Space on buttons; tests drive them with simulated keystrokes (e.g. copying the example command with Tab, Tab, Return). Every focusable control draws a focus ring for keyboard focus (`focus_visible`). |
-| Menu bar icon with menu | Must | built, not seen | `tray-icon` status item with engine state, running containers and actions (`status_item.rs`); glyph tests. Not looked at in the real menu bar (the renders cover only the window). |
+| Menu bar icon with menu | Must | met (native check) | The standalone check verified a visible AppKit status item, the original 18 pt template at both scales, tooltip updates and a native menu action reaching the app's channel. |
 | Text input with IME, copy/paste, system shortcuts | Must | met (automated) | `text_input.rs` implements GPUI's input handler: marked text, composition inside text, UTF-16 ranges with emoji and CJK, grapheme backspace, macOS word movement, ⌘C/⌘X/⌘V/⌘A bindings. A real Japanese/Chinese input source was not tried. |
 | Log view with 100,000 lines ≥ 60 fps | Must | met | Table above. |
 | Embedded terminal (`alacritty_terminal`) | Must | met | Lab page with a local shell in a PTY; tests run a program and send input through the session. |
@@ -76,6 +77,19 @@ above and recorded with `--snapshots --act ticker` (offscreen renders of the app
   Docker socket the daemon reports. Run as shown, `http://localhost:8080` answered 200 with
   nginx's welcome page.
 
+## Menu bar and app icon
+
+GPUI 0.3 has no status item API. Hafen uses `tray-icon` on the same AppKit event loop.
+The menu bar combines the two original `design/app/HafenTemplate` PNGs into one template
+image. AppKit selects the matching scale and tints the mask. Only the button opacity changes
+with engine state. The Dock and Finder use the unmodified `design/app/Hafen.icns`.
+
+The `status_item` example runs on the main thread in its own process. It inspects the installed
+button and the menu passed to `tray-icon`, invokes Refresh through AppKit and checks the received
+action ID. This is a functional check. Visual inspection in both appearances is still useful.
+The signed bundle was launched twice against one test VM. The container stayed up when the app
+quit and accepted an exec command after the app reopened.
+
 ## Manual steps left
 
 These need a person at the Mac, or permissions the spike does not take:
@@ -84,6 +98,5 @@ These need a person at the Mac, or permissions the spike does not take:
    the log; check that every item is announced with its role and label.
 2. A Japanese or Chinese input source in the text input lab page (`--lab`): compose, convert,
    commit, and copy/paste with ⌘C/⌘V.
-3. The status item in the real menu bar: icon in light and dark menu bars, menu contents and
-   actions.
-4. A cold start after a reboot, and a launch from a signed `.app` bundle.
+3. Check how the status icon looks on light and dark menu bars.
+4. Measure a cold start after a reboot.
