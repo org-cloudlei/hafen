@@ -6,6 +6,8 @@ import {
   type Area,
   type Counts,
   type Results,
+  applicable,
+  comparableRun,
   engineLabel,
   formatRate,
   parseHistory,
@@ -30,19 +32,22 @@ const history = parseHistory(historyFiles['../data/moby/history.jsonl'] ?? '', '
 const repo = 'https://github.com/org-cloudlei/hafen';
 const shortCommit = (c: string | null) => (c === null ? 'unknown' : c.replace(/^([0-9a-f]{9})[0-9a-f]*/, '$1'));
 const day = (d: string) => d.slice(0, 10);
+const stamp = (d: string) => d.slice(0, 16).replace('T', ' ');
 const areaCounts = (r: Results | null, a: Area): Counts | undefined => r?.areas.find((x) => x.area === a);
 
 // Trend: overall pass rate per run (one series, y fixed to 0–100 %).
 const W = 640;
 const H = 200;
-const pad = { left: 44, right: 16, top: 12, bottom: 28 };
-const runs = history.map((h) => ({ date: h.date, rate: passRate(h.totals), entry: h }));
+const pad = { left: 44, right: 30, top: 20, bottom: 28 };
+const comparable = latest ? history.filter((h) => comparableRun(h, latest)) : [];
+const runs = comparable.map((h) => ({ date: h.date, rate: passRate(h.totals), entry: h }));
 const plotted = runs.filter((r) => r.rate !== null) as { date: string; rate: number; entry: (typeof history)[number] }[];
 const x = (i: number) =>
   pad.left + (plotted.length === 1 ? (W - pad.left - pad.right) / 2 : (i * (W - pad.left - pad.right)) / (plotted.length - 1));
 const y = (rate: number) => pad.top + ((100 - rate) * (H - pad.top - pad.bottom)) / 100;
 const path = plotted.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(p.rate).toFixed(1)}`).join(' ');
 const labelEvery = Math.max(1, Math.ceil(plotted.length / 6));
+const sameDay = plotted.every((p) => day(p.date) === day(plotted[0].date));
 
 const problemsByArea = (r: Results) =>
   AREAS.map((a) => ({
@@ -64,14 +69,14 @@ const problemsByArea = (r: Results) =>
         <div class="hero not-content">
           <div>
             <div class="hero-number">{formatRate(passRate(latest.totals))}</div>
-            <div class="hero-label">of the applicable tests pass</div>
+            <div class="hero-label">{latest.totals.pass} of {applicable(latest.totals)} applicable tests passed</div>
           </div>
           <dl class="facts">
             <dt>Engine</dt>
             <dd>{engineLabel(latest.engine)} (API {latest.engine.api_version}, {latest.engine.os}/{latest.engine.arch})</dd>
             <dt>Run</dt>
             <dd>
-              {day(latest.date)} · Hafen{' '}
+              {stamp(latest.date)} UTC · Hafen{' '}
               {latest.hafen_commit === null ? (
                 'unknown commit'
               ) : (
@@ -167,7 +172,7 @@ const problemsByArea = (r: Results) =>
   <h2 id="trend">Trend</h2>
   {
     plotted.length < 2 ? (
-      <p class="small">The trend chart appears once two runs are published ({plotted.length} so far).</p>
+      <p class="small">The trend chart needs two comparable runs ({plotted.length} so far).</p>
     ) : (
       <figure class="trend">
         <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-labelledby="trend-title">
@@ -185,19 +190,28 @@ const problemsByArea = (r: Results) =>
             <g class="point">
               <circle cx={x(i)} cy={y(p.rate)} r="12" class="hit">
                 <title>
-                  {`${day(p.date)} · ${p.rate.toFixed(1)} % · ${p.entry.totals.pass}/${p.entry.totals.total} pass · ${shortCommit(p.entry.hafen_commit)}`}
+                  {`${stamp(p.date)} UTC · ${p.rate.toFixed(1)} % · ${p.entry.totals.pass}/${applicable(p.entry.totals)} applicable tests passed · ${shortCommit(p.entry.hafen_commit)}`}
                 </title>
               </circle>
               <circle cx={x(i)} cy={y(p.rate)} r="4" class="dot" />
               {i % labelEvery === 0 && (
-                <text x={x(i)} y={H - 8} text-anchor="middle" class="axis">
-                  {day(p.date).slice(5)}
-                </text>
+                <>
+                  <text x={x(i)} y={H - 8} text-anchor="middle" class="axis">
+                    {sameDay ? p.date.slice(11, 16) : day(p.date).slice(5)}
+                  </text>
+                  {plotted.length <= 6 && (
+                    <text x={x(i)} y={y(p.rate) - 9} text-anchor="middle">{formatRate(p.rate)}</text>
+                  )}
+                </>
               )}
             </g>
           ))}
         </svg>
-        <figcaption class="small">Overall pass rate per published run. Hover a point for its numbers.</figcaption>
+        <figcaption class="small">
+          Pass rate by run {sameDay ? `on ${day(plotted[0].date)} (UTC)` : '(UTC)'}.
+          The chart compares the same Moby release, engine platform and test counts per area.
+          The table includes all runs.
+        </figcaption>
       </figure>
     )
   }
@@ -208,8 +222,9 @@ const problemsByArea = (r: Results) =>
         <table>
           <thead>
             <tr>
-              <th scope="col">Date</th>
+              <th scope="col">Date (UTC)</th>
               <th scope="col">Commit</th>
+              <th scope="col" class="num">Total</th>
               <th scope="col" class="num">Pass rate</th>
               {AREAS.map((a) => (
                 <th scope="col" class="num">{a}</th>
@@ -219,10 +234,11 @@ const problemsByArea = (r: Results) =>
           <tbody>
             {[...history].reverse().map((h) => (
               <tr>
-                <td>{day(h.date)}</td>
+                <td>{stamp(h.date)}</td>
                 <td>
                   <code>{shortCommit(h.hafen_commit)}</code>
                 </td>
+                <td class="num">{h.totals.total}</td>
                 <td class="num">{formatRate(passRate(h.totals))}</td>
                 {AREAS.map((a) => (
                   <td class="num">{h.areas[a] ? formatRate(passRate(h.areas[a])) : '–'}</td>

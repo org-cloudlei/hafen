@@ -126,9 +126,8 @@ struct Args {
     mac_file: Option<PathBuf>,
 
     /// Host directory to share with the VM over virtiofs, mounted at the same path in the guest
-    /// so bind mounts need no translation; append `:ro` for read-only. Repeatable. The guest's
-    /// root is read-only, so the mount point must exist in it (`/Users`) or inside another
-    /// share [default: /Users].
+    /// so bind mounts need no translation. Append `:ro` for read-only. Repeatable. A directory
+    /// below `/Users` can be shared directly without sharing its parent [default: /Users].
     #[arg(long = "share", value_name = "PATH[:ro]", conflicts_with = "no_vm")]
     shares: Vec<String>,
 

@@ -1,9 +1,9 @@
 # Desktop app (GPUI spike): results
 
 Results of the Phase 0 GPUI spike (#23, checks #24–#30) against the conditions in PLAN.md 8.3.
-GPUI is pinned to `=0.3.0` (`gpui`, `gpui_platform`); everything below is from
-`crates/hafen-app` and `crates/hafen-ui` on the baseline Mac (`hardware.md`), macOS 27.2.1,
-2026-12-15.
+GPUI is pinned to `=0.3.0` (`gpui`, `gpui_platform`). The original spike used macOS 27.2.1
+on the [baseline Mac](hardware.md) on 2026-12-15. The integrated app was measured on the
+same Mac after updating to 27.3.
 
 ```sh
 cargo build --release -p hafen-app
@@ -143,8 +143,28 @@ included the long-value tooltips. Each scroll phase ran for eight seconds at 120
 The latter run had p99 frame times of 11.80 ms and 8.37 ms, with four and one frames
 over 16.7 ms respectively. The spike measured 119.8 fps in both phases with a live VM.
 The startup samples measure main to first frame. One exceeded 300 ms, and neither build
-was tested after a reboot. Idle memory was not remeasured.
+was tested after a reboot. These two builds had no idle measurement.
 
+### Integrated app on macOS 27.3
+
+The release build on 2026-12-15 included the redesigned workspace and the native menu
+template. The startup probe used a disconnected socket. The first run followed a build
+and a system restart, but earlier tests had already exercised GPUI. This does not establish
+the cold-start target (#30). Launch time below starts immediately before creating the process.
+
+| First presented frame | First run | Next four runs |
+|---|---:|---:|
+| From process launch | 571.4 ms | 130.7–133.1 ms |
+| From Rust `main` | 270.3 ms | 125.3–127.2 ms |
+
+With the app connected to a private VM, scrolling 100,000 lines for eight seconds per phase
+reached 119.6 fps smooth and 119.4 fps with random jumps. The p99 frame times were 8.54 and
+8.52 ms respectively. Each phase had one frame over 16.7 ms.
+
+Over 60 seconds with the window open, the app used 73.2 MB of physical footprint and added
+380 ms of CPU time. A second 60-second run after a 15-second settling period, with host
+shares disabled, measured 68.6 MB and 80 ms. Both meet the 80 MB idle memory target.
+Neither establishes zero CPU time at idle.
 
 ## Manual steps left
 

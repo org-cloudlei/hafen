@@ -57,8 +57,9 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
 ## Not available yet
 
 - An installer or Homebrew cask.
-- The rest of the Docker Engine API: `docker cp`, `docker stats`,
-  `docker push`.
+- `docker cp`, `docker export`, `docker stats`, `docker push` and running container health
+  checks. The [compatibility dashboard](../../compatibility/moby/#tests) also lists cases
+  where supported commands behave differently from Docker.
 - IPv6 container networks, local domains, Kubernetes and the MCP server.
 
 ## Planned for v1.0

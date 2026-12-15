@@ -144,6 +144,21 @@ mod tests {
     use super::parse_targets;
 
     #[test]
+    fn nightly_matrix_covers_every_target_once() {
+        let mut targets = parse_targets(include_str!("../../fuzz/Cargo.toml"));
+        let mut matrix: Vec<_> = include_str!("../../.github/workflows/fuzz.yml")
+            .lines()
+            .skip_while(|line| line.trim() != "target:")
+            .skip(1)
+            .map(str::trim)
+            .map_while(|line| line.strip_prefix("- "))
+            .collect();
+        targets.sort_unstable();
+        matrix.sort_unstable();
+        assert_eq!(targets, matrix, "keep the nightly fuzz matrix in sync");
+    }
+
+    #[test]
     fn reads_bin_names_only() {
         let manifest = r#"
 [package]

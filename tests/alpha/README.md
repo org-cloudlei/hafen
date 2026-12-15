@@ -2,8 +2,9 @@
 
 The Phase 1 exit test (PLAN.md chapter 15): the team uses Hafen for a week and triages what it
 finds. This runbook holds one command that checks a daily workload end to end through the real
-`docker` CLI, what to record each day, and how to triage problems. It covers only what the
-Engine MVP ships (PLAN.md chapters 5.1–5.3): no Compose, BuildKit, domains or app yet.
+`docker` CLI, what to record each day, and how to triage problems. This checks the engine.
+Run `cargo xtask dev` separately to use the desktop app. The automated exercise does not
+count as a week of team use.
 
 ## One-time setup
 
@@ -19,8 +20,12 @@ You need an Apple Silicon Mac with macOS 14 or later, the development tools from
 
 ## The daily smoke exercise
 
+With guest files installed in `~/.hafen/vm`, run `tests/alpha/smoke.sh`. To use the build
+from `cargo xtask dev` without installing any guest files, run this from the checkout.
+
 ```sh
-tests/alpha/smoke.sh
+tests/alpha/smoke.sh --kernel "$PWD/target/kernel/Image" \
+  --rootfs "$PWD/target/rootfs/rootfs.erofs" --data-template "$PWD/target/rootfs/data.ext4"
 ```
 
 It builds and signs `hafend` (`cargo xtask sign`), starts a private daemon with its VM, runs the
