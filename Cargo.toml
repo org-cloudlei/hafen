@@ -51,6 +51,11 @@ protox = "0.10.0"
 # The daemon's state store (hafen-core `state`): SQLite compiled in (`bundled`), so every Mac runs
 # the same, tested version, independent of the one macOS ships.
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+# `docker import` (hafen-api-docker): the host recompresses plain, xz and bzip2 root file system
+# tarballs to gzip as Moby does (pure Rust: flate2 with miniz_oxide, lzma-rust2, bzip2-rs).
+bzip2-rs = "0.1.2"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # hafend's published ports: IPv6 listeners with IPV6_V6ONLY next to IPv4 ones on the same port;

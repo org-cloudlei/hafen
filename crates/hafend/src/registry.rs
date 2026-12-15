@@ -3,12 +3,14 @@
 //! `/run/resolv.conf`, and fail with a lookup on `[::1]:53` (Go's resolver then keeps that
 //! configuration for seconds). Only these two requests wait, and only until the uplink has an
 //! address ([`GuestNetwork::wait_for_uplink`], bounded); everything local (`load`, `save`, `tag`,
-//! listing, running containers from local images) never does.
+//! `import`, listing, running containers from local images) never does. A `docker import` from a
+//! URL does not wait either: `hafend` downloads it on the Mac (`curl`), and only the layer goes
+//! into the guest.
 
 use hafen_api_docker::ImageStore;
 use hafen_api_docker::images::{
-    Archive, DeleteItem, ImageError, ImageInspect, ImageSummary, LoginRequest, PullRequest,
-    PullStream, Reference, SaveStream,
+    Archive, DeleteItem, ImageError, ImageInspect, ImageSummary, ImportRequest, LoginRequest,
+    PullRequest, PullStream, Reference, SaveStream,
 };
 use tokio::sync::mpsc;
 
@@ -100,6 +102,10 @@ impl<I: ImageStore + Clone, U: Uplink> ImageStore for RegistryGate<I, U> {
         self.images.save(names).await
     }
 
+    fn import(&self, request: ImportRequest) -> PullStream {
+        self.images.import(request)
+    }
+
     async fn login(&self, request: LoginRequest) -> Result<(), ImageError> {
         self.wait("login").await;
         self.images.login(request).await
@@ -172,6 +178,10 @@ mod tests {
             self.log("login");
             Ok(())
         }
+        fn import(&self, _: ImportRequest) -> PullStream {
+            self.log("import");
+            answered("imported")
+        }
     }
 
     /// Ready once `true` is sent; `Err` if the sender is dropped first (gave up).
@@ -218,7 +228,20 @@ mod tests {
         let mut load = gate.load(mpsc::channel(1).1);
         let loaded = load.recv().await.expect("load message").expect("loaded");
         assert_eq!(loaded.status, "loaded");
-        assert_eq!(store.events(), ["list", "load"]);
+        // Imports neither, from the request body or from a URL (downloaded on the Mac).
+        for source in ["-", "https://example.com/rootfs.tar"] {
+            let query = [("fromSrc".to_owned(), source.to_owned())];
+            let upload = (source == "-").then(|| mpsc::channel(1).1);
+            let request = ImportRequest::from_query(&query, upload).expect("import request");
+            let mut import = gate.import(request);
+            let imported = import
+                .recv()
+                .await
+                .expect("import message")
+                .expect("imported");
+            assert_eq!(imported.status, "imported");
+        }
+        assert_eq!(store.events(), ["list", "load", "import", "import"]);
 
         ready.send(true).expect("ready");
         let pulled = pull.recv().await.expect("pull message").expect("pulled");
@@ -230,7 +253,10 @@ mod tests {
         login.await.expect("join").expect("login");
         let mut events = store.events();
         events.sort_unstable();
-        assert_eq!(events, ["list", "load", "login", "pull"]);
+        assert_eq!(
+            events,
+            ["import", "import", "list", "load", "login", "pull"]
+        );
     }
 
     #[tokio::test]

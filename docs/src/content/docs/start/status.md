@@ -15,8 +15,10 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 - `hafen bench`: benchmarks installed container engines through their Docker API.
 - The Docker Engine API on `~/.hafen/run/docker.sock`: `docker version` and `docker info` work
   against `hafend`, and so do the image commands: `docker login`, `docker pull` (Docker Hub and
-  private registries), `docker save`, `docker load`, `docker images` (with Docker's sizes),
-  `docker image inspect`, `docker tag` and `docker rmi`. The container commands work as well:
+  private registries), `docker save`, `docker load`, `docker import` (a root file system
+  tarball from a file, stdin or a URL; plain, gzip, zstd, xz or bzip2; with `--change` and
+  `--message`), `docker images` (with Docker's sizes), `docker image inspect`, `docker tag`
+  and `docker rmi`. The container commands work as well:
   `docker run` (also `-it` with a terminal and `-d`, and `--restart` with every restart policy),
   `docker start -a`, `docker stop`, `docker kill`, `docker restart`, `docker wait`,
   `docker inspect`, `docker ps`, `docker rm`, `docker rename`, `docker update --restart`,
@@ -52,7 +54,7 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 
 - An installer or Homebrew cask.
 - The rest of the Docker Engine API: `docker cp`, `docker stats`,
-  `docker push`, `docker import`, `docker pull --all-tags`.
+  `docker push`, `docker pull --all-tags`.
 - IPv6 container networks, local domains, Kubernetes, the desktop app and the MCP server.
 
 ## Planned for v1.0

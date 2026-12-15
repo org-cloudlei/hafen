@@ -15,8 +15,11 @@
 //!   its content (manifest, configuration, compressed layers) plus its unpacked size (the usage
 //!   of its snapshots in the snapshotter); `docker inspect` reports the content only.
 //! - **Save:** the archive is written from the content store ([`save`]).
+//! - **Import:** a root file system tarball becomes a one-layer image, digested and unpacked by
+//!   containerd ([`import`]).
 //! - **Login:** credentials are checked by containerd's registry client in the guest ([`login`]).
 
+mod import;
 mod load;
 mod login;
 mod oci;
@@ -30,9 +33,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::images::types::{GraphDriver, ImageMetadata, RootFs};
 use crate::images::{
-    Archive, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary, LoginRequest,
-    ManifestImageData, ManifestSize, ManifestSummary, OciDescriptor, OciPlatform, Platform,
-    PullRequest, PullStream, Reference, SaveStream, UnpackedSize,
+    Archive, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary, ImportRequest,
+    LoginRequest, ManifestImageData, ManifestSize, ManifestSummary, OciDescriptor, OciPlatform,
+    Platform, PullRequest, PullStream, Reference, SaveStream, UnpackedSize,
 };
 use hafen_containerd::Containerd;
 use hafen_containerd::services::containers::v1::ListContainersRequest;
@@ -541,7 +544,7 @@ impl ContainerdImages {
             repo_tags,
             repo_digests,
             parent: String::new(),
-            comment: config.comment.clone(),
+            comment: config.comment().to_owned(),
             created: config.created.clone(),
             docker_version: config.docker_version.clone(),
             author: config.author.clone(),
@@ -640,13 +643,18 @@ impl ContainerdImages {
 
     async fn tag_image(&self, source: &str, target: Reference) -> Result<(), ImageError> {
         let (found, _) = self.find(source).await?;
-        let image = Image {
+        self.put(Image {
             name: target.to_string(),
             labels: HashMap::new(),
             target: found[0].image.target.clone(),
             created_at: None,
             updated_at: None,
-        };
+        })
+        .await
+    }
+
+    /// Creates the image record, or points the existing one of that name at the new target.
+    async fn put(&self, image: Image) -> Result<(), ImageError> {
         let created = self
             .containerd
             .images()
@@ -680,6 +688,10 @@ impl ImageStore for ContainerdImages {
 
     fn load(&self, archive: Archive) -> PullStream {
         load::start(self.clone(), archive)
+    }
+
+    fn import(&self, request: ImportRequest) -> PullStream {
+        import::start(self.clone(), request)
     }
 
     async fn list(&self) -> Result<Vec<ImageSummary>, ImageError> {
