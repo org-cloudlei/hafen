@@ -23,6 +23,9 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
   `docker logs` (with `-f`, `--since`, `--until`, `--tail` and `-t`), `docker exec` (also `-it`,
   `-u`, `-e`, `-w`) and `docker attach` with the detach keys (`ctrl-p ctrl-q`). Container logs
   are kept in Docker's `json-file` format under `~/.hafen/containers`.
+  [Volumes, bind mounts and tmpfs mounts](../../reference/file-sharing/#volumes-bind-mounts-and-tmpfs)
+  work too: `-v`, `--mount`, `--tmpfs`, `--volumes-from` and `docker volume create`, `ls`,
+  `inspect`, `rm` and `prune`.
 - [File sharing](../../reference/file-sharing/): `hafend` shares `/Users` with its VM over
   virtiofs and forwards file changes from the Mac as inotify events.
 - [Storage](../../reference/storage/): images and containerd's data live on a sparse data disk
@@ -34,7 +37,7 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 ## Not available yet
 
 - An installer or Homebrew cask.
-- The rest of the Docker Engine API: networks, volumes, `docker cp`, `docker stats`,
+- The rest of the Docker Engine API: networks, `docker cp`, `docker stats`,
   `docker push`, `docker import`, `docker pull --all-tags`.
 - Networking, local domains, Kubernetes, the desktop app and the MCP server.
 

@@ -25,6 +25,7 @@ use hafen_api::v1::system_service_server::{SystemService, SystemServiceServer};
 use hafen_api::v1::{GetInfoRequest, GetInfoResponse, VmState};
 use hafen_api_docker::containerd::ContainerdRuntime;
 use hafen_api_docker::containerd::images::ContainerdImages;
+use hafen_api_docker::volumes::host::SharedDir;
 use hafen_api_docker::{Api as DockerApi, Engine as DockerEngine, SystemState};
 use hafen_containerd::Containerd;
 use hafen_core::host::Host;
@@ -458,6 +459,26 @@ fn spawn_vm(
     )
 }
 
+/// CPUs and memory bytes of the VM, for `docker info`; zero without one.
+fn vm_resources(vm_files: Option<&VmFiles>) -> (u32, u64) {
+    vm_files.map_or((0, 0), |files| {
+        let config = vm_config(files);
+        (config.cpus, config.memory_bytes())
+    })
+}
+
+/// The directories bind mounts may use: the VM's shares, at the same path in the guest.
+fn shared_dirs(vm_files: Option<&VmFiles>) -> Vec<SharedDir> {
+    vm_files
+        .into_iter()
+        .flat_map(|files| &files.shares)
+        .map(|share| SharedDir {
+            path: share.path.clone(),
+            read_only: share.read_only,
+        })
+        .collect()
+}
+
 async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     let args = Args::parse();
     tracing_subscriber::fmt()
@@ -512,10 +533,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         host,
         Docker {
             vm: vm_status_rx.clone(),
-            resources: vm_files.as_ref().map_or((0, 0), |files| {
-                let config = vm_config(files);
-                (config.cpus, config.memory_bytes())
-            }),
+            resources: vm_resources(vm_files.as_ref()),
         },
         ContainerdRuntime::new(containerd.clone(), guest_link.clone()),
     )
@@ -523,7 +541,8 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     .with_images(ContainerdImages::new(
         containerd.clone(),
         args.insecure_registries.clone(),
-    ));
+    ))
+    .with_shares(shared_dirs(vm_files.as_ref()));
     let info_link = guest_link.clone();
     let supervisor = vm_files.map(|files| spawn_vm(files, &args, vm_status, guest_link));
 

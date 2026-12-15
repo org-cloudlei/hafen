@@ -50,6 +50,9 @@ use self::runtime::{
 };
 use self::stdio::{LogState, Streams};
 use crate::query::{Filters, Query};
+use crate::volumes::host::Shares;
+use crate::volumes::mounts::{self, MountPoint, MountType};
+use crate::volumes::{self, Volumes};
 
 /// Stop timeout when neither the request nor the container sets one (Moby's default).
 const DEFAULT_STOP_TIMEOUT: i64 = 10;
@@ -88,10 +91,36 @@ pub enum Error {
     Internal(String),
 }
 
+impl From<volumes::Error> for Error {
+    fn from(error: volumes::Error) -> Self {
+        match error {
+            volumes::Error::Conflict(message) => Self::Conflict(message),
+            volumes::Error::Internal(message) => Self::Internal(message),
+            volumes::Error::NotFound(message) | volumes::Error::InvalidParameter(message) => {
+                Self::InvalidParameter(message)
+            }
+        }
+    }
+}
+
 impl From<RuntimeError> for Error {
     fn from(error: RuntimeError) -> Self {
         Self::Internal(error.to_string())
     }
+}
+
+/// The name a client asked for in `POST /containers/create`, with its leading `/`.
+fn requested_name(name: Option<&str>) -> Result<Option<String>, Error> {
+    let Some(raw) = name.filter(|name| !name.is_empty()) else {
+        return Ok(None);
+    };
+    let bare = raw.strip_prefix('/').unwrap_or(raw);
+    if !names::is_valid_name(bare) {
+        return Err(Error::InvalidParameter(format!(
+            "Invalid container name ({raw}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"
+        )));
+    }
+    Ok(Some(format!("/{bare}")))
 }
 
 fn internal(error: &std::io::Error) -> Error {
@@ -207,6 +236,8 @@ pub(crate) struct Record {
     log_config: LogConfig,
     /// The `json-file` log; `None` with the `none` driver.
     log_path: Option<PathBuf>,
+    /// Binds, volumes and tmpfs mounts, resolved at create.
+    mounts: Vec<MountPoint>,
 }
 
 #[derive(Debug)]
@@ -316,6 +347,9 @@ pub struct Containers<R> {
     execs: Mutex<HashMap<String, Arc<Exec>>>,
     /// Per-container directories (logs) live in here.
     dir: PathBuf,
+    volumes: Volumes<R>,
+    /// The Mac directories bind mounts may use.
+    shares: Mutex<Arc<Shares>>,
 }
 
 /// What [`Containers::attach`] connects.
@@ -352,17 +386,105 @@ impl<R: ContainerRuntime> Containers<R> {
     /// Containers whose directories (logs) live in `dir`.
     #[must_use]
     pub fn new(runtime: R, dir: PathBuf) -> Arc<Self> {
+        let runtime = Arc::new(runtime);
         Arc::new(Self {
-            runtime: Arc::new(runtime),
+            volumes: Volumes::new(Arc::clone(&runtime)),
+            runtime,
             index: Mutex::new(Index::default()),
             execs: Mutex::new(HashMap::new()),
             dir,
+            shares: Mutex::new(Arc::new(Shares::default())),
         })
     }
 
     /// Puts the per-container directories into `dir` from now on.
     pub(crate) fn set_dir(&mut self, dir: PathBuf) {
         self.dir = dir;
+    }
+
+    /// The volumes the containers use.
+    pub fn volumes(&self) -> &Volumes<R> {
+        &self.volumes
+    }
+
+    /// Bind mounts may use the Mac paths in `shares` from now on.
+    pub fn set_shares(&self, shares: Shares) {
+        *self
+            .shares
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(shares);
+    }
+
+    fn shares(&self) -> Arc<Shares> {
+        Arc::clone(
+            &self
+                .shares
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Resolves the mounts of new container `id`: `--volumes-from`, its own mounts and anonymous
+    /// volumes for `Config.Volumes` ([`Volumes::attach`]).
+    async fn attach_mounts(
+        &self,
+        id: &str,
+        config: &Config,
+        host_config: &HostConfig,
+        requested: Vec<MountPoint>,
+    ) -> Result<Vec<MountPoint>, Error> {
+        let inherited = self.volumes_from(host_config)?;
+        let config_volumes: Vec<String> = config
+            .volumes
+            .iter()
+            .flat_map(|volumes| volumes.keys().cloned())
+            .collect();
+        let volume_driver = host_config
+            .extra
+            .get("VolumeDriver")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mounts = self
+            .volumes
+            .attach(
+                id,
+                inherited,
+                requested,
+                &config_volumes,
+                volume_driver,
+                &self.shares(),
+            )
+            .await?;
+        Ok(mounts)
+    }
+
+    /// The mounts `--volumes-from` copies from other containers (not their tmpfs mounts), each
+    /// read-only if asked or if it was.
+    fn volumes_from(&self, host: &HostConfig) -> Result<Vec<MountPoint>, Error> {
+        let specs: Vec<String> = match host.extra.get("VolumesFrom") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                Error::InvalidParameter(format!("invalid VolumesFrom: {error}"))
+            })?,
+        };
+        let mut inherited = Vec::new();
+        for spec in &specs {
+            let (reference, writable) =
+                mounts::parse_volumes_from(spec).map_err(Error::InvalidParameter)?;
+            let source = self.get(reference)?;
+            for point in &source.record.mounts {
+                if point.kind == MountType::Tmpfs {
+                    continue;
+                }
+                let mut point = point.clone();
+                point.rw = point.rw && writable;
+                point.copy_data = false;
+                point.create_source = true;
+                inherited.retain(|p: &MountPoint| p.destination != point.destination);
+                inherited.push(point);
+            }
+        }
+        Ok(inherited)
     }
 
     fn execs(&self) -> MutexGuard<'_, HashMap<String, Arc<Exec>>> {
@@ -468,23 +590,8 @@ impl<R: ContainerRuntime> Containers<R> {
         host_config.validate_and_default().map_err(invalid)?;
         let (log_config, log_warning) =
             LogConfig::resolve(&mut host_config.extra).map_err(Error::InvalidParameter)?;
-        let name = match name.filter(|name| !name.is_empty()) {
-            None => None,
-            Some(raw) => {
-                let bare = raw.strip_prefix('/').unwrap_or(raw);
-                if !names::is_valid_name(bare) {
-                    return Err(Error::InvalidParameter(format!(
-                        "Invalid container name ({raw}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"
-                    )));
-                }
-                Some(format!("/{bare}"))
-            }
-        };
-        if !host_config.binds.is_empty() || !host_config.mounts.is_empty() {
-            return Err(Error::InvalidParameter(
-                "bind mounts and volumes are not supported by Hafen yet".to_owned(),
-            ));
-        }
+        let requested = mounts::parse(&host_config).map_err(Error::InvalidParameter)?;
+        let name = requested_name(name)?;
         if config.image.is_empty() {
             return Err(Error::InvalidParameter(
                 "config.Image cannot be empty".to_owned(),
@@ -503,7 +610,7 @@ impl<R: ContainerRuntime> Containers<R> {
         }
         let mut warnings = warnings(&host_config);
         warnings.extend(log_warning);
-        let spec = spec::build(&spec::SpecInput {
+        let mut spec = spec::build(&spec::SpecInput {
             id: &id,
             config: &config,
             host_config: &host_config,
@@ -513,16 +620,18 @@ impl<R: ContainerRuntime> Containers<R> {
         })
         .map_err(|error| Error::InvalidParameter(error.to_string()))?;
         let name = self.reserve_name(name, &id)?;
-        let log_path = match self.prepare_logs(&id, log_config) {
-            Ok(path) => path,
+        let (log_path, mounts) = match self
+            .prepare_storage(&id, log_config, &config, &host_config, requested)
+            .await
+        {
+            Ok(prepared) => prepared,
             Err(error) => {
                 self.index().names.remove(&name);
-                return Err(Error::Internal(format!(
-                    "cannot create the container's log: {error}"
-                )));
+                return Err(error);
             }
         };
 
+        mounts::apply(&mut spec, &mounts);
         let request = CreateRequest {
             id: id.clone(),
             image_reference: config.image.clone(),
@@ -530,10 +639,24 @@ impl<R: ContainerRuntime> Containers<R> {
             spec,
             labels: config.labels.clone(),
         };
-        if let Err(error) = self.runtime.create(request).await {
+        let created = match self.runtime.create(request).await {
+            Ok(()) => self
+                .volumes
+                .copy_up(&id, &mounts)
+                .await
+                .map_err(Error::from),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = created {
+            if let Err(error) = self.runtime.remove(&id).await
+                && !matches!(error, RuntimeError::NotFound(_))
+            {
+                tracing::warn!(container = %id, %error, "cannot remove the failed container");
+            }
+            self.volumes.detach(&id, &mounts, true).await;
             self.index().names.remove(&name);
             logs::remove(&self.dir.join(&id));
-            return Err(error.into());
+            return Err(error);
         }
         let streams = Streams::new(log_path.clone().map(|path| (path, log_config)));
 
@@ -549,6 +672,7 @@ impl<R: ContainerRuntime> Containers<R> {
                 image_id: image.id,
                 log_config,
                 log_path,
+                mounts,
             },
             state: watch::Sender::new(state),
             ops: tokio::sync::Mutex::new(()),
@@ -575,6 +699,28 @@ impl<R: ContainerRuntime> Containers<R> {
             Status::Created | Status::Exited => {
                 container.reset_restarts();
                 self.start_locked(&container).await
+            }
+        }
+    }
+
+    /// Creates new container `id`'s log and resolves its mounts ([`Self::attach_mounts`]); on
+    /// failure nothing is left behind.
+    async fn prepare_storage(
+        &self,
+        id: &str,
+        log_config: LogConfig,
+        config: &Config,
+        host_config: &HostConfig,
+        requested: Vec<MountPoint>,
+    ) -> Result<(Option<PathBuf>, Vec<MountPoint>), Error> {
+        let log_path = self.prepare_logs(id, log_config).map_err(|error| {
+            Error::Internal(format!("cannot create the container's log: {error}"))
+        })?;
+        match self.attach_mounts(id, config, host_config, requested).await {
+            Ok(mounts) => Ok((log_path, mounts)),
+            Err(error) => {
+                logs::remove(&self.dir.join(id));
+                Err(error)
             }
         }
     }
@@ -746,7 +892,7 @@ impl<R: ContainerRuntime> Containers<R> {
             let state = container.state();
             if !state.running()
                 && !state.removed
-                && let Err(error) = self.remove_locked(&container).await
+                && let Err(error) = self.remove_locked(&container, true).await
             {
                 tracing::warn!(container = %id, %error, "auto-remove failed");
             }
@@ -946,8 +1092,14 @@ impl<R: ContainerRuntime> Containers<R> {
         self.start_locked(&container).await
     }
 
-    /// `DELETE /containers/{id}`; `force` kills a running container first.
-    pub async fn remove(&self, reference: &str, force: bool) -> Result<(), Error> {
+    /// `DELETE /containers/{id}`; `force` kills a running container first, `remove_volumes`
+    /// removes its anonymous volumes (`docker rm -v`).
+    pub async fn remove(
+        &self,
+        reference: &str,
+        force: bool,
+        remove_volumes: bool,
+    ) -> Result<(), Error> {
         let container = self.get(reference)?;
         let _ops = container.ops.lock().await;
         let state = container.state();
@@ -981,10 +1133,14 @@ impl<R: ContainerRuntime> Containers<R> {
                 )));
             }
         }
-        self.remove_locked(&container).await
+        self.remove_locked(&container, remove_volumes).await
     }
 
-    async fn remove_locked(&self, container: &Container) -> Result<(), Error> {
+    async fn remove_locked(
+        &self,
+        container: &Container,
+        remove_volumes: bool,
+    ) -> Result<(), Error> {
         container
             .state
             .send_modify(|state| state.status = Status::Removing);
@@ -1009,6 +1165,9 @@ impl<R: ContainerRuntime> Containers<R> {
         self.execs()
             .retain(|_, exec| exec.container_id != container.id());
         logs::remove(&self.dir.join(container.id()));
+        self.volumes
+            .detach(container.id(), &container.record.mounts, remove_volumes)
+            .await;
         container.state.send_modify(|state| state.removed = true);
         tracing::info!(container = %container.id(), "removed");
         Ok(())

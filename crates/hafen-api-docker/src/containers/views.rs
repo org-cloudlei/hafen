@@ -125,7 +125,7 @@ pub(super) fn inspect(
         "ExecIDs": exec_ids,
         "HostConfig": record.host_config,
         "GraphDriver": {"Data": null, "Name": DRIVER},
-        "Mounts": [],
+        "Mounts": mounts(record),
         "Config": record.config,
         "NetworkSettings": {
             "Bridge": "",
@@ -173,10 +173,11 @@ pub(super) struct ListOptions {
 
 const FILTERS: &[&str] = &[
     "ancestor", "before", "exited", "health", "id", "is-task", "label", "name", "since", "status",
+    "volume",
 ];
 
-/// Filters Moby knows but Hafen cannot answer yet (networks, volumes, ports).
-const UNSUPPORTED_FILTERS: &[&str] = &["expose", "isolation", "network", "publish", "volume"];
+/// Filters Moby knows but Hafen cannot answer yet (networks, ports).
+const UNSUPPORTED_FILTERS: &[&str] = &["expose", "isolation", "network", "publish"];
 
 const STATUSES: &[&str] = &[
     "created",
@@ -270,6 +271,12 @@ fn matches_filters(record: &Record, state: &State, filters: &Filters, exited: &[
         && any("ancestor", &|v| ancestor_matches(v, record))
         && any("health", &|v| v == "none")
         && any("is-task", &|v| v == "false")
+        && any("volume", &|v| {
+            record
+                .mounts
+                .iter()
+                .any(|m| m.shown && (m.name == v || m.destination == v))
+        })
         && (exited.is_empty()
             || (state.status == Status::Exited
                 && state.started_at.is_some()
@@ -315,6 +322,13 @@ fn ancestor_matches(filter: &str, record: &Record) -> bool {
         })
 }
 
+/// `Mounts`: the container's mount points as Docker shows them, by destination.
+fn mounts(record: &Record) -> Vec<Value> {
+    let mut points: Vec<_> = record.mounts.iter().filter(|m| m.shown).collect();
+    points.sort_by(|a, b| a.destination.cmp(&b.destination));
+    points.iter().map(|m| m.api()).collect()
+}
+
 /// One entry of `GET /containers/json`.
 fn summary(record: &Record, state: &State, size: bool, now: SystemTime) -> Value {
     let created = record
@@ -335,7 +349,7 @@ fn summary(record: &Record, state: &State, size: bool, now: SystemTime) -> Value
         "Status": status_text(state, now),
         "HostConfig": {"NetworkMode": record.host_config.network_mode},
         "NetworkSettings": {"Networks": {}},
-        "Mounts": [],
+        "Mounts": mounts(record),
     });
     if size {
         body["SizeRw"] = json!(0);

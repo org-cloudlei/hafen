@@ -5,8 +5,9 @@
 //! endpoints (`/_ping`, `/version`, `/info`, with API version negotiation, [`version`]) and the
 //! container lifecycle ([`containers`]: create, start, stop, kill, restart, wait, inspect, list,
 //! remove, update of the restart policy, which it applies: [`containers::restart`]), the standard
-//! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]) and images
-//! ([`images`]). Everything else is a Docker-style `404`.
+//! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]), images
+//! ([`images`]) and volumes ([`volumes`]: named, anonymous, bind mounts of shared Mac paths,
+//! tmpfs). Everything else is a Docker-style `404`.
 //!
 //! [`Api`] maps a request to a response; only the container operations reach out, through the
 //! [`ContainerRuntime`] trait, so routing and JSON shapes are tested with a fake runtime.
@@ -27,6 +28,7 @@ pub mod stdcopy;
 mod streaming;
 pub mod types;
 pub mod version;
+pub mod volumes;
 
 mod serde_util;
 mod time;
@@ -58,6 +60,7 @@ use crate::types::{
     RegistryConfig, SwarmInfo, Version,
 };
 use crate::version::{MAX_VERSION, MIN_VERSION};
+use crate::volumes::host::{SharedDir, Shares};
 
 /// Response type of the API.
 pub type ApiResponse = Response<ApiBody>;
@@ -262,6 +265,14 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
         self
     }
 
+    /// Bind mounts may use the Mac paths in `shares`, the directories shared with the VM (none
+    /// by default).
+    #[must_use]
+    pub fn with_shares(self, shares: impl IntoIterator<Item = SharedDir>) -> Self {
+        self.containers.set_shares(Shares::new(shares));
+        self
+    }
+
     /// Answers a request.
     pub async fn handle(&self, request: ApiRequest) -> ApiResponse {
         let mut response = self.route(&request).await;
@@ -285,6 +296,9 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
         }
         if let Some(route) = images::Route::parse(&request.method, path) {
             return images::api::handle(&self.images, route, request).await;
+        }
+        if let Some(route) = volumes::api::Route::parse(&request.method, path) {
+            return volumes::api::handle(self.containers.volumes(), route, request).await;
         }
         let Some(endpoint) = Endpoint::parse(path) else {
             return error_response(StatusCode::NOT_FOUND, "page not found".to_owned());
@@ -318,7 +332,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
                 .map(|body| json_response(StatusCode::OK, &body)),
             Endpoint::Container(id) => self
                 .containers
-                .remove(id, query.bool("force"))
+                .remove(id, query.bool("force"), query.bool("v"))
                 .await
                 .map(|()| no_content()),
             Endpoint::ContainerAction(id, action) => {

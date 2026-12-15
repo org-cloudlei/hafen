@@ -8,9 +8,9 @@
 //!
 //! [`GuestLink`] is how the handle finds the VM: the supervisor ([`crate::vm`]) attaches the VM
 //! when it is running and detaches it when it stops. It also serves the Docker API's other
-//! guest needs ([`Guest`]): reading files from container root file systems (one control
-//! connection per request) and connecting containers' standard streams ([`STDIO_PORT`], one
-//! connection per process).
+//! guest needs ([`Guest`]): reading files from container root file systems and copying image
+//! content into new volumes (one control connection per request), and connecting containers'
+//! standard streams ([`STDIO_PORT`], one connection per process).
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -94,23 +94,31 @@ impl GuestLink {
 /// How long reading root file system files may take, handshake included.
 const READ_FILES_TIMEOUT: Duration = Duration::from_secs(10);
 
-impl Guest for GuestLink {
-    async fn read_rootfs_files(
+/// How long copying image content into a new volume may take: content of any size, but
+/// `docker create` waits for it.
+const COPY_UP_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn rootfs_mounts(mounts: Vec<Mount>) -> Vec<RootfsMount> {
+    mounts
+        .into_iter()
+        .map(|mount| RootfsMount {
+            r#type: mount.r#type,
+            source: mount.source,
+            options: mount.options,
+        })
+        .collect()
+}
+
+impl GuestLink {
+    /// Runs `call` on a new control connection to the guest, on tokio's blocking pool.
+    async fn control<T: Send + 'static>(
         &self,
-        mounts: Vec<Mount>,
-        paths: Vec<String>,
-    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        timeout: Duration,
+        call: impl FnOnce(&mut ControlClient<VsockStream>) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
         let vm = self
             .current()
             .ok_or_else(|| "the VM is not running".to_owned())?;
-        let mounts = mounts
-            .into_iter()
-            .map(|mount| RootfsMount {
-                r#type: mount.r#type,
-                source: mount.source,
-                options: mount.options,
-            })
-            .collect();
         tokio::task::spawn_blocking(move || {
             let stream = vm
                 .connect_port(CONTROL_PORT)
@@ -118,14 +126,43 @@ impl Guest for GuestLink {
             let mut client = ControlClient::handshake(stream, READ_FILES_TIMEOUT)
                 .map_err(|error| format!("cannot reach the guest: {error}"))?;
             client
-                .set_request_timeout(READ_FILES_TIMEOUT)
+                .set_request_timeout(timeout)
                 .map_err(|error| error.to_string())?;
+            call(&mut client)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+impl Guest for GuestLink {
+    async fn read_rootfs_files(
+        &self,
+        mounts: Vec<Mount>,
+        paths: Vec<String>,
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        let mounts = rootfs_mounts(mounts);
+        self.control(READ_FILES_TIMEOUT, move |client| {
             client
                 .read_rootfs_files(mounts, paths)
                 .map_err(|error| format!("the guest cannot read the root file system: {error}"))
         })
         .await
-        .map_err(|error| error.to_string())?
+    }
+
+    async fn copy_up(
+        &self,
+        mounts: Vec<Mount>,
+        path: String,
+        target: String,
+    ) -> Result<bool, String> {
+        let mounts = rootfs_mounts(mounts);
+        self.control(COPY_UP_TIMEOUT, move |client| {
+            client
+                .copy_up(mounts, path, target)
+                .map_err(|error| format!("the guest cannot copy the image content: {error}"))
+        })
+        .await
     }
 
     async fn connect_stdio(&self) -> Result<UnixStream, String> {

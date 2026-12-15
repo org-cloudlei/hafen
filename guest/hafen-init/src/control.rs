@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use hafen_guest_api::PROTOCOL_VERSION;
 use hafen_guest_api::v1::{
-    self, AddPortMappingsRequest, AddPortMappingsResponse, DataDiskStatus, Error, ErrorCode,
-    GetInfoResponse, GuestMessage, Hello, HostMessage, IpFamily, ListPortMappingsResponse,
-    MountSharesResponse, NotifyFileChangesResponse, PingResponse, PortProtocol,
-    ReadRootfsFilesRequest, ReadRootfsFilesResponse, RemovePortMappingsRequest,
+    self, AddPortMappingsRequest, AddPortMappingsResponse, CopyUpRequest, CopyUpResponse,
+    DataDiskStatus, Error, ErrorCode, GetInfoResponse, GuestMessage, Hello, HostMessage, IpFamily,
+    ListPortMappingsResponse, MountSharesResponse, NotifyFileChangesResponse, PingResponse,
+    PortProtocol, ReadRootfsFilesRequest, ReadRootfsFilesResponse, RemovePortMappingsRequest,
     RemovePortMappingsResponse, Response, RootfsFile, ServiceStatus, ShutdownResponse,
     guest_message, host_message, request, response,
 };
 
+use crate::copyup;
 use crate::ports::{self, Family, Firewall, PortError, PortForwarding, Protocol, Selector};
 use crate::rootfs::{self, ReadError};
 use crate::shares::{Mounter, ShareError, Shares};
@@ -59,9 +60,9 @@ pub fn hello() -> GuestMessage {
 
 /// Handles one message from the host.
 ///
-/// `info` is called only for `GetInfo`; port requests change `ports`, share requests `shares`.
-/// `info` is called only for `GetInfo`; port requests change `ports`; `read_rootfs` reads the
-/// files of a checked `ReadRootfsFiles` request ([`rootfs::read`] in the guest).
+/// `info` is called only for `GetInfo`; port requests change `ports`, share requests `shares`;
+/// `read_rootfs` reads the files of a checked `ReadRootfsFiles` request ([`rootfs::read`] in the
+/// guest) and `copy_up` copies for a checked `CopyUp` request (`copyup::copy`).
 ///
 /// Returns `None` for messages that carry no request (an envelope variant from a newer host):
 /// there is no request id to answer, so they are ignored.
@@ -71,6 +72,7 @@ pub fn handle(
     ports: &mut PortForwarding<impl Firewall>,
     shares: &mut Shares<impl Mounter>,
     read_rootfs: impl FnOnce(&rootfs::Plan) -> Result<Vec<RootfsFile>, ReadError>,
+    copy_up: impl FnOnce(&copyup::Plan) -> Result<bool, ReadError>,
 ) -> Option<Handled> {
     let host_message::Message::Request(request) = message.message?;
     let id = request.id;
@@ -122,6 +124,7 @@ pub fn handle(
             None,
         ),
         Some(request::Kind::ReadRootfsFiles(read)) => (read_rootfs_files(&read, read_rootfs), None),
+        Some(request::Kind::CopyUp(copy)) => (copy_up_kind(&copy, copy_up), None),
         None => (
             error(
                 ErrorCode::Unsupported,
@@ -155,6 +158,20 @@ fn read_rootfs_files(
             error(ErrorCode::Invalid, &too_large.to_string())
         }
         Err(ReadError::System(message)) => error(ErrorCode::Internal, &message),
+    }
+}
+
+fn copy_up_kind(
+    request: &CopyUpRequest,
+    copy: impl FnOnce(&copyup::Plan) -> Result<bool, ReadError>,
+) -> response::Kind {
+    let plan = match copyup::plan(request) {
+        Ok(plan) => plan,
+        Err(message) => return error(ErrorCode::Invalid, &message),
+    };
+    match copy(&plan) {
+        Ok(copied) => response::Kind::CopyUp(CopyUpResponse { copied }),
+        Err(failed) => error(ErrorCode::Internal, &failed.to_string()),
     }
 }
 
@@ -353,6 +370,7 @@ mod tests {
             ports,
             &mut no_shares(),
             no_rootfs,
+            no_copy_up,
         )
         .expect("reply");
         assert_eq!(handled.shutdown, None);
@@ -416,6 +434,10 @@ mod tests {
         panic!("the root file system must only be read for ReadRootfsFiles")
     }
 
+    fn no_copy_up(_: &copyup::Plan) -> Result<bool, ReadError> {
+        panic!("nothing must be copied but for CopyUp")
+    }
+
     fn no_info() -> GuestInfo {
         panic!("info must only be collected for GetInfo")
     }
@@ -445,6 +467,7 @@ mod tests {
             &mut no_ports(),
             &mut no_shares(),
             no_rootfs,
+            no_copy_up,
         )
         .expect("reply");
         assert_eq!(
@@ -462,6 +485,7 @@ mod tests {
             &mut no_ports(),
             &mut no_shares(),
             no_rootfs,
+            no_copy_up,
         )
         .expect("reply");
         assert_eq!(
@@ -493,6 +517,7 @@ mod tests {
             &mut no_ports(),
             &mut no_shares(),
             no_rootfs,
+            no_copy_up,
         )
         .expect("reply");
         assert_eq!(
@@ -516,6 +541,7 @@ mod tests {
             &mut no_ports(),
             &mut no_shares(),
             no_rootfs,
+            no_copy_up,
         )
         .expect("reply");
         let response::Kind::Error(error) = response_kind(&handled, 5) else {
@@ -560,6 +586,7 @@ mod tests {
                     })
                     .collect())
             },
+            no_copy_up,
         )
         .expect("reply");
         let response::Kind::ReadRootfsFiles(read) = response_kind(&handled, 3) else {
@@ -579,6 +606,7 @@ mod tests {
             &mut no_ports(),
             &mut no_shares(),
             no_rootfs,
+            no_copy_up,
         )
         .expect("reply");
         assert_eq!(error_code(response_kind(&invalid, 3)), ErrorCode::Invalid);
@@ -588,6 +616,7 @@ mod tests {
             &mut no_ports(),
             &mut no_shares(),
             |_| Err(ReadError::TooLarge { path: "/a".into() }),
+            no_copy_up,
         )
         .expect("reply");
         assert_eq!(error_code(response_kind(&too_large, 3)), ErrorCode::Invalid);
@@ -597,9 +626,66 @@ mod tests {
             &mut no_ports(),
             &mut no_shares(),
             |_| Err(ReadError::System("mount failed: EPERM".into())),
+            no_copy_up,
         )
         .expect("reply");
         assert_eq!(error_code(response_kind(&failed, 3)), ErrorCode::Internal);
+    }
+
+    fn copy_request(path: &str) -> HostMessage {
+        request(
+            4,
+            Some(request::Kind::CopyUp(CopyUpRequest {
+                mounts: vec![v1::RootfsMount {
+                    r#type: "bind".into(),
+                    source: "/snapshots/1/fs".into(),
+                    options: vec!["rbind".into()],
+                }],
+                path: path.to_owned(),
+                target: "/snapshots/7/fs".to_owned(),
+            })),
+        )
+    }
+
+    #[test]
+    fn copies_up_through_the_copier() {
+        let handled = handle(
+            copy_request("/var/lib/data"),
+            no_info,
+            &mut no_ports(),
+            &mut no_shares(),
+            no_rootfs,
+            |plan| {
+                assert_eq!(plan.path, "var/lib/data");
+                assert_eq!(plan.target, "/snapshots/7/fs");
+                Ok(true)
+            },
+        )
+        .expect("reply");
+        assert_eq!(
+            response_kind(&handled, 4),
+            &response::Kind::CopyUp(CopyUpResponse { copied: true })
+        );
+        let invalid = handle(
+            copy_request("data"),
+            no_info,
+            &mut no_ports(),
+            &mut no_shares(),
+            no_rootfs,
+            no_copy_up,
+        )
+        .expect("reply");
+        assert_eq!(error_code(response_kind(&invalid, 4)), ErrorCode::Invalid);
+        let failed = handle(
+            copy_request("/data"),
+            no_info,
+            &mut no_ports(),
+            &mut no_shares(),
+            no_rootfs,
+            |_| Err(ReadError::System("ENOSPC".into())),
+        )
+        .expect("reply");
+        assert_eq!(error_code(response_kind(&failed, 4)), ErrorCode::Internal);
     }
 
     #[test]
@@ -610,7 +696,8 @@ mod tests {
                 no_info,
                 &mut no_ports(),
                 &mut no_shares(),
-                no_rootfs
+                no_rootfs,
+                no_copy_up
             ),
             None
         );
@@ -787,6 +874,7 @@ mod tests {
                 &mut no_ports(),
                 &mut shares,
                 no_rootfs,
+                no_copy_up,
             )
             .expect("reply");
             response_kind(&handled, 3).clone()

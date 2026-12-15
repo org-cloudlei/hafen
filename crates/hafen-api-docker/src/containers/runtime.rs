@@ -29,12 +29,15 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use super::user::ProcessUser;
+use crate::volumes::runtime::VolumeRuntime;
 
 /// The container runtime in the guest.
 ///
 /// Every method may be called concurrently for different containers. Errors are reported to the
 /// Docker client as they are, so their text should say what failed.
-pub trait ContainerRuntime: Send + Sync + 'static {
+///
+/// Volumes live in the guest, too ([`VolumeRuntime`]).
+pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
     /// Looks up a local image by reference (`alpine`, `alpine:3.21`, `docker.io/library/alpine`,
     /// `sha256:…` or an ID prefix, as Docker resolves them). `None` if there is no such image.
     fn image(

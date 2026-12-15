@@ -13,11 +13,15 @@
 //! `STDIO_PORT` ([`Guest::connect_stdio`], [`stdio`]), which creates the FIFOs and relays them;
 //! their paths go into `tasks.Create`/`tasks.Exec`. containerd's streaming service is not
 //! involved: the shim only speaks FIFOs (or log binaries) to its clients.
+//!
+//! Volumes are snapshots without a parent ([`volumes`]); `hafen-init` copies image content into
+//! new ones (`CopyUp`).
 
 pub mod image;
 pub mod images;
 pub mod reference;
 pub mod stdio;
+mod volumes;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -79,6 +83,15 @@ pub trait Guest: Send + Sync + 'static {
     /// A new connection to `hafen-init`'s `STDIO_PORT`, for one process's standard streams. The
     /// error text is shown to the client.
     fn connect_stdio(&self) -> impl Future<Output = Result<tokio::net::UnixStream, String>> + Send;
+
+    /// Copies directory `path` of the root file system that `mounts` make up into the guest
+    /// directory `target` if that is empty (`hafen-init`'s `CopyUp`). Returns whether it copied.
+    fn copy_up(
+        &self,
+        mounts: Vec<Mount>,
+        path: String,
+        target: String,
+    ) -> impl Future<Output = Result<bool, String>> + Send;
 }
 
 /// Containers on containerd.

@@ -61,7 +61,8 @@ pub fn plan(request: &ReadRootfsFilesRequest) -> Result<Plan, String> {
     })
 }
 
-fn view(mount: &RootfsMount) -> Result<View, String> {
+/// The read-only view of a root file system mount; the error text is for the host.
+pub(crate) fn view(mount: &RootfsMount) -> Result<View, String> {
     let absolute = |dir: &str| dir.starts_with('/') && !dir.contains(['\0', ',']);
     match mount.r#type.as_str() {
         "bind" | "rbind" if absolute(&mount.source) => Ok(View::Directory(mount.source.clone())),
@@ -115,7 +116,7 @@ pub enum ReadError {
 }
 
 #[cfg(target_os = "linux")]
-pub use self::linux::read;
+pub use self::linux::{read, with_view};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -137,8 +138,17 @@ mod linux {
     /// Reads the planned files: `None` content for a path that is missing or not a regular
     /// file.
     pub fn read(plan: &Plan) -> Result<Vec<RootfsFile>, ReadError> {
-        match &plan.view {
-            View::Directory(dir) => read_in(Path::new(dir), &plan.paths),
+        with_view(&plan.view, |root| read_in(root, &plan.paths))
+    }
+
+    /// Runs `f` on the root directory of `view`: mounted read-only in a private directory for
+    /// the time of the call, or the snapshot directory itself.
+    pub fn with_view<T>(
+        view: &View,
+        f: impl FnOnce(&Path) -> Result<T, ReadError>,
+    ) -> Result<T, ReadError> {
+        match view {
+            View::Directory(dir) => f(Path::new(dir)),
             View::Overlay { options } => {
                 let target = mount_point()?;
                 let mounted = mount(
@@ -153,11 +163,11 @@ mod linux {
                 )
                 .map_err(system("mounting the root file system"));
                 let result = mounted.and_then(|()| {
-                    let files = read_in(&target, &plan.paths);
+                    let result = f(&target);
                     if let Err(error) = umount2(&target, MntFlags::MNT_DETACH) {
                         tracing::warn!(%error, target = %target.display(), "cannot unmount");
                     }
-                    files
+                    result
                 });
                 if let Err(error) = std::fs::remove_dir(&target) {
                     tracing::warn!(%error, target = %target.display(), "cannot remove");

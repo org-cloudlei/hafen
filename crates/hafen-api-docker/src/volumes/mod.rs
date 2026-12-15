@@ -1,0 +1,585 @@
+//! Volumes with Docker's semantics: the `local` driver's names and options, anonymous volumes,
+//! references from containers (in use: `409`), the volume endpoints (`docker volume create`,
+//! `ls`, `inspect`, `rm`, `prune`) and a container's mounts ([`mounts`]): binds of Mac paths
+//! ([`host`]), volumes and tmpfs.
+//!
+//! The volumes themselves live in the guest ([`VolumeRuntime`]); which container uses which
+//! volume is kept in memory, like the containers (persistence: #45).
+
+pub mod api;
+pub mod host;
+pub mod mounts;
+pub mod runtime;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use self::host::{BindError, Shares};
+use self::mounts::{Backing, LOCAL_DRIVER, MountPoint, MountType};
+use self::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
+use crate::containers::runtime::RuntimeError;
+use crate::query::{Filters, Query};
+use crate::serde_util::null_default;
+
+/// Label of anonymous volumes (Moby's `volume.AnonymousLabel`); `docker volume prune` removes
+/// only these unless `all=true`.
+pub const ANONYMOUS_LABEL: &str = "com.docker.volume.anonymous";
+
+/// Characters of a `local` volume name, as Docker describes them.
+const NAME_CHARS: &str = "[a-zA-Z0-9][a-zA-Z0-9_.-]";
+
+/// A failed volume operation, with the HTTP status Moby answers it with.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    /// `404`.
+    #[error("{0}")]
+    NotFound(String),
+    /// `409`.
+    #[error("{0}")]
+    Conflict(String),
+    /// `400`.
+    #[error("{0}")]
+    InvalidParameter(String),
+    /// `500`.
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl From<BindError> for Error {
+    fn from(error: BindError) -> Self {
+        match error {
+            BindError::Missing(_) => {
+                Self::InvalidParameter(mounts_error("bind", &error.to_string()))
+            }
+            BindError::NotShared { .. } => Self::InvalidParameter(error.to_string()),
+            BindError::Create { .. } => Self::Internal(error.to_string()),
+        }
+    }
+}
+
+fn mounts_error(kind: &str, message: &str) -> String {
+    format!("invalid mount config for type \"{kind}\": {message}")
+}
+
+fn failed(error: &RuntimeError) -> Error {
+    Error::Internal(error.to_string())
+}
+
+/// The body of `POST /volumes/create`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CreateBody {
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub driver: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub driver_opts: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cluster_volume_spec: Option<Value>,
+}
+
+/// Whether `name` is a valid `local` volume name (`[a-zA-Z0-9][a-zA-Z0-9_.-]+`).
+#[must_use]
+pub fn is_valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.len() >= 2
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Checks the `local` driver's options (`validateOpts`): only `type`, `device` and `o`, and each
+/// needs the others it goes with.
+fn check_options(options: &BTreeMap<String, String>) -> Result<(), String> {
+    for key in options.keys() {
+        match key.as_str() {
+            "type" | "device" | "o" => {}
+            "size" => return Err("quota size requested but no quota support".to_owned()),
+            other => return Err(format!("invalid option: \"{other}\"")),
+        }
+    }
+    for (option, required) in [
+        ("device", &["type"][..]),
+        ("type", &["device"][..]),
+        ("o", &["device", "type"][..]),
+    ] {
+        if options.contains_key(option)
+            && let Some(missing) = required.iter().find(|r| !options.contains_key(**r))
+        {
+            return Err(format!("missing required option: \"{missing}\""));
+        }
+    }
+    Ok(())
+}
+
+/// How a volume with driver options is mounted: a bind of a Mac path (`o=bind`), or its own
+/// file system (`type=tmpfs`, `nfs`, …) mounted for each container.
+fn backing(volume: &VolumeInfo, shares: &Shares) -> Result<Backing, Error> {
+    let Some(kind) = volume.options.get("type") else {
+        return Ok(Backing::Path(volume.mountpoint.clone()));
+    };
+    let device = volume.options.get("device").cloned().unwrap_or_default();
+    let options: Vec<String> = volume.options.get("o").map_or_else(Vec::new, |o| {
+        o.split(',')
+            .filter(|o| !o.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    if options.iter().any(|o| o == "bind" || o == "rbind") {
+        let guest = shares.resolve(&mounts::clean(&device), false)?;
+        let recursive = options.iter().any(|o| o == "rbind");
+        let mut options: Vec<String> = options
+            .into_iter()
+            .filter(|o| o != "bind" && o != "rbind")
+            .collect();
+        options.insert(0, if recursive { "rbind" } else { "bind" }.to_owned());
+        return Ok(Backing::Mount {
+            kind: "bind".to_owned(),
+            device: guest,
+            options,
+        });
+    }
+    Ok(Backing::Mount {
+        kind: kind.clone(),
+        device,
+        options,
+    })
+}
+
+/// `CreatedAt`: RFC 3339 in seconds.
+fn created_at(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    crate::time::rfc3339_nanos(UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// A volume as `GET /volumes/{name}` returns it.
+fn view(volume: &VolumeInfo) -> Value {
+    let map_or_null = |map: &BTreeMap<String, String>| {
+        if map.is_empty() {
+            Value::Null
+        } else {
+            json!(map)
+        }
+    };
+    json!({
+        "CreatedAt": created_at(volume.created),
+        "Driver": volume.driver,
+        "Labels": map_or_null(&volume.labels),
+        "Mountpoint": volume.mountpoint,
+        "Name": volume.name,
+        "Options": map_or_null(&volume.options),
+        "Scope": "local",
+    })
+}
+
+/// `key`, `key=value`, against labels.
+fn label_matches(filter: &str, labels: &BTreeMap<String, String>) -> bool {
+    match filter.split_once('=') {
+        Some((key, value)) => labels.get(key).is_some_and(|v| v == value),
+        None => labels.contains_key(filter),
+    }
+}
+
+fn check_filters(filters: &Filters, allowed: &[&str]) -> Result<(), Error> {
+    match filters.unknown_key(allowed) {
+        Some(key) => Err(Error::InvalidParameter(format!("invalid filter '{key}'"))),
+        None => Ok(()),
+    }
+}
+
+/// A boolean filter (`dangling`, `all`): `true`/`1` or `false`/`0`.
+fn bool_filter(filters: &Filters, key: &str) -> Result<Option<bool>, Error> {
+    let mut result = None;
+    for value in filters.values(key) {
+        let parsed = match value.as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            other => {
+                return Err(Error::InvalidParameter(format!(
+                    "invalid filter '{key}={other}'"
+                )));
+            }
+        };
+        result = Some(result.unwrap_or(false) || parsed);
+    }
+    Ok(result)
+}
+
+/// The daemon's volumes.
+#[derive(Debug)]
+pub struct Volumes<R> {
+    runtime: std::sync::Arc<R>,
+    /// Volume name → IDs of the containers that use it.
+    refs: Mutex<HashMap<String, BTreeSet<String>>>,
+    /// Serializes creating containers' volumes with removing volumes, so an unused volume
+    /// cannot gain a user while it is removed.
+    ops: tokio::sync::Mutex<()>,
+}
+
+impl<R: VolumeRuntime> Volumes<R> {
+    pub(crate) fn new(runtime: std::sync::Arc<R>) -> Self {
+        Self {
+            runtime,
+            refs: Mutex::new(HashMap::new()),
+            ops: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn refs(&self) -> MutexGuard<'_, HashMap<String, BTreeSet<String>>> {
+        // Single inserts and removes keep the map consistent after a panic.
+        self.refs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn users(&self, name: &str) -> Vec<String> {
+        self.refs()
+            .get(name)
+            .map_or_else(Vec::new, |users| users.iter().cloned().collect())
+    }
+
+    /// Creates a volume (or returns the existing one), as `docker volume create` and
+    /// `docker run -v name:/path` do.
+    async fn ensure(
+        &self,
+        name: &str,
+        driver: &str,
+        options: BTreeMap<String, String>,
+        labels: BTreeMap<String, String>,
+    ) -> Result<VolumeInfo, Error> {
+        let fail = |message: String| format!("create {name}: {message}");
+        let driver = if driver.is_empty() {
+            LOCAL_DRIVER
+        } else {
+            driver
+        };
+        if driver != LOCAL_DRIVER {
+            return Err(Error::NotFound(fail(format!(
+                "error looking up volume plugin {driver}: plugin \"{driver}\" not found"
+            ))));
+        }
+        if !is_valid_name(name) {
+            return Err(Error::InvalidParameter(fail(format!(
+                "\"{name}\" includes invalid characters for a local volume name, only \
+                 \"{NAME_CHARS}\" are allowed. If you intended to pass a host directory, use \
+                 absolute path"
+            ))));
+        }
+        check_options(&options).map_err(|message| Error::InvalidParameter(fail(message)))?;
+        self.runtime
+            .create_volume(NewVolume {
+                name: name.to_owned(),
+                driver: driver.to_owned(),
+                options,
+                labels,
+            })
+            .await
+            .map_err(|error| Error::Internal(fail(error.to_string())))
+    }
+
+    /// `POST /volumes/create`.
+    pub async fn create(&self, body: CreateBody) -> Result<Value, Error> {
+        if body.cluster_volume_spec.is_some() {
+            return Err(Error::InvalidParameter(
+                "cluster volumes are not supported: this node is not a swarm manager".to_owned(),
+            ));
+        }
+        let mut labels = body.labels;
+        let name = if body.name.is_empty() {
+            labels.insert(ANONYMOUS_LABEL.to_owned(), String::new());
+            crate::containers::names::random_id().map_err(|e| Error::Internal(e.to_string()))?
+        } else {
+            body.name
+        };
+        let volume = self
+            .ensure(&name, &body.driver, body.driver_opts, labels)
+            .await?;
+        tracing::info!(volume = %volume.name, "volume created");
+        Ok(view(&volume))
+    }
+
+    /// `GET /volumes/{name}`.
+    pub async fn inspect(&self, name: &str) -> Result<Value, Error> {
+        match self.runtime.volume(name).await.map_err(|e| failed(&e))? {
+            Some(volume) => Ok(view(&volume)),
+            None => Err(Error::NotFound(format!("get {name}: no such volume"))),
+        }
+    }
+
+    /// `GET /volumes`.
+    pub async fn list(&self, query: &Query) -> Result<Value, Error> {
+        let filters = query.filters().map_err(Error::InvalidParameter)?;
+        check_filters(&filters, &["dangling", "driver", "label", "name"])?;
+        let dangling = bool_filter(&filters, "dangling")?;
+        let mut volumes = self.runtime.volumes().await.map_err(|e| failed(&e))?;
+        volumes.sort_by(|a, b| a.name.cmp(&b.name));
+        let refs = self.refs().clone();
+        let any = |key: &str, test: &dyn Fn(&str) -> bool| {
+            let values = filters.values(key);
+            values.is_empty() || values.iter().any(|v| test(v))
+        };
+        let listed: Vec<Value> = volumes
+            .iter()
+            .filter(|volume| {
+                let used = refs
+                    .get(&volume.name)
+                    .is_some_and(|users| !users.is_empty());
+                dangling.is_none_or(|dangling| dangling != used)
+                    && any("name", &|v| volume.name.contains(v))
+                    && any("driver", &|v| volume.driver == v)
+                    && filters
+                        .values("label")
+                        .iter()
+                        .all(|v| label_matches(v, &volume.labels))
+            })
+            .map(view)
+            .collect();
+        Ok(json!({"Volumes": listed, "Warnings": null}))
+    }
+
+    /// `DELETE /volumes/{name}`: `409` while a container uses it; `force` ignores a missing one.
+    pub async fn remove(&self, name: &str, force: bool) -> Result<(), Error> {
+        let _ops = self.ops.lock().await;
+        let users = self.users(name);
+        if !users.is_empty() {
+            return Err(Error::Conflict(format!(
+                "remove {name}: volume is in use - [{}]",
+                users.join(", ")
+            )));
+        }
+        match self.runtime.remove_volume(name).await {
+            Ok(()) => {
+                tracing::info!(volume = %name, "volume removed");
+                Ok(())
+            }
+            Err(RuntimeError::NotFound(_)) if force => Ok(()),
+            Err(RuntimeError::NotFound(_)) => {
+                Err(Error::NotFound(format!("get {name}: no such volume")))
+            }
+            Err(error) => Err(Error::Internal(format!("remove {name}: {error}"))),
+        }
+    }
+
+    /// `POST /volumes/prune`: unused anonymous volumes, or every unused one with `all=true`.
+    pub async fn prune(&self, query: &Query) -> Result<Value, Error> {
+        let filters = query.filters().map_err(Error::InvalidParameter)?;
+        check_filters(&filters, &["all", "label", "label!"])?;
+        let all = bool_filter(&filters, "all")?.unwrap_or(false);
+        let _ops = self.ops.lock().await;
+        let volumes = self.runtime.volumes().await.map_err(|e| failed(&e))?;
+        let mut deleted = Vec::new();
+        for volume in volumes {
+            let wanted = (all || volume.labels.contains_key(ANONYMOUS_LABEL))
+                && filters
+                    .values("label")
+                    .iter()
+                    .all(|v| label_matches(v, &volume.labels))
+                && !filters
+                    .values("label!")
+                    .iter()
+                    .any(|v| label_matches(v, &volume.labels));
+            if !wanted || !self.users(&volume.name).is_empty() {
+                continue;
+            }
+            match self.runtime.remove_volume(&volume.name).await {
+                Ok(()) | Err(RuntimeError::NotFound(_)) => deleted.push(volume.name),
+                Err(error) => {
+                    tracing::warn!(volume = %volume.name, %error, "cannot prune the volume");
+                }
+            }
+        }
+        deleted.sort();
+        let deleted = if deleted.is_empty() {
+            Value::Null
+        } else {
+            json!(deleted)
+        };
+        Ok(json!({"VolumesDeleted": deleted, "SpaceReclaimed": 0}))
+    }
+
+    /// Resolves the mounts of new container `id`, in Moby's order: mounts of `--volumes-from`
+    /// containers (`inherited`), overridden by its own binds, mounts and tmpfs mounts
+    /// (`requested`), then an anonymous volume for each path of `Config.Volumes` that nothing
+    /// is mounted on. Creates the volumes it names and marks them used by `id`; on an error
+    /// nothing stays used or created (named volumes stay, as in Docker).
+    pub(crate) async fn attach(
+        &self,
+        id: &str,
+        inherited: Vec<MountPoint>,
+        requested: Vec<MountPoint>,
+        config_volumes: &[String],
+        volume_driver: &str,
+        shares: &Shares,
+    ) -> Result<Vec<MountPoint>, Error> {
+        let mut points: BTreeMap<String, MountPoint> = BTreeMap::new();
+        for point in inherited.into_iter().chain(requested) {
+            points.insert(point.destination.clone(), point);
+        }
+        for path in config_volumes {
+            if !path.starts_with('/') {
+                return Err(Error::InvalidParameter(format!(
+                    "invalid mount path: '{path}' mount path must be absolute"
+                )));
+            }
+            let destination = mounts::clean(path);
+            if destination != "/" && !points.contains_key(&destination) {
+                let driver = if volume_driver.is_empty() {
+                    LOCAL_DRIVER
+                } else {
+                    volume_driver
+                };
+                points.insert(
+                    destination.clone(),
+                    MountPoint::anonymous(&destination, driver),
+                );
+            }
+        }
+        let mut points: Vec<MountPoint> = points.into_values().collect();
+
+        let _ops = self.ops.lock().await;
+        let mut used: Vec<String> = Vec::new();
+        let mut created: Vec<String> = Vec::new();
+        let result = self
+            .resolve(&mut points, shares, &mut used, &mut created)
+            .await;
+        match result {
+            Ok(()) => {
+                let mut refs = self.refs();
+                for name in used {
+                    refs.entry(name).or_default().insert(id.to_owned());
+                }
+                Ok(points)
+            }
+            Err(error) => {
+                for name in created {
+                    if let Err(error) = self.runtime.remove_volume(&name).await {
+                        tracing::warn!(volume = %name, %error, "cannot remove the volume");
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn resolve(
+        &self,
+        points: &mut [MountPoint],
+        shares: &Shares,
+        used: &mut Vec<String>,
+        created: &mut Vec<String>,
+    ) -> Result<(), Error> {
+        for point in points.iter_mut() {
+            match point.kind {
+                MountType::Tmpfs => {}
+                MountType::Bind => {
+                    let guest = shares.resolve(&point.source, point.create_source)?;
+                    point.backing = Backing::Path(guest);
+                }
+                MountType::Volume => {
+                    let anonymous = point.name.is_empty();
+                    let mut labels = std::mem::take(&mut point.labels);
+                    if anonymous {
+                        point.name = crate::containers::names::random_id()
+                            .map_err(|e| Error::Internal(e.to_string()))?;
+                        labels.insert(ANONYMOUS_LABEL.to_owned(), String::new());
+                    }
+                    let volume = self
+                        .ensure(
+                            &point.name,
+                            &point.driver,
+                            std::mem::take(&mut point.driver_options),
+                            labels,
+                        )
+                        .await?;
+                    if anonymous {
+                        created.push(volume.name.clone());
+                    }
+                    used.push(volume.name.clone());
+                    point.driver.clone_from(&volume.driver);
+                    point.source.clone_from(&volume.mountpoint);
+                    point.backing = match backing(&volume, shares)? {
+                        Backing::Path(path) if !point.subpath.is_empty() => {
+                            Backing::Path(format!("{path}/{}", point.subpath))
+                        }
+                        backing => backing,
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies the image's content into the new container's empty volumes (Docker's copy-up),
+    /// for the volume mounts that want it.
+    pub(crate) async fn copy_up(&self, id: &str, points: &[MountPoint]) -> Result<(), Error> {
+        for point in points {
+            let Backing::Path(target) = &point.backing else {
+                continue;
+            };
+            if point.kind != MountType::Volume || !point.copy_data {
+                continue;
+            }
+            let copied = self
+                .runtime
+                .copy_up(id, &point.destination, target)
+                .await
+                .map_err(|error| {
+                    Error::Internal(format!(
+                        "cannot copy {} into volume {}: {error}",
+                        point.destination, point.name
+                    ))
+                })?;
+            if copied {
+                tracing::debug!(container = %id, volume = %point.name, "copied image content");
+            }
+        }
+        Ok(())
+    }
+
+    /// Container `id` no longer uses its volumes (it was removed). With `remove_anonymous`
+    /// (`docker rm -v`, `--rm`), its anonymous volumes that nothing else uses are removed.
+    pub(crate) async fn detach(&self, id: &str, points: &[MountPoint], remove_anonymous: bool) {
+        let mut unused = Vec::new();
+        {
+            let mut refs = self.refs();
+            for point in points.iter().filter(|p| p.kind == MountType::Volume) {
+                if let Some(users) = refs.get_mut(&point.name) {
+                    users.remove(id);
+                    if users.is_empty() {
+                        refs.remove(&point.name);
+                        if !point.named {
+                            unused.push(point.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if !remove_anonymous {
+            return;
+        }
+        let _ops = self.ops.lock().await;
+        for name in unused {
+            if !self.users(&name).is_empty() {
+                continue;
+            }
+            match self.runtime.remove_volume(&name).await {
+                Ok(()) | Err(RuntimeError::NotFound(_)) => {
+                    tracing::info!(volume = %name, container = %id, "anonymous volume removed");
+                }
+                Err(error) => tracing::warn!(volume = %name, %error, "cannot remove the volume"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
