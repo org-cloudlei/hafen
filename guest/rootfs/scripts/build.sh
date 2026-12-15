@@ -103,11 +103,16 @@ ln -s youki usr/bin/runc
 install -m 0644 "$ROOTFS/files/etc/containerd/config.toml" etc/containerd/config.toml
 # Networking (hafen-init configures the uplink by DHCP): the resolver configuration is written
 # at run time into the tmpfs on /run, the root stays read-only. containerd (Go) reads
-# /etc/hosts, /etc/resolv.conf and the CA bundle for registry pulls over HTTPS; the bundle comes
-# from Debian's ca-certificates package in the pinned build image.
+# /etc/hosts, /etc/resolv.conf and the CA bundle for registry pulls over HTTPS.
 install -m 0644 "$ROOTFS/files/etc/hosts" etc/hosts
 ln -s /run/resolv.conf etc/resolv.conf
-install -m 0644 /etc/ssl/certs/ca-certificates.crt etc/ssl/certs/ca-certificates.crt
+# A container engine can inject its own local roots into the builder's live trust store.
+# Generate a separate bundle from Debian's enabled roots and check exactly what we ship.
+mkdir "$BUILD/certs" "$BUILD/empty"
+update-ca-certificates --etccertsdir "$BUILD/certs" \
+    --localcertsdir "$BUILD/empty" --hooksdir "$BUILD/empty"
+install -m 0644 "$BUILD/certs/ca-certificates.crt" etc/ssl/certs/ca-certificates.crt
+echo "$CA_BUNDLE_SHA256  etc/ssl/certs/ca-certificates.crt" | sha256sum --check --strict --quiet
 chmod 0755 .
 
 # erofs <tree> <image> <label> <uuid>: LZ4HC-compressed, owned by root, every timestamp
