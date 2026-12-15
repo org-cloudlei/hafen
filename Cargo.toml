@@ -27,6 +27,7 @@ hafen-guest-api = { path = "crates/hafen-guest-api" }
 hafen-helper = { path = "crates/hafen-helper" }
 hafen-net = { path = "crates/hafen-net" }
 hafen-netbench = { path = "guest/hafen-netbench" }
+hafen-ui = { path = "crates/hafen-ui" }
 hafen-vmm = { path = "crates/hafen-vmm" }
 
 # External crates: versions are maintained only here; crates use `{ workspace = true }`.
@@ -62,6 +63,18 @@ rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"
 bzip2-rs = "0.1.2"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
+# Desktop app (PLAN.md 8.3): GPUI pinned to an exact release, reached only through hafen-ui.
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+# hafen-ui's terminal view (PLAN.md 8.3): Alacritty's terminal emulator core and PTY.
+alacritty_terminal = "0.26.0"
+# hafen-ui's menu bar status item: GPUI 0.3 has no NSStatusItem API (#26).
+tray-icon = { version = "0.28.0", default-features = false }
+# hafen-ui: wakeups from the terminal's reader thread and status menu clicks to GPUI's executor;
+# already in the graph through gpui.
+async-channel = "2.5.0"
+# Grapheme boundaries for hafen-ui's text input; already in the graph through gpui.
+unicode-segmentation = "1.12.0"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # hafend's published ports: IPv6 listeners with IPV6_V6ONLY next to IPv4 ones on the same port;

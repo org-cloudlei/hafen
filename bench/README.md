@@ -19,6 +19,8 @@ bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, t
   gate (statistics, local use, CI)
 - `gate.sh`: the regression gate's measuring script (CI workflows `bench.yml`, `bench-trend.yml`)
 - `vm.md`: VM cold start and wake: results, where the time goes, optimization leads
+- `app.md`: the desktop app (GPUI spike): first frame, 100,000-line scroll, idle CPU and memory,
+  PLAN.md 8.3 conditions and the manual checks left
 - `idle-memory.sh`, `memory.md`: hafend's idle memory (footprint, RSS) and CPU with a running VM:
   script, results, where the memory goes
 - `network.md`: host ↔ guest network throughput: results, gap to the published-port SLO, leads
