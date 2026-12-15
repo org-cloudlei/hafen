@@ -1,10 +1,11 @@
 //! The container endpoints on containerd in a real VM: boots the rootfs, imports the self-test
 //! image through containerd's transfer service, then runs containers through [`Api::handle`]
 //! with [`ContainerdRuntime`]: create, start, inspect, list, stop (SIGTERM, then SIGKILL),
-//! kill, wait, restart, rm, and checks Docker's isolation and spec defaults by exit codes , users resolved from the image's `/etc/passwd`
-//! and `/etc/group` (read by `hafen-init`) and OOM kills. The standard streams go through the API
-//! served on a socket, as the docker CLI uses them: attach (multiplexed and with a terminal,
-//! upgraded), logs after the exit, exec with stdin and exit code, terminal size and detach keys.
+//! kill, wait, restart, rm, and checks Docker's isolation and spec defaults by exit codes, users
+//! resolved from the image's `/etc/passwd` and `/etc/group` (read by `hafen-init`), OOM kills and
+//! restart policies. The standard streams go through the API served on a socket, as the docker
+//! CLI uses them: attach (multiplexed and with a terminal, upgraded), logs after the exit, exec
+//! with stdin and exit code, terminal size and detach keys.
 //!
 //! Opt-in: needs a kernel, the rootfs with its self-test image and the virtualization
 //! entitlement, so it is `#[ignore]`d. Run it with `cargo xtask vm-test` (after
@@ -648,6 +649,75 @@ async fn users_and_oom(api: &TestApi) {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
+/// A crashing container with `--restart on-failure:2` gets `RestartCount` 2 and stays exited;
+/// `docker stop` keeps an `always` container down.
+async fn restart_policies(api: &TestApi) {
+    create(
+        api,
+        "crasher",
+        json!({
+            "Cmd": ["/bin/sh", "-c", "exit 3"],
+            "HostConfig": {"RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 2}},
+        }),
+    )
+    .await;
+    let started = Instant::now();
+    assert_eq!(
+        post(api, "/containers/crasher/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let inspect_done = loop {
+        let body = inspect(api, "crasher").await;
+        if body["State"]["Status"] == "exited" {
+            break body;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "still restarting: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    eprintln!("on-failure:2 done in {:?}", started.elapsed());
+    assert_eq!(inspect_done["RestartCount"], 2, "{inspect_done}");
+    assert_eq!(inspect_done["State"]["ExitCode"], 3, "{inspect_done}");
+    assert_eq!(inspect_done["State"]["Restarting"], false);
+    // The back-off was 100 ms, then 200 ms.
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(inspect(api, "crasher").await["RestartCount"], 2);
+
+    create(
+        api,
+        "always",
+        json!({
+            "Cmd": ["/bin/sh", "-c", "trap 'exit 0' TERM; sleep 60 & wait"],
+            "HostConfig": {"RestartPolicy": {"Name": "always"}},
+        }),
+    )
+    .await;
+    assert_eq!(
+        post(api, "/containers/always/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        post(api, "/containers/always/stop").await.0,
+        StatusCode::NO_CONTENT
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let body = inspect(api, "always").await;
+    assert_eq!(body["State"]["Status"], "exited", "{body}");
+    assert_eq!(body["RestartCount"], 0, "{body}");
+
+    for name in ["crasher", "always"] {
+        let (status, _) = call(
+            api,
+            ApiRequest::new(Method::DELETE, &format!("/containers/{name}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "rm {name}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 async fn runs_docker_containers_on_containerd() {
@@ -717,6 +787,7 @@ async fn runs_docker_containers_on_containerd() {
     security_options(&api).await;
     users_and_oom(&api).await;
     standard_streams(&api, &server.socket).await;
+    restart_policies(&api).await;
 
     // Nothing left behind in containerd.
     let (_, list) = call(&api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;

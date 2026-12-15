@@ -10,6 +10,10 @@
 //! Standard streams ([`stdio`]): every run's output goes to the container's log ([`logs`],
 //! Docker's `json-file` on the host) and to attached clients; `docker exec` instances ([`exec`])
 //! live here too, until their container is removed.
+//!
+//! Restart policies ([`restart`]): the exit monitor decides after every exit, marks the container
+//! `restarting` and sleeps for the back-off; it takes the operation lock only to start it again.
+//! A stop, kill or rm cancels a pending restart by changing the state, which ends the sleep.
 
 pub mod config;
 pub mod detach;
@@ -18,6 +22,7 @@ pub mod exec;
 pub(crate) mod fake;
 pub mod logs;
 pub mod names;
+pub mod restart;
 pub mod runtime;
 pub mod seccomp;
 pub mod security;
@@ -36,9 +41,10 @@ use std::time::{Duration, SystemTime};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
-use self::config::{Command, Config, CreateBody, HostConfig};
+use self::config::{Command, Config, CreateBody, HostConfig, RestartPolicy, UpdateBody};
 use self::exec::{Exec, ExecConfig, ExecState};
 use self::logs::{Driver, LogConfig};
+use self::restart::{ExitInfo, Pending, Policy, RestartManager};
 use self::runtime::{
     ContainerRuntime, CreateRequest, ExecProcess, Output, ProcessIo, RuntimeError, Stdio,
 };
@@ -97,6 +103,8 @@ fn internal(error: &std::io::Error) -> Error {
 pub enum Status {
     Created,
     Running,
+    /// Exited; waiting for the restart policy's back-off to start it again.
+    Restarting,
     Removing,
     Exited,
     Dead,
@@ -108,6 +116,7 @@ impl Status {
         match self {
             Self::Created => "created",
             Self::Running => "running",
+            Self::Restarting => "restarting",
             Self::Removing => "removing",
             Self::Exited => "exited",
             Self::Dead => "dead",
@@ -126,14 +135,24 @@ pub(crate) struct State {
     oom_killed: bool,
     started_at: Option<SystemTime>,
     finished_at: Option<SystemTime>,
+    /// When the last run started, on the monotonic clock: the restart back-off resets after a
+    /// long run.
+    started: Option<tokio::time::Instant>,
     /// Number of exits so far, for `condition=next-exit`.
     exits: u64,
     /// Removed from the daemon, for `condition=removed`.
     removed: bool,
+    /// The current restart policy (`docker update --restart` changes it).
+    restart_policy: RestartPolicy,
+    /// Restarts by the policy since the last manual start (`RestartCount`).
+    restart_count: u64,
+    /// Stopped or killed by hand since the last manual start (Moby's `HasBeenManuallyStopped`).
+    manually_stopped: bool,
+    restart: RestartManager,
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(restart_policy: RestartPolicy) -> Self {
         Self {
             status: Status::Created,
             pid: 0,
@@ -142,13 +161,34 @@ impl State {
             oom_killed: false,
             started_at: None,
             finished_at: None,
+            started: None,
             exits: 0,
             removed: false,
+            restart_policy,
+            restart_count: 0,
+            manually_stopped: false,
+            restart: RestartManager::default(),
         }
     }
 
+    /// A process is running.
     fn running(&self) -> bool {
         self.status == Status::Running
+    }
+
+    /// Running or about to run again (Moby's `IsRunning`, `State.Running` in inspect).
+    fn active(&self) -> bool {
+        matches!(self.status, Status::Running | Status::Restarting)
+    }
+
+    /// What the restart policy decides on, as of the last exit.
+    fn exit_info(&self, ran_for: Duration) -> ExitInfo {
+        ExitInfo {
+            code: self.exit_code,
+            manually_stopped: self.manually_stopped,
+            restart_count: self.restart_count,
+            ran_for,
+        }
     }
 }
 
@@ -185,6 +225,29 @@ impl Container {
 
     fn state(&self) -> State {
         self.state.borrow().clone()
+    }
+
+    /// A manual stop or kill: no `unless-stopped` restart until the next start; with `cancel`, no
+    /// restart at all, and a pending one becomes a plain exit.
+    fn stopped_by_hand(&self, cancel: bool) {
+        self.state.send_modify(|state| {
+            state.manually_stopped = true;
+            if cancel {
+                state.restart.cancel();
+                if state.status == Status::Restarting {
+                    state.status = Status::Exited;
+                }
+            }
+        });
+    }
+
+    /// A manual start (or one at boot): the restart count, back-off and manual stop are forgotten.
+    fn reset_restarts(&self) {
+        self.state.send_modify(|state| {
+            state.restart.reset();
+            state.restart_count = 0;
+            state.manually_stopped = false;
+        });
     }
 
     /// Waits until `done` holds for the state, at most `timeout` (`None`: no limit). Returns
@@ -355,7 +418,7 @@ impl<R: ContainerRuntime> Containers<R> {
     #[must_use]
     pub fn counts(&self) -> Counts {
         let all = self.all();
-        let running = all.iter().filter(|c| c.state.borrow().running()).count();
+        let running = all.iter().filter(|c| c.state.borrow().active()).count();
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         Counts {
             total: count(all.len()),
@@ -474,6 +537,7 @@ impl<R: ContainerRuntime> Containers<R> {
         }
         let streams = Streams::new(log_path.clone().map(|path| (path, log_config)));
 
+        let state = State::new(host_config.restart_policy.clone());
         let container = Arc::new(Container {
             record: Record {
                 id: id.clone(),
@@ -486,7 +550,7 @@ impl<R: ContainerRuntime> Containers<R> {
                 log_config,
                 log_path,
             },
-            state: watch::Sender::new(State::new()),
+            state: watch::Sender::new(state),
             ops: tokio::sync::Mutex::new(()),
             streams,
         });
@@ -504,11 +568,14 @@ impl<R: ContainerRuntime> Containers<R> {
             return Err(Error::NoSuchContainer(reference.to_owned()));
         }
         match state.status {
-            Status::Running => Err(Error::NotModified),
+            Status::Running | Status::Restarting => Err(Error::NotModified),
             Status::Removing | Status::Dead => Err(Error::Conflict(
                 "container is marked for removal and cannot be started".to_owned(),
             )),
-            Status::Created | Status::Exited => self.start_locked(&container).await,
+            Status::Created | Status::Exited => {
+                container.reset_restarts();
+                self.start_locked(&container).await
+            }
         }
     }
 
@@ -589,6 +656,7 @@ impl<R: ContainerRuntime> Containers<R> {
                     state.error.clear();
                     state.oom_killed = false;
                     state.started_at = Some(SystemTime::now());
+                    state.started = Some(tokio::time::Instant::now());
                 });
                 tracing::info!(container = %container.id(), pid, "started");
                 tokio::spawn(Arc::clone(self).monitor(Arc::clone(container), drained));
@@ -637,8 +705,8 @@ impl<R: ContainerRuntime> Containers<R> {
         {
             tracing::warn!(container = %id, %error, "could not delete the exited task");
         }
+        let mut pending = None;
         container.state.send_modify(|state| {
-            state.status = Status::Exited;
             state.pid = 0;
             state.exits += 1;
             match &exit {
@@ -646,17 +714,32 @@ impl<R: ContainerRuntime> Containers<R> {
                     state.exit_code = exit.code;
                     state.oom_killed = exit.oom_killed;
                     state.finished_at = Some(exit.at);
+                    let ran_for = state.started.map_or(Duration::ZERO, |at| at.elapsed());
+                    let policy = Policy::from_config(&state.restart_policy);
+                    let exit = state.exit_info(ran_for);
+                    pending = state.restart.should_restart(policy, &exit);
                 }
                 Err(error) => {
-                    // The task is gone without an exit status (e.g. the VM stopped).
+                    // The task is gone without an exit status (e.g. the VM stopped). No restart
+                    // now: the runtime is likely gone too; `start_at_boot` brings it back.
                     state.exit_code = 255;
                     state.error = error.to_string();
                     state.finished_at = Some(SystemTime::now());
                 }
             }
+            if pending.is_some() {
+                state.status = Status::Restarting;
+                state.restart_count += 1;
+            } else {
+                state.status = Status::Exited;
+            }
         });
         let code = container.state.borrow().exit_code;
         tracing::info!(container = %id, code, "exited");
+        if let Some(pending) = pending {
+            Arc::clone(&self).restart_after(container, pending).await;
+            return;
+        }
         if container.record.host_config.auto_remove {
             let _ops = container.ops.lock().await;
             // A restart may have started it again meanwhile; `rm -f` may have removed it.
@@ -667,6 +750,56 @@ impl<R: ContainerRuntime> Containers<R> {
             {
                 tracing::warn!(container = %id, %error, "auto-remove failed");
             }
+        }
+    }
+
+    /// Starts the container again once the policy's delay is over, unless the restart is
+    /// cancelled meanwhile. Sleeps only while the restart is pending.
+    ///
+    /// Boxed with an explicit `Send`: it starts a task whose monitor calls it again, and the
+    /// compiler cannot prove a recursive future `Send` on its own.
+    fn restart_after(
+        self: Arc<Self>,
+        container: Arc<Container>,
+        pending: Pending,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move { self.restart_after_inner(&container, pending).await })
+    }
+
+    async fn restart_after_inner(self: &Arc<Self>, container: &Arc<Container>, pending: Pending) {
+        let id = container.id();
+        let count = container.state.borrow().restart_count;
+        tracing::info!(
+            container = %id,
+            count,
+            delay_ms = u64::try_from(pending.delay.as_millis()).unwrap_or(u64::MAX),
+            "restarting per policy"
+        );
+        let mut receiver = container.state.subscribe();
+        tokio::select! {
+            () = tokio::time::sleep(pending.delay) => {}
+            _ = receiver.wait_for(|state| !state.restart.is_pending(pending.ticket)) => {
+                tracing::info!(container = %id, "restart cancelled");
+                return;
+            }
+        }
+        let _ops = container.ops.lock().await;
+        let mut claimed = false;
+        container
+            .state
+            .send_modify(|state| claimed = state.restart.take(pending.ticket));
+        if !claimed {
+            tracing::info!(container = %id, "restart cancelled");
+            return;
+        }
+        if let Err(error) = self.start_locked(container).await {
+            // As in Moby, a failed restart ends the restarts.
+            tracing::warn!(container = %id, %error, "restart failed");
+            container.state.send_modify(|state| {
+                if state.status == Status::Restarting {
+                    state.status = Status::Exited;
+                }
+            });
         }
     }
 
@@ -681,7 +814,7 @@ impl<R: ContainerRuntime> Containers<R> {
         let signal = signal.map(parse_signal).transpose()?;
         let container = self.get(reference)?;
         let _ops = container.ops.lock().await;
-        if !container.state().running() {
+        if !container.state().active() {
             return Err(Error::NotModified);
         }
         self.stop_locked(&container, timeout, signal).await
@@ -707,7 +840,13 @@ impl<R: ContainerRuntime> Containers<R> {
             .or(config.stop_timeout)
             .unwrap_or(DEFAULT_STOP_TIMEOUT);
         let grace = u64::try_from(timeout).ok().map(Duration::from_secs);
-        let exited = |state: &State| !state.running();
+        let exited = |state: &State| !state.active();
+
+        // No restart after this stop; a pending one is cancelled, which ends the stop already.
+        container.stopped_by_hand(true);
+        if exited(&container.state()) {
+            return Ok(());
+        }
 
         if signal != signal::SIGKILL {
             self.signal(container, signal).await?;
@@ -748,8 +887,25 @@ impl<R: ContainerRuntime> Containers<R> {
                 container.id()
             ))
         };
-        if !container.state().running() {
+        let state = container.state();
+        if !state.active() {
             return Err(not_running());
+        }
+        // As Moby: `SIGKILL` or the stop signal cancels restarts (any signal if the container has
+        // no stop signal of its own); every kill counts as a manual stop for `unless-stopped`.
+        let stop_signal = container
+            .record
+            .config
+            .stop_signal
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| signal::parse(s).ok());
+        container.stopped_by_hand(
+            signal == signal::SIGKILL || stop_signal.is_none_or(|stop| stop == signal),
+        );
+        if state.status == Status::Restarting {
+            // No process to signal.
+            return Ok(());
         }
         match self.runtime.kill(container.id(), signal).await {
             Ok(()) => {}
@@ -758,7 +914,7 @@ impl<R: ContainerRuntime> Containers<R> {
         }
         if signal == signal::SIGKILL {
             container
-                .wait_until(Some(KILL_TIMEOUT), |state| !state.running())
+                .wait_until(Some(KILL_TIMEOUT), |state| !state.active())
                 .await;
         }
         Ok(())
@@ -783,9 +939,10 @@ impl<R: ContainerRuntime> Containers<R> {
                 "container is marked for removal and cannot be started".to_owned(),
             ));
         }
-        if state.running() {
+        if state.active() {
             self.stop_locked(&container, timeout, signal).await?;
         }
+        container.reset_restarts();
         self.start_locked(&container).await
     }
 
@@ -797,17 +954,25 @@ impl<R: ContainerRuntime> Containers<R> {
         if state.removed {
             return Err(Error::NoSuchContainer(reference.to_owned()));
         }
-        if state.running() {
+        if state.active() {
             if !force {
+                let what = if state.running() {
+                    "running"
+                } else {
+                    "restarting"
+                };
                 return Err(Error::Conflict(format!(
-                    "cannot remove container \"{}\": container is running: stop the container \
+                    "cannot remove container \"{}\": container is {what}: stop the container \
                      before removing or force remove",
                     container.record.name
                 )));
             }
-            self.signal(&container, signal::SIGKILL).await?;
+            container.stopped_by_hand(true);
+            if container.state().running() {
+                self.signal(&container, signal::SIGKILL).await?;
+            }
             if !container
-                .wait_until(Some(KILL_TIMEOUT), |state| !state.running())
+                .wait_until(Some(KILL_TIMEOUT), |state| !state.active())
                 .await
             {
                 return Err(Error::Internal(format!(
@@ -849,6 +1014,69 @@ impl<R: ContainerRuntime> Containers<R> {
         Ok(())
     }
 
+    /// `POST /containers/{id}/update`: only the restart policy can change; resource limits are
+    /// refused unless they are all unset. Returns warnings for the client.
+    pub async fn update(&self, reference: &str, body: UpdateBody) -> Result<Vec<String>, Error> {
+        if let Some(field) = body.resource_change() {
+            return Err(Error::InvalidParameter(format!(
+                "updating {field} is not supported by Hafen yet; only the restart policy can be \
+                 updated"
+            )));
+        }
+        let mut policy = body.restart_policy;
+        let keep = policy.name.is_empty();
+        policy
+            .validate_and_default()
+            .map_err(|error| Error::InvalidParameter(error.to_string()))?;
+        let container = self.get(reference)?;
+        let _ops = container.ops.lock().await;
+        if container.state().removed {
+            return Err(Error::NoSuchContainer(reference.to_owned()));
+        }
+        if keep {
+            return Ok(Vec::new());
+        }
+        if container.record.host_config.auto_remove && policy.name != "no" {
+            return Err(Error::InvalidParameter(
+                "Restart policy cannot be updated because AutoRemove is enabled for the container"
+                    .to_owned(),
+            ));
+        }
+        tracing::info!(container = %container.id(), policy = %policy.name, "restart policy updated");
+        container
+            .state
+            .send_modify(|state| state.restart_policy = policy);
+        Ok(Vec::new())
+    }
+
+    /// Starts the containers that their restart policy brings back once the runtime is up again
+    /// after a daemon or VM start (Moby's `daemon.restore`): see [`restart::start_at_boot`].
+    /// Call it after the containers' state is restored and the runtime answers. Returns the IDs
+    /// it started; failures are logged.
+    pub async fn start_at_boot(self: &Arc<Self>) -> Vec<String> {
+        let mut started = Vec::new();
+        for container in self.all() {
+            let _ops = container.ops.lock().await;
+            let state = container.state();
+            if state.removed || state.status != Status::Exited {
+                continue;
+            }
+            let policy = Policy::from_config(&state.restart_policy);
+            let exit = state.exit_info(Duration::ZERO);
+            if !restart::start_at_boot(policy, &exit, state.started_at.is_some()) {
+                continue;
+            }
+            container.reset_restarts();
+            match self.start_locked(&container).await {
+                Ok(()) => started.push(container.id().to_owned()),
+                Err(error) => {
+                    tracing::warn!(container = %container.id(), %error, "start at boot failed");
+                }
+            }
+        }
+        started
+    }
+
     /// `POST /containers/{id}/wait`: finds the container now and returns a future that resolves
     /// once `condition` holds.
     pub fn wait(
@@ -862,7 +1090,10 @@ impl<R: ContainerRuntime> Containers<R> {
         let exits = receiver.borrow().exits;
         Ok(async move {
             let done = |state: &State| match condition {
-                WaitCondition::NotRunning => !state.running() || state.removed,
+                // An exit ends it even if the policy restarts the container, as in Moby.
+                WaitCondition::NotRunning => {
+                    !state.active() || state.exits > exits || state.removed
+                }
                 WaitCondition::NextExit => state.exits > exits || state.removed,
                 WaitCondition::Removed => state.removed,
             };
@@ -1007,6 +1238,12 @@ impl<R: ContainerRuntime> Containers<R> {
     /// `POST /containers/{id}/exec`: returns the new exec instance's ID.
     pub fn exec_create(&self, reference: &str, config: ExecConfig) -> Result<String, Error> {
         let container = self.get(reference)?;
+        if container.state().status == Status::Restarting {
+            return Err(Error::Conflict(format!(
+                "Container {} is restarting, wait until the container is running",
+                container.id()
+            )));
+        }
         if !container.state().running() {
             return Err(Error::Conflict(format!(
                 "container {} is not running",
@@ -1186,12 +1423,6 @@ fn warnings(host: &HostConfig) -> Vec<String> {
     let mut warnings = Vec::new();
     if !host.port_bindings.is_empty() || host.publish_all_ports {
         warnings.push("Published ports are not supported by Hafen yet; ignoring them.".to_owned());
-    }
-    if host.restart_policy.name != "no" {
-        warnings.push(format!(
-            "Restart policy '{}' is stored but not applied by Hafen yet.",
-            host.restart_policy.name
-        ));
     }
     if host.init == Some(true) {
         warnings.push("--init is not supported by Hafen yet; ignoring it.".to_owned());

@@ -10,6 +10,9 @@
 //! - `warn …`: writes its arguments and a newline to stderr, exits 0.
 //! - `cat`: copies stdin to stdout until stdin closes, then exits 0.
 //!
+//! [`FakeRuntime::exit`] ends a process as if it exited on its own, [`FakeRuntime::lose`] as if
+//! the VM stopped.
+//!
 //! Exec'd processes understand the same commands. Every container sees the same root file system
 //! files ([`FakeRuntime::set_file`]).
 
@@ -82,6 +85,8 @@ struct Inner {
     exec_processes: HashMap<String, ExecProcess>,
     /// Terminal resizes: container, exec, width, height.
     resizes: Vec<(String, Option<String>, u32, u32)>,
+    /// Successful starts per container.
+    starts: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,6 +122,16 @@ impl FakeRuntime {
     /// IDs passed to `remove`, in order.
     pub(crate) fn removed(&self) -> Vec<String> {
         self.inner().removed.clone()
+    }
+
+    /// Drops the task of `id` without an exit status, as when the VM stops.
+    pub(crate) fn lose(&self, id: &str) {
+        self.inner().tasks.remove(id);
+    }
+
+    /// How many times container `id` was started.
+    pub(crate) fn starts(&self, id: &str) -> usize {
+        self.inner().starts.get(id).copied().unwrap_or(0)
     }
 
     /// Ends the process of `id` with `code`, as if it exited on its own.
@@ -316,6 +331,7 @@ impl FakeRuntime {
         let (task, io) = spawn(&args, stdio)?;
         inner.users.insert(id.to_owned(), user.clone());
         inner.stdio.insert(id.to_owned(), stdio);
+        *inner.starts.entry(id.to_owned()).or_default() += 1;
         inner.tasks.insert(id.to_owned(), task);
         inner.next_pid += 1;
         Ok(Started {

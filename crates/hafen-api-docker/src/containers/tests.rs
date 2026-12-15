@@ -311,7 +311,8 @@ async fn create_warns_about_what_is_ignored() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(body["Warnings"].as_array().expect("warnings").len(), 2);
+    // Only the ports; the restart policy is applied.
+    assert_eq!(body["Warnings"].as_array().expect("warnings").len(), 1);
 }
 
 #[tokio::test]
@@ -971,4 +972,459 @@ async fn invalid_security_options_are_rejected() {
     // Nothing was created, and the name is still free.
     assert_eq!(h.names("?all=1").await, Vec::<String>::new());
     h.create("bad", json!({"Image": "alpine"})).await;
+}
+
+/// Lets spawned tasks (exit monitors) run; advances the paused clock by 1 ms.
+async fn settle() {
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+}
+
+async fn sleep_ms(ms: u64) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+impl Harness {
+    /// Creates and starts a container with a restart policy.
+    async fn run_with_policy(&self, name: &str, cmd: &[&str], policy: Value) -> String {
+        let id = self
+            .create(
+                name,
+                json!({"Image": "alpine", "Cmd": cmd, "HostConfig": {"RestartPolicy": policy}}),
+            )
+            .await;
+        assert_eq!(
+            self.post(&format!("/containers/{id}/start")).await.0,
+            StatusCode::NO_CONTENT
+        );
+        id
+    }
+
+    /// `State.Status` and `RestartCount`.
+    async fn restart_state(&self, reference: &str) -> (String, u64) {
+        let inspect = self.inspect(reference).await;
+        (
+            inspect["State"]["Status"]
+                .as_str()
+                .expect("status")
+                .to_owned(),
+            inspect["RestartCount"].as_u64().expect("count"),
+        )
+    }
+
+    async fn update(&self, reference: &str, body: Value) -> (StatusCode, Value) {
+        self.call(
+            ApiRequest::new(Method::POST, &format!("/containers/{reference}/update")).json(&body),
+        )
+        .await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_failure_restarts_with_back_off_up_to_the_limit() {
+    let h = harness();
+    let id = h
+        .run_with_policy(
+            "crash",
+            &["exit", "3"],
+            json!({"Name": "on-failure", "MaximumRetryCount": 2}),
+        )
+        .await;
+    settle().await;
+    let inspect = h.inspect("crash").await;
+    assert_eq!(inspect["State"]["Status"], "restarting");
+    assert_eq!(inspect["State"]["Restarting"], true);
+    assert_eq!(
+        inspect["State"]["Running"], true,
+        "restarting counts as running"
+    );
+    assert_eq!(inspect["State"]["ExitCode"], 3);
+    assert_eq!(inspect["State"]["Pid"], 0);
+    assert_eq!(inspect["RestartCount"], 1);
+    assert_eq!(h.runtime.starts(&id), 1);
+
+    // 100 ms after the first exit: second run, which exits again; the delay doubles.
+    sleep_ms(100).await;
+    assert_eq!(h.runtime.starts(&id), 2);
+    assert_eq!(h.restart_state("crash").await, ("restarting".to_owned(), 2));
+    sleep_ms(150).await;
+    assert_eq!(h.runtime.starts(&id), 2, "the second delay is 200 ms");
+    sleep_ms(60).await;
+    assert_eq!(h.runtime.starts(&id), 3);
+
+    // The third exit is past the limit: exited for good.
+    let inspect = h.inspect("crash").await;
+    assert_eq!(inspect["State"]["Status"], "exited");
+    assert_eq!(inspect["State"]["Restarting"], false);
+    assert_eq!(inspect["State"]["Running"], false);
+    assert_eq!(inspect["State"]["ExitCode"], 3);
+    assert_eq!(inspect["RestartCount"], 2);
+    sleep_ms(120_000).await;
+    assert_eq!(h.runtime.starts(&id), 3);
+
+    // A successful exit is no failure.
+    let id = h
+        .run_with_policy("ok", &["true"], json!({"Name": "on-failure"}))
+        .await;
+    sleep_ms(1000).await;
+    assert_eq!(h.restart_state("ok").await, ("exited".to_owned(), 0));
+    assert_eq!(h.runtime.starts(&id), 1);
+
+    // A manual start resets the count.
+    assert_eq!(
+        h.post("/containers/crash/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    settle().await;
+    assert_eq!(h.restart_state("crash").await, ("restarting".to_owned(), 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn back_off_resets_after_ten_seconds_of_running() {
+    let h = harness();
+    let id = h
+        .run_with_policy("web", &["sleep", "inf"], json!({"Name": "always"}))
+        .await;
+    h.runtime.exit(&id, 0);
+    settle().await;
+    assert_eq!(h.restart_state("web").await, ("restarting".to_owned(), 1));
+    sleep_ms(100).await;
+    assert_eq!(h.restart_state("web").await, ("running".to_owned(), 1));
+
+    // A short run: 200 ms next.
+    h.runtime.exit(&id, 1);
+    sleep_ms(150).await;
+    assert_eq!(h.restart_state("web").await.0, "restarting");
+    sleep_ms(60).await;
+    assert_eq!(h.restart_state("web").await, ("running".to_owned(), 2));
+
+    // Ten seconds of running: back to 100 ms.
+    sleep_ms(10_000).await;
+    h.runtime.exit(&id, 1);
+    sleep_ms(110).await;
+    assert_eq!(h.restart_state("web").await, ("running".to_owned(), 3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_and_kill_disable_restarts_until_the_next_start() {
+    let h = harness();
+    let id = h
+        .run_with_policy("web", &["sleep", "inf"], json!({"Name": "always"}))
+        .await;
+    // `docker stop` on a running container: no restart.
+    assert_eq!(
+        h.post("/containers/web/stop").await.0,
+        StatusCode::NO_CONTENT
+    );
+    sleep_ms(120_000).await;
+    assert_eq!(h.restart_state("web").await, ("exited".to_owned(), 0));
+    assert_eq!(h.runtime.starts(&id), 1);
+
+    // A start enables them again; a stop while a restart is pending cancels it.
+    assert_eq!(
+        h.post("/containers/web/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    h.runtime.exit(&id, 1);
+    settle().await;
+    assert_eq!(h.restart_state("web").await.0, "restarting");
+    assert_eq!(
+        h.post("/containers/web/stop").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(h.restart_state("web").await, ("exited".to_owned(), 1));
+    sleep_ms(120_000).await;
+    assert_eq!(
+        h.runtime.starts(&id),
+        2,
+        "the pending restart was cancelled"
+    );
+    assert_eq!(
+        h.post("/containers/web/stop").await.0,
+        StatusCode::NOT_MODIFIED
+    );
+
+    // `docker kill` (SIGKILL) while restarting.
+    h.post("/containers/web/start").await;
+    h.runtime.exit(&id, 1);
+    settle().await;
+    assert_eq!(
+        h.post("/containers/web/kill").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(h.restart_state("web").await.0, "exited");
+    sleep_ms(120_000).await;
+    assert_eq!(h.runtime.starts(&id), 3);
+
+    // `docker kill` of the running process.
+    h.post("/containers/web/start").await;
+    assert_eq!(
+        h.post("/containers/web/kill").await.0,
+        StatusCode::NO_CONTENT
+    );
+    sleep_ms(120_000).await;
+    assert_eq!(h.restart_state("web").await, ("exited".to_owned(), 0));
+    assert_eq!(h.inspect("web").await["State"]["ExitCode"], 137);
+    assert_eq!(h.runtime.starts(&id), 4);
+
+    // `docker restart` while restarting: started at once, count reset.
+    h.post("/containers/web/start").await;
+    h.runtime.exit(&id, 1);
+    settle().await;
+    assert_eq!(
+        h.post("/containers/web/restart").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(h.restart_state("web").await, ("running".to_owned(), 0));
+    assert_eq!(h.runtime.starts(&id), 6);
+    sleep_ms(1000).await;
+    assert_eq!(h.runtime.starts(&id), 6, "the old timer did not fire");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_signal_other_than_the_stop_signal_is_a_manual_stop_only() {
+    // As in Moby: `docker kill -s HUP` (not the stop signal) does not cancel restarts, but counts
+    // as a manual stop, which `unless-stopped` honours and `always` does not.
+    let h = harness();
+    let always = h
+        .create(
+            "always",
+            json!({"Image": "alpine", "Cmd": ["sleep", "inf"], "StopSignal": "SIGINT",
+                   "HostConfig": {"RestartPolicy": {"Name": "always"}}}),
+        )
+        .await;
+    let unless = h
+        .create(
+            "unless",
+            json!({"Image": "alpine", "Cmd": ["sleep", "inf"], "StopSignal": "SIGINT",
+                   "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}}}),
+        )
+        .await;
+    for name in ["always", "unless"] {
+        h.post(&format!("/containers/{name}/start")).await;
+        assert_eq!(
+            h.post(&format!("/containers/{name}/kill?signal=HUP"))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    sleep_ms(1000).await;
+    assert_eq!(h.restart_state("always").await, ("running".to_owned(), 1));
+    assert_eq!(h.runtime.starts(&always), 2);
+    assert_eq!(h.restart_state("unless").await, ("exited".to_owned(), 0));
+    assert_eq!(h.runtime.starts(&unless), 1);
+
+    // The stop signal cancels.
+    h.post("/containers/always/kill?signal=SIGINT").await;
+    sleep_ms(1000).await;
+    assert_eq!(h.restart_state("always").await.0, "exited");
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarting_containers_in_wait_list_and_rm() {
+    let h = harness();
+    let id = h
+        .run_with_policy("web", &["sleep", "inf"], json!({"Name": "always"}))
+        .await;
+
+    // `wait` returns at an exit even though the container restarts, as in Moby.
+    let api = &h;
+    let (wait, ()) = tokio::join!(api.wait("web", "not-running"), async {
+        settle().await;
+        h.runtime.exit(&id, 4);
+    });
+    assert_eq!(wait, (StatusCode::OK, json!({"StatusCode": 4})));
+
+    // Restarting containers are listed without `all`, as Moby does.
+    assert_eq!(h.names("").await, ["/web"]);
+    assert_eq!(
+        h.names("?filters={\"status\":[\"restarting\"]}").await,
+        ["/web"]
+    );
+    let (_, list) = h.get("/containers/json").await;
+    let status = list[0]["Status"].as_str().expect("status");
+    assert!(status.starts_with("Restarting (4) "), "{status}");
+    assert_eq!(list[0]["State"], "restarting");
+    // Counted as running.
+    let (_, info) = h.get("/info").await;
+    assert_eq!(info["ContainersRunning"], 1);
+    // `start` while restarting: nothing to do.
+    assert_eq!(
+        h.post("/containers/web/start").await.0,
+        StatusCode::NOT_MODIFIED
+    );
+
+    let (status, body) = h.delete("/containers/web").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        message(&body),
+        "cannot remove container \"/web\": container is restarting: stop the container before \
+         removing or force remove"
+    );
+    assert_eq!(
+        h.delete("/containers/web?force=1").await.0,
+        StatusCode::NO_CONTENT
+    );
+    sleep_ms(120_000).await;
+    assert_eq!(h.runtime.starts(&id), 1);
+    assert_eq!(h.runtime.removed(), [id]);
+
+    // `rm -f` of a running `always` container does not restart it while removing.
+    let id = h
+        .run_with_policy("db", &["sleep", "inf"], json!({"Name": "always"}))
+        .await;
+    assert_eq!(
+        h.delete("/containers/db?force=1").await.0,
+        StatusCode::NO_CONTENT
+    );
+    sleep_ms(1000).await;
+    assert_eq!(h.runtime.starts(&id), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn update_changes_the_restart_policy() {
+    let h = harness();
+    let id = h.run("web", &["sleep", "inf"]).await;
+    // What `docker update --restart on-failure:1` sends: every resource unset.
+    let (status, body) = h
+        .update(
+            "web",
+            json!({
+                "CpuShares": 0, "Memory": 0, "CgroupParent": "", "BlkioWeight": 0,
+                "BlkioWeightDevice": null, "Devices": null, "Ulimits": null,
+                "OomKillDisable": null, "PidsLimit": null,
+                "RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 1},
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"Warnings": []}));
+    assert_eq!(
+        h.inspect("web").await["HostConfig"]["RestartPolicy"],
+        json!({"Name": "on-failure", "MaximumRetryCount": 1})
+    );
+    h.runtime.exit(&id, 1);
+    sleep_ms(1000).await;
+    assert_eq!(h.restart_state("web").await, ("running".to_owned(), 1));
+    h.runtime.exit(&id, 1);
+    sleep_ms(1000).await;
+    assert_eq!(h.restart_state("web").await, ("exited".to_owned(), 1));
+
+    // An empty name keeps the policy.
+    assert_eq!(
+        h.update("web", json!({"Memory": 0})).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.inspect("web").await["HostConfig"]["RestartPolicy"]["Name"],
+        "on-failure"
+    );
+
+    for (body, expected) in [
+        (
+            json!({"RestartPolicy": {"Name": "always", "MaximumRetryCount": 2}}),
+            "invalid restart policy: maximum retry count can only be used with 'on-failure'",
+        ),
+        (
+            json!({"RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": -1}}),
+            "invalid restart policy: maximum retry count cannot be negative",
+        ),
+        (
+            json!({"RestartPolicy": {"Name": "sometimes"}}),
+            "invalid restart policy: unknown policy 'sometimes'; use one of 'no', 'always', \
+             'on-failure', or 'unless-stopped'",
+        ),
+        (
+            json!({"Memory": 1_048_576}),
+            "updating Memory is not supported by Hafen yet; only the restart policy can be \
+             updated",
+        ),
+    ] {
+        let (status, response) = h.update("web", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(message(&response), expected);
+    }
+
+    let (status, response) = h
+        .update("nope", json!({"RestartPolicy": {"Name": "always"}}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+
+    h.create(
+        "temp",
+        json!({"Image": "alpine", "HostConfig": {"AutoRemove": true}}),
+    )
+    .await;
+    let (status, response) = h
+        .update("temp", json!({"RestartPolicy": {"Name": "always"}}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        message(&response),
+        "Restart policy cannot be updated because AutoRemove is enabled for the container"
+    );
+    assert_eq!(
+        h.update("temp", json!({"RestartPolicy": {"Name": "no"}}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_task_is_not_restarted_until_boot() {
+    let h = harness();
+    let policy = |name: &str| json!({"Name": name});
+    let lost_always = h
+        .run_with_policy("lost-always", &["sleep", "inf"], policy("always"))
+        .await;
+    let lost_on_failure = h
+        .run_with_policy("lost-on-failure", &["sleep", "inf"], policy("on-failure"))
+        .await;
+    let lost_no = h.run("lost-no", &["sleep", "inf"]).await;
+    let stopped_always = h
+        .run_with_policy("stopped-always", &["sleep", "inf"], policy("always"))
+        .await;
+    let stopped_unless = h
+        .run_with_policy(
+            "stopped-unless",
+            &["sleep", "inf"],
+            policy("unless-stopped"),
+        )
+        .await;
+    let never_started = h
+        .create(
+            "never-started",
+            json!({"Image": "alpine", "HostConfig": {"RestartPolicy": {"Name": "always"}}}),
+        )
+        .await;
+    for name in ["stopped-always", "stopped-unless"] {
+        h.post(&format!("/containers/{name}/stop")).await;
+    }
+    // The VM stops: tasks are gone without an exit status.
+    for id in [&lost_always, &lost_on_failure, &lost_no] {
+        h.runtime.lose(id);
+    }
+    sleep_ms(120_000).await;
+    for name in ["lost-always", "lost-on-failure", "lost-no"] {
+        let inspect = h.inspect(name).await;
+        assert_eq!(inspect["State"]["Status"], "exited", "{name}");
+        assert_eq!(inspect["State"]["ExitCode"], 255, "{name}");
+    }
+
+    let mut started = h.api.containers.start_at_boot().await;
+    started.sort();
+    let mut expected = vec![lost_always, lost_on_failure, stopped_always];
+    expected.sort();
+    assert_eq!(started, expected);
+    for name in ["lost-always", "lost-on-failure", "stopped-always"] {
+        assert_eq!(
+            h.restart_state(name).await,
+            ("running".to_owned(), 0),
+            "{name}"
+        );
+    }
+    for id in [&lost_no, &stopped_unless, &never_started] {
+        assert!(!h.runtime.has_task(id));
+    }
 }

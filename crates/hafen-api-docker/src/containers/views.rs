@@ -31,6 +31,11 @@ pub(super) fn status_text(state: &State, now: SystemTime) -> String {
     };
     match state.status {
         Status::Running => format!("Up {}", since(state.started_at)),
+        Status::Restarting => format!(
+            "Restarting ({}) {} ago",
+            state.exit_code,
+            since(state.finished_at)
+        ),
         Status::Removing => "Removal In Progress".to_owned(),
         Status::Dead => "Dead".to_owned(),
         Status::Created => "Created".to_owned(),
@@ -94,9 +99,9 @@ pub(super) fn inspect(
         "Args": record.command.args,
         "State": {
             "Status": status(state),
-            "Running": state.running(),
+            "Running": state.active(),
             "Paused": false,
-            "Restarting": false,
+            "Restarting": state.status == Status::Restarting,
             "OOMKilled": state.oom_killed,
             "Dead": state.status == Status::Dead,
             "Pid": state.pid,
@@ -111,7 +116,7 @@ pub(super) fn inspect(
         "HostsPath": "",
         "LogPath": log_path,
         "Name": record.name,
-        "RestartCount": 0,
+        "RestartCount": state.restart_count,
         "Driver": DRIVER,
         "Platform": crate::OS_TYPE,
         "MountLabel": "",
@@ -143,6 +148,8 @@ pub(super) fn inspect(
             "Networks": {},
         },
     });
+    // `docker update` may have changed it since the container was created.
+    body["HostConfig"]["RestartPolicy"] = json!(state.restart_policy);
     if size {
         // Not measured yet; reported as empty.
         body["SizeRw"] = json!(0);
@@ -235,7 +242,7 @@ pub(super) fn list(
         if options.since.as_deref() == Some(record.id.as_str()) {
             break;
         }
-        if !state.running() && !options.all && options.limit <= 0 {
+        if !state.active() && !options.all && options.limit <= 0 {
             continue;
         }
         if !matches_filters(record, state, filters, &exited) {

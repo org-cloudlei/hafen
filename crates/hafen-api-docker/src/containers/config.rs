@@ -145,7 +145,7 @@ pub struct HostConfig {
     pub extra: Map<String, Value>,
 }
 
-/// `container.RestartPolicy`. Stored and reported; not acted on yet.
+/// `container.RestartPolicy`; applied by [`restart`](super::restart).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct RestartPolicy {
@@ -153,6 +153,64 @@ pub struct RestartPolicy {
     pub name: String,
     #[serde(default, deserialize_with = "null_default")]
     pub maximum_retry_count: i64,
+}
+
+impl RestartPolicy {
+    /// Checks the policy as Moby's `validateRestartPolicy`; an empty name becomes `no`.
+    pub fn validate_and_default(&mut self) -> Result<(), ConfigError> {
+        match self.name.as_str() {
+            "" | "no" | "always" | "unless-stopped" => {
+                if self.name.is_empty() {
+                    "no".clone_into(&mut self.name);
+                }
+                if self.maximum_retry_count != 0 {
+                    return Err(ConfigError::RetryCountWithoutOnFailure);
+                }
+            }
+            "on-failure" => {
+                if self.maximum_retry_count < 0 {
+                    return Err(ConfigError::NegativeRetryCount);
+                }
+            }
+            other => return Err(ConfigError::UnknownRestartPolicy(other.to_owned())),
+        }
+        Ok(())
+    }
+}
+
+/// The body of `POST /containers/{id}/update` (`container.UpdateConfig`): resource limits and
+/// the restart policy.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UpdateBody {
+    /// An empty name keeps the current policy.
+    #[serde(default, deserialize_with = "null_default")]
+    pub restart_policy: RestartPolicy,
+    /// The resource limits (`container.Resources`), as sent.
+    #[serde(flatten)]
+    pub resources: Map<String, Value>,
+}
+
+impl UpdateBody {
+    /// The first resource limit the body sets, if any. Clients send every field, unset ones as
+    /// zero, empty or `null`.
+    #[must_use]
+    pub fn resource_change(&self) -> Option<&str> {
+        fn is_unset(value: &Value) -> bool {
+            match value {
+                Value::Null => true,
+                Value::Bool(set) => !set,
+                Value::Number(number) => number.as_f64() == Some(0.0),
+                Value::String(text) => text.is_empty(),
+                Value::Array(items) => items.is_empty(),
+                Value::Object(fields) => fields.is_empty(),
+            }
+        }
+        self.resources
+            .iter()
+            .find(|(_, value)| !is_unset(value))
+            .map(|(key, _)| key.as_str())
+    }
 }
 
 /// What `POST /containers/create` rejects before anything is created, with Moby's messages.
@@ -178,27 +236,8 @@ impl HostConfig {
     /// Checks the host config and fills in Moby's defaults (restart policy `no`, network mode
     /// `bridge`, swap twice the memory limit).
     pub fn validate_and_default(&mut self) -> Result<(), ConfigError> {
-        let policy = &mut self.restart_policy;
-        match policy.name.as_str() {
-            "" | "no" => {
-                "no".clone_into(&mut policy.name);
-                if policy.maximum_retry_count != 0 {
-                    return Err(ConfigError::RetryCountWithoutOnFailure);
-                }
-            }
-            "always" | "unless-stopped" => {
-                if policy.maximum_retry_count != 0 {
-                    return Err(ConfigError::RetryCountWithoutOnFailure);
-                }
-            }
-            "on-failure" => {
-                if policy.maximum_retry_count < 0 {
-                    return Err(ConfigError::NegativeRetryCount);
-                }
-            }
-            other => return Err(ConfigError::UnknownRestartPolicy(other.to_owned())),
-        }
-        if self.auto_remove && policy.name != "no" {
+        self.restart_policy.validate_and_default()?;
+        if self.auto_remove && self.restart_policy.name != "no" {
             return Err(ConfigError::AutoRemoveWithRestart);
         }
         if self.network_mode.is_empty() {
