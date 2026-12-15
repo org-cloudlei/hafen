@@ -1,0 +1,135 @@
+use hyper::Method;
+
+use super::*;
+
+fn query(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+#[test]
+fn pull_requests_as_the_cli_sends_them() {
+    let pull = PullRequest::from_query(&query(&[("fromImage", "alpine"), ("tag", "latest")]), "")
+        .expect("valid");
+    assert_eq!(
+        pull.reference.to_string(),
+        "docker.io/library/alpine:latest"
+    );
+    assert_eq!(pull.platform, None);
+    assert_eq!(pull.auth, AuthConfig::default());
+
+    // SDKs put the tag into fromImage.
+    let pull =
+        PullRequest::from_query(&query(&[("fromImage", "ghcr.io/o/a:v1")]), "").expect("valid");
+    assert_eq!(pull.reference.to_string(), "ghcr.io/o/a:v1");
+
+    let digest = "sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1";
+    let pull = PullRequest::from_query(
+        &query(&[
+            ("fromImage", "alpine"),
+            ("tag", digest),
+            ("platform", "linux/amd64"),
+        ]),
+        "",
+    )
+    .expect("valid");
+    assert_eq!(pull.reference.digest(), Some(digest));
+    assert_eq!(pull.reference.tag(), None);
+    assert_eq!(
+        pull.platform,
+        Some(Platform {
+            os: "linux".into(),
+            architecture: "amd64".into(),
+            variant: String::new()
+        })
+    );
+}
+
+#[test]
+fn invalid_pulls_are_bad_requests() {
+    let error =
+        |pairs: &[(&str, &str)]| PullRequest::from_query(&query(pairs), "").expect_err("invalid");
+    assert!(matches!(error(&[]), ImageError::InvalidArgument(_)));
+    assert!(matches!(
+        error(&[("fromImage", "Alpine")]),
+        ImageError::InvalidArgument(m) if m.contains("lowercase")
+    ));
+    assert!(matches!(
+        error(&[("fromImage", "alpine")]),
+        ImageError::InvalidArgument(m) if m.contains("all tags")
+    ));
+    assert!(matches!(
+        error(&[("fromSrc", "-")]),
+        ImageError::InvalidArgument(m) if m.contains("fromSrc")
+    ));
+    assert!(matches!(
+        error(&[("fromImage", "alpine"), ("tag", "x"), ("platform", "linux/arm64/v8/x")]),
+        ImageError::InvalidArgument(m) if m.contains("platform")
+    ));
+    assert_eq!(
+        error(&[("fromImage", "Alpine")]).status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(PullRequest::from_query(&query(&[("fromImage", "a:1")]), "!!").is_err());
+}
+
+#[test]
+fn platforms() {
+    assert_eq!(Platform::parse("linux").expect("valid"), Platform::guest());
+    assert_eq!(
+        Platform::parse("linux/aarch64/v8").expect("valid"),
+        Platform {
+            os: "linux".into(),
+            architecture: "arm64".into(),
+            variant: "v8".into()
+        }
+    );
+    assert!(Platform::parse("").is_err());
+    assert!(Platform::parse("linux/").is_err());
+}
+
+#[test]
+fn routes() {
+    assert_eq!(
+        Route::parse(&Method::POST, "/images/create"),
+        Some(Route::Create)
+    );
+    assert_eq!(
+        Route::parse(&Method::GET, "/images/json"),
+        Some(Route::List)
+    );
+    assert_eq!(
+        Route::parse(&Method::GET, "/images/ghcr.io/o/a:v1/json"),
+        Some(Route::Inspect("ghcr.io/o/a:v1"))
+    );
+    assert_eq!(
+        Route::parse(&Method::DELETE, "/images/alpine:latest"),
+        Some(Route::Remove("alpine:latest"))
+    );
+    assert_eq!(
+        Route::parse(&Method::POST, "/images/sha256:abc/tag"),
+        Some(Route::Tag("sha256:abc"))
+    );
+    assert_eq!(
+        Route::parse(&Method::POST, "/images/load"),
+        Some(Route::Load)
+    );
+    assert!(is_upload(&Method::POST, "/v1.47/images/load"));
+    assert!(!is_upload(&Method::POST, "/v1.47/images/create"));
+    assert!(!is_upload(&Method::GET, "/images/load"));
+    assert_eq!(Route::parse(&Method::GET, "/images//json"), None);
+    assert_eq!(Route::parse(&Method::PUT, "/images/alpine"), None);
+    assert_eq!(Route::parse(&Method::GET, "/containers/json"), None);
+}
+
+#[test]
+fn tag_targets() {
+    let target = tag_target(&query(&[("repo", "me/app"), ("tag", "v2")])).expect("valid");
+    assert_eq!(target.to_string(), "docker.io/me/app:v2");
+    let target = tag_target(&query(&[("repo", "localhost:5000/app")])).expect("valid");
+    assert_eq!(target.to_string(), "localhost:5000/app:latest");
+    assert!(tag_target(&query(&[("repo", "app"), ("tag", "-x")])).is_err());
+    assert!(tag_target(&query(&[])).is_err());
+}

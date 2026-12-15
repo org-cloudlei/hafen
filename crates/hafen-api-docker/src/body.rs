@@ -1,5 +1,6 @@
-//! Response bodies: complete up front, or one chunk that arrives later (so the headers can be
-//! sent first, as Moby does for long-running requests like `wait`).
+//! Response bodies: complete up front, one chunk that arrives later (so the headers can be
+//! sent first, as Moby does for long-running requests like `wait`), or a stream of chunks (the
+//! JSON progress messages of a pull).
 
 use std::convert::Infallible;
 use std::future::Future as _;
@@ -9,7 +10,7 @@ use std::task::{Context, Poll};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Body, Bytes, Frame};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 /// Body of every API response.
 pub type ApiBody = BoxBody<Bytes, Infallible>;
@@ -26,6 +27,31 @@ pub fn full(bytes: impl Into<Bytes>) -> ApiBody {
 pub fn deferred() -> (oneshot::Sender<Bytes>, ApiBody) {
     let (sender, receiver) = oneshot::channel();
     (sender, Deferred(Some(receiver)).boxed())
+}
+
+/// A body of the chunks sent through the returned sender, each sent to the client as soon as it
+/// arrives; the body ends when the sender is dropped. Dropping the body (client gone) closes the
+/// sender, so sending fails and the producer can stop.
+#[must_use]
+pub fn stream(buffer: usize) -> (mpsc::Sender<Bytes>, ApiBody) {
+    let (sender, receiver) = mpsc::channel(buffer);
+    (sender, Streamed(receiver).boxed())
+}
+
+struct Streamed(mpsc::Receiver<Bytes>);
+
+impl Body for Streamed {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|chunk| chunk.map(|bytes| Ok(Frame::data(bytes))))
+    }
 }
 
 struct Deferred(Option<oneshot::Receiver<Bytes>>);
@@ -77,6 +103,28 @@ mod tests {
         drop(sender);
         let bytes = body.collect().await.expect("infallible").to_bytes();
         assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn streams_chunks_until_the_sender_is_dropped() {
+        let (sender, body) = stream(4);
+        let collect = tokio::spawn(body.collect());
+        for chunk in ["a", "b", "c"] {
+            sender
+                .send(Bytes::from(chunk))
+                .await
+                .expect("receiver alive");
+        }
+        drop(sender);
+        let bytes = collect.await.expect("task").expect("infallible").to_bytes();
+        assert_eq!(bytes, "abc");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_streamed_body_fails_the_sender() {
+        let (sender, body) = stream(1);
+        drop(body);
+        assert!(sender.send(Bytes::from("x")).await.is_err());
     }
 
     #[tokio::test]

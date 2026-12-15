@@ -14,7 +14,7 @@ use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixListener;
 
-use crate::{Api, ApiRequest, ApiResponse, ContainerRuntime, Engine};
+use crate::{Api, ApiRequest, ApiResponse, ContainerRuntime, Engine, ImageStore, Upload};
 
 /// Largest request body read into memory (container configs are a few KiB).
 pub const MAX_BODY_BYTES: usize = 8 << 20;
@@ -25,9 +25,9 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Accepts connections on `listener` until `shutdown` completes. Connections still open then are
 /// not waited for; they end with the runtime.
-pub async fn serve<E: Engine, R: ContainerRuntime>(
+pub async fn serve<E: Engine, R: ContainerRuntime, I: ImageStore>(
     listener: UnixListener,
-    api: Arc<Api<E, R>>,
+    api: Arc<Api<E, R, I>>,
     shutdown: impl Future<Output = ()>,
 ) {
     let mut shutdown = std::pin::pin!(shutdown);
@@ -60,11 +60,27 @@ pub async fn serve<E: Engine, R: ContainerRuntime>(
     }
 }
 
-async fn handle<E: Engine, R: ContainerRuntime>(
-    api: &Api<E, R>,
+async fn handle<E: Engine, R: ContainerRuntime, I: ImageStore>(
+    api: &Api<E, R, I>,
     request: Request<Incoming>,
 ) -> ApiResponse {
     let (parts, body) = request.into_parts();
+    let (path, query) = (
+        parts.uri.path().to_owned(),
+        parts.uri.query().map(str::to_owned),
+    );
+    if crate::images::is_upload(&parts.method, &path) {
+        let request = ApiRequest {
+            method: parts.method,
+            path,
+            query,
+            content_type: content_type(&parts.headers),
+            headers: parts.headers,
+            body: hyper::body::Bytes::new(),
+            upload: Some(Upload::from_body(body)),
+        };
+        return api.handle(request).await;
+    }
     let body = match Limited::new(body, MAX_BODY_BYTES).collect().await {
         Ok(body) => body.to_bytes(),
         Err(error) => {
@@ -85,13 +101,12 @@ async fn handle<E: Engine, R: ContainerRuntime>(
     };
     let request = ApiRequest {
         method: parts.method,
-        path: parts.uri.path().to_owned(),
-        query: parts.uri.query().map(str::to_owned),
-        content_type: parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
+        path,
+        query,
+        content_type: content_type(&parts.headers),
+        headers: parts.headers,
         body,
+        upload: None,
     };
     let method = request.method.clone();
     let path = request.path.clone();
@@ -103,4 +118,10 @@ async fn handle<E: Engine, R: ContainerRuntime>(
         "docker api"
     );
     response
+}
+
+fn content_type(headers: &header::HeaderMap) -> Option<String> {
+    headers
+        .get(header::CONTENT_TYPE)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
 }

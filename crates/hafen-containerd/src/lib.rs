@@ -48,6 +48,8 @@ mod generated {
 }
 
 pub use generated::containerd::{events, runc, services, types, v1};
+/// The envelope of transfer sources, destinations and stream messages ([`to_any`], [`from_any`]).
+pub use prost_types::Any;
 
 use services::containers::v1::containers_client::ContainersClient;
 use services::content::v1::content_client::ContentClient;
@@ -57,6 +59,7 @@ use services::images::v1::images_client::ImagesClient;
 use services::leases::v1::leases_client::LeasesClient;
 use services::namespaces::v1::namespaces_client::NamespacesClient;
 use services::snapshots::v1::snapshots_client::SnapshotsClient;
+use services::streaming::v1::StreamInit;
 use services::streaming::v1::streaming_client::StreamingClient;
 use services::tasks::v1::tasks_client::TasksClient;
 use services::transfer::v1::transfer_client::TransferClient;
@@ -241,6 +244,72 @@ impl Containerd {
             }
         }
     }
+}
+
+/// Packs `message` into an `Any` the way containerd's `typeurl` does: the type URL is the bare
+/// Protobuf name (`containerd.types.transfer.OCIRegistry`), which containerd matches exactly.
+#[must_use]
+pub fn to_any<M: prost::Name>(message: &M) -> prost_types::Any {
+    prost_types::Any {
+        type_url: M::full_name(),
+        value: message.encode_to_vec(),
+    }
+}
+
+/// Unpacks `any` if it holds an `M` (bare name or `type.googleapis.com/` form); `None` for
+/// another type or an undecodable payload.
+#[must_use]
+pub fn from_any<M: prost::Name + Default>(any: &prost_types::Any) -> Option<M> {
+    let name = any.type_url.rsplit('/').next().unwrap_or_default();
+    if name != M::full_name() {
+        return None;
+    }
+    M::decode(any.value.as_slice()).ok()
+}
+
+/// A stream of containerd's streaming service, as the transfer service uses for progress,
+/// credentials and data: what the client sends, and what containerd sends back.
+#[derive(Debug)]
+pub struct Stream {
+    /// Messages to containerd; dropping it closes the client's side.
+    pub sender: tokio::sync::mpsc::Sender<prost_types::Any>,
+    /// Messages from containerd.
+    pub receiver: tonic::Streaming<prost_types::Any>,
+}
+
+impl Containerd {
+    /// Opens the stream `id` (it is referred to by that id in a transfer request) and waits for
+    /// containerd's acknowledgement, after which containerd can use it.
+    pub async fn open_stream(&self, id: &str) -> Result<Stream, Status> {
+        let (sender, outbound) = tokio::sync::mpsc::channel(16);
+        sender
+            .send(to_any(&StreamInit { id: id.to_owned() }))
+            .await
+            .map_err(|_| Status::internal("stream closed before it was opened"))?;
+        let mut receiver = self
+            .streaming()
+            .stream(tokio_stream::wrappers::ReceiverStream::new(outbound))
+            .await?
+            .into_inner();
+        // The acknowledgement carries no payload.
+        receiver
+            .message()
+            .await?
+            .ok_or_else(|| Status::unavailable("containerd closed the stream while opening it"))?;
+        Ok(Stream { sender, receiver })
+    }
+}
+
+/// A stream id that is unique within this process (`progress-<pid>-<n>`).
+#[must_use]
+pub fn stream_id(kind: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!("{kind}-{}-{nanos:x}-{n}", std::process::id())
 }
 
 /// Did the request fail because the connection to containerd failed or broke (rather than

@@ -10,6 +10,7 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 hafen-containerd.workspace = true
 hafen-core.workspace = true
 # HTTP/1.1 server; hyper is in the graph through tonic already, these only enable features.

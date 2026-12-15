@@ -358,6 +358,7 @@ dependencies = [
 name = "hafen-api-docker"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "hafen-containerd",
  "hafen-core",
  "hafen-guest-api",

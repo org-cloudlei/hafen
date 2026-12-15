@@ -28,6 +28,8 @@ fn containerd_version() -> String {
 }
 /// From a running VM until containerd answers.
 const CONTAINERD_TIMEOUT: Duration = Duration::from_secs(15);
+/// From a running VM until the guest has its DHCP lease.
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
 /// From SIGTERM until `hafend` has exited.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -176,6 +178,42 @@ fn assert_containerd_answers(cli: &Path, socket: &Path, daemon_log: &Path, conso
     assert!(report["containerd_error"].is_null(), "{report}");
 }
 
+/// hafen-init configures the uplink (the NAT network device) by DHCP: address, default route
+/// and a DNS server. DHCP finishes a moment after the VM runs, so this waits for the line.
+fn assert_network_configured(daemon_log: &Path, console: &Path) {
+    let started = Instant::now();
+    let network = loop {
+        let log = read(console);
+        if let Some(line) = log
+            .lines()
+            .find(|line| line.contains("network configured interface=eth0 address="))
+        {
+            break line.to_owned();
+        }
+        assert!(
+            started.elapsed() < NETWORK_TIMEOUT,
+            "the guest network was not configured\n{}",
+            logs(daemon_log, console)
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+    eprintln!(
+        "network configured after {:?}: {network}",
+        started.elapsed()
+    );
+    assert!(!network.contains("gateway=none"), "{network}");
+    assert!(!network.contains("dns=none"), "{network}");
+}
+
+/// The guest booted from the root file system image and hafen-init powered it off.
+fn assert_guest_console(console: &str, all: &str) {
+    assert!(
+        console.contains("VFS: Mounted root (erofs filesystem) readonly"),
+        "booted from the root file system image\n{all}"
+    );
+    assert!(console.contains("goodbye"), "init powered off\n{all}");
+}
+
 #[test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
@@ -234,6 +272,7 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
     assert!(report["vm_error"].is_null(), "{report}");
 
     assert_containerd_answers(&cli, &socket, &daemon_log, &console);
+    assert_network_configured(&daemon_log, &console);
 
     let text = status(&cli, &socket, false);
     assert!(text.status.success(), "hafen status exits 0");
@@ -280,11 +319,7 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
     assert!(log.contains("the guest powered off"), "{all}");
     assert!(!log.contains("stopping the VM"), "no hard stop\n{all}");
     assert!(!log.contains("unexpectedly"), "{all}");
-    assert!(guest.contains("goodbye"), "init powered off\n{all}");
-    assert!(
-        guest.contains("VFS: Mounted root (erofs filesystem) readonly"),
-        "booted from the root file system image\n{all}"
-    );
+    assert_guest_console(&guest, &all);
     assert!(!socket.exists(), "socket was removed");
     assert!(!docker_socket.exists(), "Docker API socket was removed");
     let after = status_json(&cli, &socket);

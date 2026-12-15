@@ -25,6 +25,12 @@ impl Query {
         Self(pairs)
     }
 
+    /// Every parameter, in order.
+    #[must_use]
+    pub fn pairs(&self) -> &[(String, String)] {
+        &self.0
+    }
+
     /// The first value of `name`.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&str> {

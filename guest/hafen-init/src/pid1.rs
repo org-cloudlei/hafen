@@ -5,7 +5,8 @@
 //! and the open control connections. When idle, PID 1 sleeps in `poll` with no timeout, so it
 //! costs no CPU (the restart timer is only armed while containerd is down; no polling loops).
 //! The only other threads are the relays to containerd's socket ([`crate::relay`]), which block
-//! in `read(2)`.
+//! in `read(2)`, and the uplink's DHCP client ([`crate::uplink`]), which sleeps until its lease
+//! needs renewing.
 //!
 //! Signals are blocked and read through the signalfd:
 //!
@@ -132,6 +133,7 @@ fn run() -> Result<PowerAction> {
     let boot = boot_options();
     mount_data(boot.data_disk.as_deref());
     supervisor::prepare_system_cgroup();
+    crate::uplink::start();
     let listener = listen_vsock(CONTROL_PORT)
         .with_context(|| format!("cannot listen on vsock port {CONTROL_PORT}"))?;
     info!(port = CONTROL_PORT, "control channel listening");

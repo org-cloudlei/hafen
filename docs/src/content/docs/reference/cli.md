@@ -46,6 +46,14 @@ Maximum supported API version is 1.51"}`).
 | `GET`/`HEAD /_ping` | Works: `OK`, with the `Api-Version`, `Ostype` and `Docker-Experimental` headers. |
 | `GET /version` | Works: Hafen version, API versions, `linux`/`arm64`, the guest kernel once the VM runs. |
 | `GET /info` | Works: VM CPUs and memory, guest kernel, VM state as label `com.hafen.vm.state`, a warning while the VM is not running. Container and image counts are `0` until containers can run. |
+| `POST /images/create` | `docker pull`: pulls through containerd in the VM (layers in parallel) and streams Docker's progress messages. Credentials come from the `X-Registry-Auth` header the CLI fills from its configuration and credential helpers; `docker login` itself (`POST /auth`) is not supported yet. Pulling all tags and importing (`fromSrc`) are not supported. |
+| `POST /images/load` | `docker load`: imports a `docker save` or OCI archive and prints `Loaded image: …`. |
+| `GET /images/json`, `GET /images/{name}/json` | `docker images`, `docker image inspect`; the image ID is the digest of the image's index or manifest, as with Docker's containerd image store. |
+| `POST /images/{name}/tag`, `DELETE /images/{name}` | `docker tag`, `docker rmi`, with Docker's conflicts (an image with several names, or one a container uses). |
 | Everything else | Not yet: `404` with `{"message": "page not found"}`. |
+
+`hafend` reaches registries over HTTPS. For a registry that only speaks HTTP, start it with
+`--insecure-registry <host:port>` (repeatable, or comma-separated in `HAFEN_INSECURE_REGISTRIES`),
+as `dockerd`'s option of the same name. From the VM, the Mac is `192.168.64.1`.
 
 Options of `hafen bench` and `hafen bench compare` are listed in [Benchmark methodology](../../benchmarks/methodology/).

@@ -16,7 +16,8 @@ prost.workspace = true
 # graph through protox.
 prost-types.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "time"] }
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+tokio-stream.workspace = true
 tonic = { workspace = true, features = ["channel", "codegen"] }
 tonic-prost.workspace = true
 tower = { workspace = true, features = ["util"] }

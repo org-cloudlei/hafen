@@ -1,0 +1,674 @@
+//! Docker images on containerd: [`ContainerdImages`] implements the Docker API's
+//! [`ImageStore`] with containerd's image, content and transfer services in the guest (namespace
+//! `moby`). Lookups resolve images as the container endpoints do ([`super::image`]).
+//!
+//! - **Names:** containerd stores every name of an image as its own record, under the full
+//!   reference (`docker.io/library/alpine:latest`), pointing at the pulled index or manifest.
+//!   Images loaded without a name are stored as `moby-dangling@<digest>`, as Docker does with
+//!   the containerd image store.
+//! - **Id:** the digest of the record's target (its index or manifest), as Docker reports it with
+//!   the containerd image store; containers report the same id.
+//! - **Pull:** containerd's transfer service resolves, downloads (several layers in parallel,
+//!   containerd's `max_concurrent_downloads`), verifies and unpacks into the overlayfs
+//!   snapshotter. Progress and credentials travel on streams of the streaming service.
+//! - **Size:** the bytes of the image's content (compressed layers and configuration).
+
+mod load;
+mod oci;
+mod pull;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::images::types::{GraphDriver, ImageMetadata, RootFs};
+use crate::images::{
+    Archive, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary, ManifestImageData,
+    ManifestSize, ManifestSummary, OciDescriptor, OciPlatform, Platform, PullRequest, PullStream,
+    Reference, UnpackedSize,
+};
+use hafen_containerd::Containerd;
+use hafen_containerd::services::containers::v1::ListContainersRequest;
+use hafen_containerd::services::images::v1::{
+    CreateImageRequest, DeleteImageRequest, GetImageRequest, Image, ListImagesRequest,
+    UpdateImageRequest,
+};
+use hafen_containerd::services::snapshots::v1::StatSnapshotRequest;
+use tonic::{Code, Status};
+
+use self::oci::ImageConfig;
+pub use super::image::SNAPSHOTTER;
+use super::image::{read_blob, resolve_target};
+
+/// Prefix of the names of images without one (`docker load` of an untagged image).
+pub(crate) const DANGLING_PREFIX: &str = "moby-dangling@";
+
+/// Media type of a manifest that does not name its own.
+const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+
+/// What an image record resolves to on the guest's platform.
+#[derive(Debug, Clone)]
+pub(crate) struct Resolved {
+    /// `sha256:…` of the target (index or manifest): the Docker image id.
+    pub(crate) id: String,
+    pub(crate) config: ImageConfig,
+    /// Content bytes: configuration plus compressed layers.
+    pub(crate) size: i64,
+    /// The manifest of the guest's platform.
+    pub(crate) manifest: oci::Descriptor,
+}
+
+/// One image record with what it resolves to.
+#[derive(Debug, Clone)]
+pub(crate) struct Entry {
+    pub(crate) image: Image,
+    pub(crate) resolved: Arc<Resolved>,
+}
+
+impl Entry {
+    fn name(&self) -> &str {
+        &self.image.name
+    }
+
+    /// Digest of the record's target (index or manifest).
+    fn target_digest(&self) -> &str {
+        self.image
+            .target
+            .as_ref()
+            .map_or("", |target| target.digest.as_str())
+    }
+}
+
+/// The image store, shared by all API requests. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct ContainerdImages {
+    containerd: Containerd,
+    /// Resolved images by target digest; content is immutable, so entries never go stale. Pruned
+    /// to the current images on every listing.
+    cache: Arc<Mutex<HashMap<String, Arc<Resolved>>>>,
+    /// Registries reached over plain HTTP (`--insecure-registry`).
+    insecure_registries: Arc<[String]>,
+}
+
+/// Maps a containerd error to the API's.
+pub(crate) fn image_error(status: &Status) -> ImageError {
+    let message = status.message().to_owned();
+    match status.code() {
+        Code::NotFound => ImageError::NotFound(message),
+        Code::AlreadyExists | Code::FailedPrecondition => ImageError::Conflict(message),
+        Code::InvalidArgument => ImageError::InvalidArgument(message),
+        Code::Unauthenticated | Code::PermissionDenied => ImageError::Unauthorized(message),
+        _ if hafen_containerd::is_connection_error(status) => ImageError::Internal(format!(
+            "cannot reach containerd in the Hafen VM: {message}"
+        )),
+        _ => ImageError::Internal(message),
+    }
+}
+
+/// The containerd platform of an API platform.
+fn platform_proto(platform: &Platform) -> hafen_containerd::types::Platform {
+    hafen_containerd::types::Platform {
+        os: platform.os.clone(),
+        architecture: platform.architecture.clone(),
+        variant: platform.variant.clone(),
+        ..Default::default()
+    }
+}
+
+/// The familiar names of `names` as Docker lists them: tags and repository digests.
+fn repo_names<'a>(
+    names: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> (Vec<String>, Vec<String>) {
+    let mut tags = Vec::new();
+    let mut digests = Vec::new();
+    for (name, target) in names {
+        if name.starts_with(DANGLING_PREFIX) {
+            continue;
+        }
+        let Ok(reference) = Reference::parse(name) else {
+            continue;
+        };
+        if reference.tag().is_some() {
+            tags.push(
+                reference
+                    .with_tag(reference.tag().unwrap_or_default())
+                    .familiar(),
+            );
+        }
+        let digest = reference.digest().unwrap_or(target);
+        if !digest.is_empty() {
+            digests.push(reference.with_digest(digest).familiar());
+        }
+    }
+    tags.sort();
+    tags.dedup();
+    digests.sort();
+    digests.dedup();
+    (tags, digests)
+}
+
+/// The summary of the manifest an image resolved to.
+fn manifest_summary(resolved: &Resolved) -> ManifestSummary {
+    let config = &resolved.config;
+    let platform = OciPlatform {
+        architecture: config.architecture.clone(),
+        os: config.os.clone(),
+        variant: config.variant.clone(),
+    };
+    ManifestSummary {
+        id: resolved.manifest.digest.clone(),
+        descriptor: OciDescriptor {
+            media_type: resolved.manifest.media_type.clone(),
+            digest: resolved.manifest.digest.clone(),
+            size: resolved.manifest.size,
+            platform: Some(platform.clone()),
+        },
+        available: true,
+        size: ManifestSize {
+            total: resolved.size,
+            content: resolved.size,
+        },
+        kind: "image".to_owned(),
+        image_data: Some(ManifestImageData {
+            platform,
+            containers: Vec::new(),
+            size: UnpackedSize { unpacked: 0 },
+        }),
+    }
+}
+
+/// Docker's short id: 12 hex digits.
+fn short_id(id: &str) -> &str {
+    let hex = id.strip_prefix("sha256:").unwrap_or(id);
+    &hex[..hex.len().min(12)]
+}
+
+impl ContainerdImages {
+    /// The images in `containerd`; pulls from `insecure_registries` (`host:port`) use HTTP.
+    #[must_use]
+    pub fn new(containerd: Containerd, insecure_registries: Vec<String>) -> Self {
+        Self {
+            containerd,
+            cache: Arc::default(),
+            insecure_registries: insecure_registries.into(),
+        }
+    }
+
+    /// Resolves a record to the configuration of the guest's platform, and sums its content.
+    async fn resolve(&self, image: &Image) -> Result<Arc<Resolved>, Status> {
+        let target = image
+            .target
+            .as_ref()
+            .ok_or_else(|| Status::data_loss(format!("image {} has no target", image.name)))?;
+        if let Some(resolved) = self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&target.digest)
+        {
+            return Ok(Arc::clone(resolved));
+        }
+        let found = resolve_target(&self.containerd, image.name.clone(), image.clone()).await?;
+        let blob = read_blob(&self.containerd, &found.manifest_digest).await?;
+        let manifest: oci::Manifest = serde_json::from_slice(&blob).map_err(|error| {
+            Status::data_loss(format!(
+                "invalid manifest {}: {error}",
+                found.manifest_digest
+            ))
+        })?;
+        let config: ImageConfig = serde_json::from_value(found.config).map_err(|error| {
+            Status::data_loss(format!(
+                "invalid image config {}: {error}",
+                found.config_digest
+            ))
+        })?;
+        let manifest_size = i64::try_from(blob.len()).unwrap_or(i64::MAX);
+        let size = manifest_size
+            + manifest.config.size
+            + manifest.layers.iter().map(|l| l.size).sum::<i64>();
+        let media_type = if manifest.media_type.is_empty() {
+            OCI_MANIFEST.to_owned()
+        } else {
+            manifest.media_type
+        };
+        let resolved = Arc::new(Resolved {
+            id: target.digest.clone(),
+            config,
+            size,
+            manifest: oci::Descriptor {
+                media_type,
+                digest: found.manifest_digest,
+                size: manifest_size,
+            },
+        });
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(target.digest.clone(), Arc::clone(&resolved));
+        Ok(resolved)
+    }
+
+    /// Every image record that resolves, in containerd's order.
+    pub(crate) async fn entries(&self) -> Result<Vec<Entry>, Status> {
+        let images = self
+            .containerd
+            .retry(|containerd| async move {
+                containerd
+                    .images()
+                    .list(ListImagesRequest::default())
+                    .await
+                    .map(|r| r.into_inner().images)
+            })
+            .await?;
+        let mut entries = Vec::with_capacity(images.len());
+        for image in images {
+            match self.resolve(&image).await {
+                Ok(resolved) => entries.push(Entry { image, resolved }),
+                // E.g. a pull that is still running, or content removed underneath.
+                Err(status) => tracing::debug!(image = image.name, %status, "image skipped"),
+            }
+        }
+        let live: std::collections::HashSet<&str> =
+            entries.iter().map(Entry::target_digest).collect();
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|digest, _| live.contains(digest.as_str()));
+        Ok(entries)
+    }
+
+    /// The record named `name` (a full reference), if any.
+    async fn get(&self, name: &str) -> Result<Option<Image>, Status> {
+        let name = name.to_owned();
+        let result = self
+            .containerd
+            .retry(|containerd| {
+                let name = name.clone();
+                async move { containerd.images().get(GetImageRequest { name }).await }
+            })
+            .await;
+        match result {
+            Ok(response) => Ok(response.into_inner().image),
+            Err(status) if status.code() == Code::NotFound => Ok(None),
+            Err(status) => Err(status),
+        }
+    }
+
+    /// The image `name` refers to, as Docker looks it up: a reference (tag `latest` if none), a
+    /// full id (`sha256:…`) or an unambiguous id prefix. Returns every record of the image when
+    /// found by id, only the named record otherwise, and whether it was found by id.
+    pub(crate) async fn find(&self, name: &str) -> Result<(Vec<Entry>, bool), ImageError> {
+        let by_id = |entries: Vec<Entry>, prefix: &str| {
+            let matching: Vec<Entry> = entries
+                .into_iter()
+                .filter(|e| {
+                    e.resolved
+                        .id
+                        .strip_prefix("sha256:")
+                        .is_some_and(|hex| hex.starts_with(prefix))
+                })
+                .collect();
+            let ids: std::collections::HashSet<&str> =
+                matching.iter().map(|e| e.resolved.id.as_str()).collect();
+            match ids.len() {
+                1 => Ok(matching),
+                0 => Err(ImageError::no_such_image(name)),
+                _ => Err(ImageError::NotFound(format!(
+                    "No such image: {name} (the id prefix is ambiguous)"
+                ))),
+            }
+        };
+        if let Some(hex) = name.strip_prefix("sha256:") {
+            let entries = self.entries().await.map_err(|s| image_error(&s))?;
+            return by_id(entries, hex).map(|e| (e, true));
+        }
+        if let Ok(reference) = Reference::parse(name) {
+            let full = reference.with_default_tag().to_string();
+            if let Some(image) = self.get(&full).await.map_err(|s| image_error(&s))? {
+                let resolved = self.resolve(&image).await.map_err(|s| image_error(&s))?;
+                return Ok((vec![Entry { image, resolved }], false));
+            }
+        }
+        if !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let entries = self.entries().await.map_err(|s| image_error(&s))?;
+            return by_id(entries, &name.to_ascii_lowercase()).map(|e| (e, true));
+        }
+        Err(ImageError::no_such_image(name))
+    }
+
+    /// Ids of containers created from the image `entries` are the names of: by name, or (if the
+    /// name they were created from is gone) by their root file system, a snapshot on the image's
+    /// unpacked layers.
+    async fn containers_using(&self, entries: &[Entry]) -> Result<Vec<String>, Status> {
+        let containers = self
+            .containerd
+            .containers()
+            .list(ListContainersRequest::default())
+            .await?
+            .into_inner()
+            .containers;
+        if containers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: HashSet<&str> = entries.iter().map(Entry::name).collect();
+        let mut users = Vec::new();
+        let mut chain = None;
+        for container in containers {
+            if names.contains(container.image.as_str()) {
+                users.push(container.id);
+                continue;
+            }
+            if container.snapshot_key.is_empty() {
+                continue;
+            }
+            if chain.is_none() {
+                let entry = &entries[0];
+                let found = resolve_target(
+                    &self.containerd,
+                    entry.name().to_owned(),
+                    entry.image.clone(),
+                )
+                .await?;
+                chain = Some(found.snapshot(&self.containerd).await?);
+            }
+            let Some(Some(chain)) = &chain else {
+                // Not unpacked: no container can run on it.
+                break;
+            };
+            let parent = self
+                .containerd
+                .snapshots()
+                .stat(StatSnapshotRequest {
+                    snapshotter: container.snapshotter.clone(),
+                    key: container.snapshot_key.clone(),
+                })
+                .await
+                .ok()
+                .and_then(|r| r.into_inner().info)
+                .map(|info| info.parent);
+            if parent.as_ref() == Some(chain) {
+                users.push(container.id);
+            }
+        }
+        Ok(users)
+    }
+
+    async fn delete(&self, name: &str, sync: bool) -> Result<(), Status> {
+        self.containerd
+            .images()
+            .delete(DeleteImageRequest {
+                name: name.to_owned(),
+                sync,
+                target: None,
+            })
+            .await
+            .map(drop)
+    }
+
+    /// The summary of every image id, from `entries`.
+    fn summaries(entries: &[Entry]) -> Vec<ImageSummary> {
+        let mut by_id: BTreeMap<&str, Vec<&Entry>> = BTreeMap::new();
+        for entry in entries {
+            by_id.entry(&entry.resolved.id).or_default().push(entry);
+        }
+        let mut summaries: Vec<ImageSummary> = by_id
+            .into_iter()
+            .map(|(id, entries)| {
+                let resolved = &entries[0].resolved;
+                let (repo_tags, repo_digests) =
+                    repo_names(entries.iter().map(|e| (e.name(), e.target_digest())));
+                ImageSummary {
+                    id: id.to_owned(),
+                    parent_id: String::new(),
+                    repo_tags,
+                    repo_digests,
+                    created: oci::unix_seconds(&resolved.config.created).unwrap_or_default(),
+                    size: resolved.size,
+                    shared_size: -1,
+                    labels: resolved.config.labels(),
+                    containers: -1,
+                    descriptor: entries[0]
+                        .image
+                        .target
+                        .as_ref()
+                        .map(|target| OciDescriptor {
+                            media_type: target.media_type.clone(),
+                            digest: target.digest.clone(),
+                            size: target.size,
+                            platform: None,
+                        }),
+                    manifests: vec![manifest_summary(resolved)],
+                }
+            })
+            .collect();
+        // Newest first, as Docker lists them.
+        summaries.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
+        summaries
+    }
+
+    fn inspect_entries(entries: &[Entry]) -> ImageInspect {
+        let resolved = &entries[0].resolved;
+        let config = &resolved.config;
+        let (repo_tags, repo_digests) =
+            repo_names(entries.iter().map(|e| (e.name(), e.target_digest())));
+        ImageInspect {
+            id: resolved.id.clone(),
+            repo_tags,
+            repo_digests,
+            parent: String::new(),
+            comment: config.comment.clone(),
+            created: config.created.clone(),
+            docker_version: config.docker_version.clone(),
+            author: config.author.clone(),
+            config: config
+                .config
+                .clone()
+                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
+            architecture: config.architecture.clone(),
+            variant: config.variant.clone(),
+            os: config.os.clone(),
+            os_version: config.os_version.clone(),
+            size: resolved.size,
+            graph_driver: GraphDriver {
+                name: SNAPSHOTTER.to_owned(),
+                data: BTreeMap::new(),
+            },
+            root_fs: RootFs {
+                kind: if config.rootfs.kind.is_empty() {
+                    "layers".to_owned()
+                } else {
+                    config.rootfs.kind.clone()
+                },
+                layers: config.rootfs.diff_ids.clone(),
+            },
+            metadata: ImageMetadata {
+                last_tag_time: String::new(),
+            },
+        }
+    }
+
+    /// Every record with the same image id as `entry`.
+    async fn same_id(&self, id: &str) -> Result<Vec<Entry>, ImageError> {
+        Ok(self
+            .entries()
+            .await
+            .map_err(|s| image_error(&s))?
+            .into_iter()
+            .filter(|e| e.resolved.id == id)
+            .collect())
+    }
+
+    async fn remove_image(&self, name: &str, force: bool) -> Result<Vec<DeleteItem>, ImageError> {
+        let (found, by_id) = self.find(name).await?;
+        let id = found[0].resolved.id.clone();
+        let all = self.same_id(&id).await?;
+        let short = short_id(&id);
+        // By name: only that record. By id: all of them (with force if there are several).
+        let targets: Vec<&Entry> = if by_id {
+            if all.len() > 1 && !force {
+                return Err(ImageError::Conflict(format!(
+                    "conflict: unable to delete {short} (must be forced) - image is referenced in multiple repositories"
+                )));
+            }
+            all.iter().collect()
+        } else {
+            found.iter().collect()
+        };
+        let last = targets.len() == all.len();
+        if last && !force {
+            let users = self
+                .containers_using(&all)
+                .await
+                .map_err(|s| image_error(&s))?;
+            if let Some(container) = users.first() {
+                let container = &container[..container.len().min(12)];
+                return Err(ImageError::Conflict(if by_id {
+                    format!(
+                        "conflict: unable to delete {short} (must be forced) - image is being used by stopped container {container}"
+                    )
+                } else {
+                    format!(
+                        "conflict: unable to remove repository reference \"{name}\" (must force) - container {container} is using its referenced image {short}"
+                    )
+                }));
+            }
+        }
+        let mut items = Vec::new();
+        for (i, entry) in targets.iter().enumerate() {
+            // The last deletion collects the content synchronously, so the space is free when
+            // the request returns.
+            let sync = last && i + 1 == targets.len();
+            self.delete(entry.name(), sync)
+                .await
+                .map_err(|s| image_error(&s))?;
+            let (tags, digests) = repo_names([(entry.name(), entry.target_digest())]);
+            items.extend(tags.into_iter().map(DeleteItem::Untagged));
+            if last {
+                items.extend(digests.into_iter().map(DeleteItem::Untagged));
+            }
+        }
+        if last {
+            items.push(DeleteItem::Deleted(id));
+        }
+        Ok(items)
+    }
+
+    async fn tag_image(&self, source: &str, target: Reference) -> Result<(), ImageError> {
+        let (found, _) = self.find(source).await?;
+        let image = Image {
+            name: target.to_string(),
+            labels: HashMap::new(),
+            target: found[0].image.target.clone(),
+            created_at: None,
+            updated_at: None,
+        };
+        let created = self
+            .containerd
+            .images()
+            .create(CreateImageRequest {
+                image: Some(image.clone()),
+                source_date_epoch: None,
+            })
+            .await;
+        match created {
+            Ok(_) => Ok(()),
+            Err(status) if status.code() == Code::AlreadyExists => self
+                .containerd
+                .images()
+                .update(UpdateImageRequest {
+                    image: Some(image),
+                    update_mask: None,
+                    source_date_epoch: None,
+                })
+                .await
+                .map(drop)
+                .map_err(|s| image_error(&s)),
+            Err(status) => Err(image_error(&status)),
+        }
+    }
+}
+
+impl ImageStore for ContainerdImages {
+    fn pull(&self, request: PullRequest) -> PullStream {
+        pull::start(self.clone(), request)
+    }
+
+    fn load(&self, archive: Archive) -> PullStream {
+        load::start(self.clone(), archive)
+    }
+
+    async fn list(&self) -> Result<Vec<ImageSummary>, ImageError> {
+        let entries = self.entries().await.map_err(|s| image_error(&s))?;
+        Ok(Self::summaries(&entries))
+    }
+
+    async fn inspect(&self, name: &str) -> Result<ImageInspect, ImageError> {
+        let (found, _) = self.find(name).await?;
+        let all = self.same_id(&found[0].resolved.id).await?;
+        Ok(Self::inspect_entries(if all.is_empty() {
+            &found
+        } else {
+            &all
+        }))
+    }
+
+    async fn remove(&self, name: &str, force: bool) -> Result<Vec<DeleteItem>, ImageError> {
+        self.remove_image(name, force).await
+    }
+
+    async fn tag(&self, source: &str, target: Reference) -> Result<(), ImageError> {
+        self.tag_image(source, target).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const D1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+    #[test]
+    fn familiar_tags_and_digests() {
+        let (tags, digests) = repo_names([
+            ("docker.io/library/alpine:latest", D1),
+            ("docker.io/library/alpine:3", D1),
+            (
+                "ghcr.io/o/a@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                D1,
+            ),
+            (
+                "moby-dangling@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+                D1,
+            ),
+        ]);
+        assert_eq!(tags, ["alpine:3", "alpine:latest"]);
+        assert_eq!(
+            digests,
+            [
+                format!("alpine@{D1}"),
+                "ghcr.io/o/a@sha256:2222222222222222222222222222222222222222222222222222222222222222".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn short_ids() {
+        assert_eq!(short_id(D1), "111111111111");
+        assert_eq!(short_id("abc"), "abc");
+    }
+
+    #[test]
+    fn errors_keep_their_kind() {
+        assert!(matches!(
+            image_error(&Status::not_found("x")),
+            ImageError::NotFound(_)
+        ));
+        assert!(matches!(
+            image_error(&Status::unavailable("down")),
+            ImageError::Internal(m) if m.contains("Hafen VM")
+        ));
+        assert!(matches!(
+            image_error(&Status::unauthenticated("no")),
+            ImageError::Unauthorized(_)
+        ));
+    }
+}
