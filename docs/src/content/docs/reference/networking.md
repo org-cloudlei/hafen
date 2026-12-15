@@ -1,0 +1,64 @@
+---
+title: Networking
+description: Container networks, name resolution and published ports in Hafen.
+---
+
+Containers get Docker's networking: the default `bridge` network, user-defined networks with
+name resolution, `host` and `none`, and ports published with `-p` and `-P`. The `docker`
+commands work unchanged:
+
+```sh
+docker network create app
+docker run -d --name db --network app postgres
+docker run -d --name web --network app --network-alias api -p 8080:80 my-web
+curl localhost:8080                      # from the Mac
+docker run --rm --network app alpine wget -qO- web
+```
+
+## Networks
+
+| Network | What the container gets |
+|---|---|
+| `bridge` (default) | An address in `172.17.0.0/16` on the default bridge, outbound access. No name resolution between containers, as in Docker. |
+| User-defined (`docker network create`) | Its own subnet (`172.18.0.0/16`, `172.19.0.0/16`, …, then `192.168.0.0/20` blocks), outbound access, and the embedded DNS server: containers reach each other by container name, `--network-alias` and short ID. Containers on different networks cannot reach each other. |
+| `host` | The VM's network, not the Mac's: the container sees the VM's interfaces. Published ports are ignored, as in Docker. |
+| `none` | Only a loopback interface. |
+| `container:<name>` | The network of another container. |
+
+`docker network ls`, `inspect`, `rm`, `prune`, `connect` and `disconnect` work, as do
+`--subnet`, `--gateway`, `--ip-range`, `--internal`, `--label`, `--ip`, `--mac-address`,
+`--dns`, `--dns-search`, `--dns-option`, `--add-host` (also `host-gateway`) and `--hostname`.
+A network with running containers cannot be removed.
+
+Inside the container, `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are written as
+Docker writes them. On user-defined networks `/etc/resolv.conf` points to the embedded DNS
+server at `127.0.0.11`, which answers container names and forwards everything else to the
+VM's resolver.
+
+## Published ports
+
+`-p 8080:80`, `-p 127.0.0.1:8080:80`, `-p 53:53/udp`, port ranges and `-P` (every exposed port
+on a free port) work for TCP and UDP. `docker port` and `docker ps` show the bindings.
+
+A published port is reachable from the Mac in two ways:
+
+- **`localhost:<port>`** (or the address given with `-p ip:…`, also from other machines when
+  bound to all addresses, as in Docker): `hafend` listens on the Mac and forwards each
+  connection to the VM.
+- **The VM's address**, e.g. `192.168.64.5:<port>`: the VM forwards it to the container in its
+  kernel (nftables), without any process in between.
+
+Inside the VM the forwarding is always done by the kernel. The forwarding on the Mac is a
+stopgap: forwarding `localhost` without a process in between needs network access that Hafen
+does not have yet. Throughput into a container is lower than out of it today; the numbers are in
+[`bench/network.md`](https://github.com/org-cloudlei/hafen/blob/main/bench/network.md).
+
+## Not supported yet
+
+- IPv6 on container networks (`--ipv6`, IPv6 subnets and addresses).
+- Network drivers other than `bridge` (`overlay`, `macvlan`, `ipvlan`, plugins) and IPAM
+  drivers.
+- `--link`: the option is accepted with a warning; use a user-defined network instead.
+- `com.docker.network.bridge.enable_icc=false`.
+- SCTP ports.
+- Networks are kept in `hafend`'s memory and are lost when it restarts, like containers.

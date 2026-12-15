@@ -22,6 +22,7 @@ pub mod exec;
 pub(crate) mod fake;
 pub mod logs;
 pub mod names;
+mod network;
 pub mod restart;
 pub mod runtime;
 pub mod seccomp;
@@ -44,11 +45,14 @@ use tokio::sync::{mpsc, watch};
 use self::config::{Command, Config, CreateBody, HostConfig, RestartPolicy, UpdateBody};
 use self::exec::{Exec, ExecConfig, ExecState};
 use self::logs::{Driver, LogConfig};
+use self::network::NetState;
 use self::restart::{ExitInfo, Pending, Policy, RestartManager};
 use self::runtime::{
     ContainerRuntime, CreateRequest, ExecProcess, Output, ProcessIo, RuntimeError, Stdio,
 };
 use self::stdio::{LogState, Streams};
+use crate::networks::Networks;
+use crate::networks::driver::{NetworkDriver, NoNetwork};
 use crate::query::{Filters, Query};
 use crate::volumes::host::Shares;
 use crate::volumes::mounts::{self, MountPoint, MountType};
@@ -74,6 +78,11 @@ pub enum Error {
     NoSuchImage(String),
     #[error("No such exec instance: {0}")]
     NoSuchExec(String),
+    #[error("network {0} not found")]
+    NoSuchNetwork(String),
+    /// `403 Forbidden`.
+    #[error("{0}")]
+    Forbidden(String),
     /// `409 Conflict`.
     #[error("{0}")]
     Conflict(String),
@@ -247,11 +256,23 @@ pub(crate) struct Container {
     /// Serializes lifecycle operations.
     ops: tokio::sync::Mutex<()>,
     pub(crate) streams: Arc<Streams>,
+    /// Networks and, while running, the sandbox. Changed under `ops`.
+    net: Mutex<NetState>,
 }
 
 impl Container {
     fn id(&self) -> &str {
         &self.record.id
+    }
+
+    fn net_state(&self) -> NetState {
+        self.net_mut().clone()
+    }
+
+    fn net_mut(&self) -> MutexGuard<'_, NetState> {
+        self.net
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn state(&self) -> State {
@@ -338,10 +359,14 @@ struct Index {
     names: HashMap<String, String>,
 }
 
-/// All containers of the daemon.
+/// All containers of the daemon, and the networks they use.
 #[derive(Debug)]
-pub struct Containers<R> {
+pub struct Containers<R, N = NoNetwork> {
     runtime: Arc<R>,
+    driver: Arc<N>,
+    networks: Networks,
+    /// Serializes the driver's network and sandbox calls, so the guest sees them in order.
+    net_ops: tokio::sync::Mutex<()>,
     index: Mutex<Index>,
     /// Exec instances by ID.
     execs: Mutex<HashMap<String, Arc<Exec>>>,
@@ -383,13 +408,25 @@ pub struct ExecStarted {
 }
 
 impl<R: ContainerRuntime> Containers<R> {
-    /// Containers whose directories (logs) live in `dir`.
+    /// Containers without networking (an empty network namespace each), whose directories
+    /// (logs) live in `dir`.
     #[must_use]
     pub fn new(runtime: R, dir: PathBuf) -> Arc<Self> {
+        Containers::with_network(runtime, NoNetwork, dir)
+    }
+}
+
+impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
+    /// Containers on networks that `driver` builds, whose directories (logs) live in `dir`.
+    #[must_use]
+    pub fn with_network(runtime: R, driver: N, dir: PathBuf) -> Arc<Self> {
         let runtime = Arc::new(runtime);
         Arc::new(Self {
             volumes: Volumes::new(Arc::clone(&runtime)),
             runtime,
+            driver: Arc::new(driver),
+            networks: Networks::new(),
+            net_ops: tokio::sync::Mutex::new(()),
             index: Mutex::new(Index::default()),
             execs: Mutex::new(HashMap::new()),
             dir,
@@ -573,6 +610,29 @@ impl<R: ContainerRuntime> Containers<R> {
         unreachable!("the retry loop only ends with a free name")
     }
 
+    /// The OCI spec of a new container, without its mounts.
+    fn spec(
+        &self,
+        id: &str,
+        config: &Config,
+        host_config: &HostConfig,
+        command: &Command,
+        kernel: Option<&str>,
+        net: &NetState,
+    ) -> Result<Value, Error> {
+        let paths = self.sandbox_paths(id, net);
+        spec::build(&spec::SpecInput {
+            id,
+            config,
+            host_config,
+            path: &command.path,
+            args: &command.args,
+            kernel,
+            network: network::spec_network(paths.as_ref(), net),
+        })
+        .map_err(|error| Error::InvalidParameter(error.to_string()))
+    }
+
     /// `POST /containers/create`: returns the new ID and warnings for the client. `kernel` is
     /// the guest kernel's release, if known (seccomp rules can depend on it).
     pub async fn create(
@@ -584,7 +644,7 @@ impl<R: ContainerRuntime> Containers<R> {
         let CreateBody {
             mut config,
             mut host_config,
-            networking_config: _,
+            networking_config,
         } = body;
         let invalid = |error: config::ConfigError| Error::InvalidParameter(error.to_string());
         host_config.validate_and_default().map_err(invalid)?;
@@ -605,20 +665,17 @@ impl<R: ContainerRuntime> Containers<R> {
             .ok_or_else(|| Error::NoSuchImage(familiar_reference(&config.image)))?;
         let command = config.merge_image(&image.config).map_err(invalid)?;
         let id = names::random_id().map_err(|e| internal(&e))?;
-        if config.hostname.is_empty() {
-            config.hostname = id[..names::SHORT_ID_LEN].to_owned();
-        }
-        let mut warnings = warnings(&host_config);
+        let mut warnings = warnings(&host_config, self.driver.paths(&id).is_some());
+        let net = self.prepare_network(
+            &id,
+            &mut config,
+            &mut host_config,
+            networking_config.as_ref(),
+            &mut warnings,
+        )?;
         warnings.extend(log_warning);
-        let mut spec = spec::build(&spec::SpecInput {
-            id: &id,
-            config: &config,
-            host_config: &host_config,
-            path: &command.path,
-            args: &command.args,
-            kernel,
-        })
-        .map_err(|error| Error::InvalidParameter(error.to_string()))?;
+
+        let mut spec = self.spec(&id, &config, &host_config, &command, kernel, &net)?;
         let name = self.reserve_name(name, &id)?;
         let (log_path, mounts) = match self
             .prepare_storage(&id, log_config, &config, &host_config, requested)
@@ -677,6 +734,7 @@ impl<R: ContainerRuntime> Containers<R> {
             state: watch::Sender::new(state),
             ops: tokio::sync::Mutex::new(()),
             streams,
+            net: Mutex::new(net),
         });
         self.index().by_id.insert(id.clone(), container);
         tracing::info!(container = %id, "created");
@@ -784,6 +842,7 @@ impl<R: ContainerRuntime> Containers<R> {
             stdin: config.open_stdin,
             terminal: config.tty,
         };
+        self.setup_network(container).await?;
         let started = match self.process_user(container, None).await {
             Ok(user) => self
                 .runtime
@@ -792,6 +851,9 @@ impl<R: ContainerRuntime> Containers<R> {
                 .map_err(|error| error.to_string()),
             Err(message) => Err(message),
         };
+        if started.is_err() {
+            self.teardown_network(container).await;
+        }
         match started {
             Ok(runtime::Started { pid, io }) => {
                 let drained = container.streams.begin(io);
@@ -851,6 +913,7 @@ impl<R: ContainerRuntime> Containers<R> {
         {
             tracing::warn!(container = %id, %error, "could not delete the exited task");
         }
+        self.teardown_network(&container).await;
         let mut pending = None;
         container.state.send_modify(|state| {
             state.pid = 0;
@@ -1276,9 +1339,13 @@ impl<R: ContainerRuntime> Containers<R> {
             .map(|exec| exec.id.clone())
             .collect();
         exec_ids.sort();
+        let net = container.net_state();
+        let paths = self.sandbox_paths(container.id(), &net);
         Ok(views::inspect(
             &container.record,
             &container.state(),
+            &net,
+            paths.as_ref(),
             &exec_ids,
             size,
             SystemTime::now(),
@@ -1302,13 +1369,13 @@ impl<R: ContainerRuntime> Containers<R> {
         };
         options.before = self.filter_container(&options.filters, "before")?;
         options.since = self.filter_container(&options.filters, "since")?;
-        let mut containers: Vec<(Record, State)> = self
+        let mut containers: Vec<(Record, State, NetState)> = self
             .all()
             .iter()
-            .map(|c| (c.record.clone(), c.state()))
+            .map(|c| (c.record.clone(), c.state(), c.net_state()))
             .collect();
         // Newest first, as Moby lists them.
-        containers.sort_by_key(|(record, _)| std::cmp::Reverse(record.created));
+        containers.sort_by_key(|(record, _, _)| std::cmp::Reverse(record.created));
         views::list(&containers, options, SystemTime::now())
     }
 
@@ -1578,9 +1645,9 @@ fn parse_signal(raw: &str) -> Result<i32, Error> {
 }
 
 /// What Hafen accepts but does not act on yet, as create warnings the CLI prints.
-fn warnings(host: &HostConfig) -> Vec<String> {
+fn warnings(host: &HostConfig, networking: bool) -> Vec<String> {
     let mut warnings = Vec::new();
-    if !host.port_bindings.is_empty() || host.publish_all_ports {
+    if !networking && (!host.port_bindings.is_empty() || host.publish_all_ports) {
         warnings.push("Published ports are not supported by Hafen yet; ignoring them.".to_owned());
     }
     if host.init == Some(true) {

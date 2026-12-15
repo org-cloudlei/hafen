@@ -5,7 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use super::network::{self, NetState};
 use super::{Error, Record, State, Status};
+use crate::networks::driver::SandboxPaths;
 use crate::query::Filters;
 use crate::time::{GO_ZERO_TIME, rfc3339_nanos};
 
@@ -83,10 +85,13 @@ pub(super) fn human_duration(duration: Duration) -> String {
 pub(super) fn inspect(
     record: &Record,
     state: &State,
+    net: &NetState,
+    paths: Option<&SandboxPaths>,
     exec_ids: &[String],
     size: bool,
     _now: SystemTime,
 ) -> Value {
+    let path = |f: fn(&SandboxPaths) -> &String| paths.map_or_else(String::new, |p| f(p).clone());
     let log_path = record
         .log_path
         .as_ref()
@@ -111,9 +116,9 @@ pub(super) fn inspect(
             "FinishedAt": time_or_zero(state.finished_at),
         },
         "Image": record.image_id,
-        "ResolvConfPath": "",
-        "HostnamePath": "",
-        "HostsPath": "",
+        "ResolvConfPath": path(|p| &p.resolv_conf),
+        "HostnamePath": path(|p| &p.hostname),
+        "HostsPath": path(|p| &p.hosts),
         "LogPath": log_path,
         "Name": record.name,
         "RestartCount": state.restart_count,
@@ -127,26 +132,7 @@ pub(super) fn inspect(
         "GraphDriver": {"Data": null, "Name": DRIVER},
         "Mounts": mounts(record),
         "Config": record.config,
-        "NetworkSettings": {
-            "Bridge": "",
-            "SandboxID": "",
-            "SandboxKey": "",
-            "Ports": {},
-            "HairpinMode": false,
-            "LinkLocalIPv6Address": "",
-            "LinkLocalIPv6PrefixLen": 0,
-            "SecondaryIPAddresses": null,
-            "SecondaryIPv6Addresses": null,
-            "EndpointID": "",
-            "Gateway": "",
-            "GlobalIPv6Address": "",
-            "GlobalIPv6PrefixLen": 0,
-            "IPAddress": "",
-            "IPPrefixLen": 0,
-            "IPv6Gateway": "",
-            "MacAddress": "",
-            "Networks": {},
-        },
+        "NetworkSettings": network::settings(record, net, paths, state.running()),
     });
     // `docker update` may have changed it since the container was created.
     body["HostConfig"]["RestartPolicy"] = json!(state.restart_policy);
@@ -191,7 +177,7 @@ const STATUSES: &[&str] = &[
 
 /// `GET /containers/json` over `containers` (newest first), as Moby's `reduceContainers`.
 pub(super) fn list(
-    containers: &[(Record, State)],
+    containers: &[(Record, State, NetState)],
     mut options: ListOptions,
     now: SystemTime,
 ) -> Result<Vec<Value>, Error> {
@@ -233,7 +219,7 @@ pub(super) fn list(
 
     let mut before = options.before.clone();
     let mut out = Vec::new();
-    for (record, state) in containers {
+    for (record, state, net) in containers {
         if let Some(id) = &before {
             if *id == record.id {
                 before = None;
@@ -249,7 +235,7 @@ pub(super) fn list(
         if !matches_filters(record, state, filters, &exited) {
             continue;
         }
-        out.push(summary(record, state, options.size, now));
+        out.push(summary(record, state, net, options.size, now));
         if options.limit > 0 && out.len() >= usize::try_from(options.limit).unwrap_or(usize::MAX) {
             break;
         }
@@ -330,7 +316,8 @@ fn mounts(record: &Record) -> Vec<Value> {
 }
 
 /// One entry of `GET /containers/json`.
-fn summary(record: &Record, state: &State, size: bool, now: SystemTime) -> Value {
+fn summary(record: &Record, state: &State, net: &NetState, size: bool, now: SystemTime) -> Value {
+    let (networks, ports) = network::summary(record, net, state.running());
     let created = record
         .created
         .duration_since(UNIX_EPOCH)
@@ -343,12 +330,12 @@ fn summary(record: &Record, state: &State, size: bool, now: SystemTime) -> Value
         "ImageID": record.image_id,
         "Command": record.command.display(),
         "Created": created,
-        "Ports": [],
+        "Ports": ports,
         "Labels": record.config.labels,
         "State": status(state),
         "Status": status_text(state, now),
         "HostConfig": {"NetworkMode": record.host_config.network_mode},
-        "NetworkSettings": {"Networks": {}},
+        "NetworkSettings": {"Networks": networks},
         "Mounts": mounts(record),
     });
     if size {

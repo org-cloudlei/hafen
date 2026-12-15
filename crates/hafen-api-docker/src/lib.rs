@@ -22,6 +22,7 @@ pub mod containerd;
 pub mod containers;
 pub mod hijack;
 pub mod images;
+pub mod networks;
 pub mod query;
 pub mod server;
 pub mod stdcopy;
@@ -54,6 +55,7 @@ use crate::containers::config::CreateBody;
 pub use crate::containers::runtime::ContainerRuntime;
 use crate::containers::{Containers, WaitCondition};
 pub use crate::images::{ImageStore, NoImageStore, Upload};
+pub use crate::networks::driver::{NetworkDriver, NoNetwork};
 use crate::query::Query;
 use crate::types::{
     Commit, ComponentVersion, ErrorResponse, IndexInfo, Info, Platform, PluginsInfo,
@@ -156,10 +158,10 @@ impl ApiRequest {
 
 /// The Docker Engine API of one daemon.
 #[derive(Debug)]
-pub struct Api<E, R, I = NoImageStore> {
+pub struct Api<E, R, I = NoImageStore, N = NoNetwork> {
     host: Host,
     engine: E,
-    containers: Arc<Containers<R>>,
+    containers: Arc<Containers<R, N>>,
     images: I,
 }
 
@@ -178,6 +180,11 @@ enum Endpoint<'a> {
     ContainerStream(&'a str, &'a str),
     /// `/exec/{id}/start`, `/exec/{id}/resize`, `/exec/{id}/json`.
     Exec(&'a str, &'a str),
+    NetworkList,
+    NetworkCreate,
+    NetworkPrune,
+    Network(&'a str),
+    NetworkAction(&'a str, &'a str),
 }
 
 impl<'a> Endpoint<'a> {
@@ -204,6 +211,13 @@ impl<'a> Endpoint<'a> {
             ["exec", id, action @ ("start" | "resize" | "json")] if !id.is_empty() => {
                 Self::Exec(id, action)
             }
+            ["networks"] => Self::NetworkList,
+            ["networks", "create"] => Self::NetworkCreate,
+            ["networks", "prune"] => Self::NetworkPrune,
+            ["networks", id] if !id.is_empty() => Self::Network(id),
+            ["networks", id, action @ ("connect" | "disconnect")] if !id.is_empty() => {
+                Self::NetworkAction(id, action)
+            }
             _ => return None,
         })
     }
@@ -211,15 +225,22 @@ impl<'a> Endpoint<'a> {
     fn allowed(self) -> &'static [Method] {
         match self {
             Self::Ping => &[Method::GET, Method::HEAD],
-            Self::Version | Self::Info | Self::ContainerList | Self::ContainerInspect(_) => {
-                &[Method::GET]
-            }
-            Self::ContainerStream(_, "logs") | Self::Exec(_, "json") => &[Method::GET],
+            Self::Version
+            | Self::Info
+            | Self::ContainerList
+            | Self::ContainerInspect(_)
+            | Self::NetworkList
+            | Self::ContainerStream(_, "logs")
+            | Self::Exec(_, "json") => &[Method::GET],
             Self::ContainerCreate
             | Self::ContainerAction(..)
             | Self::ContainerStream(..)
-            | Self::Exec(..) => &[Method::POST],
+            | Self::Exec(..)
+            | Self::NetworkCreate
+            | Self::NetworkPrune
+            | Self::NetworkAction(..) => &[Method::POST],
             Self::Container(_) => &[Method::DELETE],
+            Self::Network(_) => &[Method::GET, Method::DELETE],
         }
     }
 }
@@ -230,20 +251,29 @@ impl<E: Engine, R: ContainerRuntime> Api<E, R> {
     /// until [`Api::with_containers_dir`] names another one.
     #[must_use]
     pub fn new(host: Host, engine: E, runtime: R) -> Self {
+        Self::with_network(host, engine, runtime, NoNetwork)
+    }
+}
+
+impl<E: Engine, R: ContainerRuntime, N: NetworkDriver> Api<E, R, NoImageStore, N> {
+    /// The API with container networking through `driver`, without an image store; container
+    /// logs as with [`Api::new`].
+    #[must_use]
+    pub fn with_network(host: Host, engine: E, runtime: R, driver: N) -> Self {
         let dir = std::env::temp_dir().join(format!("hafen-containers-{}", std::process::id()));
         Self {
             host,
             engine,
-            containers: Containers::new(runtime, dir),
+            containers: Containers::with_network(runtime, driver, dir),
             images: NoImageStore,
         }
     }
 }
 
-impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
+impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, I, N> {
     /// The same API with the image endpoints served by `images`.
     #[must_use]
-    pub fn with_images<J: ImageStore>(self, images: J) -> Api<E, R, J> {
+    pub fn with_images<J: ImageStore>(self, images: J) -> Api<E, R, J, N> {
         Api {
             host: self.host,
             engine: self.engine,
@@ -343,6 +373,30 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
             Endpoint::ContainerStream(id, "resize") => self.resize(id, &query).await,
             Endpoint::ContainerStream(id, _) => self.exec_create(request, id),
             Endpoint::Exec(id, action) => self.exec_action(request, id, action, &query).await,
+            Endpoint::NetworkList => query
+                .filters()
+                .map_err(containers::Error::InvalidParameter)
+                .and_then(|filters| self.containers.networks().list(&filters))
+                .map(|list| json_response(StatusCode::OK, &list)),
+            Endpoint::Network(id) if method == Method::GET => self
+                .containers
+                .networks()
+                .inspect(id)
+                .map(|body| json_response(StatusCode::OK, &body)),
+            Endpoint::Network(id) => self
+                .containers
+                .remove_network(id)
+                .await
+                .map(|()| no_content()),
+            Endpoint::NetworkCreate => json_body(request)
+                .and_then(|body| self.containers.networks().create(body))
+                .map(|id| json_response(StatusCode::CREATED, &json!({"Id": id, "Warning": ""}))),
+            Endpoint::NetworkPrune => query
+                .filters()
+                .map_err(containers::Error::InvalidParameter)
+                .and_then(|filters| self.containers.networks().prune(&filters))
+                .map(|names| json_response(StatusCode::OK, &json!({"NetworksDeleted": names}))),
+            Endpoint::NetworkAction(id, action) => self.network_action(id, action, request).await,
         };
         result.unwrap_or_else(|error| container_error(&error))
     }
@@ -384,6 +438,38 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
             StatusCode::CREATED,
             &json!({"Id": id, "Warnings": warnings}),
         ))
+    }
+
+    async fn network_action(
+        &self,
+        network: &str,
+        action: &str,
+        request: &ApiRequest,
+    ) -> Result<ApiResponse, containers::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Body {
+            #[serde(default)]
+            container: String,
+            #[serde(default)]
+            endpoint_config: Option<serde_json::Value>,
+        }
+        let body: Body = json_body(request)?;
+        if body.container.is_empty() {
+            return Err(containers::Error::InvalidParameter(
+                "no container specified".to_owned(),
+            ));
+        }
+        if action == "connect" {
+            let settings = body.endpoint_config.unwrap_or(serde_json::Value::Null);
+            self.containers
+                .connect(network, &body.container, &settings)
+                .await?;
+        } else {
+            self.containers.disconnect(network, &body.container).await?;
+        }
+        // Moby answers `200 OK` without a body.
+        Ok(Response::new(body::full(Bytes::new())))
     }
 
     async fn container_action(
@@ -524,7 +610,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
             cpu_shares: false,
             cpu_set: false,
             pids_limit: false,
-            ipv4_forwarding: false,
+            ipv4_forwarding: true,
             debug: false,
             n_fd: 0,
             oom_kill_disable: false,
@@ -614,6 +700,25 @@ fn ping(method: &Method) -> ApiResponse {
     response
 }
 
+/// A JSON request body (`Content-Type: application/json` or none).
+fn json_body<T: serde::de::DeserializeOwned>(request: &ApiRequest) -> Result<T, containers::Error> {
+    let invalid = containers::Error::InvalidParameter;
+    if let Some(content_type) = &request.content_type
+        && !content_type.is_empty()
+        && !is_json(content_type)
+    {
+        return Err(invalid(format!(
+            "unsupported Content-Type header ({content_type}): must be 'application/json'"
+        )));
+    }
+    if request.body.is_empty() {
+        return Err(invalid(
+            "invalid JSON: got EOF while reading request body".to_owned(),
+        ));
+    }
+    serde_json::from_slice(&request.body).map_err(|error| invalid(format!("invalid JSON: {error}")))
+}
+
 /// Whether a `Content-Type` is JSON (`application/json`, parameters allowed).
 pub(crate) fn is_json(content_type: &str) -> bool {
     content_type
@@ -647,10 +752,12 @@ fn container_error(error: &containers::Error) -> ApiResponse {
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             return response;
         }
-        Error::NoSuchContainer(_) | Error::NoSuchImage(_) | Error::NoSuchExec(_) => {
-            StatusCode::NOT_FOUND
-        }
+        Error::NoSuchContainer(_)
+        | Error::NoSuchImage(_)
+        | Error::NoSuchExec(_)
+        | Error::NoSuchNetwork(_) => StatusCode::NOT_FOUND,
         Error::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
+        Error::Forbidden(_) => StatusCode::FORBIDDEN,
         Error::Conflict(_) => StatusCode::CONFLICT,
         Error::InvalidParameter(_) => StatusCode::BAD_REQUEST,
         Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,

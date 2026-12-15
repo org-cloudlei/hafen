@@ -111,7 +111,7 @@ fn rootfs_mounts(mounts: Vec<Mount>) -> Vec<RootfsMount> {
 
 impl GuestLink {
     /// Runs `call` on a new control connection to the guest, on tokio's blocking pool.
-    async fn control<T: Send + 'static>(
+    pub(crate) async fn control<T: Send + 'static>(
         &self,
         timeout: Duration,
         call: impl FnOnce(&mut ControlClient<VsockStream>) -> Result<T, String> + Send + 'static,

@@ -1,8 +1,9 @@
 //! The OCI runtime spec of a container, built from its Docker configuration with Moby's defaults
 //! (`oci/defaults.go`, `daemon/oci_linux.go`).
 //!
-//! Not yet part of it: bind mounts and volumes (#41), `/etc/hosts`, `/etc/resolv.conf` and
-//! network setup (#42; containers get an empty network namespace) and `--init`.
+//! The network namespace and the files `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`
+//! come from the container's sandbox in the guest ([`SpecNetwork`]). Not yet part of it: bind
+//! mounts and volumes (#41) and `--init`.
 
 use serde_json::{Value, json};
 
@@ -18,6 +19,7 @@ pub enum SpecError {
     #[error(transparent)]
     Seccomp(#[from] SeccompError),
 }
+use crate::networks::driver::SandboxPaths;
 
 /// Capabilities a container gets by default (Moby's `caps.DefaultCapabilities`).
 pub const DEFAULT_CAPABILITIES: &[&str] = &[
@@ -112,6 +114,18 @@ pub const DEFAULT_PATH_ENV: &str =
 /// `CFS` period Docker uses to turn `--cpus` into a quota.
 const CPU_PERIOD_US: i64 = 100_000;
 
+/// The network a container's spec refers to.
+#[derive(Debug, Clone, Copy)]
+pub enum SpecNetwork<'a> {
+    /// A new, empty network namespace and the image's own files (no networking).
+    Isolated,
+    /// The network namespace and files of a sandbox (the container's own, or another
+    /// container's with `container:<id>`).
+    Namespace(&'a SandboxPaths),
+    /// The guest's network namespace, with the sandbox's files (`--network host`).
+    Host(&'a SandboxPaths),
+}
+
 /// What [`build`] needs besides the configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct SpecInput<'a> {
@@ -123,6 +137,7 @@ pub struct SpecInput<'a> {
     /// The guest kernel's release (`uname -r`), if it has reported it; seccomp profiles can
     /// depend on it.
     pub kernel: Option<&'a str>,
+    pub network: SpecNetwork<'a>,
 }
 
 /// `HostConfig.ConsoleSize` (`[height, width]`), if set.
@@ -147,6 +162,7 @@ pub fn build(input: &SpecInput<'_>) -> Result<Value, SpecError> {
         path,
         args,
         kernel,
+        network,
     } = *input;
     let hostname = if config.hostname.is_empty() {
         &id[..super::names::SHORT_ID_LEN.min(id.len())]
@@ -174,6 +190,8 @@ pub fn build(input: &SpecInput<'_>) -> Result<Value, SpecError> {
         (MASKED_PATHS, READONLY_PATHS)
     };
 
+    let (namespaces, mounts, sysctl) = network_parts(network, host, mounts(host, writable_cgroups));
+
     let mut spec = json!({
         "ociVersion": "1.2.0",
         "process": {
@@ -193,20 +211,13 @@ pub fn build(input: &SpecInput<'_>) -> Result<Value, SpecError> {
         "root": {"path": "rootfs", "readonly": host.readonly_rootfs},
         "hostname": hostname,
         "domainname": config.domainname,
-        "mounts": mounts(host, writable_cgroups),
+        "mounts": mounts,
         "linux": {
-            "sysctl": {
-                // Moby's defaults for containers with their own network namespace.
-                "net.ipv4.ip_unprivileged_port_start": "0",
-                "net.ipv4.ping_group_range": "0 2147483647",
-            },
+            "sysctl": sysctl,
             "resources": resources(host),
             // Docker's cgroupfs layout; the container sees its own cgroup namespace as `/`.
             "cgroupsPath": format!("/docker/{id}"),
-            "namespaces": [
-                {"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"},
-                {"type": "network"}, {"type": "cgroup"},
-            ],
+            "namespaces": namespaces,
             "maskedPaths": masked,
             "readonlyPaths": readonly,
         },
@@ -224,6 +235,59 @@ pub fn build(input: &SpecInput<'_>) -> Result<Value, SpecError> {
 }
 
 /// Docker's default mounts: `/proc`, `/dev` and friends, `/sys`, cgroups and `/dev/shm`.
+/// The namespaces, mounts (`base` plus the network files) and sysctls for `network`.
+fn network_parts(
+    network: SpecNetwork<'_>,
+    host: &HostConfig,
+    mut mounts: Vec<Value>,
+) -> (Vec<Value>, Vec<Value>, Value) {
+    let mut namespaces = vec![
+        json!({"type": "pid"}),
+        json!({"type": "ipc"}),
+        json!({"type": "uts"}),
+        json!({"type": "mount"}),
+    ];
+    let files = match network {
+        SpecNetwork::Isolated => {
+            namespaces.push(json!({"type": "network"}));
+            None
+        }
+        SpecNetwork::Namespace(paths) => {
+            namespaces.push(json!({"type": "network", "path": paths.netns}));
+            Some(paths)
+        }
+        SpecNetwork::Host(paths) => Some(paths),
+    };
+    namespaces.push(json!({"type": "cgroup"}));
+    if let Some(paths) = files {
+        // Docker mounts them read-only when the root file system is.
+        let mode = if host.readonly_rootfs { "ro" } else { "rw" };
+        for (destination, source) in [
+            ("/etc/resolv.conf", &paths.resolv_conf),
+            ("/etc/hostname", &paths.hostname),
+            ("/etc/hosts", &paths.hosts),
+        ] {
+            mounts.push(json!({
+                "destination": destination,
+                "type": "bind",
+                "source": source,
+                "options": ["rbind", "rprivate", mode],
+            }));
+        }
+    }
+    // Moby's defaults for containers with their own network namespace; with the guest's they
+    // would change the guest.
+    let sysctl = if matches!(network, SpecNetwork::Host(_)) {
+        json!({})
+    } else {
+        json!({
+            "net.ipv4.ip_unprivileged_port_start": "0",
+            "net.ipv4.ping_group_range": "0 2147483647",
+        })
+    };
+    (namespaces, mounts, sysctl)
+}
+
 fn mounts(host: &HostConfig, writable_cgroups: bool) -> Vec<Value> {
     let mut mounts = vec![
         mount("/proc", "proc", "proc", &["nosuid", "noexec", "nodev"]),
@@ -444,6 +508,7 @@ mod tests {
             path: "sleep",
             args: &["60".to_owned()],
             kernel: Some("6.18.68-hafen"),
+            network: SpecNetwork::Isolated,
         })
         .expect("valid spec")
     }
@@ -626,6 +691,7 @@ mod tests {
             path: "true",
             args: &[],
             kernel: None,
+            network: SpecNetwork::Isolated,
         })
         .expect_err("invalid profile");
         assert!(matches!(error, SpecError::Seccomp(_)));

@@ -127,7 +127,7 @@ async fn unknown_endpoints_are_docker_style_404() {
     for path in [
         "/containers",
         "/containers/json/",
-        "/v1.47/networks",
+        "/v1.47/swarm",
         "/v1/info",
         "/",
         "/_pingx",
@@ -223,7 +223,7 @@ async fn info_has_the_moby_shape() {
             "CPUShares": false,
             "CPUSet": false,
             "PidsLimit": false,
-            "IPv4Forwarding": false,
+            "IPv4Forwarding": true,
             "Debug": false,
             "NFd": 0,
             "OomKillDisable": false,

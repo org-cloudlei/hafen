@@ -26,6 +26,11 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
   [Volumes, bind mounts and tmpfs mounts](../../reference/file-sharing/#volumes-bind-mounts-and-tmpfs)
   work too: `-v`, `--mount`, `--tmpfs`, `--volumes-from` and `docker volume create`, `ls`,
   `inspect`, `rm` and `prune`.
+- [Networking](../../reference/networking/): the default `bridge` network and user-defined
+  networks (`docker network create`, `ls`, `inspect`, `rm`, `prune`, `connect`, `disconnect`),
+  where containers reach each other by name through the embedded DNS server; `host`, `none`
+  and `container:` networks; published ports (`-p`, `-P`, TCP and UDP) reachable from the Mac
+  at `localhost`, and `docker port`.
 - [File sharing](../../reference/file-sharing/): `hafend` shares `/Users` with its VM over
   virtiofs and forwards file changes from the Mac as inotify events.
 - [Storage](../../reference/storage/): images and containerd's data live on a sparse data disk
@@ -37,9 +42,9 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 ## Not available yet
 
 - An installer or Homebrew cask.
-- The rest of the Docker Engine API: networks, `docker cp`, `docker stats`,
+- The rest of the Docker Engine API: `docker cp`, `docker stats`,
   `docker push`, `docker import`, `docker pull --all-tags`.
-- Networking, local domains, Kubernetes, the desktop app and the MCP server.
+- IPv6 container networks, local domains, Kubernetes, the desktop app and the MCP server.
 
 ## Planned for v1.0
 

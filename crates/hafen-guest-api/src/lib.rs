@@ -46,6 +46,28 @@ pub const CONTAINERD_PORT: u32 = 1025;
 /// connection creates FIFOs for one process and relays them ([`stdio`], `StdioOpen` in
 /// `control.proto`).
 pub const STDIO_PORT: u32 = 1026;
+/// Directory in the guest where `hafen-init` bind-mounts the network namespace of every sandbox
+/// (`ConfigureSandbox`) as `<dir>/<container id>`; containers join it by this path.
+pub const NETNS_DIR: &str = "/run/hafen/netns";
+
+/// Directory in the guest that holds a directory per sandbox with the container's `hostname`,
+/// `hosts` and `resolv.conf` (`<dir>/<container id>/hosts`), bind-mounted into the container.
+pub const CONTAINER_FILES_DIR: &str = "/run/hafen/containers";
+
+/// The container-side address of the embedded DNS server (`Sandbox.embedded_dns`), as Docker's.
+pub const EMBEDDED_DNS_ADDRESS: &str = "127.0.0.11";
+
+/// The network namespace path of sandbox `id`.
+#[must_use]
+pub fn netns_path(id: &str) -> String {
+    format!("{NETNS_DIR}/{id}")
+}
+
+/// The path of the container file `name` (`hostname`, `hosts`, `resolv.conf`) of sandbox `id`.
+#[must_use]
+pub fn container_file_path(id: &str, name: &str) -> String {
+    format!("{CONTAINER_FILES_DIR}/{id}/{name}")
+}
 
 /// Size of the length prefix in front of every frame.
 pub const HEADER_LEN: usize = 4;

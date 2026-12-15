@@ -84,8 +84,8 @@ cargo xtask install-vm                          # build kernel, rootfs, data dis
 cargo xtask sign && target/debug/hafend         # boots the VM; Ctrl-C shuts it down in order
 cargo run -p hafen-cli -- status                # in a second terminal: daemon and VM state
 DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker run --rm alpine echo hi
-                                                # the Docker API: system, image and container
-                                                # endpoints with logs, attach and exec
+                                                # the Docker API: system, image, container and
+                                                # network endpoints with logs, attach and exec
 ```
 
 `hafend --kernel <Image> --rootfs <erofs>` boots other files, `--initramfs <cpio>` boots a test
@@ -97,6 +97,9 @@ created from the installed template on the first start and never reformatted
 `hafend` shares `/Users` with the VM over virtiofs (mounted at `/Users`) and forwards file
 changes from the Mac as inotify events; `--share PATH[:ro]` shares other directories,
 `--no-share` none ([docs](./docs/src/content/docs/reference/file-sharing.md)).
+Containers get Docker's bridge networks with name resolution on user-defined networks, and
+ports published with `-p`/`-P` are reachable at `localhost` on the Mac
+([docs](./docs/src/content/docs/reference/networking.md)).
 The guest console goes to `~/.hafen/vm/console.log`. The guest's MAC address is generated on
 the first boot and kept in `~/.hafen/vm/mac-address`, so the guest keeps its network address
 across restarts.

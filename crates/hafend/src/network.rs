@@ -1,0 +1,320 @@
+//! Container networking for the Docker API ([`NetworkDriver`]): `hafen-init` builds bridges,
+//! network namespaces and the embedded DNS server, and forwards published ports from the guest's
+//! address with nftables DNAT; [`crate::forward`] adds the listeners on the Mac.
+//!
+//! Every guest request goes over its own control connection, like reading root file system
+//! files ([`GuestLink::control`]).
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hafen_api_docker::networks::driver::{
+    BridgeSpec, NetworkDriver, NetworkError, SandboxPaths, SandboxSpec, Uplink,
+};
+use hafen_api_docker::networks::ipam::{Ipv4Net, parse_cidr};
+use hafen_api_docker::networks::ports::{PortBinding, PortRequest, Protocol};
+use hafen_guest_api::client::{ClientError, GuestErrorCode};
+use hafen_guest_api::v1::{
+    BridgeNetwork, Endpoint, PortMapping, PortProtocol, Sandbox, UplinkStatus,
+};
+use hafen_guest_api::{container_file_path, netns_path};
+
+use crate::containerd::GuestLink;
+use crate::forward::{self, Forwarder};
+
+/// How long one network request may take, handshake included.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Container networking through the guest.
+#[derive(Debug, Clone)]
+pub(crate) struct GuestNetwork {
+    link: GuestLink,
+    forwarder: Arc<Forwarder>,
+}
+
+impl GuestNetwork {
+    pub(crate) fn new(link: GuestLink) -> Self {
+        Self {
+            link,
+            forwarder: Arc::new(Forwarder::default()),
+        }
+    }
+
+    async fn uplink_status(&self) -> Result<Option<UplinkStatus>, NetworkError> {
+        self.link
+            .guest_info(TIMEOUT)
+            .await
+            .map(|info| info.uplink.map(|uplink| *uplink))
+            .map_err(NetworkError)
+    }
+}
+
+/// The uplink as the Docker API needs it.
+pub(crate) fn uplink(status: Option<&UplinkStatus>) -> Uplink {
+    let Some(status) = status else {
+        return Uplink::default();
+    };
+    Uplink {
+        subnet: parse_cidr(&status.address)
+            .ok()
+            .and_then(|(address, prefix)| Ipv4Net::new(address, prefix)),
+        gateway: status.gateway.parse().ok(),
+        nameservers: status.nameservers.clone(),
+    }
+}
+
+fn bridge(spec: BridgeSpec) -> BridgeNetwork {
+    BridgeNetwork {
+        bridge: spec.bridge,
+        subnet: spec.subnet.to_string(),
+        gateway: spec.gateway.to_string(),
+        internal: spec.internal,
+        masquerade: spec.masquerade,
+        mtu: spec.mtu,
+    }
+}
+
+fn sandbox(spec: SandboxSpec) -> Sandbox {
+    Sandbox {
+        id: spec.id,
+        host_network: spec.host_network,
+        endpoints: spec
+            .endpoints
+            .into_iter()
+            .map(|endpoint| Endpoint {
+                bridge: endpoint.bridge,
+                interface: endpoint.interface,
+                mac_address: endpoint.mac_address,
+                address: format!("{}/{}", endpoint.address, endpoint.prefix),
+                default_route: endpoint.default_route,
+                network_name: endpoint.network_name,
+                dns_names: endpoint.dns_names,
+            })
+            .collect(),
+        hostname: spec.hostname,
+        hosts: spec.hosts,
+        resolv_conf: spec.resolv_conf,
+        embedded_dns: spec.embedded_dns,
+        dns_upstream: spec.dns_upstream,
+    }
+}
+
+fn protocol(protocol: Protocol) -> PortProtocol {
+    match protocol {
+        Protocol::Tcp => PortProtocol::Tcp,
+        Protocol::Udp => PortProtocol::Udp,
+    }
+}
+
+impl NetworkDriver for GuestNetwork {
+    fn paths(&self, id: &str) -> Option<SandboxPaths> {
+        Some(SandboxPaths {
+            netns: netns_path(id),
+            hostname: container_file_path(id, "hostname"),
+            hosts: container_file_path(id, "hosts"),
+            resolv_conf: container_file_path(id, "resolv.conf"),
+        })
+    }
+
+    async fn uplink(&self) -> Result<Uplink, NetworkError> {
+        Ok(uplink(self.uplink_status().await?.as_ref()))
+    }
+
+    async fn configure_networks(&self, networks: Vec<BridgeSpec>) -> Result<(), NetworkError> {
+        let networks: Vec<BridgeNetwork> = networks.into_iter().map(bridge).collect();
+        self.link
+            .control(TIMEOUT, move |client| {
+                client
+                    .configure_networks(networks)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(NetworkError)
+    }
+
+    async fn configure_sandbox(&self, spec: SandboxSpec) -> Result<(), NetworkError> {
+        let sandbox = sandbox(spec);
+        self.link
+            .control(TIMEOUT, move |client| {
+                client
+                    .configure_sandbox(sandbox)
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(NetworkError)
+    }
+
+    async fn remove_sandbox(&self, id: &str) -> Result<(), NetworkError> {
+        let id = id.to_owned();
+        self.link
+            .control(TIMEOUT, move |client| {
+                client.remove_sandbox(id).map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(NetworkError)
+    }
+
+    async fn publish(
+        &self,
+        owner: &str,
+        target: Ipv4Addr,
+        ports: Vec<PortRequest>,
+    ) -> Result<Vec<PortBinding>, NetworkError> {
+        let status = self.uplink_status().await?;
+        let guest_address: Ipv4Addr = status
+            .as_ref()
+            .and_then(|s| parse_cidr(&s.address).ok())
+            .map(|(address, _)| address)
+            .ok_or_else(|| NetworkError("the VM has no network address yet".to_owned()))?;
+
+        // Host sockets first: a port taken on the Mac fails the start, as in Docker.
+        let mut bound = Vec::new();
+        for request in &ports {
+            bound.push(forward::bind(request).map_err(NetworkError)?);
+        }
+        let mappings: Vec<PortMapping> = ports
+            .iter()
+            .zip(&bound)
+            .map(|(request, bound)| PortMapping {
+                protocol: protocol(request.port.protocol).into(),
+                published_port: u32::from(bound.port),
+                target_address: target.to_string(),
+                target_port: u32::from(request.port.number),
+                owner: owner.to_owned(),
+            })
+            .collect();
+        let applied = self
+            .link
+            .control(TIMEOUT, move |client| {
+                match client.add_port_mappings(mappings.clone()) {
+                    // The guest port is only an internal hop: any free one does when the same
+                    // number is taken there (another host address publishes it).
+                    Err(ClientError::Guest(error)) if error.code == GuestErrorCode::Conflict => {
+                        let any = mappings
+                            .into_iter()
+                            .map(|m| PortMapping {
+                                published_port: 0,
+                                ..m
+                            })
+                            .collect();
+                        client.add_port_mappings(any)
+                    }
+                    other => other,
+                }
+                .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(NetworkError)?;
+
+        let mut bindings = Vec::new();
+        for ((request, bound), mapping) in ports.iter().zip(bound).zip(&applied) {
+            let guest_port = u16::try_from(mapping.published_port).unwrap_or_default();
+            for host_ip in bound.addresses() {
+                bindings.push(PortBinding {
+                    port: request.port,
+                    host_ip,
+                    host_port: bound.port,
+                });
+            }
+            let guest = SocketAddr::new(IpAddr::V4(guest_address), guest_port);
+            if let Err(error) = self.forwarder.start(owner, bound.listeners, guest) {
+                self.forwarder.stop(owner);
+                let _ = self.unpublish_guest(owner).await;
+                return Err(NetworkError(format!(
+                    "cannot forward published ports: {error}"
+                )));
+            }
+        }
+        tracing::info!(container = %owner, ports = bindings.len(), "ports published");
+        Ok(bindings)
+    }
+
+    async fn unpublish(&self, owner: &str) -> Result<(), NetworkError> {
+        self.forwarder.stop(owner);
+        self.unpublish_guest(owner).await
+    }
+}
+
+impl GuestNetwork {
+    async fn unpublish_guest(&self, owner: &str) -> Result<(), NetworkError> {
+        let owner = owner.to_owned();
+        self.link
+            .control(TIMEOUT, move |client| {
+                client
+                    .remove_port_mappings(Vec::new(), owner)
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(NetworkError)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_the_uplink() {
+        assert_eq!(uplink(None), Uplink::default());
+        let status = UplinkStatus {
+            address: "192.168.64.5/24".to_owned(),
+            gateway: "192.168.64.1".to_owned(),
+            nameservers: vec!["192.168.64.1".to_owned()],
+        };
+        let uplink = uplink(Some(&status));
+        assert_eq!(
+            uplink.subnet.map(|s| s.to_string()).as_deref(),
+            Some("192.168.64.0/24")
+        );
+        assert_eq!(uplink.gateway, Some(Ipv4Addr::new(192, 168, 64, 1)));
+        assert_eq!(uplink.nameservers, ["192.168.64.1"]);
+    }
+
+    #[test]
+    fn maps_sandboxes() {
+        let spec = SandboxSpec {
+            id: "c1".to_owned(),
+            host_network: false,
+            endpoints: vec![hafen_api_docker::networks::driver::EndpointSpec {
+                bridge: "docker0".to_owned(),
+                interface: "eth0".to_owned(),
+                mac_address: "02:42:ac:11:00:02".to_owned(),
+                address: Ipv4Addr::new(172, 17, 0, 2),
+                prefix: 16,
+                default_route: true,
+                network_name: "bridge".to_owned(),
+                dns_names: Vec::new(),
+            }],
+            hostname: "c1\n".to_owned(),
+            hosts: String::new(),
+            resolv_conf: String::new(),
+            embedded_dns: false,
+            dns_upstream: Vec::new(),
+        };
+        let sandbox = sandbox(spec);
+        assert_eq!(sandbox.endpoints[0].address, "172.17.0.2/16");
+        assert!(sandbox.endpoints[0].default_route);
+        let network = bridge(BridgeSpec {
+            bridge: "docker0".to_owned(),
+            subnet: "172.17.0.0/16".parse().expect("subnet"),
+            gateway: Ipv4Addr::new(172, 17, 0, 1),
+            internal: false,
+            masquerade: true,
+            mtu: 1500,
+        });
+        assert_eq!(network.subnet, "172.17.0.0/16");
+        assert_eq!(network.gateway, "172.17.0.1");
+    }
+
+    #[test]
+    fn paths_are_the_guests() {
+        let paths = GuestNetwork::new(GuestLink::default())
+            .paths("abc")
+            .expect("paths");
+        assert_eq!(paths.netns, "/run/hafen/netns/abc");
+        assert_eq!(paths.resolv_conf, "/run/hafen/containers/abc/resolv.conf");
+    }
+}

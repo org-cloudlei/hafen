@@ -31,6 +31,7 @@
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
+use crate::bridge::Bridge;
 use crate::ports::{Family, Mapping};
 
 /// Name of the table that holds the published ports.
@@ -79,8 +80,15 @@ const NFTA_CHAIN_TYPE: u16 = 7;
 const NFTA_HOOK_HOOKNUM: u16 = 1;
 const NFTA_HOOK_PRIORITY: u16 = 2;
 const NF_INET_PRE_ROUTING: u32 = 0;
+const NF_INET_FORWARD: u32 = 2;
+const NF_INET_POST_ROUTING: u32 = 4;
 /// `NF_IP_PRI_NAT_DST`, called `dstnat` in nft syntax.
 const PRIORITY_DSTNAT: i32 = -100;
+/// `NF_IP_PRI_FILTER`, called `filter`.
+const PRIORITY_FILTER: i32 = 0;
+/// `NF_IP_PRI_NAT_SRC`, called `srcnat`.
+const PRIORITY_SRCNAT: i32 = 100;
+const NF_DROP: u32 = 0;
 const NF_ACCEPT: u32 = 1;
 
 const NFTA_RULE_TABLE: u16 = 1;
@@ -91,15 +99,21 @@ const NFTA_LIST_ELEM: u16 = 1;
 const NFTA_EXPR_NAME: u16 = 1;
 const NFTA_EXPR_DATA: u16 = 2;
 const NFTA_DATA_VALUE: u16 = 1;
+const NFTA_DATA_VERDICT: u16 = 2;
+const NFTA_VERDICT_CODE: u16 = 1;
 /// Rule comment inside `NFTA_RULE_USERDATA` (libnftnl `NFTNL_UDATA_RULE_COMMENT`).
 const UDATA_RULE_COMMENT: u8 = 0;
 
+/// The verdict register.
+const NFT_REG_VERDICT: u32 = 0;
 /// 128-bit registers: an IPv6 address fits into one.
 const NFT_REG_1: u32 = 1;
 const NFT_REG_2: u32 = 2;
 
 const NFTA_META_DREG: u16 = 1;
 const NFTA_META_KEY: u16 = 2;
+const NFT_META_IIFNAME: u32 = 6;
+const NFT_META_OIFNAME: u32 = 7;
 const NFT_META_NFPROTO: u32 = 15;
 const NFT_META_L4PROTO: u32 = 16;
 
@@ -107,12 +121,24 @@ const NFTA_CMP_SREG: u16 = 1;
 const NFTA_CMP_OP: u16 = 2;
 const NFTA_CMP_DATA: u16 = 3;
 const NFT_CMP_EQ: u32 = 0;
+const NFT_CMP_NEQ: u32 = 1;
+
+const NFTA_BITWISE_SREG: u16 = 1;
+const NFTA_BITWISE_DREG: u16 = 2;
+const NFTA_BITWISE_LEN: u16 = 3;
+const NFTA_BITWISE_MASK: u16 = 4;
+const NFTA_BITWISE_XOR: u16 = 5;
 
 const NFTA_PAYLOAD_DREG: u16 = 1;
 const NFTA_PAYLOAD_BASE: u16 = 2;
 const NFTA_PAYLOAD_OFFSET: u16 = 3;
 const NFTA_PAYLOAD_LEN: u16 = 4;
+const NFT_PAYLOAD_NETWORK_HEADER: u32 = 1;
 const NFT_PAYLOAD_TRANSPORT_HEADER: u32 = 2;
+/// Source address: bytes 12..16 of the IPv4 header.
+const SADDR_OFFSET: u32 = 12;
+/// Interface names are compared as `IFNAMSIZ` bytes, zero-padded.
+const IFNAMSIZ: usize = 16;
 /// Destination port: bytes 2..4 of both the TCP and the UDP header.
 const DPORT_OFFSET: u32 = 2;
 
@@ -322,6 +348,214 @@ fn rule(mapping: &Mapping, seq: u32) -> Message {
     message
 }
 
+// --- Bridge networks: table `ip hafen_net` ----------------------------------------------------
+
+/// Name of the table that holds the rules of the bridge networks.
+pub const NETWORK_TABLE: &str = "hafen_net";
+
+/// One rule of the networks table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NetRule<'a> {
+    /// `ip saddr <subnet> oifname != <bridge> masquerade` (postrouting).
+    Masquerade(&'a Bridge),
+    /// `iifname <from> oifname <to> drop`: isolation between networks (forward).
+    Isolate(&'a str, &'a str),
+    /// `iifname <bridge> oifname != <bridge> drop`: an internal network sends nothing out.
+    InternalOut(&'a str),
+    /// `oifname <bridge> iifname != <bridge> drop`: and receives nothing from outside.
+    InternalIn(&'a str),
+}
+
+impl NetRule<'_> {
+    fn chain(&self) -> &'static str {
+        match self {
+            Self::Masquerade(_) => "postrouting",
+            _ => "forward",
+        }
+    }
+}
+
+/// The rules for `bridges`, postrouting first: masquerading for every network that has it
+/// (internal ones never), then the forward filter: internal networks are cut off, and traffic
+/// between two networks is dropped (Docker's `DOCKER-ISOLATION` chains). Traffic within a network
+/// and between a network and the uplink passes.
+fn network_rules(bridges: &[Bridge]) -> Vec<NetRule<'_>> {
+    let mut rules: Vec<NetRule<'_>> = bridges
+        .iter()
+        .filter(|b| b.masquerade && !b.internal)
+        .map(NetRule::Masquerade)
+        .collect();
+    for bridge in bridges {
+        if bridge.internal {
+            rules.push(NetRule::InternalOut(&bridge.name));
+            rules.push(NetRule::InternalIn(&bridge.name));
+        }
+    }
+    for from in bridges {
+        for to in bridges {
+            if from.name != to.name && !from.internal && !to.internal {
+                rules.push(NetRule::Isolate(&from.name, &to.name));
+            }
+        }
+    }
+    rules
+}
+
+/// Renders the networks table in `nft` syntax, as `nft list table ip hafen_net` prints it.
+#[must_use]
+pub fn render_networks(bridges: &[Bridge]) -> String {
+    let rules = network_rules(bridges);
+    let mut out = format!("table ip {NETWORK_TABLE} {{\n");
+    for (chain, header) in [
+        (
+            "postrouting",
+            "type nat hook postrouting priority srcnat; policy accept;",
+        ),
+        (
+            "forward",
+            "type filter hook forward priority filter; policy accept;",
+        ),
+    ] {
+        let _ = write!(out, "\tchain {chain} {{\n\t\t{header}\n");
+        for rule in rules.iter().filter(|r| r.chain() == chain) {
+            let _ = match rule {
+                NetRule::Masquerade(bridge) => writeln!(
+                    out,
+                    "\t\tip saddr {} oifname != \"{}\" masquerade",
+                    bridge.subnet, bridge.name
+                ),
+                NetRule::Isolate(from, to) => {
+                    writeln!(out, "\t\tiifname \"{from}\" oifname \"{to}\" drop")
+                }
+                NetRule::InternalOut(name) => {
+                    writeln!(out, "\t\tiifname \"{name}\" oifname != \"{name}\" drop")
+                }
+                NetRule::InternalIn(name) => {
+                    writeln!(out, "\t\toifname \"{name}\" iifname != \"{name}\" drop")
+                }
+            };
+        }
+        out.push_str("\t}\n");
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Encodes the nfnetlink batch that replaces table `ip hafen_net` with the rules for `bridges`.
+/// Sequence numbers and the acknowledgement work as in [`batch`].
+#[must_use]
+pub fn networks_batch(bridges: &[Bridge], first_seq: u32) -> (Vec<u8>, u32) {
+    let mut out = Vec::new();
+    let mut seq = first_seq;
+    let mut next_seq = || {
+        let current = seq;
+        seq = seq.wrapping_add(1);
+        current
+    };
+    let mut begin = Message::new(NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST, next_seq(), AF_UNSPEC);
+    begin.set_res_id(NFNL_SUBSYS_NFTABLES);
+    out.extend(begin.finish());
+    let mut last = first_seq;
+    let mut push = |out: &mut Vec<u8>, message: Message, seq: u32| {
+        out.extend(message.finish());
+        last = seq;
+    };
+
+    for kind in [NFT_MSG_NEWTABLE, NFT_MSG_DELTABLE, NFT_MSG_NEWTABLE] {
+        let flags = if kind == NFT_MSG_NEWTABLE {
+            NLM_F_REQUEST | NLM_F_CREATE
+        } else {
+            NLM_F_REQUEST
+        };
+        let seq = next_seq();
+        let mut table = Message::nft_in(kind, flags, seq, NFPROTO_IPV4);
+        table.attr_str(NFTA_TABLE_NAME, NETWORK_TABLE);
+        push(&mut out, table, seq);
+    }
+    for (name, hook, priority, kind) in [
+        ("postrouting", NF_INET_POST_ROUTING, PRIORITY_SRCNAT, "nat"),
+        ("forward", NF_INET_FORWARD, PRIORITY_FILTER, "filter"),
+    ] {
+        let seq = next_seq();
+        let mut chain = Message::nft_in(
+            NFT_MSG_NEWCHAIN,
+            NLM_F_REQUEST | NLM_F_CREATE,
+            seq,
+            NFPROTO_IPV4,
+        );
+        chain.attr_str(NFTA_CHAIN_TABLE, NETWORK_TABLE);
+        chain.attr_str(NFTA_CHAIN_NAME, name);
+        let nested = chain.begin_nested(NFTA_CHAIN_HOOK);
+        chain.attr_u32(NFTA_HOOK_HOOKNUM, hook);
+        chain.attr_u32(NFTA_HOOK_PRIORITY, priority.cast_unsigned());
+        chain.end_nested(nested);
+        chain.attr_u32(NFTA_CHAIN_POLICY, NF_ACCEPT);
+        chain.attr_str(NFTA_CHAIN_TYPE, kind);
+        push(&mut out, chain, seq);
+    }
+    for rule in network_rules(bridges) {
+        let seq = next_seq();
+        push(&mut out, network_rule(&rule, seq), seq);
+    }
+
+    let mut end = Message::new(NFNL_MSG_BATCH_END, NLM_F_REQUEST, next_seq(), AF_UNSPEC);
+    end.set_res_id(NFNL_SUBSYS_NFTABLES);
+    out.extend(end.finish());
+    set_ack(&mut out, last);
+    (out, last)
+}
+
+fn network_rule(rule: &NetRule<'_>, seq: u32) -> Message {
+    let mut message = Message::nft_in(
+        NFT_MSG_NEWRULE,
+        NLM_F_REQUEST | NLM_F_CREATE | NLM_F_APPEND,
+        seq,
+        NFPROTO_IPV4,
+    );
+    message.attr_str(NFTA_RULE_TABLE, NETWORK_TABLE);
+    message.attr_str(NFTA_RULE_CHAIN, rule.chain());
+    let expressions = message.begin_nested(NFTA_RULE_EXPRESSIONS);
+    match rule {
+        NetRule::Masquerade(bridge) => {
+            message.expr("payload", |m| {
+                m.attr_u32(NFTA_PAYLOAD_DREG, NFT_REG_1);
+                m.attr_u32(NFTA_PAYLOAD_BASE, NFT_PAYLOAD_NETWORK_HEADER);
+                m.attr_u32(NFTA_PAYLOAD_OFFSET, SADDR_OFFSET);
+                m.attr_u32(NFTA_PAYLOAD_LEN, 4);
+            });
+            if bridge.subnet.prefix < 32 {
+                message.expr("bitwise", |m| {
+                    m.attr_u32(NFTA_BITWISE_SREG, NFT_REG_1);
+                    m.attr_u32(NFTA_BITWISE_DREG, NFT_REG_1);
+                    m.attr_u32(NFTA_BITWISE_LEN, 4);
+                    m.data(NFTA_BITWISE_MASK, &bridge.subnet.mask().to_be_bytes());
+                    m.data(NFTA_BITWISE_XOR, &[0; 4]);
+                });
+            }
+            message.cmp_eq(&bridge.subnet.address.octets());
+            message.ifname(NFT_META_OIFNAME, NFT_CMP_NEQ, &bridge.name);
+            message.expr("masq", |_| {});
+        }
+        NetRule::Isolate(from, to) => {
+            message.ifname(NFT_META_IIFNAME, NFT_CMP_EQ, from);
+            message.ifname(NFT_META_OIFNAME, NFT_CMP_EQ, to);
+            message.verdict(NF_DROP);
+        }
+        NetRule::InternalOut(name) => {
+            message.ifname(NFT_META_IIFNAME, NFT_CMP_EQ, name);
+            message.ifname(NFT_META_OIFNAME, NFT_CMP_NEQ, name);
+            message.verdict(NF_DROP);
+        }
+        NetRule::InternalIn(name) => {
+            message.ifname(NFT_META_OIFNAME, NFT_CMP_EQ, name);
+            message.ifname(NFT_META_IIFNAME, NFT_CMP_NEQ, name);
+            message.verdict(NF_DROP);
+        }
+    }
+    message.end_nested(expressions);
+    message
+}
+
 /// Builder for one netlink message with an `nfgenmsg` header and attributes.
 struct Message {
     buf: Vec<u8>,
@@ -340,7 +574,12 @@ impl Message {
     }
 
     fn nft(kind: u16, flags: u16, seq: u32) -> Self {
-        Self::new((NFNL_SUBSYS_NFTABLES << 8) | kind, flags, seq, NFPROTO_INET)
+        Self::nft_in(kind, flags, seq, NFPROTO_INET)
+    }
+
+    /// An `nf_tables` message for a table of `family`.
+    fn nft_in(kind: u16, flags: u16, seq: u32, family: u8) -> Self {
+        Self::new((NFNL_SUBSYS_NFTABLES << 8) | kind, flags, seq, family)
     }
 
     /// Sets `nfgenmsg.res_id` (big-endian), which batch messages use for the subsystem.
@@ -394,10 +633,39 @@ impl Message {
 
     /// `cmp eq` of register 1 against `value`.
     fn cmp_eq(&mut self, value: &[u8]) {
+        self.cmp(NFT_CMP_EQ, value);
+    }
+
+    /// `cmp` of register 1 against `value` with operator `op`.
+    fn cmp(&mut self, op: u32, value: &[u8]) {
         self.expr("cmp", |m| {
             m.attr_u32(NFTA_CMP_SREG, NFT_REG_1);
-            m.attr_u32(NFTA_CMP_OP, NFT_CMP_EQ);
+            m.attr_u32(NFTA_CMP_OP, op);
             m.data(NFTA_CMP_DATA, value);
+        });
+    }
+
+    /// `meta iifname`/`oifname` (`key`) compared with `name` (`op`).
+    fn ifname(&mut self, key: u32, op: u32, name: &str) {
+        self.expr("meta", |m| {
+            m.attr_u32(NFTA_META_KEY, key);
+            m.attr_u32(NFTA_META_DREG, NFT_REG_1);
+        });
+        let mut padded = [0_u8; IFNAMSIZ];
+        let len = name.len().min(IFNAMSIZ - 1);
+        padded[..len].copy_from_slice(&name.as_bytes()[..len]);
+        self.cmp(op, &padded);
+    }
+
+    /// An immediate verdict (`drop`, `accept`).
+    fn verdict(&mut self, code: u32) {
+        self.expr("immediate", |m| {
+            m.attr_u32(NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT);
+            let data = m.begin_nested(NFTA_IMMEDIATE_DATA);
+            let verdict = m.begin_nested(NFTA_DATA_VERDICT);
+            m.attr_u32(NFTA_VERDICT_CODE, code);
+            m.end_nested(verdict);
+            m.end_nested(data);
         });
     }
 
@@ -817,6 +1085,190 @@ mod tests {
              \t\ttype nat hook prerouting priority dstnat; policy accept;\n\
              \t\tmeta nfproto ipv4 tcp dport 8080 fib daddr type local dnat ip to 10.88.0.2:80 comment \"c1\"\n\
              \t\tmeta nfproto ipv6 udp dport 5353 fib daddr type local dnat ip6 to [fd00:88::2]:53\n\
+             \t}\n\
+             }\n"
+        );
+    }
+
+    fn bridge(name: &str, subnet: &str, internal: bool) -> Bridge {
+        let (address, prefix) = crate::bridge::parse_cidr(subnet).expect("subnet");
+        let subnet = crate::bridge::Ipv4Net::new(address, prefix).expect("net");
+        Bridge {
+            name: name.into(),
+            subnet,
+            gateway: Ipv4Addr::from_bits(subnet.address.to_bits() + 1),
+            internal,
+            masquerade: true,
+            mtu: 1500,
+        }
+    }
+
+    #[test]
+    fn renders_network_rules() {
+        let bridges = [
+            bridge("docker0", "172.17.0.0/16", false),
+            bridge("br-a", "172.18.0.0/16", false),
+            bridge("br-int", "172.19.0.0/16", true),
+        ];
+        assert_eq!(
+            render_networks(&bridges),
+            "table ip hafen_net {\n\
+             \tchain postrouting {\n\
+             \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
+             \t\tip saddr 172.17.0.0/16 oifname != \"docker0\" masquerade\n\
+             \t\tip saddr 172.18.0.0/16 oifname != \"br-a\" masquerade\n\
+             \t}\n\
+             \tchain forward {\n\
+             \t\ttype filter hook forward priority filter; policy accept;\n\
+             \t\tiifname \"br-int\" oifname != \"br-int\" drop\n\
+             \t\toifname \"br-int\" iifname != \"br-int\" drop\n\
+             \t\tiifname \"docker0\" oifname \"br-a\" drop\n\
+             \t\tiifname \"br-a\" oifname \"docker0\" drop\n\
+             \t}\n\
+             }\n"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one batch, checked message by message"
+    )]
+    fn networks_batch_builds_two_chains() {
+        let bridges = [
+            bridge("docker0", "172.17.0.0/16", false),
+            bridge("br-a", "172.18.0.0/16", false),
+        ];
+        let (bytes, last) = networks_batch(&bridges, 10);
+        let messages = messages(&bytes);
+        let nft = |kind| (NFNL_SUBSYS_NFTABLES << 8) | kind;
+        let kinds: Vec<u16> = messages.iter().map(|m| m.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                NFNL_MSG_BATCH_BEGIN,
+                nft(NFT_MSG_NEWTABLE),
+                nft(NFT_MSG_DELTABLE),
+                nft(NFT_MSG_NEWTABLE),
+                nft(NFT_MSG_NEWCHAIN),
+                nft(NFT_MSG_NEWCHAIN),
+                nft(NFT_MSG_NEWRULE),
+                nft(NFT_MSG_NEWRULE),
+                nft(NFT_MSG_NEWRULE),
+                nft(NFT_MSG_NEWRULE),
+                NFNL_MSG_BATCH_END,
+            ]
+        );
+        assert!(messages[1..10].iter().all(|m| m.family == NFPROTO_IPV4));
+        assert_eq!(last, 19);
+        let acked: Vec<u32> = messages
+            .iter()
+            .filter(|m| m.flags & NLM_F_ACK != 0)
+            .map(|m| m.seq)
+            .collect();
+        assert_eq!(acked, [last]);
+        assert_eq!(string(&messages[1].attrs[0]), NETWORK_TABLE);
+
+        // The forward chain: filter type at priority 0.
+        let be = |v: u32| v.to_be_bytes().to_vec();
+        assert_eq!(
+            messages[5].attrs[2],
+            Attr::Nested(
+                NFTA_CHAIN_HOOK,
+                vec![
+                    Attr::Value(NFTA_HOOK_HOOKNUM, be(2)),
+                    Attr::Value(NFTA_HOOK_PRIORITY, be(0)),
+                ]
+            )
+        );
+        assert_eq!(string(&messages[5].attrs[4]), "filter");
+
+        // ip saddr 172.17.0.0/16 oifname != "docker0" masquerade
+        let masq = &messages[6];
+        assert_eq!(string(&masq.attrs[1]), "postrouting");
+        assert_eq!(
+            expression_names(masq),
+            ["payload", "bitwise", "cmp", "meta", "cmp", "masq"]
+        );
+        assert_eq!(
+            expression_data(masq, 0),
+            [
+                (NFTA_PAYLOAD_DREG, be(1)),
+                (NFTA_PAYLOAD_BASE, be(1)),
+                (NFTA_PAYLOAD_OFFSET, be(12)),
+                (NFTA_PAYLOAD_LEN, be(4)),
+            ]
+        );
+        assert_eq!(
+            expression_data(masq, 1)[3],
+            (NFTA_BITWISE_MASK, vec![255, 255, 0, 0])
+        );
+        assert_eq!(
+            expression_data(masq, 2)[2],
+            (NFTA_CMP_DATA, vec![172, 17, 0, 0])
+        );
+        assert_eq!(expression_data(masq, 3)[0], (NFTA_META_KEY, be(7)));
+        let mut name = vec![0_u8; 16];
+        name[..7].copy_from_slice(b"docker0");
+        assert_eq!(
+            expression_data(masq, 4),
+            [
+                (NFTA_CMP_SREG, be(1)),
+                (NFTA_CMP_OP, be(1)),
+                (NFTA_CMP_DATA, name)
+            ]
+        );
+
+        // iifname "docker0" oifname "br-a" drop
+        let isolate = &messages[8];
+        assert_eq!(string(&isolate.attrs[1]), "forward");
+        assert_eq!(
+            expression_names(isolate),
+            ["meta", "cmp", "meta", "cmp", "immediate"]
+        );
+        assert_eq!(expression_data(isolate, 0)[0], (NFTA_META_KEY, be(6)));
+        let Some(Attr::Nested(_, expressions)) = isolate
+            .attrs
+            .iter()
+            .find(|a| matches!(a, Attr::Nested(NFTA_RULE_EXPRESSIONS, _)))
+        else {
+            panic!("no expressions");
+        };
+        let Attr::Nested(_, parts) = &expressions[4] else {
+            panic!("element");
+        };
+        assert_eq!(
+            parts[1],
+            Attr::Nested(
+                NFTA_EXPR_DATA,
+                vec![
+                    Attr::Value(NFTA_IMMEDIATE_DREG, be(0)),
+                    Attr::Nested(
+                        NFTA_IMMEDIATE_DATA,
+                        vec![Attr::Nested(
+                            NFTA_DATA_VERDICT,
+                            vec![Attr::Value(NFTA_VERDICT_CODE, be(0))]
+                        )]
+                    ),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn no_networks_still_replace_the_table() {
+        let (bytes, last) = networks_batch(&[], 1);
+        let messages = messages(&bytes);
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages[5].seq, last);
+        assert_eq!(
+            render_networks(&[]),
+            "table ip hafen_net {\n\
+             \tchain postrouting {\n\
+             \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
+             \t}\n\
+             \tchain forward {\n\
+             \t\ttype filter hook forward priority filter; policy accept;\n\
              \t}\n\
              }\n"
         );

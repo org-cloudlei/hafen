@@ -3,16 +3,19 @@
 //! Mounts the kernel file systems, reaps zombies, starts and supervises containerd (ADR-005),
 //! turns signals into an orderly shutdown, serves the vsock control channel to `hafend`
 //! (protocol: `hafen-guest-api`), forwards a second vsock port to containerd's gRPC socket
-//! ([`relay`]), relays the standard streams of container processes over a third (`stdio`) and
-//! configures the guest's uplink by DHCP on its own thread (`uplink`).
+//! ([`relay`]), relays the standard streams of container processes over a third (`stdio`),
+//! configures the guest's uplink by DHCP on its own thread (`uplink`), and runs Docker's bridge
+//! networks for containers ([`bridge`]: Linux bridges, network namespaces, veth pairs,
+//! masquerading, and the embedded DNS server of [`dns`] on its own thread).
 //!
-//! The platform-independent logic ([`boot`], [`cgroups`], [`control`], [`copyup`] (its planning), [`dhcp`], [`mounts`],
-//! [`network`], [`nftables`], [`ports`], [`relay`], [`rootfs`] (its planning), [`service`],
-//! [`shares`], [`shutdown`], [`datadisk`]) is tested on the host; the Linux runtime (`pid1`,
-//! `data`, `netlink`, `stdio`, `supervisor`, `uplink`) only builds for the guest
-//! (`cargo xtask guest`).
+//! The platform-independent logic ([`boot`], [`bridge`], [`cgroups`], [`control`], [`copyup`]
+//! (its planning), [`dhcp`], [`dns`], [`mounts`], [`network`], [`nftables`], [`ports`],
+//! [`relay`], [`rootfs`] (its planning), [`rtnetlink`], [`service`], [`shares`], [`shutdown`],
+//! [`datadisk`]) is tested on the host; the Linux runtime (`pid1`, `data`, `netlink`, `netdev`,
+//! `dns_server`, `stdio`, `supervisor`, `uplink`) only builds for the guest (`cargo xtask guest`).
 
 pub mod boot;
+pub mod bridge;
 pub mod cgroups;
 pub mod control;
 pub mod copyup;
@@ -20,7 +23,12 @@ pub mod copyup;
 pub mod data;
 pub mod datadisk;
 pub mod dhcp;
+pub mod dns;
+#[cfg(target_os = "linux")]
+pub mod dns_server;
 pub mod mounts;
+#[cfg(target_os = "linux")]
+pub mod netdev;
 #[cfg(target_os = "linux")]
 pub mod netlink;
 pub mod network;
@@ -30,6 +38,7 @@ pub mod pid1;
 pub mod ports;
 pub mod relay;
 pub mod rootfs;
+pub mod rtnetlink;
 pub mod service;
 pub mod shares;
 pub mod shutdown;

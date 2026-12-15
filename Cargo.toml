@@ -50,6 +50,9 @@ prost-types = "0.14.6"
 protox = "0.10.0"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.230", features = ["derive"] }
+# hafend's published ports: IPv6 listeners with IPV6_V6ONLY next to IPv4 ones on the same port;
+# already in the graph through tokio.
+socket2 = "0.6.7"
 serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", default-features = false }

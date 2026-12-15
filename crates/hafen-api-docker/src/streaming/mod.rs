@@ -19,8 +19,8 @@ use crate::hijack::{self, Input, Session, StdinTarget};
 use crate::query::Query;
 use crate::stdcopy::Encoder;
 use crate::{
-    Api, ApiRequest, ApiResponse, ContainerRuntime, Engine, ImageStore, body, is_json,
-    json_response, no_content,
+    Api, ApiRequest, ApiResponse, ContainerRuntime, Engine, ImageStore, NetworkDriver, body,
+    is_json, json_response, no_content,
 };
 
 /// Log messages buffered for a client before the reader waits for it.
@@ -57,7 +57,7 @@ fn terminal_size(query: &Query) -> Result<(u32, u32)> {
     Ok((dimension("h")?, dimension("w")?))
 }
 
-impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
+impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, I, N> {
     /// `POST /containers/{id}/attach`.
     pub(crate) fn attach(
         &self,
@@ -178,7 +178,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
         }
         let tty = exec.config.tty;
         let encoder = Encoder::new(tty);
-        let containers: Arc<Containers<R>> = Arc::clone(&self.containers);
+        let containers: Arc<Containers<R, N>> = Arc::clone(&self.containers);
         Ok(hijack::respond(
             request.upgrade.as_ref(),
             encoder.content_type(),

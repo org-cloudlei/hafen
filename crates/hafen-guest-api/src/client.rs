@@ -45,11 +45,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::v1::{
-    AddPortMappingsRequest, CopyUpRequest, ErrorCode, GetInfoRequest, GetInfoResponse,
-    GuestMessage, Hello, HostMessage, ListPortMappingsRequest, MountSharesRequest,
-    NotifyFileChangesRequest, NotifyFileChangesResponse, PingRequest, PortMapping, PortMappingKey,
-    ReadRootfsFilesRequest, RemovePortMappingsRequest, Request, Response, RootfsMount, Share,
-    ShutdownAction, ShutdownRequest, guest_message, host_message, request, response,
+    AddPortMappingsRequest, BridgeNetwork, ConfigureNetworksRequest, ConfigureSandboxRequest,
+    CopyUpRequest, ErrorCode, GetInfoRequest, GetInfoResponse, GuestMessage, Hello, HostMessage,
+    ListPortMappingsRequest, MountSharesRequest, NotifyFileChangesRequest,
+    NotifyFileChangesResponse, PingRequest, PortMapping, PortMappingKey, ReadRootfsFilesRequest,
+    RemovePortMappingsRequest, RemoveSandboxRequest, Request, Response, RootfsMount, Sandbox,
+    Share, ShutdownAction, ShutdownRequest, guest_message, host_message, request, response,
 };
 use crate::{FrameDecoder, FrameError, PROTOCOL_VERSION, encode_frame};
 
@@ -571,6 +572,35 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
         }
     }
 
+    /// Sets the guest's bridge networks to exactly `networks` (see `control.proto`).
+    pub fn configure_networks(&mut self, networks: Vec<BridgeNetwork>) -> Result<(), ClientError> {
+        match self.call(request::Kind::ConfigureNetworks(ConfigureNetworksRequest {
+            networks,
+        }))? {
+            response::Kind::ConfigureNetworks(_) => Ok(()),
+            other => Err(self.unexpected("ConfigureNetworks", &other)),
+        }
+    }
+
+    /// Creates or updates a container's sandbox (network namespace, endpoints, files, embedded
+    /// DNS) and returns the path of its network namespace (empty for the host network).
+    pub fn configure_sandbox(&mut self, sandbox: Sandbox) -> Result<String, ClientError> {
+        match self.call(request::Kind::ConfigureSandbox(ConfigureSandboxRequest {
+            sandbox: Some(sandbox),
+        }))? {
+            response::Kind::ConfigureSandbox(response) => Ok(response.network_namespace),
+            other => Err(self.unexpected("ConfigureSandbox", &other)),
+        }
+    }
+
+    /// Removes a container's sandbox; an unknown one is not an error.
+    pub fn remove_sandbox(&mut self, id: String) -> Result<(), ClientError> {
+        match self.call(request::Kind::RemoveSandbox(RemoveSandboxRequest { id }))? {
+            response::Kind::RemoveSandbox(_) => Ok(()),
+            other => Err(self.unexpected("RemoveSandbox", &other)),
+        }
+    }
+
     /// Sends one request and returns the matching response; `Error` becomes [`GuestError`].
     fn call(&mut self, kind: request::Kind) -> Result<response::Kind, ClientError> {
         if self.broken {
@@ -701,9 +731,10 @@ mod tests {
 
     use super::*;
     use crate::v1::{
-        AddPortMappingsResponse, CopyUpResponse, Error as WireError, ListPortMappingsResponse,
-        MountSharesResponse, PingResponse, PortProtocol, ReadRootfsFilesResponse,
-        RemovePortMappingsResponse, RootfsFile, ShutdownResponse,
+        AddPortMappingsResponse, ConfigureNetworksResponse, ConfigureSandboxResponse,
+        CopyUpResponse, Error as WireError, ListPortMappingsResponse, MountSharesResponse,
+        PingResponse, PortProtocol, ReadRootfsFilesResponse, RemovePortMappingsResponse,
+        RemoveSandboxResponse, RootfsFile, ShutdownResponse,
     };
 
     const SHORT: Duration = Duration::from_millis(100);
@@ -774,6 +805,7 @@ mod tests {
                         uptime_ms: 42,
                         containerd: None,
                         data_disk: None,
+                        uplink: None,
                     }),
                     Some(request::Kind::Shutdown(_)) => {
                         self.respond(request.id, response::Kind::Shutdown(ShutdownResponse {}));
@@ -831,6 +863,26 @@ mod tests {
                     Some(request::Kind::CopyUp(copy)) => response::Kind::CopyUp(CopyUpResponse {
                         copied: copy.target == "/empty",
                     }),
+                    Some(request::Kind::ConfigureNetworks(configure)) => {
+                        if configure.networks.iter().all(|n| n.bridge.len() <= 15) {
+                            response::Kind::ConfigureNetworks(ConfigureNetworksResponse {})
+                        } else {
+                            error_kind(ErrorCode::Invalid, "bridge name too long")
+                        }
+                    }
+                    Some(request::Kind::ConfigureSandbox(configure)) => {
+                        let sandbox = configure.sandbox.unwrap_or_default();
+                        response::Kind::ConfigureSandbox(ConfigureSandboxResponse {
+                            network_namespace: if sandbox.host_network {
+                                String::new()
+                            } else {
+                                crate::netns_path(&sandbox.id)
+                            },
+                        })
+                    }
+                    Some(request::Kind::RemoveSandbox(_)) => {
+                        response::Kind::RemoveSandbox(RemoveSandboxResponse {})
+                    }
                     None => error_kind(ErrorCode::Unsupported, "unknown"),
                 };
                 self.respond(request.id, kind);
@@ -976,6 +1028,28 @@ mod tests {
         };
         assert!(copy(&mut client, "/empty").expect("copy_up"));
         assert!(!copy(&mut client, "/full").expect("copy_up"));
+        client
+            .configure_networks(vec![BridgeNetwork {
+                bridge: "docker0".into(),
+                ..BridgeNetwork::default()
+            }])
+            .expect("configure_networks");
+        let error = client
+            .configure_networks(vec![BridgeNetwork {
+                bridge: "a-very-long-bridge-name".into(),
+                ..BridgeNetwork::default()
+            }])
+            .expect_err("invalid");
+        assert!(matches!(error, ClientError::Guest(_)), "{error:?}");
+        let id = "ab".repeat(32);
+        let path = client
+            .configure_sandbox(Sandbox {
+                id: id.clone(),
+                ..Sandbox::default()
+            })
+            .expect("configure_sandbox");
+        assert_eq!(path, format!("/run/hafen/netns/{id}"));
+        client.remove_sandbox(id).expect("remove_sandbox");
         client
             .shutdown(ShutdownAction::PowerOff, Duration::from_millis(500))
             .expect("shutdown");

@@ -14,7 +14,10 @@ use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixListener;
 
-use crate::{Api, ApiRequest, ApiResponse, ContainerRuntime, Engine, ImageStore, Upload, hijack};
+use crate::{
+    Api, ApiRequest, ApiResponse, ContainerRuntime, Engine, ImageStore, NetworkDriver, Upload,
+    hijack,
+};
 
 /// Largest request body read into memory (container configs are a few KiB).
 pub const MAX_BODY_BYTES: usize = 8 << 20;
@@ -25,9 +28,9 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Accepts connections on `listener` until `shutdown` completes. Connections still open then are
 /// not waited for; they end with the runtime.
-pub async fn serve<E: Engine, R: ContainerRuntime, I: ImageStore>(
+pub async fn serve<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver>(
     listener: UnixListener,
-    api: Arc<Api<E, R, I>>,
+    api: Arc<Api<E, R, I, N>>,
     shutdown: impl Future<Output = ()>,
 ) {
     let mut shutdown = std::pin::pin!(shutdown);
@@ -62,8 +65,8 @@ pub async fn serve<E: Engine, R: ContainerRuntime, I: ImageStore>(
     }
 }
 
-async fn handle<E: Engine, R: ContainerRuntime, I: ImageStore>(
-    api: &Api<E, R, I>,
+async fn handle<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver>(
+    api: &Api<E, R, I, N>,
     mut request: Request<Incoming>,
 ) -> ApiResponse {
     let upgrade = hijack::requested(request.headers())

@@ -13,10 +13,12 @@ use hafen_guest_api::v1::{
     ListPortMappingsResponse, MountSharesResponse, NotifyFileChangesResponse, PingResponse,
     PortProtocol, ReadRootfsFilesRequest, ReadRootfsFilesResponse, RemovePortMappingsRequest,
     RemovePortMappingsResponse, Response, RootfsFile, ServiceStatus, ShutdownResponse,
-    guest_message, host_message, request, response,
+    UplinkStatus, guest_message, host_message, request, response,
 };
 
+use crate::bridge::{NetError, NetSystem, Networking};
 use crate::copyup;
+use crate::network::Lease;
 use crate::ports::{self, Family, Firewall, PortError, PortForwarding, Protocol, Selector};
 use crate::rootfs::{self, ReadError};
 use crate::shares::{Mounter, ShareError, Shares};
@@ -36,6 +38,8 @@ pub struct GuestInfo {
     pub containerd: ServiceStatus,
     /// What is mounted on `/var/lib`, and its usage.
     pub data_disk: DataDiskStatus,
+    /// The uplink's lease, once DHCP configured it.
+    pub uplink: Option<Lease>,
 }
 
 /// Result of handling one message from the host.
@@ -60,9 +64,10 @@ pub fn hello() -> GuestMessage {
 
 /// Handles one message from the host.
 ///
-/// `info` is called only for `GetInfo`; port requests change `ports`, share requests `shares`;
-/// `read_rootfs` reads the files of a checked `ReadRootfsFiles` request ([`rootfs::read`] in the
-/// guest) and `copy_up` copies for a checked `CopyUp` request (`copyup::copy`).
+/// `info` is called only for `GetInfo`; port requests change `ports`, share requests `shares`,
+/// network and sandbox requests `net`; `read_rootfs` reads the files of a checked
+/// `ReadRootfsFiles` request ([`rootfs::read`] in the guest) and `copy_up` copies for a checked
+/// `CopyUp` request (`copyup::copy`).
 ///
 /// Returns `None` for messages that carry no request (an envelope variant from a newer host):
 /// there is no request id to answer, so they are ignored.
@@ -71,6 +76,7 @@ pub fn handle(
     info: impl FnOnce() -> GuestInfo,
     ports: &mut PortForwarding<impl Firewall>,
     shares: &mut Shares<impl Mounter>,
+    net: &mut Networking<impl NetSystem>,
     read_rootfs: impl FnOnce(&rootfs::Plan) -> Result<Vec<RootfsFile>, ReadError>,
     copy_up: impl FnOnce(&copyup::Plan) -> Result<bool, ReadError>,
 ) -> Option<Handled> {
@@ -88,6 +94,10 @@ pub fn handle(
                     uptime_ms,
                     containerd: Some(info.containerd),
                     data_disk: Some(info.data_disk),
+                    uplink: info
+                        .uplink
+                        .as_ref()
+                        .map(|lease| Box::new(uplink_status(lease))),
                 }),
                 None,
             )
@@ -125,6 +135,30 @@ pub fn handle(
         ),
         Some(request::Kind::ReadRootfsFiles(read)) => (read_rootfs_files(&read, read_rootfs), None),
         Some(request::Kind::CopyUp(copy)) => (copy_up_kind(&copy, copy_up), None),
+        Some(request::Kind::ConfigureNetworks(configure)) => (
+            match net.configure_networks(&configure.networks) {
+                Ok(()) => response::Kind::ConfigureNetworks(v1::ConfigureNetworksResponse {}),
+                Err(net_error) => net_error_kind(&net_error),
+            },
+            None,
+        ),
+        Some(request::Kind::ConfigureSandbox(configure)) => (
+            match configure.sandbox.as_ref().map(|s| net.configure_sandbox(s)) {
+                None => error(ErrorCode::Invalid, "ConfigureSandbox without a sandbox"),
+                Some(Ok(path)) => response::Kind::ConfigureSandbox(v1::ConfigureSandboxResponse {
+                    network_namespace: path.unwrap_or_default(),
+                }),
+                Some(Err(net_error)) => net_error_kind(&net_error),
+            },
+            None,
+        ),
+        Some(request::Kind::RemoveSandbox(remove)) => (
+            match net.remove_sandbox(&remove.id) {
+                Ok(()) => response::Kind::RemoveSandbox(v1::RemoveSandboxResponse {}),
+                Err(net_error) => net_error_kind(&net_error),
+            },
+            None,
+        ),
         None => (
             error(
                 ErrorCode::Unsupported,
@@ -224,6 +258,24 @@ fn port_error_kind(port_error: &PortError) -> response::Kind {
         PortError::Firewall(_) => ErrorCode::Internal,
     };
     error(code, &port_error.to_string())
+}
+
+fn net_error_kind(net_error: &NetError) -> response::Kind {
+    let code = match net_error {
+        NetError::Invalid(_) => ErrorCode::Invalid,
+        NetError::Conflict(_) => ErrorCode::Conflict,
+        NetError::System(_) => ErrorCode::Internal,
+    };
+    error(code, &net_error.to_string())
+}
+
+/// The uplink's lease as `GetInfo` reports it.
+fn uplink_status(lease: &Lease) -> UplinkStatus {
+    UplinkStatus {
+        address: format!("{}/{}", lease.address, lease.prefix_len()),
+        gateway: lease.router.map_or_else(String::new, |r| r.to_string()),
+        nameservers: lease.dns.iter().map(ToString::to_string).collect(),
+    }
 }
 
 fn share_error_kind(share_error: &ShareError) -> response::Kind {
@@ -369,6 +421,7 @@ mod tests {
             no_info,
             ports,
             &mut no_shares(),
+            &mut no_net(),
             no_rootfs,
             no_copy_up,
         )
@@ -414,6 +467,14 @@ mod tests {
                 restarts: 1,
                 last_exit: "killed by SIGKILL".into(),
             },
+            uplink: Some(Lease {
+                address: std::net::Ipv4Addr::new(192, 168, 64, 5),
+                netmask: std::net::Ipv4Addr::new(255, 255, 255, 0),
+                router: Some(std::net::Ipv4Addr::new(192, 168, 64, 1)),
+                dns: vec![std::net::Ipv4Addr::new(192, 168, 64, 1)],
+                server: std::net::Ipv4Addr::new(192, 168, 64, 1),
+                timing: None,
+            }),
             data_disk: data_disk(),
         }
     }
@@ -428,6 +489,62 @@ mod tests {
             error: String::new(),
             discard: true,
         }
+    }
+
+    /// Fails every system call: the tests of other requests must not touch it.
+    #[derive(Debug, Default)]
+    struct NoNet;
+
+    impl NetSystem for NoNet {
+        fn create_bridge(&mut self, _: &crate::bridge::Bridge) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_bridge(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn apply_rules(&mut self, _: &[crate::bridge::Bridge]) -> Result<(), String> {
+            Ok(())
+        }
+        fn create_namespace(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_namespace(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn add_endpoint(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &crate::bridge::Endpoint,
+            _: &crate::bridge::Bridge,
+        ) -> Result<(), String> {
+            Err("no veth in tests".into())
+        }
+        fn remove_endpoint(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_default_route(
+            &mut self,
+            _: &str,
+            _: Option<(&str, std::net::Ipv4Addr)>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_files(&mut self, _: &str, _: &crate::bridge::Files) -> Result<(), String> {
+            Ok(())
+        }
+        fn remove_files(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn start_dns(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop_dns(&mut self, _: &str) {}
+        fn update_dns(&mut self, _: crate::dns::Table) {}
+    }
+
+    fn no_net() -> Networking<NoNet> {
+        Networking::new(NoNet)
     }
 
     fn no_rootfs(_: &rootfs::Plan) -> Result<Vec<RootfsFile>, ReadError> {
@@ -466,6 +583,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            &mut no_net(),
             no_rootfs,
             no_copy_up,
         )
@@ -484,6 +602,7 @@ mod tests {
             info,
             &mut no_ports(),
             &mut no_shares(),
+            &mut no_net(),
             no_rootfs,
             no_copy_up,
         )
@@ -501,6 +620,11 @@ mod tests {
                     last_exit: "killed by SIGKILL".into(),
                 }),
                 data_disk: Some(data_disk()),
+                uplink: Some(Box::new(UplinkStatus {
+                    address: "192.168.64.5/24".into(),
+                    gateway: "192.168.64.1".into(),
+                    nameservers: vec!["192.168.64.1".into()],
+                })),
             })
         );
     }
@@ -516,6 +640,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            &mut no_net(),
             no_rootfs,
             no_copy_up,
         )
@@ -540,6 +665,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            &mut no_net(),
             no_rootfs,
             no_copy_up,
         )
@@ -572,6 +698,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            &mut no_net(),
             |plan| {
                 assert_eq!(
                     plan.view,
@@ -605,6 +732,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            &mut no_net(),
             no_rootfs,
             no_copy_up,
         )
@@ -615,6 +743,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            &mut no_net(),
             |_| Err(ReadError::TooLarge { path: "/a".into() }),
             no_copy_up,
         )
@@ -625,6 +754,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            &mut no_net(),
             |_| Err(ReadError::System("mount failed: EPERM".into())),
             no_copy_up,
         )
@@ -654,6 +784,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            &mut no_net(),
             no_rootfs,
             |plan| {
                 assert_eq!(plan.path, "var/lib/data");
@@ -671,6 +802,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            &mut no_net(),
             no_rootfs,
             no_copy_up,
         )
@@ -681,6 +813,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            &mut no_net(),
             no_rootfs,
             |_| Err(ReadError::System("ENOSPC".into())),
         )
@@ -696,6 +829,7 @@ mod tests {
                 no_info,
                 &mut no_ports(),
                 &mut no_shares(),
+                &mut no_net(),
                 no_rootfs,
                 no_copy_up
             ),
@@ -873,6 +1007,7 @@ mod tests {
                 no_info,
                 &mut no_ports(),
                 &mut shares,
+                &mut no_net(),
                 no_rootfs,
                 no_copy_up,
             )
@@ -912,6 +1047,94 @@ mod tests {
                 notified: 0,
                 skipped: 2,
             })
+        );
+    }
+
+    #[test]
+    fn network_requests_change_the_networking_state() {
+        let mut net = no_net();
+        let mut send = |kind| {
+            let handled = handle(
+                request(4, Some(kind)),
+                no_info,
+                &mut no_ports(),
+                &mut no_shares(),
+                &mut net,
+                no_rootfs,
+                no_copy_up,
+            )
+            .expect("reply");
+            response_kind(&handled, 4).clone()
+        };
+        let network = v1::BridgeNetwork {
+            bridge: "br-a".into(),
+            subnet: "172.18.0.0/16".into(),
+            gateway: "172.18.0.1".into(),
+            internal: false,
+            masquerade: true,
+            mtu: 0,
+        };
+        assert_eq!(
+            send(request::Kind::ConfigureNetworks(
+                v1::ConfigureNetworksRequest {
+                    networks: vec![network.clone()],
+                }
+            )),
+            response::Kind::ConfigureNetworks(v1::ConfigureNetworksResponse {})
+        );
+        let id = "ab".repeat(32);
+        let sandbox = v1::Sandbox {
+            id: id.clone(),
+            hostname: "web\n".into(),
+            ..v1::Sandbox::default()
+        };
+        assert_eq!(
+            send(request::Kind::ConfigureSandbox(
+                v1::ConfigureSandboxRequest {
+                    sandbox: Some(sandbox.clone()),
+                }
+            )),
+            response::Kind::ConfigureSandbox(v1::ConfigureSandboxResponse {
+                network_namespace: format!("/run/hafen/netns/{id}"),
+            })
+        );
+        assert_eq!(
+            error_code(&send(request::Kind::ConfigureSandbox(
+                v1::ConfigureSandboxRequest { sandbox: None }
+            ))),
+            ErrorCode::Invalid
+        );
+        // The system refuses the veth pair.
+        let with_endpoint = v1::Sandbox {
+            endpoints: vec![v1::Endpoint {
+                bridge: "br-a".into(),
+                interface: "eth0".into(),
+                mac_address: "02:42:ac:12:00:02".into(),
+                address: "172.18.0.2/16".into(),
+                default_route: true,
+                ..v1::Endpoint::default()
+            }],
+            ..sandbox
+        };
+        assert_eq!(
+            error_code(&send(request::Kind::ConfigureSandbox(
+                v1::ConfigureSandboxRequest {
+                    sandbox: Some(with_endpoint),
+                }
+            ))),
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            send(request::Kind::RemoveSandbox(v1::RemoveSandboxRequest {
+                id
+            })),
+            response::Kind::RemoveSandbox(v1::RemoveSandboxResponse {})
+        );
+        assert_eq!(
+            error_code(&send(request::Kind::RemoveSandbox(
+                v1::RemoveSandboxRequest { id: "../x".into() }
+            ))),
+            ErrorCode::Invalid
         );
     }
 }

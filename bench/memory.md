@@ -207,3 +207,21 @@ default configuration (`/Users` shared, bridge on), 60 s idle, runs alternating 
 Other sessions were building under `/Users` during these runs, and the footprint follows the
 file change bridge's CPU time (changes forwarded into the guest) in both builds, not the build:
 the quietest runs of the branch (3712 and 3728 KiB at 40–50 ms) match the #39 measurement.
+
+## Bridge networks and published ports (#42)
+
+Networking adds no idle work in `hafend`: networks and endpoints are maps, the `localhost`
+forwarder has tasks only for published ports (none while idle), and every guest call is a
+request on its own control connection. In the guest, `hafen-init`'s embedded DNS thread sleeps in
+`poll` without a timeout while no query is pending. Release build of the branch on `main`
+(`3b6084f`), the branch's rootfs (`6cbe3ef6…`) and kernel (`514b44c0…`) via
+`HAFEN_ROOTFS`/`HAFEN_KERNEL`, default configuration (`/Users` shared, bridge on), 60 s idle.
+KiB:
+
+| Build | Runs | phys_footprint | Peak | RSS | CPU in 60 s | Wakeups | Threads |
+|---|---|---|---|---|---|---|---|
+| #42 | 3 | 3616–6352 | 12 992–13 488 | 24 672–28 224 | 60–260 ms | 0 | 5 |
+
+Within the range of #41 and #113 with the default share; other sessions were building under
+`/Users` during the runs, and the spread again follows the file change bridge's CPU time (the
+quietest run, 3616 KiB at 60 ms, matches the quiet runs before).

@@ -1,0 +1,627 @@
+//! Networks and container networking end to end through [`Api::handle`], on the fake runtime
+//! and the fake network driver.
+
+use http_body_util::BodyExt as _;
+use hyper::{Method, StatusCode};
+use serde_json::{Value, json};
+
+use super::fake::FakeNetwork;
+use crate::containers::fake::FakeRuntime;
+use crate::{Api, ApiRequest, Engine, SystemState};
+
+struct Running;
+
+impl Engine for Running {
+    fn system(&self) -> SystemState {
+        SystemState {
+            vm_state: "running".to_owned(),
+            ..SystemState::default()
+        }
+    }
+}
+
+struct Harness {
+    api: Api<Running, FakeRuntime, crate::NoImageStore, FakeNetwork>,
+    runtime: FakeRuntime,
+    net: FakeNetwork,
+}
+
+fn harness() -> Harness {
+    let runtime = FakeRuntime::default();
+    let net = FakeNetwork::default();
+    Harness {
+        api: Api::with_network(
+            hafen_core::host::Host::detect(),
+            Running,
+            runtime.clone(),
+            net.clone(),
+        ),
+        runtime,
+        net,
+    }
+}
+
+impl Harness {
+    async fn call(&self, request: ApiRequest) -> (StatusCode, Value) {
+        let response = self.api.handle(request).await;
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("infallible")
+            .to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("JSON body")
+        };
+        (status, body)
+    }
+
+    async fn get(&self, target: &str) -> (StatusCode, Value) {
+        self.call(ApiRequest::new(Method::GET, target)).await
+    }
+
+    async fn post(&self, target: &str, body: &Value) -> (StatusCode, Value) {
+        self.call(ApiRequest::new(Method::POST, target).json(body))
+            .await
+    }
+
+    async fn create(&self, name: &str, body: Value) -> (StatusCode, Value) {
+        self.post(&format!("/v1.47/containers/create?name={name}"), &body)
+            .await
+    }
+
+    async fn start(&self, reference: &str) -> (StatusCode, Value) {
+        self.call(ApiRequest::new(
+            Method::POST,
+            &format!("/containers/{reference}/start"),
+        ))
+        .await
+    }
+
+    async fn kill(&self, reference: &str) {
+        let (status, body) = self
+            .call(ApiRequest::new(
+                Method::POST,
+                &format!("/containers/{reference}/kill"),
+            ))
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    /// Creates and starts a container; returns its ID.
+    async fn run(&self, name: &str, body: Value) -> String {
+        let (status, created) = self.create(name, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["Id"].as_str().expect("Id").to_owned();
+        let (status, body) = self.start(&id).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        id
+    }
+
+    async fn inspect(&self, reference: &str) -> Value {
+        let (status, body) = self.get(&format!("/containers/{reference}/json")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    async fn network(&self, name: &str, body: Value) -> String {
+        let mut body = body;
+        body["Name"] = json!(name);
+        let (status, created) = self.post("/networks/create", &body).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["Warning"], "");
+        created["Id"].as_str().expect("Id").to_owned()
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "reads better with json! literals"
+)]
+fn sleep(extra: Value) -> Value {
+    let mut body = json!({"Image": "alpine", "Cmd": ["sleep", "60"]});
+    if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+        body.extend(extra.clone());
+    }
+    body
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one container's whole network lifecycle"
+)]
+async fn default_bridge_with_published_ports() {
+    let h = harness();
+    let (status, created) = h
+        .create(
+            "web",
+            sleep(json!({
+                "ExposedPorts": {"443/tcp": {}},
+                "HostConfig": {
+                    "PortBindings": {
+                        "80/tcp": [{"HostIp": "", "HostPort": "8080"}],
+                        "53/udp": [{"HostIp": "127.0.0.1", "HostPort": "5353"}],
+                    },
+                    "PublishAllPorts": true,
+                },
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["Warnings"], json!([]), "ports are supported");
+    let id = created["Id"].as_str().expect("Id").to_owned();
+    let short = &id[..12];
+
+    // Created: networks known, nothing allocated.
+    let inspect = h.inspect("web").await;
+    let settings = &inspect["NetworkSettings"];
+    assert_eq!(settings["Ports"], json!({}));
+    assert_eq!(settings["IPAddress"], "");
+    assert_eq!(settings["Networks"]["bridge"]["IPAddress"], "");
+    assert_eq!(
+        inspect["Config"]["ExposedPorts"],
+        json!({"443/tcp": {}, "53/udp": {}, "80/tcp": {}})
+    );
+    // The spec joins the sandbox's namespace and mounts its files.
+    let spec = h.runtime.created(&id).expect("created").spec;
+    assert!(
+        spec["linux"]["namespaces"]
+            .as_array()
+            .expect("namespaces")
+            .contains(&json!({"type": "network", "path": format!("/run/hafen/netns/{id}")}))
+    );
+    let mounts = spec["mounts"].as_array().expect("mounts");
+    for (destination, file) in [
+        ("/etc/resolv.conf", "resolv.conf"),
+        ("/etc/hostname", "hostname"),
+        ("/etc/hosts", "hosts"),
+    ] {
+        assert!(
+            mounts.contains(&json!({
+                "destination": destination, "type": "bind",
+                "source": format!("/run/hafen/containers/{id}/{file}"),
+                "options": ["rbind", "rprivate", "rw"],
+            })),
+            "{destination}"
+        );
+    }
+    assert_eq!(
+        inspect["ResolvConfPath"],
+        format!("/run/hafen/containers/{id}/resolv.conf")
+    );
+
+    let (status, body) = h.start("web").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let sandbox = h.net.sandbox(&id).expect("sandbox");
+    assert!(!sandbox.host_network && !sandbox.embedded_dns);
+    assert_eq!(sandbox.endpoints.len(), 1);
+    let endpoint = &sandbox.endpoints[0];
+    assert_eq!(endpoint.bridge, "docker0");
+    assert_eq!(endpoint.interface, "eth0");
+    assert_eq!(endpoint.address.to_string(), "172.17.0.2");
+    assert_eq!(endpoint.mac_address, "02:42:ac:11:00:02");
+    assert!(endpoint.default_route);
+    assert!(
+        endpoint.dns_names.is_empty(),
+        "no DNS on the default bridge"
+    );
+    assert_eq!(sandbox.hostname, format!("{short}\n"));
+    assert!(sandbox.hosts.ends_with(&format!("172.17.0.2\t{short}\n")));
+    assert_eq!(
+        sandbox.resolv_conf,
+        "# Generated by Hafen.\nnameserver 192.168.64.1\n"
+    );
+    let (target, _) = h.net.inner().published[&id].clone();
+    assert_eq!(target.to_string(), "172.17.0.2");
+
+    let inspect = h.inspect("web").await;
+    let settings = &inspect["NetworkSettings"];
+    assert_eq!(settings["IPAddress"], "172.17.0.2");
+    assert_eq!(settings["IPPrefixLen"], 16);
+    assert_eq!(settings["Gateway"], "172.17.0.1");
+    assert_eq!(settings["MacAddress"], "02:42:ac:11:00:02");
+    assert_eq!(settings["SandboxKey"], format!("/run/hafen/netns/{id}"));
+    assert_eq!(settings["Networks"]["bridge"]["IPAddress"], "172.17.0.2");
+    assert_eq!(settings["Networks"]["bridge"]["DNSNames"], Value::Null);
+    assert_eq!(
+        settings["Ports"],
+        json!({
+            "80/tcp": [
+                {"HostIp": "0.0.0.0", "HostPort": "8080"},
+                {"HostIp": "::", "HostPort": "8080"},
+            ],
+            "53/udp": [{"HostIp": "127.0.0.1", "HostPort": "5353"}],
+            "443/tcp": [
+                {"HostIp": "0.0.0.0", "HostPort": "32768"},
+                {"HostIp": "::", "HostPort": "32768"},
+            ],
+        })
+    );
+    let (_, list) = h.get("/containers/json").await;
+    let ports = list[0]["Ports"].as_array().expect("ports");
+    assert_eq!(ports.len(), 5);
+    assert!(
+        ports.contains(
+            &json!({"IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"})
+        )
+    );
+    assert_eq!(
+        list[0]["NetworkSettings"]["Networks"]["bridge"]["IPAddress"],
+        "172.17.0.2"
+    );
+    let (_, bridge) = h.get("/networks/bridge").await;
+    assert_eq!(bridge["Containers"][&id]["IPv4Address"], "172.17.0.2/16");
+
+    // The exit takes everything away again.
+    h.kill("web").await;
+    assert!(h.net.sandbox(&id).is_none());
+    assert!(h.net.inner().published.is_empty());
+    let inspect = h.inspect("web").await;
+    assert_eq!(inspect["NetworkSettings"]["Ports"], json!({}));
+    assert_eq!(inspect["NetworkSettings"]["IPAddress"], "");
+    let (_, bridge) = h.get("/networks/bridge").await;
+    assert_eq!(bridge["Containers"], json!({}));
+
+    // A restart gets the next address (Docker's serial allocation).
+    let (status, _) = h.start("web").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        h.inspect("web").await["NetworkSettings"]["IPAddress"],
+        "172.17.0.3"
+    );
+}
+
+#[tokio::test]
+async fn user_networks_resolve_names() {
+    let h = harness();
+    let net = h.network("app", json!({})).await;
+    let web = h
+        .run(
+            "web",
+            sleep(json!({
+                "HostConfig": {"NetworkMode": "app"},
+                "NetworkingConfig": {"EndpointsConfig": {"app": {"Aliases": ["www"]}}},
+            })),
+        )
+        .await;
+    let client = h
+        .run(
+            "client",
+            sleep(json!({"HostConfig": {"NetworkMode": "app", "Dns": ["1.1.1.1"]}})),
+        )
+        .await;
+    let sandbox = h.net.sandbox(&web).expect("sandbox");
+    assert!(sandbox.embedded_dns);
+    assert_eq!(
+        sandbox.resolv_conf,
+        "# Generated by Hafen.\nnameserver 127.0.0.11\noptions ndots:0\n"
+    );
+    let endpoint = &sandbox.endpoints[0];
+    assert_eq!(endpoint.network_name, "app");
+    assert_eq!(endpoint.bridge, format!("br-{}", &net[..12]));
+    assert_eq!(endpoint.dns_names, ["web", "www", &web[..12]]);
+    assert_eq!(endpoint.address.to_string(), "172.18.0.2");
+    let client_sandbox = h.net.sandbox(&client).expect("sandbox");
+    assert_eq!(client_sandbox.dns_upstream, ["1.1.1.1"]);
+    assert_eq!(
+        client_sandbox.endpoints[0].address.to_string(),
+        "172.18.0.3"
+    );
+    assert!(
+        h.net
+            .inner()
+            .bridges
+            .iter()
+            .any(|b| b.bridge == endpoint.bridge && b.masquerade)
+    );
+
+    let inspect = h.inspect("web").await;
+    let settings = &inspect["NetworkSettings"];
+    assert_eq!(
+        settings["IPAddress"], "",
+        "legacy fields are for the default bridge only"
+    );
+    assert_eq!(settings["Networks"]["app"]["Aliases"], json!(["www"]));
+    assert_eq!(
+        settings["Networks"]["app"]["DNSNames"],
+        json!(["web", "www", &web[..12]])
+    );
+    assert_eq!(settings["Networks"]["app"]["NetworkID"], net);
+    let (_, network) = h.get("/networks/app").await;
+    assert_eq!(
+        network["Containers"].as_object().expect("containers").len(),
+        2
+    );
+
+    let (status, body) = h
+        .call(ApiRequest::new(Method::DELETE, "/networks/app"))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .expect("message")
+            .contains("active endpoints")
+    );
+    h.kill("web").await;
+    h.kill("client").await;
+    let (status, _) = h
+        .call(ApiRequest::new(Method::DELETE, "/networks/app"))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(h.net.inner().bridges.len(), 1, "only docker0 is left");
+    // A stopped container on a removed network cannot start.
+    let (status, body) = h.start("web").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["message"], "network app not found");
+}
+
+#[tokio::test]
+async fn connect_and_disconnect() {
+    let h = harness();
+    h.network(
+        "n",
+        json!({"IPAM": {"Config": [{"Subnet": "10.5.0.0/24"}]}}),
+    )
+    .await;
+    let id = h.run("app", sleep(json!({}))).await;
+    let (status, body) = h
+        .post(
+            "/networks/n/connect",
+            &json!({"Container": "app", "EndpointConfig": {
+                "Aliases": ["api"], "IPAMConfig": {"IPv4Address": "10.5.0.50"},
+            }}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sandbox = h.net.sandbox(&id).expect("sandbox");
+    let names: Vec<(&str, String, bool)> = sandbox
+        .endpoints
+        .iter()
+        .map(|e| (e.interface.as_str(), e.address.to_string(), e.default_route))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("eth0", "172.17.0.2".to_owned(), true),
+            ("eth1", "10.5.0.50".to_owned(), false)
+        ]
+    );
+    assert!(sandbox.embedded_dns, "on a user network now");
+    let inspect = h.inspect("app").await;
+    assert_eq!(
+        inspect["NetworkSettings"]["Networks"]["n"]["IPAddress"],
+        "10.5.0.50"
+    );
+
+    let connect_again = h
+        .post("/networks/n/connect", &json!({"Container": "app"}))
+        .await;
+    assert_eq!(connect_again.0, StatusCode::FORBIDDEN);
+    let (status, _) = h
+        .post("/networks/bridge/disconnect", &json!({"Container": "app"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let sandbox = h.net.sandbox(&id).expect("sandbox");
+    assert_eq!(sandbox.endpoints.len(), 1);
+    assert!(sandbox.endpoints[0].default_route, "the gateway moved");
+    let not_connected = h
+        .post("/networks/bridge/disconnect", &json!({"Container": "app"}))
+        .await;
+    assert_eq!(not_connected.0, StatusCode::FORBIDDEN);
+    let missing = h
+        .post("/networks/missing/connect", &json!({"Container": "app"}))
+        .await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(missing.1["message"], "network missing not found");
+
+    // A stopped container is connected for its next start only.
+    h.kill("app").await;
+    let (status, _) = h
+        .post("/networks/bridge/connect", &json!({"Container": "app"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(h.net.sandbox(&id).is_none());
+    h.start("app").await;
+    assert_eq!(h.net.sandbox(&id).expect("sandbox").endpoints.len(), 2);
+}
+
+#[tokio::test]
+async fn host_none_and_container_modes() {
+    let h = harness();
+    let (status, created) = h
+        .create(
+            "host",
+            sleep(json!({"HostConfig": {"NetworkMode": "host", "PublishAllPorts": true}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        created["Warnings"],
+        json!(["Published ports are discarded when using host network mode"])
+    );
+    let host = created["Id"].as_str().expect("Id").to_owned();
+    let spec = h.runtime.created(&host).expect("created").spec;
+    assert!(
+        !spec["linux"]["namespaces"]
+            .as_array()
+            .expect("namespaces")
+            .iter()
+            .any(|n| n["type"] == "network")
+    );
+    assert_eq!(spec["linux"]["sysctl"], json!({}));
+    h.start("host").await;
+    let sandbox = h.net.sandbox(&host).expect("sandbox");
+    assert!(sandbox.host_network && sandbox.endpoints.is_empty());
+    let connect = h
+        .post("/networks/bridge/connect", &json!({"Container": "host"}))
+        .await;
+    assert_eq!(connect.0, StatusCode::FORBIDDEN);
+
+    let none = h
+        .run(
+            "none",
+            sleep(json!({"HostConfig": {"NetworkMode": "none"}})),
+        )
+        .await;
+    let sandbox = h.net.sandbox(&none).expect("sandbox");
+    assert!(!sandbox.host_network && sandbox.endpoints.is_empty());
+    assert!(
+        h.inspect("none").await["NetworkSettings"]["Networks"]
+            .get("none")
+            .is_some()
+    );
+
+    let (status, created) = h
+        .create(
+            "joined",
+            sleep(json!({"HostConfig": {"NetworkMode": "container:target"}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{created}");
+    let (_, target) = h.create("target", sleep(json!({}))).await;
+    let target = target["Id"].as_str().expect("Id").to_owned();
+    let (status, created) = h
+        .create(
+            "joined",
+            sleep(json!({"HostConfig": {"NetworkMode": "container:target"}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let joined = created["Id"].as_str().expect("Id").to_owned();
+    let spec = h.runtime.created(&joined).expect("created").spec;
+    assert!(
+        spec["linux"]["namespaces"]
+            .as_array()
+            .expect("namespaces")
+            .contains(&json!({"type": "network", "path": format!("/run/hafen/netns/{target}")}))
+    );
+    let (status, _) = h.start("joined").await;
+    assert_eq!(status, StatusCode::CONFLICT, "target is not running");
+    h.start("target").await;
+    let (status, _) = h.start("joined").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(h.net.sandbox(&joined).is_none(), "no sandbox of its own");
+    assert_eq!(
+        h.inspect("joined").await["HostsPath"],
+        format!("/run/hafen/containers/{target}/hosts")
+    );
+}
+
+#[tokio::test]
+async fn failures_roll_back() {
+    let h = harness();
+    h.net.inner().taken.push(8080);
+    let (_, created) = h
+        .create(
+            "web",
+            sleep(json!({"HostConfig": {"PortBindings": {"80/tcp": [{"HostPort": "8080"}]}}})),
+        )
+        .await;
+    let id = created["Id"].as_str().expect("Id").to_owned();
+    let (status, body) = h.start("web").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        body["message"]
+            .as_str()
+            .expect("message")
+            .contains("port is already allocated"),
+        "{body}"
+    );
+    assert!(h.net.sandbox(&id).is_none(), "sandbox removed");
+    let (_, bridge) = h.get("/networks/bridge").await;
+    assert_eq!(bridge["Containers"], json!({}), "address released");
+    assert!(!h.runtime.has_task(&id));
+
+    h.net.inner().fail_sandbox = true;
+    let (_, created) = h.create("other", sleep(json!({}))).await;
+    let other = created["Id"].as_str().expect("Id").to_owned();
+    let (status, _) = h.start("other").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!h.runtime.has_task(&other));
+    let (_, bridge) = h.get("/networks/bridge").await;
+    assert_eq!(bridge["Containers"], json!({}));
+    // The process starting fails: the network goes again.
+    let (_, created) = h
+        .create("missing", json!({"Image": "alpine", "Cmd": ["missing"]}))
+        .await;
+    let missing = created["Id"].as_str().expect("Id").to_owned();
+    let (status, _) = h.start("missing").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(h.net.sandbox(&missing).is_none());
+}
+
+#[tokio::test]
+async fn create_validates_networking() {
+    let h = harness();
+    for (body, status) in [
+        (
+            sleep(json!({"HostConfig": {"NetworkMode": "missing"}})),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            sleep(json!({"NetworkingConfig": {"EndpointsConfig": {"bridge": {"Aliases": ["a"]}}}})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            sleep(json!({"HostConfig": {"PortBindings": {"80/sctp": [{"HostPort": "80"}]}}})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            sleep(json!({"HostConfig": {"PortBindings": {"80/tcp": [{"HostPort": "x"}]}}})),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (got, response) = h.create("", body.clone()).await;
+        assert_eq!(got, status, "{body}: {response}");
+    }
+    let (status, created) = h
+        .create("linked", sleep(json!({"HostConfig": {"Links": ["db:db"]}})))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(
+        created["Warnings"][0]
+            .as_str()
+            .expect("warning")
+            .starts_with("Links are not supported")
+    );
+}
+
+#[tokio::test]
+async fn network_endpoints() {
+    let h = harness();
+    let id = h.network("n1", json!({"Labels": {"x": "y"}})).await;
+    let (status, body) = h.post("/networks/create", &json!({"Name": "n1"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["message"], "network with name n1 already exists");
+    let (status, body) = h.get("/networks").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().expect("list").len(), 4);
+    let (status, body) = h.get(&format!("/v1.47/networks/{}", &id[..10])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["Name"], "n1");
+    assert_eq!(body["Labels"], json!({"x": "y"}));
+    let (status, body) = h.get("/networks/missing").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["message"], "network missing not found");
+    let (status, _) = h
+        .call(ApiRequest::new(Method::DELETE, "/networks/bridge"))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    h.network("n2", json!({})).await;
+    let (status, body) = h
+        .call(ApiRequest::new(Method::POST, "/networks/prune"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"NetworksDeleted": ["n1", "n2"]}));
+    let (status, _) = h
+        .call(ApiRequest::new(Method::PUT, "/networks/create"))
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, _) = h.post("/networks/n1/connect", &json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "no container");
+}
