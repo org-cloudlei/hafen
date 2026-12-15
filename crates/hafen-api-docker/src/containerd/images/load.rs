@@ -13,7 +13,10 @@ use hafen_containerd::types::transfer::{
     WindowUpdate,
 };
 use hafen_containerd::{Stream, from_any, stream_id, to_any};
+use std::time::Duration;
+
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tonic::codegen::Bytes;
 
 use super::{ContainerdImages, DANGLING_PREFIX, SNAPSHOTTER, image_error, platform_proto};
@@ -45,10 +48,23 @@ pub(super) fn start(images: ContainerdImages, archive: Archive) -> PullStream {
 
 /// Sends the archive on `stream` within the windows containerd grants, then closes it and waits
 /// until containerd has closed its side.
+///
+/// The next chunk is taken before waiting for a window, so the end of the archive closes the
+/// stream without another grant: containerd grants only while its importer reads, and the importer
+/// stops at the tar's end-of-archive marker (#133).
 async fn send_archive(mut stream: Stream, mut archive: Archive) -> Result<(), String> {
     let mut window: usize = 0;
     let mut pending: Option<Bytes> = None;
     loop {
+        let mut chunk: Bytes = match pending.take() {
+            Some(chunk) => chunk,
+            None => match archive.recv().await {
+                Some(Ok(bytes)) if bytes.is_empty() => continue,
+                Some(Ok(bytes)) => bytes,
+                Some(Err(error)) => return Err(error),
+                None => break,
+            },
+        };
         // Wait for a grant whenever the window is spent.
         while window == 0 {
             match stream.receiver.message().await {
@@ -61,14 +77,6 @@ async fn send_archive(mut stream: Stream, mut archive: Archive) -> Result<(), St
                 Err(status) => return Err(status.message().to_owned()),
             }
         }
-        let mut chunk: Bytes = match pending.take() {
-            Some(chunk) => chunk,
-            None => match archive.recv().await {
-                Some(Ok(bytes)) => bytes,
-                Some(Err(error)) => return Err(error),
-                None => break,
-            },
-        };
         let piece = chunk.split_to(chunk.len().min(window).min(MAX_DATA));
         window -= piece.len();
         if !chunk.is_empty() {
@@ -93,6 +101,32 @@ async fn send_archive(mut stream: Stream, mut archive: Archive) -> Result<(), St
     drop(sender);
     while let Ok(Some(_)) = receiver.message().await {}
     Ok(())
+}
+
+/// How long a failed import waits for the upload to report why it broke off.
+const UPLOAD_GRACE: Duration = Duration::from_secs(1);
+
+/// Ends the upload once the transfer is over and returns its error, if it had one by then.
+///
+/// After a successful import the upload may still wait for a window containerd never grants:
+/// the importer is done at the tar's end-of-archive marker, while padding behind it (or a client
+/// still sending) is left. Waiting for the upload then hangs the request (#133), so it is stopped
+/// instead; the server drains or closes the rest of the request body. After a failure the upload
+/// usually ends with containerd's side of the stream and tells why, but is not waited for longer
+/// than `grace`.
+async fn finish_upload(
+    transfer_ok: bool,
+    mut upload: JoinHandle<Result<(), String>>,
+    grace: Duration,
+) -> Option<String> {
+    // A zero timeout still polls once, so an upload that already ended reports its outcome.
+    let wait = if transfer_ok { Duration::ZERO } else { grace };
+    let outcome = tokio::time::timeout(wait, &mut upload).await.ok();
+    upload.abort();
+    match outcome {
+        Some(Ok(Err(error))) => Some(error),
+        _ => None,
+    }
 }
 
 /// What `docker load` prints for a stored image name.
@@ -170,19 +204,15 @@ async fn run(images: &ContainerdImages, archive: Archive) -> Result<Vec<JsonMess
             },
         }
     };
-    // The importer stops reading on failure; the upload ends with it.
-    let uploaded = upload.await;
+    let upload_error = finish_upload(result.is_ok(), upload, UPLOAD_GRACE).await;
     if let Err(status) = result {
-        if let Ok(Err(error)) = uploaded {
+        if let Some(error) = upload_error {
             return Err(ImageError::InvalidArgument(error));
         }
         return Err(image_error(&status));
     }
-    while let Ok(Ok(Some(any))) = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        progress.receiver.message(),
-    )
-    .await
+    while let Ok(Ok(Some(any))) =
+        tokio::time::timeout(Duration::from_millis(500), progress.receiver.message()).await
     {
         record(&any);
     }
@@ -220,6 +250,38 @@ fn split_dangling(saved: Saved) -> (Saved, Saved) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_successful_import_does_not_wait_for_the_upload() {
+        // An upload stuck waiting for a window containerd never grants (#133).
+        let stuck = tokio::spawn(std::future::pending::<Result<(), String>>());
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            finish_upload(true, stuck, Duration::from_secs(60)),
+        )
+        .await
+        .expect("did not wait for the stuck upload");
+        assert_eq!(error, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_import_reports_why_the_upload_broke_off() {
+        let failed = tokio::spawn(async { Err::<(), _>("not a tar".to_owned()) });
+        let error = finish_upload(false, failed, Duration::from_secs(5)).await;
+        assert_eq!(error.as_deref(), Some("not a tar"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_import_waits_only_briefly_for_the_upload() {
+        let stuck = tokio::spawn(std::future::pending::<Result<(), String>>());
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            finish_upload(false, stuck, Duration::from_millis(10)),
+        )
+        .await
+        .expect("gave up on the stuck upload");
+        assert_eq!(error, None);
+    }
 
     #[test]
     fn digest_only_names_are_told_apart() {

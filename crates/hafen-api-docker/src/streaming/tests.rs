@@ -576,13 +576,25 @@ fn served() -> Served {
 
 /// Sends `request` with an upgrade and reads the response head; the stream is then hijacked.
 async fn hijack(socket: &std::path::Path, target: &str, body: &str) -> (UnixStream, String) {
+    hijack_pipelined(socket, target, body, b"").await
+}
+
+/// [`hijack`], with `stdin` already in the same write as the request (#133).
+async fn hijack_pipelined(
+    socket: &std::path::Path,
+    target: &str,
+    body: &str,
+    stdin: &[u8],
+) -> (UnixStream, String) {
     let mut stream = UnixStream::connect(socket).await.expect("connect");
-    let request = format!(
+    let mut request = format!(
         "POST {target} HTTP/1.1\r\nHost: docker\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
-    );
-    stream.write_all(request.as_bytes()).await.expect("write");
+    )
+    .into_bytes();
+    request.extend_from_slice(stdin);
+    stream.write_all(&request).await.expect("write");
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let byte = tokio::time::timeout(TIMEOUT, stream.read_u8())
@@ -649,6 +661,31 @@ async fn attach_upgrades_and_relays_stdin() {
     assert_eq!(frames(&output), [(1, "ping\n".to_owned())]);
 
     // With `StdinOnce`, the client's EOF closes stdin: `cat` exits and the stream ends.
+    stream.shutdown().await.expect("half-close");
+    assert_eq!(read_to_end(&mut stream).await, b"");
+    assert_eq!(h.wait(&id).await, 0);
+}
+
+#[tokio::test]
+async fn stdin_in_the_same_write_as_the_request_reaches_the_container() {
+    let served = served();
+    let h = &served.harness;
+    let id = h
+        .run(
+            &["cat"],
+            json!({"OpenStdin": true, "StdinOnce": true, "AttachStdin": true}),
+        )
+        .await;
+    let (mut stream, head) = hijack_pipelined(
+        &served.socket,
+        &format!("/v1.47/containers/{id}/attach?stream=1&stdin=1&stdout=1&stderr=1"),
+        "",
+        b"ping\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 101 UPGRADED\r\n"), "{head}");
+    let output = read_until(&mut stream, |read| read.len() >= 13).await;
+    assert_eq!(frames(&output), [(1, "ping\n".to_owned())]);
     stream.shutdown().await.expect("half-close");
     assert_eq!(read_to_end(&mut stream).await, b"");
     assert_eq!(h.wait(&id).await, 0);

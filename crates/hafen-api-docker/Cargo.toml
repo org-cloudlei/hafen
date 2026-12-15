@@ -33,8 +33,10 @@ tracing.workspace = true
 # The VM test (`tests/containerd.rs`, `cargo xtask vm-test`) boots the guest and imports an image.
 hafen-guest-api = { workspace = true, features = ["client"] }
 hafen-vmm.workspace = true
-tokio-stream.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
+# A fake containerd (the generated servers) for the load test in `tests/server.rs`.
+tonic = { workspace = true, features = ["router", "server"] }
 
 [lints]
 workspace = true

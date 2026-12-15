@@ -172,3 +172,232 @@ async fn serves_http_on_a_unix_socket_until_shutdown() {
     server.await.expect("server task");
     std::fs::remove_file(&socket).expect("remove socket");
 }
+
+/// `docker load` against a fake containerd that imports like the real one: it grants windows
+/// only while its importer reads and stops reading at the tar's end-of-archive marker.
+mod load {
+    use std::collections::HashMap;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use hafen_api_docker::containerd::images::ContainerdImages;
+    use hafen_containerd::services::streaming::v1::StreamInit;
+    use hafen_containerd::services::streaming::v1::streaming_server::{Streaming, StreamingServer};
+    use hafen_containerd::services::transfer::v1::TransferRequest;
+    use hafen_containerd::services::transfer::v1::transfer_server::{Transfer, TransferServer};
+    use hafen_containerd::types::transfer::{Data, ImageImportStream, Progress, WindowUpdate};
+    use hafen_containerd::{Any, Containerd, from_any, to_any};
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
+    use tonic::{Request, Response, Status, Streaming as Inbound};
+
+    use super::*;
+
+    /// Small, so the archive needs several grants and the padding behind its end needs its own.
+    const WINDOW: i32 = 1024;
+    const IMAGE: &str = "docker.io/library/fake:1";
+
+    type Outbound = mpsc::Sender<Result<Any, Status>>;
+    /// Both directions of one stream.
+    type Open = (Inbound<Any>, Outbound);
+
+    /// The client's streams by id, kept open like containerd keeps them.
+    #[derive(Clone, Default)]
+    struct Fake {
+        streams: Arc<Mutex<HashMap<String, Open>>>,
+    }
+
+    impl Fake {
+        fn take(&self, id: &str) -> Result<Open, Status> {
+            self.streams
+                .lock()
+                .expect("lock")
+                .remove(id)
+                .ok_or_else(|| Status::not_found(format!("no stream {id}")))
+        }
+
+        fn keep(&self, id: &str, stream: Open) {
+            self.streams
+                .lock()
+                .expect("lock")
+                .insert(id.to_owned(), stream);
+        }
+    }
+
+    #[tonic::async_trait]
+    impl Streaming for Fake {
+        type StreamStream = Pin<Box<dyn tokio_stream::Stream<Item = Result<Any, Status>> + Send>>;
+
+        async fn stream(
+            &self,
+            request: Request<Inbound<Any>>,
+        ) -> Result<Response<Self::StreamStream>, Status> {
+            let mut inbound = request.into_inner();
+            let init = inbound
+                .message()
+                .await?
+                .and_then(|any| from_any::<StreamInit>(&any))
+                .ok_or_else(|| Status::invalid_argument("no StreamInit"))?;
+            let (sender, receiver) = mpsc::channel(16);
+            sender
+                .send(Ok(to_any(&StreamInit {
+                    id: init.id.clone(),
+                })))
+                .await
+                .map_err(|_| Status::internal("ack"))?;
+            self.keep(&init.id, (inbound, sender));
+            Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+        }
+    }
+
+    /// containerd's receiving side of a stream: a grant whenever the window runs low, then the
+    /// next `Data`; nothing is received while the importer does not ask for more.
+    struct Receive {
+        inbound: Inbound<Any>,
+        outbound: Outbound,
+        window: i32,
+        buffer: Vec<u8>,
+    }
+
+    impl Receive {
+        async fn read(&mut self, n: usize) -> Result<Vec<u8>, Status> {
+            while self.buffer.len() < n {
+                if self.window < WINDOW {
+                    let update = to_any(&WindowUpdate { update: WINDOW });
+                    self.outbound
+                        .send(Ok(update))
+                        .await
+                        .map_err(|_| Status::internal("grant"))?;
+                    self.window += WINDOW;
+                }
+                let any = self
+                    .inbound
+                    .message()
+                    .await?
+                    .ok_or_else(|| Status::invalid_argument("unexpected end of archive"))?;
+                let data = from_any::<Data>(&any).ok_or_else(|| Status::internal("not Data"))?;
+                self.window -= i32::try_from(data.data.len()).expect("small");
+                self.buffer.extend_from_slice(&data.data);
+            }
+            Ok(self.buffer.drain(..n).collect())
+        }
+    }
+
+    #[tonic::async_trait]
+    impl Transfer for Fake {
+        async fn transfer(
+            &self,
+            request: Request<TransferRequest>,
+        ) -> Result<Response<()>, Status> {
+            let request = request.into_inner();
+            let source = request
+                .source
+                .as_ref()
+                .and_then(from_any::<ImageImportStream>)
+                .ok_or_else(|| Status::invalid_argument("not an import"))?;
+            let progress_id = request.options.map_or_default(|o| o.progress_stream);
+            let (inbound, outbound) = self.take(&source.stream)?;
+            let mut receive = Receive {
+                inbound,
+                outbound,
+                window: 0,
+                buffer: Vec::new(),
+            };
+            // The importer: tar entries up to the first zero block (end-of-archive marker).
+            loop {
+                let header = receive.read(512).await?;
+                if header.iter().all(|&b| b == 0) {
+                    break;
+                }
+                let size = std::str::from_utf8(&header[124..135])
+                    .ok()
+                    .and_then(|octal| usize::from_str_radix(octal.trim_matches('\0'), 8).ok())
+                    .ok_or_else(|| Status::invalid_argument("bad tar header"))?;
+                receive.read(size.div_ceil(512) * 512).await?;
+            }
+            // Done: containerd keeps the stream open (and stops granting) after the import.
+            self.keep(&source.stream, (receive.inbound, receive.outbound));
+            let (_, progress) = self.take(&progress_id)?;
+            let saved = Progress {
+                event: "saved".to_owned(),
+                name: IMAGE.to_owned(),
+                ..Progress::default()
+            };
+            let _ = progress.send(Ok(to_any(&saved))).await;
+            Ok(Response::new(()))
+        }
+    }
+
+    /// A tar with one file, padded to a whole 10 KiB record behind its end marker like `tar`
+    /// and `docker save` write it.
+    fn tar() -> Vec<u8> {
+        let content = vec![b'x'; 3000];
+        let mut header = [0u8; 512];
+        header[..13].copy_from_slice(b"manifest.json");
+        header[100..107].copy_from_slice(b"0000644");
+        header[124..135].copy_from_slice(format!("{:011o}", content.len()).as_bytes());
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[148..156].copy_from_slice(b"        ");
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        let mut tar = header.to_vec();
+        tar.extend_from_slice(&content);
+        tar.resize(tar.len().div_ceil(512) * 512, 0);
+        tar.resize(tar.len() + 1024, 0);
+        tar.resize(tar.len().div_ceil(10240) * 10240, 0);
+        tar
+    }
+
+    /// Head and body in one write (#133), as a client that pipelines them sends it.
+    #[tokio::test]
+    async fn answers_when_head_and_body_arrive_in_one_write() {
+        let dir = std::env::temp_dir();
+        let containerd_socket = dir.join(format!("hafen-fake-cd-{}.sock", std::process::id()));
+        let docker_socket = dir.join(format!("hafen-load-{}.sock", std::process::id()));
+        for socket in [&containerd_socket, &docker_socket] {
+            let _ = std::fs::remove_file(socket);
+        }
+
+        let fake = Fake::default();
+        let listener = UnixListener::bind(&containerd_socket).expect("bind containerd");
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(StreamingServer::new(fake.clone()))
+                .add_service(TransferServer::new(fake))
+                .serve_with_incoming(UnixListenerStream::new(listener)),
+        );
+        let path = containerd_socket.clone();
+        let containerd = Containerd::lazy(move || UnixStream::connect(path.clone()));
+        let images = ContainerdImages::new(containerd, Vec::new());
+        let api = Arc::new(Api::new(Host::detect(), Disabled, NoImages).with_images(images));
+        let listener = UnixListener::bind(&docker_socket).expect("bind docker");
+        tokio::spawn(server::serve(listener, api, std::future::pending()));
+
+        let tar = tar();
+        let mut request = format!(
+            "POST /v1.51/images/load?quiet=1 HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\
+             Content-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
+            tar.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&tar);
+        let mut stream = UnixStream::connect(&docker_socket).await.expect("connect");
+        stream.write_all(&request).await.expect("write");
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            stream.read_to_string(&mut response),
+        )
+        .await
+        .expect("an answer")
+        .expect("read");
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("Loaded image: fake:1"), "{response}");
+
+        for socket in [&containerd_socket, &docker_socket] {
+            std::fs::remove_file(socket).expect("remove socket");
+        }
+    }
+}
