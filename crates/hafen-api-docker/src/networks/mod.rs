@@ -735,6 +735,17 @@ impl Networks {
         Ok(endpoint)
     }
 
+    /// Shows container `container_id` as `container_name` on every network it has an address
+    /// on (`docker rename`).
+    pub fn rename_endpoints(&self, container_id: &str, container_name: &str) {
+        let name = container_name.trim_start_matches('/');
+        for entry in &mut self.store().entries {
+            if let Some(endpoint) = entry.endpoints.get_mut(container_id) {
+                name.clone_into(&mut endpoint.container_name);
+            }
+        }
+    }
+
     /// Takes container `container_id` off network `network_id`; unknown ones are ignored.
     pub fn release(&self, network_id: &str, container_id: &str) {
         let mut store = self.store();

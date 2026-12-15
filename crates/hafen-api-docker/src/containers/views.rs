@@ -120,7 +120,7 @@ pub(super) fn inspect(
         "HostnamePath": path(|p| &p.hostname),
         "HostsPath": path(|p| &p.hosts),
         "LogPath": log_path,
-        "Name": record.name,
+        "Name": record.name.get(),
         "RestartCount": state.restart_count,
         "Driver": DRIVER,
         "Platform": crate::OS_TYPE,
@@ -251,7 +251,7 @@ fn matches_filters(record: &Record, state: &State, filters: &Filters, exited: &[
     let all = |key: &str, test: &dyn Fn(&str) -> bool| filters.values(key).iter().all(|v| test(v));
 
     any("id", &|v| pattern_matches(v, &record.id))
-        && any("name", &|v| pattern_matches(v, &record.name))
+        && any("name", &|v| pattern_matches(v, &record.name.get()))
         && any("status", &|v| v == status(state))
         && all("label", &|v| label_matches(v, &record.config.labels))
         && any("ancestor", &|v| ancestor_matches(v, record))
@@ -325,7 +325,7 @@ fn summary(record: &Record, state: &State, net: &NetState, size: bool, now: Syst
         .as_secs();
     let mut body = json!({
         "Id": record.id,
-        "Names": [record.name],
+        "Names": [record.name.get()],
         "Image": record.config.image,
         "ImageID": record.image_id,
         "Command": record.command.display(),
@@ -374,11 +374,7 @@ pub(super) fn summaries(
         .filter(|(_, state, _)| all || state.active())
         .map(|(record, state, net)| Summary {
             id: record.id.clone(),
-            name: record
-                .name
-                .strip_prefix('/')
-                .unwrap_or(&record.name)
-                .to_owned(),
+            name: record.name.bare(),
             image: record.config.image.clone(),
             state: status(state).to_owned(),
             status: status_text(state, now),

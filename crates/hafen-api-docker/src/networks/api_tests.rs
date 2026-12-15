@@ -710,3 +710,74 @@ async fn typed_container_list_matches_docker_ps() {
     assert!(web.status.starts_with("Exited ("), "{}", web.status);
     assert_eq!(web.ports, [] as [String; 0]);
 }
+
+/// Renaming a running container on a user network: the embedded DNS answers to the new name at
+/// once (Moby's `UpdateDNSNames`), addresses stay, and network inspect shows the new name. A
+/// driver failure leaves everything as it was.
+#[tokio::test]
+async fn rename_updates_dns_names() {
+    let h = harness();
+    h.network("app", json!({})).await;
+    let web = h
+        .run(
+            "web",
+            sleep(json!({
+                "HostConfig": {"NetworkMode": "app"},
+                "NetworkingConfig": {"EndpointsConfig": {"app": {"Aliases": ["www"]}}},
+            })),
+        )
+        .await;
+    let short = &web[..12];
+    let address = h.net.sandbox(&web).expect("sandbox").endpoints[0].address;
+    let rename = |name: &str| {
+        ApiRequest::new(
+            Method::POST,
+            &format!("/containers/{web}/rename?name={name}"),
+        )
+    };
+
+    let (status, body) = h.call(rename("api")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let sandbox = h.net.sandbox(&web).expect("sandbox");
+    assert_eq!(sandbox.endpoints[0].dns_names, ["api", "www", short]);
+    assert_eq!(sandbox.endpoints[0].address, address);
+    let inspect = h.inspect("api").await;
+    let app = &inspect["NetworkSettings"]["Networks"]["app"];
+    assert_eq!(app["DNSNames"], json!(["api", "www", short]));
+    assert_eq!(app["IPAddress"], address.to_string());
+    let (_, network) = h.get("/networks/app").await;
+    assert_eq!(network["Containers"][&web]["Name"], "api");
+    // The typed list of Hafen's own API (gRPC `ContainerService.List`) shows the new name.
+    let typed = |name: &str| {
+        let all = h.api.container_summaries(true);
+        let summary = all.iter().find(|s| s.id == web).expect("listed");
+        assert_eq!(summary.name, name);
+        summary.state.clone()
+    };
+    assert_eq!(typed("api"), "running");
+
+    h.net.inner().fail_sandbox = true;
+    let (status, body) = h.call(rename("db")).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(h.inspect(&web).await["Name"], "/api");
+    assert_eq!(
+        h.net.sandbox(&web).expect("sandbox").endpoints[0].dns_names,
+        ["api", "www", short]
+    );
+    let (_, network) = h.get("/networks/app").await;
+    assert_eq!(network["Containers"][&web]["Name"], "api");
+    let (status, _) = h.get("/containers/db/json").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the new name is free again");
+
+    // A stopped container gets the new names when it starts again.
+    h.kill(&web).await;
+    let (status, body) = h.call(rename("db")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(typed("db"), "exited");
+    let (status, body) = h.start("db").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        h.net.sandbox(&web).expect("sandbox").endpoints[0].dns_names,
+        ["db", "www", short]
+    );
+}

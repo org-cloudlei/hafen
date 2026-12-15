@@ -20,7 +20,7 @@ use super::config::{Command, Config, HostConfig, RestartPolicy};
 use super::logs::LogConfig;
 use super::network::{Attachment, Mode, NetState};
 use super::restart::RestartManager;
-use super::{Record, State, Status};
+use super::{Name, Record, State, Status};
 use crate::networks::NetworkStore;
 use crate::volumes::mounts::MountPoint;
 
@@ -59,6 +59,9 @@ pub trait ContainerStore: Send + Sync + 'static {
     /// Replaces the state of a stored container.
     fn put_state(&self, id: &str, state: &str) -> Result<(), String>;
 
+    /// Renames a stored container (`name` with the leading `/`).
+    fn rename(&self, id: &str, name: &str) -> Result<(), String>;
+
     /// Forgets a container.
     fn remove(&self, id: &str) -> Result<(), String>;
 }
@@ -74,6 +77,14 @@ impl ContainerStore for Store {
 
     fn put_state(&self, id: &str, state: &str) -> Result<(), String> {
         match self.set_container_state(id, state) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("container {id} is not stored")),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn rename(&self, id: &str, name: &str) -> Result<(), String> {
+        match self.set_container_name(id, name) {
             Ok(true) => Ok(()),
             Ok(false) => Err(format!("container {id} is not stored")),
             Err(error) => Err(error.to_string()),
@@ -112,6 +123,20 @@ impl ContainerStore for MemoryStore {
         match self.rows().get_mut(id) {
             Some(row) => {
                 state.clone_into(&mut row.state);
+                Ok(())
+            }
+            None => Err(format!("container {id} is not stored")),
+        }
+    }
+
+    fn rename(&self, id: &str, name: &str) -> Result<(), String> {
+        let mut rows = self.rows();
+        if rows.values().any(|row| row.id != id && row.name == name) {
+            return Err(format!("the name {name} is stored for another container"));
+        }
+        match rows.get_mut(id) {
+            Some(row) => {
+                name.clone_into(&mut row.name);
                 Ok(())
             }
             None => Err(format!("container {id} is not stored")),
@@ -225,7 +250,7 @@ pub(super) fn row(record: &Record, state: &State, net: &NetState) -> Result<Cont
     };
     Ok(ContainerRow {
         id: record.id.clone(),
-        name: record.name.clone(),
+        name: record.name.get(),
         created_nanos: nanos(record.created),
         config: serde_json::to_string(&config)
             .map_err(|e| format!("cannot encode the configuration: {e}"))?,
@@ -243,7 +268,7 @@ pub(super) fn from_row(row: &ContainerRow) -> Result<(Record, State, NetState), 
         .ok_or_else(|| format!("container {}: unknown status {:?}", row.id, stored.status))?;
     let record = Record {
         id: row.id.clone(),
-        name: row.name.clone(),
+        name: Name::new(row.name.clone()),
         created: time(row.created_nanos),
         command: config.command,
         config: config.config,
@@ -300,7 +325,7 @@ mod tests {
         .expect("valid body");
         Record {
             id: "a".repeat(64),
-            name: "/web".to_owned(),
+            name: Name::new("/web".to_owned()),
             created: UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789),
             command: Command {
                 path: "sleep".to_owned(),
@@ -362,7 +387,7 @@ mod tests {
         let (loaded, loaded_state, loaded_net) = from_row(&row).expect("decode");
         assert_eq!(loaded_net, net);
         assert_eq!(loaded.id, record.id);
-        assert_eq!(loaded.name, record.name);
+        assert_eq!(loaded.name.get(), record.name.get());
         assert_eq!(loaded.created, record.created);
         assert_eq!(loaded.command, record.command);
         assert_eq!(loaded.config, record.config);
@@ -429,5 +454,37 @@ mod tests {
         assert!(store.put_state("missing", "{}").is_err());
         ContainerStore::remove(&store, &row.id).expect("remove");
         assert_eq!(ContainerStore::load(&store).expect("load"), Vec::new());
+    }
+
+    /// Both stores rename a container in place and refuse a name another one has.
+    #[test]
+    fn stores_rename_containers() {
+        let database: Arc<dyn ContainerStore> = Arc::new(Store::open_in_memory().expect("open"));
+        let memory: Arc<dyn ContainerStore> = Arc::new(MemoryStore::default());
+        for store in [database, memory] {
+            let web = row(&record(), &new_state(), &isolated()).expect("encode");
+            let db = ContainerRow {
+                id: "d".repeat(64),
+                name: "/db".to_owned(),
+                ..web.clone()
+            };
+            store.put(&web).expect("put web");
+            store.put(&db).expect("put db");
+            assert!(store.rename(&web.id, "/db").is_err(), "taken name");
+            store.rename(&web.id, "/api").expect("rename");
+            assert!(store.rename("missing", "/x").is_err());
+            let mut names: Vec<String> = store
+                .load()
+                .expect("load")
+                .into_iter()
+                .map(|row| row.name)
+                .collect();
+            names.sort();
+            assert_eq!(names, ["/api", "/db"]);
+            let loaded = store.load().expect("load");
+            let api = loaded.iter().find(|r| r.id == web.id).expect("renamed row");
+            assert_eq!(api.state, web.state, "the state is kept");
+            assert_eq!(from_row(api).expect("decode").0.name.get(), "/api");
+        }
     }
 }

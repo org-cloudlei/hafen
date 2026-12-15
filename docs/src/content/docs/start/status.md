@@ -19,7 +19,7 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
   `docker image inspect`, `docker tag` and `docker rmi`. The container commands work as well:
   `docker run` (also `-it` with a terminal and `-d`, and `--restart` with every restart policy),
   `docker start -a`, `docker stop`, `docker kill`, `docker restart`, `docker wait`,
-  `docker inspect`, `docker ps`, `docker rm`, `docker update --restart`,
+  `docker inspect`, `docker ps`, `docker rm`, `docker rename`, `docker update --restart`,
   `docker logs` (with `-f`, `--since`, `--until`, `--tail` and `-t`), `docker exec` (also `-it`,
   `-u`, `-e`, `-w`) and `docker attach` with the detach keys (`ctrl-p ctrl-q`). Container logs
   are kept in Docker's `json-file` format under `~/.hafen/containers`.

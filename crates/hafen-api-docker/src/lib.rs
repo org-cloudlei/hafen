@@ -209,7 +209,7 @@ impl<'a> Endpoint<'a> {
             [
                 "containers",
                 id,
-                action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update"),
+                action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update" | "rename"),
             ] if !id.is_empty() => Self::ContainerAction(id, action),
             [
                 "containers",
@@ -542,6 +542,10 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             "stop" => self.containers.stop(id, timeout()?, signal).await?,
             "restart" => self.containers.restart(id, timeout()?, signal).await?,
             "kill" => self.containers.kill(id, signal).await?,
+            "rename" => {
+                let name = query.get("name").unwrap_or_default();
+                self.containers.rename(id, name).await?;
+            }
             "update" => {
                 let body: containers::config::UpdateBody = if request.body.is_empty() {
                     containers::config::UpdateBody::default()
