@@ -1444,6 +1444,32 @@ async fn execs(api: &TestApi, socket: &std::path::Path) {
     assert_eq!(inspected["ExitCode"], 5, "{inspected}");
     assert_eq!(inspected["Running"], false);
 
+    // No signal blocked in a container or an exec process, as with Docker (#36): the mask PID 1
+    // reads its signals with used to reach both (`SIGPIPE`, `SIGALRM`, `SIGWINCH`, `SIGUSR1`, …
+    // were never delivered).
+    let script = r#"[ "$(awk '/^SigBlk:/ { print $2 }' /proc/self/status)" = 0000000000000000 ]"#;
+    assert_eq!(
+        run_script(api, "sigmask", script, json!({})).await,
+        0,
+        "signal mask"
+    );
+    let (_, created) = call(
+        api,
+        ApiRequest::new(Method::POST, "/containers/execs/exec").json(&json!({
+            "Cmd": ["awk", "/^SigBlk:/ { print $2 }", "/proc/self/status"],
+            "AttachStdout": true, "AttachStderr": true,
+        })),
+    )
+    .await;
+    let exec_id = created["Id"].as_str().expect("Id");
+    let mut exec = hijack(socket, &format!("POST /v1.51/exec/{exec_id}/start"), "{}").await;
+    let output = read_to_end(&mut exec).await;
+    assert_eq!(
+        streams_of(&output),
+        ("0000000000000000\n".to_owned(), String::new()),
+        "signal mask of an exec process"
+    );
+
     // A command that does not exist: 127, as Docker reports it.
     let (_, created) = call(
         api,

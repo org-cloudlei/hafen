@@ -29,6 +29,7 @@ const ORDERED: &[&str] = &[
     "service=\"containerd\"",
     "selftest: ok: container output",
     "selftest: ok: default profile blocks unshare with EPERM",
+    "selftest: ok: container blocks no signal",
     "selftest: ok: youki manages the running container",
     "ended, restarting",
     "selftest: ok: containerd restarted by hafen-init, the container kept running",

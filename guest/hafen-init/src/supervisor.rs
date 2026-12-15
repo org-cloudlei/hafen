@@ -5,6 +5,11 @@
 //! a back-off timer (a timerfd in PID 1's `poll` set, armed only while a restart is pending). At
 //! shutdown, containers (every other top-level cgroup) are stopped before the services; their
 //! end is awaited through inotify on `cgroup.events`, not by polling.
+//!
+//! `unsafe` is limited to the `pre_exec` hook that clears the signal mask of a new process.
+
+#![allow(unsafe_code)]
+#![warn(clippy::undocumented_unsafe_blocks)]
 
 use std::fs;
 use std::io;
@@ -20,7 +25,7 @@ use nix::errno::Errno;
 use nix::mount::{MsFlags, mount};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::{SigSet, Signal, kill};
 use nix::sys::signalfd::SignalFd;
 use nix::sys::time::TimeSpec;
 use nix::sys::timerfd::{ClockId, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
@@ -49,17 +54,9 @@ pub fn prepare_system_cgroup() {
 
 /// Starts `program` with an empty environment except `PATH`, stdin from `/dev/null` and
 /// stdout/stderr on PID 1's console, in its own process group and the `system` cgroup.
-///
-/// The signal mask PID 1 blocks is not inherited: the standard library resets it in the child.
 /// The child handle is dropped without waiting; PID 1 reaps every child on `SIGCHLD`.
 pub fn spawn(program: &str, args: &[&str]) -> io::Result<Pid> {
-    let child = Command::new(program)
-        .args(args)
-        .env_clear()
-        .env("PATH", service::PATH)
-        .stdin(Stdio::null())
-        .process_group(0)
-        .spawn()?;
+    let child = service_command(program, args).spawn()?;
     let pid = Pid::from_raw(i32::try_from(child.id()).map_err(io::Error::other)?);
     // A short window remains between fork and this write; the services started here do not
     // fork before they serve requests, so nothing escapes the cgroup.
@@ -70,6 +67,31 @@ pub fn spawn(program: &str, args: &[&str]) -> io::Result<Pid> {
         warn!(%error, %pid, program, "cannot move the process into the system cgroup");
     }
     Ok(pid)
+}
+
+/// The command [`spawn`] runs: a clean environment, signal mask and signal dispositions.
+///
+/// PID 1 blocks every signal (it reads them from a signalfd), and the standard library lets a
+/// child inherit the signal mask (only `SIGPIPE` goes back to its default action). Without the
+/// reset, containerd started with every signal blocked; Go keeps that mask for the shim and the
+/// shim for youki, which passes it on to every container and exec process. A process there
+/// then never got `SIGPIPE` (or `SIGTERM` from `docker stop`, …): `yes | head` spun forever
+/// after `head` exited. Docker starts containers with an empty mask.
+fn service_command(program: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", service::PATH)
+        .stdin(Stdio::null())
+        .process_group(0);
+    // SAFETY: the hook runs in the child between fork and exec, where only async-signal-safe
+    // calls are allowed: it calls `pthread_sigmask` (async-signal-safe) on a set built before
+    // the fork, and allocates nothing.
+    unsafe {
+        command.pre_exec(|| SigSet::empty().thread_set_mask().map_err(io::Error::from));
+    }
+    command
 }
 
 /// A service `hafen-init` keeps running.
@@ -351,5 +373,57 @@ fn wait_until_empty(
             // Drain; the populated check above decides.
             while inotify.read_events().is_ok_and(|events| !events.is_empty()) {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Stdio;
+
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+
+    use super::service_command;
+
+    /// The `Sig…` line `name` of a `/proc/<pid>/status` text, as a number.
+    fn mask(status: &str, name: &str) -> u64 {
+        let line = status
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+            .unwrap_or_else(|| panic!("no {name} in {status}"));
+        u64::from_str_radix(line.trim(), 16).expect("hex mask")
+    }
+
+    /// Regression test for the inherited signal mask: a service started while the caller
+    /// blocks every signal (as PID 1 does) runs with nothing blocked and `SIGPIPE` at its
+    /// default action. `cat` ends on its own, so the test cannot hang.
+    #[test]
+    fn services_start_with_a_clean_signal_mask() {
+        let previous = SigSet::all()
+            .thread_swap_mask(SigmaskHow::SIG_SETMASK)
+            .expect("block every signal");
+        let own = std::fs::read_to_string("/proc/thread-self/status").expect("own status");
+        assert_ne!(
+            mask(&own, "SigBlk"),
+            0,
+            "precondition: the caller blocks signals"
+        );
+
+        let output = service_command("cat", &["/proc/self/status"])
+            .stdout(Stdio::piped())
+            .output();
+        previous.thread_set_mask().expect("restore the signal mask");
+
+        let output = output.expect("run cat");
+        assert!(output.status.success(), "cat failed: {output:?}");
+        let status = String::from_utf8(output.stdout).expect("UTF-8 status");
+        assert_eq!(mask(&status, "SigBlk"), 0, "blocked signals in {status}");
+        // The test runner ignores SIGPIPE (the Rust runtime does, like PID 1); dispositions the
+        // environment ignored before may stay, as for any process.
+        let sigpipe = 1 << (Signal::SIGPIPE as u64 - 1);
+        assert_eq!(
+            mask(&status, "SigIgn") & sigpipe,
+            0,
+            "SIGPIPE ignored in {status}"
+        );
     }
 }
