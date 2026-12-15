@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::containers::detach::{self, Scanner};
 use crate::containers::exec::{ExecConfig, ExecStart};
-use crate::containers::logs::{Cursor, LogOptions};
+use crate::containers::logs::{Cursor, Entry, LOG_CHUNK_MAX, LogChunk, LogOptions};
 use crate::containers::runtime::OutputStream;
 use crate::containers::{self, Containers, LogSource};
 use crate::hijack::{self, Input, Session, StdinTarget};
@@ -110,13 +110,41 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         let source = self.containers.logs(id)?;
         let encoder = Encoder::new(source.tty);
         let (sender, response_body) = body::stream(LOG_BUFFER);
-        tokio::spawn(stream_logs(source, options, encoder, sender));
+        let frames = DockerFrames {
+            encoder,
+            timestamps: options.timestamps,
+        };
+        tokio::spawn(stream_logs(source, options, frames, sender));
         let mut response = Response::new(response_body);
         response.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static(encoder.content_type()),
         );
         Ok(response)
+    }
+
+    /// A container's log for Hafen's own API: raw output in the order it was logged, as
+    /// [`LogChunk`]s of at most [`LOG_CHUNK_MAX`] bytes. First the last `tail` log entries (lines;
+    /// all with `None`), then, with `follow` and while the container runs, what it logs until it
+    /// stops. Fails at once for an unknown container or one without a readable log; a read that
+    /// fails later is the stream's last item. Reading stops when the receiver is dropped.
+    pub fn container_log_chunks(
+        &self,
+        id: &str,
+        tail: Option<usize>,
+        follow: bool,
+    ) -> Result<mpsc::Receiver<Result<LogChunk>>> {
+        let source = self.containers.logs(id)?;
+        let options = LogOptions {
+            stdout: true,
+            stderr: true,
+            follow,
+            tail,
+            ..LogOptions::default()
+        };
+        let (sender, receiver) = mpsc::channel(LOG_BUFFER);
+        tokio::spawn(stream_logs(source, options, Chunks, sender));
+        Ok(receiver)
     }
 
     /// `POST /containers/{id}/resize`.
@@ -227,12 +255,83 @@ fn ok() -> ApiResponse {
     response
 }
 
-/// Sends the log as `options` ask, then (`follow`) what is logged until the run ends.
-async fn stream_logs(
+/// How [`stream_logs`] turns log entries into the items its client receives.
+trait LogEncoding: Copy + Send + 'static {
+    type Item: Send + 'static;
+
+    /// Passes `entry` to `push` as one or more items; `false` once `push` returned `false`.
+    fn encode(self, entry: Entry, push: &mut dyn FnMut(Self::Item) -> bool) -> bool;
+
+    /// The item that reports a failed read, if the client can receive one.
+    fn error(self, message: String) -> Option<Self::Item>;
+}
+
+/// Docker's logs body: stdcopy frames (raw with a terminal), with optional timestamps.
+#[derive(Debug, Clone, Copy)]
+struct DockerFrames {
+    encoder: Encoder,
+    timestamps: bool,
+}
+
+impl LogEncoding for DockerFrames {
+    type Item = Bytes;
+
+    fn encode(self, entry: Entry, push: &mut dyn FnMut(Bytes) -> bool) -> bool {
+        push(entry.encode(self.encoder, self.timestamps))
+    }
+
+    fn error(self, _: String) -> Option<Bytes> {
+        // The status line is sent already; the body just ends.
+        None
+    }
+}
+
+/// Hafen's own log chunks: raw bytes of one stream, at most [`LOG_CHUNK_MAX`] each.
+#[derive(Debug, Clone, Copy)]
+struct Chunks;
+
+impl LogEncoding for Chunks {
+    type Item = Result<LogChunk>;
+
+    fn encode(self, entry: Entry, push: &mut dyn FnMut(Self::Item) -> bool) -> bool {
+        let data = Bytes::from(entry.log);
+        let mut start = 0;
+        while start < data.len() {
+            let end = data.len().min(start + LOG_CHUNK_MAX);
+            let chunk = LogChunk {
+                data: data.slice(start..end),
+                stream: entry.stream,
+            };
+            if !push(Ok(chunk)) {
+                return false;
+            }
+            start = end;
+        }
+        true
+    }
+
+    fn error(self, message: String) -> Option<Self::Item> {
+        Some(Err(containers::Error::Internal(message)))
+    }
+}
+
+/// Reports a failed read to the client if it can receive it, and logs it.
+async fn report<L: LogEncoding>(encoding: L, sender: &mpsc::Sender<L::Item>, message: String) {
+    tracing::warn!(error = %message, "cannot read the container's log");
+    if let Some(item) = encoding.error(message) {
+        let _ = sender.send(item).await;
+    }
+}
+
+/// Sends the log as `options` ask, then (`follow`) what is logged until the run ends. Every read
+/// runs on tokio's blocking pool and waits for the client whenever `sender`'s buffer is full, so
+/// a slow client holds at most that buffer in memory; a client that goes away ends the reads and
+/// the task, also while it waits for new output.
+async fn stream_logs<L: LogEncoding>(
     source: LogSource,
     options: LogOptions,
-    encoder: Encoder,
-    sender: mpsc::Sender<Bytes>,
+    encoding: L,
+    sender: mpsc::Sender<L::Item>,
 ) {
     let LogSource {
         path,
@@ -243,25 +342,20 @@ async fn stream_logs(
     let start = *state.borrow_and_update();
     // Moby only follows a container that is running.
     let follow = options.follow && start.open;
-    let timestamps = options.timestamps;
     let blocking_sender = sender.clone();
     let opened = tokio::task::spawn_blocking(move || {
         Cursor::open(path, max_file, start.rotations, options, &mut |entry| {
-            blocking_sender
-                .blocking_send(entry.encode(encoder, timestamps))
-                .is_ok()
+            encoding.encode(entry, &mut |item| {
+                blocking_sender.blocking_send(item).is_ok()
+            })
         })
     })
     .await;
     let mut cursor = match opened {
         Ok(Ok(cursor)) => cursor,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "cannot read the container's log");
-            return;
-        }
+        Ok(Err(error)) => return report(encoding, &sender, error.to_string()).await,
         Err(error) => {
-            tracing::warn!(%error, "the log reader failed");
-            return;
+            return report(encoding, &sender, format!("the log reader failed: {error}")).await;
         }
     };
     if !follow || cursor.done() {
@@ -275,19 +369,23 @@ async fn stream_logs(
             () = sleep_until(until) => false,
         };
         let now = *state.borrow_and_update();
-        let mut batch = Vec::new();
-        if let Err(error) = cursor.read_new(now.rotations, &mut |entry| {
-            batch.push(entry.encode(encoder, timestamps));
-            true
-        }) {
-            tracing::warn!(%error, "cannot read the container's log");
-            return;
-        }
-        for bytes in batch {
-            if sender.send(bytes).await.is_err() {
-                return;
+        let blocking_sender = sender.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let result = cursor.read_new(now.rotations, &mut |entry| {
+                encoding.encode(entry, &mut |item| {
+                    blocking_sender.blocking_send(item).is_ok()
+                })
+            });
+            (cursor, result)
+        })
+        .await;
+        cursor = match read {
+            Ok((cursor, Ok(()))) => cursor,
+            Ok((_, Err(error))) => return report(encoding, &sender, error.to_string()).await,
+            Err(error) => {
+                return report(encoding, &sender, format!("the log reader failed: {error}")).await;
             }
-        }
+        };
         if !changed || !now.open || cursor.done() {
             return;
         }

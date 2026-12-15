@@ -62,7 +62,8 @@ impl Client {
         EventServiceClient::new(self.channel.clone())
     }
 
-    /// Client for `hafen.v1.ContainerService` (the container list).
+    /// Client for `hafen.v1.ContainerService`: the container list, start/stop/restart and the log
+    /// stream.
     #[must_use]
     pub fn containers(&self) -> ContainerServiceClient<Channel> {
         ContainerServiceClient::new(self.channel.clone())

@@ -11,7 +11,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 
+use crate::containers;
 use crate::containers::fake::{FakeRuntime, ScratchDir};
+use crate::containers::logs::{LOG_CHUNK_MAX, LogChunk};
+use crate::containers::runtime::OutputStream;
 use crate::stdcopy::{self, MULTIPLEXED_STREAM, RAW_STREAM};
 use crate::{Api, ApiRequest, ApiResponse, Engine, SystemState};
 
@@ -857,4 +860,266 @@ async fn restarts_get_fresh_streams_and_append_to_the_same_log() {
     let response = h.logs(&id, "stdout=1").await;
     let frames = frames(&body_bytes(response).await);
     assert_eq!(frames, vec![(1, "hi\n".to_owned()); runs]);
+}
+
+/// One `json-file` line as Moby writes it.
+fn json_line(stream: &str, log: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"log": log, "stream": stream, "time": "2026-12-15T09:30:00.000000001Z"})
+    )
+}
+
+/// Appends `lines` to container `id`'s log file as if earlier runs had logged them.
+fn append_log(h: &Harness, id: &str, lines: &[String]) {
+    use std::io::Write as _;
+    let path = crate::containers::logs::log_path(&h.dir.path().join(id), id);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("the log exists from create");
+    for line in lines {
+        file.write_all(line.as_bytes()).expect("append");
+    }
+}
+
+/// Receives log chunks until the stream ends.
+async fn all_chunks(
+    receiver: &mut tokio::sync::mpsc::Receiver<Result<LogChunk, containers::Error>>,
+) -> Vec<(OutputStream, Bytes)> {
+    let mut chunks = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(TIMEOUT, receiver.recv())
+        .await
+        .expect("the stream goes on or ends")
+    {
+        let chunk = chunk.expect("no read error");
+        chunks.push((chunk.stream, chunk.data));
+    }
+    chunks
+}
+
+/// Docker's state token of container `id`, from the typed list.
+fn state_of(h: &Harness, id: &str) -> String {
+    h.api
+        .container_summaries(true)
+        .into_iter()
+        .find(|summary| summary.id == id)
+        .expect("listed")
+        .state
+}
+
+fn log_readers(h: &Harness, id: &str) -> usize {
+    h.api
+        .containers
+        .get(id)
+        .expect("container")
+        .streams
+        .log_readers()
+}
+
+/// Waits until no log reader of `id` is left.
+async fn readers_gone(h: &Harness, id: &str) {
+    tokio::time::timeout(TIMEOUT, async {
+        while log_readers(h, id) > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the reader ended");
+}
+
+#[tokio::test]
+async fn typed_logs_keep_the_engine_order_from_backlog_to_follow() {
+    let h = harness();
+    let id = h
+        .create(json!({"Image": "alpine", "Cmd": ["cat"], "OpenStdin": true}))
+        .await;
+    let long = "x".repeat(2 * LOG_CHUNK_MAX + 7) + "\n";
+    append_log(
+        &h,
+        &id,
+        &[
+            json_line("stdout", "a\n"),
+            json_line("stderr", "b\n"),
+            json_line("stdout", "c"),
+            json_line("stdout", &long),
+        ],
+    );
+    h.start(&id).await;
+    let mut chunks = h.api.container_log_chunks(&id, None, true).expect("logs");
+    let mut backlog = Vec::new();
+    for _ in 0..6 {
+        let chunk = tokio::time::timeout(TIMEOUT, chunks.recv())
+            .await
+            .expect("a chunk")
+            .expect("not the end")
+            .expect("no error");
+        backlog.push((chunk.stream, chunk.data));
+    }
+    let sizes: Vec<_> = backlog.iter().map(|(_, data)| data.len()).collect();
+    assert_eq!(sizes, [2, 2, 1, LOG_CHUNK_MAX, LOG_CHUNK_MAX, 8]);
+    assert_eq!(
+        backlog[..3],
+        [
+            (OutputStream::Stdout, Bytes::from_static(b"a\n")),
+            (OutputStream::Stderr, Bytes::from_static(b"b\n")),
+            (OutputStream::Stdout, Bytes::from_static(b"c")),
+        ]
+    );
+    let joined: Vec<u8> = backlog[3..].iter().flat_map(|(_, d)| d.to_vec()).collect();
+    assert_eq!(joined, long.as_bytes());
+
+    // Then what the running container logs, right after the backlog.
+    let streams = h
+        .api
+        .containers
+        .get(&id)
+        .expect("container")
+        .streams
+        .clone();
+    let stdin = streams.stdin().borrow().clone().expect("stdin is open");
+    stdin
+        .send(Bytes::from_static(b"live\n"))
+        .await
+        .expect("send");
+    drop(stdin);
+    streams.close_stdin();
+    assert_eq!(
+        all_chunks(&mut chunks).await,
+        [(OutputStream::Stdout, Bytes::from_static(b"live\n"))],
+        "the follow ends with the container"
+    );
+    assert_eq!(h.wait(&id).await, 0);
+
+    // `tail` counts log entries; an exited container is not followed.
+    let mut tail = h
+        .api
+        .container_log_chunks(&id, Some(2), true)
+        .expect("logs");
+    let tail = all_chunks(&mut tail).await;
+    assert_eq!(tail.len(), 4, "{tail:?}");
+    assert_eq!(
+        tail[3],
+        (OutputStream::Stdout, Bytes::from_static(b"live\n"))
+    );
+    let mut none = h
+        .api
+        .container_log_chunks(&id, Some(0), false)
+        .expect("logs");
+    assert_eq!(all_chunks(&mut none).await, []);
+    readers_gone(&h, &id).await;
+}
+
+#[tokio::test]
+async fn typed_logs_stop_reading_when_the_client_goes_away() {
+    let h = harness();
+    let id = h
+        .create(json!({"Image": "alpine", "Cmd": ["cat"], "OpenStdin": true}))
+        .await;
+    let lines: Vec<String> = (0..10_000)
+        .map(|n| json_line("stdout", &format!("line {n}\n")))
+        .collect();
+    append_log(&h, &id, &lines);
+    h.start(&id).await;
+
+    // A client that stops reading mid-backlog: the reader waits for it, then ends with it.
+    let mut slow = h.api.container_log_chunks(&id, None, true).expect("logs");
+    let first = tokio::time::timeout(TIMEOUT, slow.recv())
+        .await
+        .expect("a chunk")
+        .expect("not the end")
+        .expect("no error");
+    assert_eq!(first.data, Bytes::from_static(b"line 0\n"));
+    assert_eq!(log_readers(&h, &id), 1);
+    drop(slow);
+    readers_gone(&h, &id).await;
+
+    // An idle follow (nothing new is logged) ends with its client too.
+    let mut idle = h
+        .api
+        .container_log_chunks(&id, Some(1), true)
+        .expect("logs");
+    let last = tokio::time::timeout(TIMEOUT, idle.recv())
+        .await
+        .expect("a chunk")
+        .expect("not the end")
+        .expect("no error");
+    assert_eq!(last.data, Bytes::from_static(b"line 9999\n"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), idle.recv())
+            .await
+            .is_err(),
+        "nothing new"
+    );
+    assert_eq!(log_readers(&h, &id), 1);
+    drop(idle);
+    readers_gone(&h, &id).await;
+    assert_eq!(state_of(&h, &id), "running");
+}
+
+#[tokio::test]
+async fn typed_logs_and_actions_report_docker_errors() {
+    let h = harness();
+    assert!(matches!(
+        h.api.container_log_chunks("nope", None, false),
+        Err(containers::Error::NoSuchContainer(_))
+    ));
+    for result in [
+        h.api.start_container("nope").await,
+        h.api.stop_container("nope").await,
+        h.api.restart_container("nope").await,
+    ] {
+        assert!(
+            matches!(result, Err(containers::Error::NoSuchContainer(_))),
+            "{result:?}"
+        );
+    }
+    let id = h
+        .create(json!({"Image": "alpine", "Cmd": ["true"], "HostConfig": {"LogConfig": {"Type": "none"}}}))
+        .await;
+    assert!(matches!(
+        h.api.container_log_chunks(&id, None, false),
+        Err(containers::Error::NotImplemented(_))
+    ));
+}
+
+#[tokio::test]
+async fn typed_actions_follow_docker_semantics() {
+    let h = harness();
+    let id = h
+        .create(json!({"Image": "alpine", "Cmd": ["sleep", "600"]}))
+        .await;
+    let running = |h: &Harness| state_of(h, &id) == "running";
+
+    // Stop of a created container, start twice: already in that state.
+    assert!(matches!(
+        h.api.stop_container(&id).await,
+        Err(containers::Error::NotModified)
+    ));
+    h.api.start_container(&id).await.expect("start");
+    assert!(running(&h));
+    assert!(matches!(
+        h.api.start_container(&id).await,
+        Err(containers::Error::NotModified)
+    ));
+
+    // Restart of a running container stops it with SIGTERM and starts it again.
+    h.api.restart_container(&id).await.expect("restart");
+    assert!(running(&h));
+    assert_eq!(h.runtime.starts(&id), 2);
+
+    // Stop by name prefix-free ID prefix; then stop again is a no-op, restart starts it.
+    h.api.stop_container(&id[..12]).await.expect("stop");
+    assert!(!running(&h));
+    assert!(matches!(
+        h.api.stop_container(&id).await,
+        Err(containers::Error::NotModified)
+    ));
+    h.api
+        .restart_container(&id)
+        .await
+        .expect("restart a stopped container");
+    assert!(running(&h));
+    assert_eq!(h.runtime.starts(&id), 3);
+    h.api.stop_container(&id).await.expect("stop");
 }

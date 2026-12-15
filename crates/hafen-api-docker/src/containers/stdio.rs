@@ -87,6 +87,12 @@ impl Streams {
         self.log_state.subscribe()
     }
 
+    /// How many log readers are subscribed (tests: a reader that ended unsubscribed).
+    #[cfg(test)]
+    pub(crate) fn log_readers(&self) -> usize {
+        self.log_state.receiver_count()
+    }
+
     /// Connects a new run's streams. The returned receiver completes once its output has ended
     /// and is logged.
     pub fn begin(self: &Arc<Self>, io: ProcessIo) -> oneshot::Receiver<()> {

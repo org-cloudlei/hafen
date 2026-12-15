@@ -9,6 +9,77 @@ service ContainerService {
   // Lists the containers as `docker ps` does, newest first: the same containers and texts as
   // Docker's `GET /containers/json` without filters. Works without a VM (stored containers).
   rpc List(ListContainersRequest) returns (ListContainersResponse);
+
+  // Starts a container as `docker start` does. Already running: succeeds without a change.
+  // Errors: INVALID_ARGUMENT (empty `id`, an ambiguous ID prefix, or a setting Docker rejects
+  // as a bad parameter),
+  // NOT_FOUND (unknown container), FAILED_PRECONDITION (Docker's conflicts: marked for removal,
+  // its image or network is gone), PERMISSION_DENIED (Docker's 403), UNIMPLEMENTED, INTERNAL
+  // (the runtime failed, e.g. without a running VM). Messages are Docker's.
+  // The start runs to its end even if the client cancels the call.
+  rpc Start(StartContainerRequest) returns (StartContainerResponse);
+
+  // Stops a container as `docker stop` does, with its own stop signal (default SIGTERM) and stop
+  // timeout (default 10 s), then SIGKILL. Not running: succeeds without a change. Errors and
+  // cancellation as for Start.
+  rpc Stop(StopContainerRequest) returns (StopContainerResponse);
+
+  // Restarts a container as `docker restart` does: stops it as Stop does if it runs, then starts
+  // it; a container that does not run is started. Errors and cancellation as for Start.
+  rpc Restart(RestartContainerRequest) returns (RestartContainerResponse);
+
+  // Streams a container's log (Docker's `json-file` log, the same one `docker logs` reads) as
+  // raw bytes, in the order the engine logged them, stdout and stderr interleaved: first the
+  // log as it is (`tail`), then, with `follow` and if the container is running when the call
+  // starts, what it logs until it stops; the stream then ends with OK. A container that is not
+  // running is not followed (as `docker logs -f`). Errors before the first chunk:
+  // INVALID_ARGUMENT (empty `id`, an ambiguous ID prefix), NOT_FOUND (unknown container),
+  // UNIMPLEMENTED (its logging driver is `none`); a log that cannot be read later ends the stream
+  // with INTERNAL. Works without a VM (the log is on the Mac). Reading stops when the client
+  // cancels the call or goes away, also while it waits for new output; a client that reads
+  // slowly makes the daemon wait, with a bounded buffer.
+  rpc Logs(ContainerLogsRequest) returns (stream ContainerLogChunk);
+}
+
+// `id` in the requests below is the container's full ID, a unique prefix of it, or its name
+// (with or without the leading "/"), as Docker's API accepts them.
+
+message StartContainerRequest {
+  string id = 1;
+}
+
+message StartContainerResponse {}
+
+message StopContainerRequest {
+  string id = 1;
+}
+
+message StopContainerResponse {}
+
+message RestartContainerRequest {
+  string id = 1;
+}
+
+message RestartContainerResponse {}
+
+message ContainerLogsRequest {
+  string id = 1;
+  // Only the last `tail` log entries (lines; a line longer than 16 KiB is several entries);
+  // 0: the whole log (proto3 cannot tell 0 from unset, so "no lines" cannot be asked for).
+  uint32 tail = 2;
+  // Keep streaming new output while the container runs.
+  bool follow = 3;
+}
+
+// A piece of a container's output: raw bytes of one stream, no Docker stdcopy header, no
+// timestamp. Usually one line with its newline; a line longer than 16 KiB comes in several
+// chunks, and output that did not end with a newline comes without one. `data` is never empty
+// and at most 16 KiB. Join the chunks of each stream to get its lines. A container with a
+// terminal (`tty`) logs everything as stdout.
+message ContainerLogChunk {
+  bytes data = 1;
+  // true: stderr; false: stdout.
+  bool stderr = 2;
 }
 
 message ListContainersRequest {
