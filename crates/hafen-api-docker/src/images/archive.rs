@@ -22,17 +22,20 @@ const OCI_REF_NAME: &str = "org.opencontainers.image.ref.name";
 const CONTAINERD_IMAGE_NAME: &str = "io.containerd.image.name";
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 
-/// A content descriptor (`mediaType`, `digest`, `size`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// A content descriptor (`mediaType`, `digest`, `size`, and the `platform` of a manifest picked
+/// from an index).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Descriptor {
     #[serde(rename = "mediaType")]
     pub media_type: String,
     pub digest: String,
     pub size: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<serde_json::Value>,
 }
 
 /// One image to save.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SavedImage {
     /// What the image's name points at: its index or manifest.
     pub target: Descriptor,
@@ -271,6 +274,7 @@ mod tests {
                 media_type: OCI_INDEX.to_owned(),
                 digest: digest('a'),
                 size: 10,
+                platform: None,
             },
             names: names.iter().map(|&n| n.to_owned()).collect(),
             manifest: digest('b'),
@@ -390,6 +394,36 @@ mod tests {
         let docker: serde_json::Value =
             serde_json::from_slice(&manifest_json(&images).expect("valid")).expect("json");
         assert_eq!(docker[0]["RepoTags"], serde_json::Value::Null);
+    }
+
+    /// `docker save --platform`: the platform's manifest is the saved image, listed with the
+    /// platform its index gave it, and `manifest.json` points at it.
+    #[test]
+    fn a_platform_manifest_is_saved_as_the_image() {
+        let platform = serde_json::json!({"architecture": "arm64", "os": "linux", "variant": "v8"});
+        let mut saved = image(&["docker.io/library/busybox:latest"]);
+        saved.target = Descriptor {
+            media_type: "application/vnd.oci.image.manifest.v1+json".to_owned(),
+            digest: digest('b'),
+            size: 20,
+            platform: Some(platform.clone()),
+        };
+        let index: serde_json::Value =
+            serde_json::from_slice(&index_json(&[saved.clone()])).expect("json");
+        let entry = &index["manifests"][0];
+        assert_eq!(entry["digest"], digest('b'));
+        assert_eq!(entry["platform"], platform);
+        assert_eq!(
+            entry["annotations"]["org.opencontainers.image.ref.name"],
+            "latest"
+        );
+        let docker: serde_json::Value =
+            serde_json::from_slice(&manifest_json(&[saved]).expect("valid")).expect("json");
+        assert_eq!(docker[0]["RepoTags"], serde_json::json!(["busybox:latest"]));
+        // Without a platform the field is left out, as for a record's own target.
+        let index: serde_json::Value =
+            serde_json::from_slice(&index_json(&[image(&[])])).expect("json");
+        assert!(index["manifests"][0].get("platform").is_none());
     }
 
     #[test]

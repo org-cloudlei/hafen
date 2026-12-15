@@ -39,7 +39,7 @@ use crate::images::types::{GraphDriver, ImageMetadata, RootFs};
 use crate::images::{
     Archive, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary, ImportRequest,
     LoginRequest, ManifestImageData, ManifestSize, ManifestSummary, OciDescriptor, OciPlatform,
-    Platform, PullRequest, PullStream, Reference, SaveStream, UnpackedSize,
+    Platform, PullRequest, PullStream, Reference, SaveRequest, SaveStream, UnpackedSize,
 };
 use crate::registry::Dialer;
 use hafen_containerd::Containerd;
@@ -748,8 +748,8 @@ impl ImageStore for ContainerdImages {
         self.tag_image(source, target).await
     }
 
-    async fn save(&self, names: Vec<String>) -> Result<SaveStream, ImageError> {
-        save::start(self, names).await
+    async fn save(&self, request: SaveRequest) -> Result<SaveStream, ImageError> {
+        save::start(self, request).await
     }
 
     async fn login(&self, request: LoginRequest) -> Result<(), ImageError> {

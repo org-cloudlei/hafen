@@ -257,4 +257,82 @@ mod tests {
             Verdict::Failed(_)
         ));
     }
+
+    /// The rows of the module's table that the cases above leave out, each on its own, so a
+    /// change of containerd's wording shows which outcome it breaks.
+    #[test]
+    fn every_row_of_the_verdict_table() {
+        // The token server refuses with 403 (e.g. a disabled account or a scoped token).
+        assert_eq!(
+            verdict(
+                false,
+                Some(
+                    "failed to authorize: failed to fetch oauth token: unexpected status from POST request to https://ghcr.io/token: 403 Forbidden"
+                )
+            ),
+            Verdict::Refused(Refusal::Token)
+        );
+        // Without credentials containerd asks for an anonymous token; a 401 is still a refusal.
+        assert_eq!(
+            verdict(
+                false,
+                Some(
+                    "failed to authorize: failed to fetch anonymous token: unexpected status from GET request to https://r.example/token: 401 Unauthorized"
+                )
+            ),
+            Verdict::Refused(Refusal::Token)
+        );
+        // A Basic registry, and no credentials for it.
+        assert_eq!(
+            verdict(
+                false,
+                Some("failed to resolve image: no basic auth credentials")
+            ),
+            Verdict::Refused(Refusal::Basic)
+        );
+        // The registry let the client in but forbids the probe repository.
+        assert_eq!(
+            verdict(
+                false,
+                Some(
+                    "failed to resolve image: unexpected status from HEAD request to https://r.example/v2/hafen/login-check/manifests/latest: 403 Forbidden"
+                )
+            ),
+            Verdict::Accepted
+        );
+        // Once the probe resolved, a later error says nothing about the credentials.
+        assert_eq!(
+            verdict(true, Some("unexpected status: 401 Unauthorized")),
+            Verdict::Accepted
+        );
+        // A token server that cannot find its endpoint is an error, not a refusal or success.
+        assert!(matches!(
+            verdict(
+                false,
+                Some(
+                    "failed to fetch oauth token: unexpected status from GET request to https://t/token: 404 Not Found"
+                )
+            ),
+            Verdict::Failed(_)
+        ));
+    }
+
+    /// The messages the refusals become, for Docker Hub and a plain HTTP registry.
+    #[test]
+    fn refusals_read_like_mobys() {
+        assert_eq!(
+            login::refused(Refusal::Token, DOCKER_HUB, "https"),
+            ImageError::Unauthorized(
+                "Get \"https://registry-1.docker.io/v2/\": unauthorized: incorrect username or password"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            login::refused(Refusal::Basic, "192.168.64.1:5055", "http"),
+            ImageError::Unauthorized(
+                "login attempt to http://192.168.64.1:5055/v2/ failed with status: 401 Unauthorized"
+                    .to_owned()
+            )
+        );
+    }
 }
