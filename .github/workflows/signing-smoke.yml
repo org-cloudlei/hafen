@@ -1,0 +1,134 @@
+name: Signing smoke test
+
+# Developer ID signing + notarization smoke test for hafend (#33): builds hafend from main, signs
+# it with the Developer ID Application certificate (hardened runtime, secure timestamp, hafend's
+# entitlements), notarizes it with an App Store Connect API key and verifies the result,
+# including the online notarization ticket. It publishes nothing: no release, no stapled package,
+# no signed binary as an artifact; only the notary log, checksums and verification report.
+#
+# Safety:
+# - Manual dispatch only, no inputs; the jobs run only for main of org-cloudlei/hafen (never a
+#   fork, a pull request or another branch) and only once the repository variable
+#   HAFEN_SIGNING_SMOKE is `enabled`. Without it every job is skipped.
+# - The credentials are secrets of the `apple-signing` environment only (never repository or
+#   organization secrets). The `guard` job refuses to continue unless that environment requires
+#   a reviewer and allows deployments only from main; the `smoke` job then waits for approval.
+# - No caches (a poisoned cache must not reach a signing job), no third-party actions, pinned
+#   actions, read-only token, no persisted git credentials.
+# - Key material exists only inside the step that needs it (a throwaway keychain, 0600 files
+#   under RUNNER_TEMP) and is removed by that step and again by the final cleanup step.
+#
+# Operator setup (Apple Developer Program, environment, secret names, revocation):
+# release/signing/README.md. Local dry test without credentials: release/signing/test.sh.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: signing-smoke
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  SIGNING_ENVIRONMENT: apple-signing
+
+# Actions are pinned by commit SHA; Dependabot keeps them up to date.
+jobs:
+  guard:
+    name: Check context and environment protection
+    if: >-
+      vars.HAFEN_SIGNING_SMOKE == 'enabled' && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.repository == 'org-cloudlei/hafen'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # checkout
+      actions: read # read the environment's protection rules
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check the dispatch context
+        run: release/signing/sign-smoke.sh check-context
+      - name: Check the environment's protection rules
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: release/signing/sign-smoke.sh check-environment --name "$SIGNING_ENVIRONMENT"
+
+  smoke:
+    name: Sign, notarize and verify hafend
+    needs: guard
+    if: >-
+      vars.HAFEN_SIGNING_SMOKE == 'enabled' && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.repository == 'org-cloudlei/hafen'
+    runs-on: macos-latest # arm64
+    timeout-minutes: 60
+    # The environment's required reviewers approve every run before its secrets are released.
+    environment: apple-signing
+    permissions:
+      contents: read # checkout only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check the dispatch context
+        run: |
+          release/signing/sign-smoke.sh check-context
+          echo "WORK=$RUNNER_TEMP/hafen-signing" >> "$GITHUB_ENV"
+      - name: Build hafend (release)
+        run: cargo build --locked --release -p hafend
+      - name: Sign
+        env:
+          HAFEN_SIGN_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          HAFEN_SIGN_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          HAFEN_SIGN_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: >-
+          release/signing/sign-smoke.sh sign --binary target/release/hafend
+          --entitlements crates/hafend/entitlements.plist --identifier dev.hafen.hafend
+          --work "$WORK"
+      - name: Notarize
+        env:
+          HAFEN_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_API_KEY_P8_BASE64 }}
+          HAFEN_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_API_KEY_ID }}
+          HAFEN_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_API_ISSUER_ID }}
+        run: release/signing/sign-smoke.sh notarize --work "$WORK"
+      - name: Verify signature and notarization
+        env:
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -o pipefail
+          release/signing/sign-smoke.sh verify --binary "$WORK/out/hafend" --team-id "$TEAM_ID" \
+            --entitlements crates/hafend/entitlements.plist --identifier dev.hafen.hafend \
+            --notarized 2>&1 | tee "$WORK/out/verify.txt"
+      - name: Remove key material
+        if: always()
+        run: release/signing/sign-smoke.sh cleanup --work "${WORK:-$RUNNER_TEMP/hafen-signing}"
+      - name: Summary
+        if: always()
+        run: |
+          WORK="${WORK:-$RUNNER_TEMP/hafen-signing}"
+          {
+            echo "### Signing smoke test"
+            echo '```'
+            cat "$WORK/out/SHA256SUMS" 2>/dev/null || echo "no checksums (signing did not finish)"
+            jq -r '"notary status: \(.status // "unknown")"' "$WORK/out/notary-log.json" \
+              2>/dev/null || echo "no notary log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Reports only. The signed binary stays on the ephemeral runner: this is a smoke test,
+      # not a distribution channel.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: signing-smoke-report
+          path: |
+            ${{ runner.temp }}/hafen-signing/out/SHA256SUMS
+            ${{ runner.temp }}/hafen-signing/out/notary-result.json
+            ${{ runner.temp }}/hafen-signing/out/notary-log.json
+            ${{ runner.temp }}/hafen-signing/out/verify.txt
+          if-no-files-found: ignore
+          retention-days: 14
