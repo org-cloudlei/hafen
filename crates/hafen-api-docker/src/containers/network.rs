@@ -885,6 +885,15 @@ pub(crate) fn summary(record: &Record, state: &NetState, running: bool) -> (Valu
     (settings["Networks"].clone(), ports)
 }
 
+/// The published and exposed ports of the container list as short texts
+/// ([`ports::display`]); none unless the container runs with a sandbox of its own.
+pub(crate) fn display_ports(record: &Record, state: &NetState, running: bool) -> Vec<String> {
+    match state.active.as_ref().filter(|_| running) {
+        Some(active) => ports::display(&record.config.exposed_ports, &active.ports),
+        None => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

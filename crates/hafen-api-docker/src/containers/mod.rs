@@ -36,6 +36,8 @@ pub mod store;
 pub mod user;
 mod views;
 
+pub use views::Summary;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
@@ -1718,14 +1720,25 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         };
         options.before = self.filter_container(&options.filters, "before")?;
         options.since = self.filter_container(&options.filters, "since")?;
+        views::list(&self.snapshot(), options, SystemTime::now())
+    }
+
+    /// The container list of Hafen's own API: what `GET /containers/json` (with `all`, without
+    /// filters) lists, typed.
+    #[must_use]
+    pub fn summaries(&self, all: bool) -> Vec<Summary> {
+        views::summaries(&self.snapshot(), all, SystemTime::now())
+    }
+
+    /// Every container's record and current state, newest first, as Moby lists them.
+    fn snapshot(&self) -> Vec<(Record, State, NetState)> {
         let mut containers: Vec<(Record, State, NetState)> = self
             .all()
             .iter()
             .map(|c| (c.record.clone(), c.state(), c.net_state()))
             .collect();
-        // Newest first, as Moby lists them.
         containers.sort_by_key(|(record, _, _)| std::cmp::Reverse(record.created));
-        views::list(&containers, options, SystemTime::now())
+        containers
     }
 
     /// `POST /containers/{id}/attach`: connects to the current run (or the next one). Must be

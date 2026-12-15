@@ -201,26 +201,49 @@ pub fn settings(exposed: &BTreeMap<String, Value>, bindings: &[PortBinding]) -> 
 /// `Ports` of `GET /containers/json`: one entry per binding, plus exposed ports without one.
 #[must_use]
 pub fn summary(exposed: &BTreeMap<String, Value>, bindings: &[PortBinding]) -> Vec<Value> {
-    let mut out = Vec::new();
-    for binding in bindings {
-        out.push(serde_json::json!({
-            "IP": binding.host_ip.to_string(),
-            "PrivatePort": binding.port.number,
-            "PublicPort": binding.host_port,
-            "Type": binding.port.protocol.as_str(),
-        }));
-    }
-    for key in exposed.keys() {
-        if let Ok(port) = key.parse::<Port>()
-            && !bindings.iter().any(|b| b.port == port)
-        {
-            out.push(serde_json::json!({
+    listed(exposed, bindings)
+        .map(|(port, binding)| match binding {
+            Some(binding) => serde_json::json!({
+                "IP": binding.host_ip.to_string(),
+                "PrivatePort": port.number,
+                "PublicPort": binding.host_port,
+                "Type": port.protocol.as_str(),
+            }),
+            None => serde_json::json!({
                 "PrivatePort": port.number,
                 "Type": port.protocol.as_str(),
-            }));
-        }
-    }
-    out
+            }),
+        })
+        .collect()
+}
+
+/// The same ports as [`summary`], as short texts like the `PORTS` column of `docker ps`:
+/// `0.0.0.0:8080->80/tcp`, `[::]:8080->80/tcp`, `443/tcp`. Unlike the `docker` CLI, it does
+/// not merge consecutive ports into ranges.
+#[must_use]
+pub fn display(exposed: &BTreeMap<String, Value>, bindings: &[PortBinding]) -> Vec<String> {
+    listed(exposed, bindings)
+        .map(|(port, binding)| match binding {
+            Some(binding) => format!(
+                "{}->{port}",
+                std::net::SocketAddr::new(binding.host_ip, binding.host_port)
+            ),
+            None => port.to_string(),
+        })
+        .collect()
+}
+
+/// The ports a container list shows: every binding, then the exposed ports without one.
+fn listed<'a>(
+    exposed: &'a BTreeMap<String, Value>,
+    bindings: &'a [PortBinding],
+) -> impl Iterator<Item = (Port, Option<&'a PortBinding>)> + 'a {
+    let unbound = exposed
+        .keys()
+        .filter_map(|key| key.parse::<Port>().ok())
+        .filter(|port| !bindings.iter().any(|b| b.port == *port))
+        .map(|port| (port, None));
+    bindings.iter().map(|b| (b.port, Some(b))).chain(unbound)
 }
 
 #[cfg(test)]
@@ -358,6 +381,22 @@ mod tests {
                 json!({"IP": "::", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"}),
                 json!({"PrivatePort": 443, "Type": "tcp"}),
             ]
+        );
+        assert_eq!(
+            display(&exposed, &bindings),
+            ["0.0.0.0:8080->80/tcp", "[::]:8080->80/tcp", "443/tcp"]
+        );
+        let udp = PortBinding {
+            port: Port {
+                number: 53,
+                protocol: Protocol::Udp,
+            },
+            host_ip: "127.0.0.1".parse().expect("ip"),
+            host_port: 5353,
+        };
+        assert_eq!(
+            display(&BTreeMap::new(), &[udp]),
+            ["127.0.0.1:5353->53/udp"]
         );
         assert_eq!(
             host_addresses(&PortRequest {

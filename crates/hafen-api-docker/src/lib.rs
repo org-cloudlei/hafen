@@ -339,6 +339,13 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         self.containers.events()
     }
 
+    /// The containers as `docker ps` lists them (with `all`, `docker ps -a`), typed for
+    /// Hafen's own API; newest first.
+    #[must_use]
+    pub fn container_summaries(&self, all: bool) -> Vec<containers::Summary> {
+        self.containers.summaries(all)
+    }
+
     /// Reconciles the containers with the runtime, e.g. once the VM is up after a start of the
     /// daemon (see [`Containers::reconcile`]).
     pub async fn reconcile(&self) -> Result<Reconciled, containers::Error> {

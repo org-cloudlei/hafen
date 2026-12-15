@@ -345,6 +345,48 @@ fn summary(record: &Record, state: &State, net: &NetState, size: bool, now: Syst
     body
 }
 
+/// One container as `docker ps` shows it, typed for Hafen's own API (`hafen.v1.ContainerSummary`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    /// Full ID.
+    pub id: String,
+    /// Name without the leading `/`.
+    pub name: String,
+    /// The image as the container was created from it (`Config.Image`).
+    pub image: String,
+    /// Docker's state token: `created`, `running`, `restarting`, `exited`, ...
+    pub state: String,
+    /// Docker's status text: `Up 2 minutes`, `Exited (0) 5 seconds ago`, ...
+    pub status: String,
+    /// Published and exposed ports ([`crate::networks::ports::display`]).
+    pub ports: Vec<String>,
+}
+
+/// The typed container list (`containers` newest first): running and restarting containers,
+/// with `all` every container, as `GET /containers/json` without filters.
+pub(super) fn summaries(
+    containers: &[(Record, State, NetState)],
+    all: bool,
+    now: SystemTime,
+) -> Vec<Summary> {
+    containers
+        .iter()
+        .filter(|(_, state, _)| all || state.active())
+        .map(|(record, state, net)| Summary {
+            id: record.id.clone(),
+            name: record
+                .name
+                .strip_prefix('/')
+                .unwrap_or(&record.name)
+                .to_owned(),
+            image: record.config.image.clone(),
+            state: status(state).to_owned(),
+            status: status_text(state, now),
+            ports: network::display_ports(record, net, state.running()),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

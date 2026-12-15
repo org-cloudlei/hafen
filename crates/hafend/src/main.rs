@@ -8,9 +8,11 @@
 //! Containers are kept in the state database (`~/.hafen/state/hafen.db`, SQLite in WAL mode,
 //! [`hafen_core::state`]), loaded at start and reconciled with containerd whenever the VM comes
 //! up. Every change is published on one [`EventBus`], which both APIs stream (`GET /events`,
-//! `hafen.v1.EventService`).
+//! `hafen.v1.EventService`). `hafen.v1.ContainerService` lists the Docker API's containers
+//! ([`containers`]).
 
 mod containerd;
+mod containers;
 mod data_disk;
 mod forward;
 #[cfg_attr(
@@ -28,6 +30,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::Parser;
+use hafen_api::v1::container_service_server::ContainerServiceServer;
 use hafen_api::v1::event_service_server::{EventService, EventServiceServer};
 use hafen_api::v1::system_service_server::{SystemService, SystemServiceServer};
 use hafen_api::v1::{GetInfoRequest, GetInfoResponse, SubscribeEventsRequest, VmState};
@@ -570,6 +573,10 @@ fn shared_dirs(vm_files: Option<&VmFiles>) -> Vec<SharedDir> {
         .collect()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the daemon's start-up and shutdown sequence, in order"
+)]
 async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     let args = Args::parse();
     tracing_subscriber::fmt()
@@ -655,9 +662,9 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         let _ = stopped.wait_for(|stopped| *stopped).await;
     };
     // Also stops once `shutdown` is dropped, e.g. because the gRPC server failed.
-    let docker = tokio::spawn(hafen_api_docker::server::serve(
+    let docker_server = tokio::spawn(hafen_api_docker::server::serve(
         docker_listener,
-        docker,
+        Arc::clone(&docker),
         when_stopped(stopped_rx),
     ));
     let result = tonic::transport::Server::builder()
@@ -668,10 +675,13 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
             data_disk: data_attachment,
         }))
         .add_service(EventServiceServer::new(Events { bus: events }))
+        .add_service(ContainerServiceServer::new(containers::Containers {
+            api: Arc::clone(&docker),
+        }))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
         .await
         .context("gRPC server failed");
-    if let Err(error) = docker.await {
+    if let Err(error) = docker_server.await {
         tracing::error!(%error, "Docker API server failed");
     }
 

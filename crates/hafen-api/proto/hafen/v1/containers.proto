@@ -1,0 +1,41 @@
+// Hafen gRPC API, version 1: containers.
+// Rules: additive changes only within v1, field numbers are never reused,
+// breaking changes only in a new package (v2).
+syntax = "proto3";
+
+package hafen.v1;
+
+service ContainerService {
+  // Lists the containers as `docker ps` does, newest first: the same containers and texts as
+  // Docker's `GET /containers/json` without filters. Works without a VM (stored containers).
+  rpc List(ListContainersRequest) returns (ListContainersResponse);
+}
+
+message ListContainersRequest {
+  // true to include containers that are not running (`docker ps -a`); otherwise only running
+  // and restarting ones.
+  bool all = 1;
+}
+
+message ListContainersResponse {
+  repeated ContainerSummary containers = 1;
+}
+
+// One container as `docker ps` shows it.
+message ContainerSummary {
+  // Full ID (64 hex digits).
+  string id = 1;
+  // Name without the leading "/".
+  string name = 2;
+  // The image as the container was created from it (e.g. "nginx:alpine").
+  string image = 3;
+  // Docker's state token: "created", "running", "restarting", "paused", "exited", "removing"
+  // or "dead".
+  string state = 4;
+  // Docker's status text, e.g. "Up 2 minutes" or "Exited (0) 5 seconds ago".
+  string status = 5;
+  // Published and exposed ports as short texts, e.g. "0.0.0.0:8080->80/tcp",
+  // "[::]:8080->80/tcp", "443/tcp"; empty unless the container runs. Consecutive ports are not
+  // merged into ranges.
+  repeated string ports = 6;
+}
