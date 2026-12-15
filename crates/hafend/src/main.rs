@@ -22,7 +22,8 @@ use hafen_api_docker::{Api as DockerApi, Engine as DockerEngine, SystemState};
 use hafen_containerd::Containerd;
 use hafen_core::host::Host;
 use hafen_core::paths;
-use hafen_vmm::{BootConfig, ConsoleOutput, GuestRoot, KernelCmdline, SharedDirectory, VmConfig};
+use hafen_vmm::{BootConfig, ConsoleOutput, GuestRoot, KernelCmdline, Network, SharedDirectory,
+    VmConfig};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -469,7 +470,8 @@ fn remove_socket(socket: &Path) {
     }
 }
 
-/// The VM's configuration: the default resources, booting `files`.
+/// The VM's configuration: the default resources, booting `files`, with a NAT network device
+/// (the guest's uplink: `hafen-init` configures it by DHCP).
 fn vm_config(files: &VmFiles) -> VmConfig {
     let mut boot = BootConfig::new(&files.kernel);
     // Among others, a kernel panic ends the VM at once (reported as an unexpected stop).
@@ -487,6 +489,7 @@ fn vm_config(files: &VmFiles) -> VmConfig {
     let mut config = VmConfig {
         console: ConsoleOutput::File(files.console_log.clone()),
         shares,
+        network: Network::Nat,
         ..VmConfig::new(boot)
     };
     // The erofs image as `/dev/vda` (plus `root=`), or the initramfs.
@@ -701,6 +704,13 @@ mod tests {
         for bad in ["relative", "/", "/Users/../etc", "/Users/./x:ro", ":ro"] {
             assert!(HostShare::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_vm_has_a_nat_network() {
+        let files = files(&["--kernel", "/vm/Image", "--rootfs", "/vm/root.erofs"])
+            .expect("valid arguments");
+        assert_eq!(vm_config(&files).network, Network::Nat);
     }
 
     #[test]

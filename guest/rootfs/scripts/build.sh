@@ -82,7 +82,8 @@ tar -xzf "$(fetch "https://github.com/youki-dev/youki/releases/download/v$YOUKI_
 tree="$BUILD/rootfs"
 mkdir -p "$tree"
 cd "$tree"
-mkdir -m 0755 dev proc sys run sbin usr usr/bin etc etc/containerd var var/lib
+mkdir -m 0755 dev proc sys run sbin usr usr/bin etc etc/containerd etc/ssl etc/ssl/certs var \
+    var/lib
 mkdir -m 1777 tmp
 # Mount point of the default virtiofs share: macOS's /Users at the same path (hafend --share).
 mkdir -m 0755 Users
@@ -98,6 +99,13 @@ install -m 0755 "$releases/containerd/bin/containerd-shim-runc-v2" \
 install -m 0755 "$releases/youki/youki" usr/bin/youki
 ln -s youki usr/bin/runc
 install -m 0644 "$ROOTFS/files/etc/containerd/config.toml" etc/containerd/config.toml
+# Networking (hafen-init configures the uplink by DHCP): the resolver configuration is written
+# at run time into the tmpfs on /run, the root stays read-only. containerd (Go) reads
+# /etc/hosts, /etc/resolv.conf and the CA bundle for registry pulls over HTTPS; the bundle comes
+# from Debian's ca-certificates package in the pinned build image.
+install -m 0644 "$ROOTFS/files/etc/hosts" etc/hosts
+ln -s /run/resolv.conf etc/resolv.conf
+install -m 0644 /etc/ssl/certs/ca-certificates.crt etc/ssl/certs/ca-certificates.crt
 chmod 0755 .
 
 # erofs <tree> <image> <label> <uuid>: LZ4HC-compressed, owned by root, every timestamp

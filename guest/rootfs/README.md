@@ -116,6 +116,30 @@ writable disks) and is tracked as a follow-up. Who formats the disk:
 Growing the disk (`resize2fs`) and reclaiming space (`fstrim`, discard, PLAN.md 5.3) belong to
 the storage work.
 
+## Network: the uplink
+
+`hafend` gives the VM one virtio-net device behind Virtualization.framework's NAT
+(`Network::Nat`, no entitlement). `hafen-init` brings up `lo` and `eth0` on a thread of its
+own, gets an IPv4 lease from macOS `bootpd` by DHCP, sets the address and netmask, the default
+route via the router (option 3) and writes `/run/resolv.conf` from the DNS servers (option 6;
+`/etc/resolv.conf` links there). It logs one line, for example
+
+```
+network configured interface=eth0 address=192.168.64.5/24 gateway=192.168.64.1 dns=192.168.64.1
+```
+
+and renews the lease at T1 (option 58, default half the lease time), unicast to the server until
+T2 and broadcast after; failed attempts back off from 1 s to 60 s. That is enough for
+containerd to pull images from Docker Hub (HTTPS, CA bundle below) and from a registry on the
+Mac at the gateway address. Container networking (bridges, `docker run -p`) is separate work.
+
+Checked under VZ (macOS 27.2): the lease arrives 0.15 to 0.3 s after boot (the first DISCOVER
+is retransmitted after 250 ms); `cargo xtask vm-test` asserts the line above. In a manual run
+with a throwaway self-test disk, busybox `nslookup registry-1.docker.io` resolved through
+192.168.64.1, `ctr images pull docker.io/library/hello-world:latest` (HTTPS, verified against
+the CA bundle) and `ctr run` worked, and so did a plain-HTTP pull from a `registry:2` on the Mac
+at `192.168.64.1:5055`.
+
 ## Contents
 
 Everything in the image, and why it is there (`target/rootfs/manifest.txt` lists the build
@@ -134,26 +158,25 @@ output):
 | `/usr/bin/runc` → `youki` | The runc v2 shim runs `runc` from `PATH`. The link makes youki the runtime for every client without per-client options, and there is no other runtime in the image (ADR-006: one runtime path) |
 | `/etc/containerd/config.toml` | containerd's configuration (`files/etc/containerd/config.toml`): defaults plus the plugins Hafen does not use switched off (CRI, other snapshotters, NRI, tracing) |
 | `/Users` (empty) | Mount point of `hafend`'s default virtiofs share: the Mac's `/Users` at the same path, so `docker run -v /Users/me/app:/app` needs no path translation (#43). Other shares need a mount point here or inside another share |
+| `/etc/resolv.conf` → `/run/resolv.conf` | The resolver configuration for containerd's image pulls (Go's resolver reads it). `hafen-init` writes `/run/resolv.conf` from the DHCP lease (option 6, the NAT gateway under VZ); the link keeps the root read-only |
+| `/etc/hosts` | `localhost` for 127.0.0.1 and ::1 (`files/etc/hosts`). Go's resolver consults it before DNS (no `/etc/nsswitch.conf` means "files, then DNS") |
+| `/etc/ssl/certs/ca-certificates.crt` | The Mozilla CA bundle from Debian's `ca-certificates` package (build image, fixed snapshot), so containerd can verify registries over HTTPS (Docker Hub). Go reads exactly this path on Linux. 218 KiB of PEM, the only data file in the image |
 
 **No shell or other tools.** `hafen-init` does everything with system calls and starts only
 containerd, so a shell, busybox or coreutils would only add size and attack surface. `ctr` (the
 containerd CLI, 21 MiB) is not in the image either: nothing in the guest calls it, and the host
 will talk to containerd's API (#37/#38). Each later addition gets a row in the table above with
-its reason. Still expected later:
+its reason. No DHCP client or `ip` tool either: `hafen-init` configures the uplink itself
+(DHCP, address, default route, `/run/resolv.conf`; `guest/hafen-init/src/uplink.rs`), and
+published ports use nfnetlink directly instead of `nft` (#21).
 
-- CA certificates (`/etc/ssl/certs/ca-certificates.crt`) for registry pulls, and
-  `/etc/resolv.conf` as a link into `/run` so the guest's resolver can be set at run time
-  (image pulls, #37/#38).
-
-`nft` for published ports (#21) would be another candidate; #21 decides whether it uses the
-tool or talks netlink directly.
-
-### containerd and youki
+### containerd, youki and the CA certificates
 
 | | Version | License | Source | Verified by |
 |---|---|---|---|---|
 | containerd, containerd-shim-runc-v2 | 2.4.3 | Apache-2.0 | `containerd-static-2.4.3-linux-arm64.tar.gz` from the GitHub release | SHA-256 from the release's `.sha256sum` file, pinned in `rootfs.env` |
 | youki | 0.8.0 | Apache-2.0 | `youki-0.8.0-aarch64-musl.tar.gz` from the GitHub release | SHA-256 of the asset (the release has no checksum file), pinned in `rootfs.env` |
+| CA certificates (`ca-certificates.crt`) | Debian `ca-certificates` from the `Dockerfile`'s snapshot | MPL-2.0 (Mozilla's certificate data; the package's GPL scripts are not shipped) | Debian package in the build image, from the fixed snapshot.debian.org date | apt's signature check of the snapshot's Release files |
 
 Both are statically linked, so the image needs no libc or loader. `scripts/build.sh` downloads
 them once into `target/rootfs/cache/downloads` and checks the pinned checksum on every build.
@@ -213,9 +236,9 @@ Two drivers boot it:
 | Path | Purpose |
 |---|---|
 | `rootfs.env` | Fixed build time (`SOURCE_DATE_EPOCH`), file system UUIDs, containerd and youki versions with their SHA-256 |
-| `Dockerfile` | Build environment: `rust` image pinned by digest (same Rust as `rust-toolchain.toml`); erofs-utils, curl, and for the test images busybox-static and e2fsprogs, from a fixed snapshot.debian.org date |
+| `Dockerfile` | Build environment: `rust` image pinned by digest (same Rust as `rust-toolchain.toml`); erofs-utils, curl, ca-certificates (the image's CA bundle), and for the test images busybox-static and e2fsprogs, from a fixed snapshot.debian.org date |
 | `scripts/build.sh` | The build (runs in the container): compile `hafen-init`, fetch and verify containerd and youki, stage the tree, `mkfs.erofs`, `fsck.erofs`; then the test images |
-| `files/` | Files copied into the image as they are (`/etc/containerd/config.toml`) |
+| `files/` | Files copied into the image as they are (`/etc/containerd/config.toml`, `/etc/hosts`) |
 | `selftest/run` | The container self-test script (on `selftest.erofs` only) |
 | `scripts/oci-image.sh` | Builds the self-test's OCI image reproducibly |
 
@@ -240,20 +263,22 @@ compares the images (`rootfs.erofs` and both test images). The `Guest rootfs` CI
 The image hash changes with every change to `hafen-init`, so the reference below documents one
 point in time; CI is what enforces reproducibility.
 
-Reference (2026-12-15, #40 on top of #43 and #44: `hafen-init` with containerd supervision, the
-containerd relay and virtiofs shares, the `/Users` mount point, containerd 2.4.3, youki 0.8.0, Rust 1.100.1, erofs-utils 1.8.6;
-built on an Apple Silicon Mac, OrbStack):
+Reference (2026-12-15, #40 on top of #43, #44 and #38: `hafen-init` with containerd
+supervision, the containerd relay, virtiofs shares, root file system reads and DHCP, the `/Users`
+mount point, containerd 2.4.3, youki 0.8.0, the CA bundle and `/etc/hosts`, Rust 1.100.1,
+erofs-utils 1.8.6; built on an Apple Silicon Mac, OrbStack):
 
 ```
-571b82470da6e9eec351cd7e290208f8622c52bba260f2f748bcce6b5e747381  rootfs.erofs
+244ed2894769aab450a8e73b714cd372d605de057126eee1718525307df8600c  rootfs.erofs
 ```
 
 ## Numbers
 
 | Metric | Value |
 |---|---|
-| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 27.7 MiB (29 036 544 bytes); 900 KiB (921 600 bytes) before #44 |
-| `hafen-init` in it, uncompressed | 1.69 MiB (1 774 368 bytes) |
+| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 27.9 MiB (29 302 784 bytes); 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
+| `hafen-init` in it, uncompressed | 1.79 MiB (1 874 344 bytes) |
+| `/etc/ssl/certs/ca-certificates.crt`, uncompressed | 218 KiB (222 849 bytes) |
 | `containerd`, uncompressed | 35.6 MiB (37 365 800 bytes) |
 | `containerd-shim-runc-v2`, uncompressed | 7.7 MiB (8 061 088 bytes) |
 | `youki`, uncompressed | 7.0 MiB (7 291 448 bytes) |
@@ -274,7 +299,8 @@ xtask bench-vm` on a Mac measures the effect of starting containerd on the cold 
 1. Rust: when `rust-toolchain.toml` changes, update the `rust` tag, digest and
    `RUSTUP_TOOLCHAIN` in the `Dockerfile` in the same PR. Dependabot only proposes new digests of
    the same tag.
-2. erofs-utils: update `SNAPSHOT` in the `Dockerfile`.
+2. erofs-utils and the CA certificates: update `SNAPSHOT` in the `Dockerfile` (a newer snapshot
+   is also how the CA bundle gets updated).
 3. containerd, youki: update the version and SHA-256 in `rootfs.env` (containerd: the release's
    `.sha256sum` file; youki: `sha256sum` of the downloaded asset, and check its license), then
    `cargo xtask qemu-test` (or `vm-test` on the Mac).
