@@ -80,9 +80,7 @@ cargo run -p hafen-cli -- doctor
 Run the daemon with its VM (the kernel build needs Docker):
 
 ```sh
-cargo xtask kernel && cargo xtask rootfs        # guest kernel and root file system with hafen-init
-mkdir -p ~/.hafen/vm
-cp target/kernel/Image target/rootfs/rootfs.erofs ~/.hafen/vm/
+cargo xtask install-vm                          # build kernel and rootfs, install into ~/.hafen/vm
 cargo xtask sign && target/debug/hafend         # boots the VM; Ctrl-C shuts it down in order
 cargo run -p hafen-cli -- status                # in a second terminal: daemon and VM state
 ```

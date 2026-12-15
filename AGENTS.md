@@ -30,7 +30,8 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Test one crate | `cargo nextest run -p <crate>` |
 | Run the CLI | `cargo run -p hafen-cli -- doctor --json` |
 | Sign + start the daemon | `cargo xtask sign && target/debug/hafend` (boots the VM from `~/.hafen/vm/{Image,rootfs.erofs}`; override with `--kernel`/`--rootfs`, `--initramfs <cpio>` boots the test initramfs instead, `--no-vm` serves the API only) |
-| Install the guest files for `hafend` | `cargo xtask kernel && cargo xtask rootfs && mkdir -p ~/.hafen/vm && cp target/kernel/Image target/rootfs/rootfs.erofs ~/.hafen/vm/` (a `cargo xtask` command for it: #100) |
+| Install the guest files for `hafend` | `cargo xtask install-vm` (builds kernel + rootfs, installs them atomically into `~/.hafen/vm`; `--no-build` installs the existing `target/` files, `--kernel`/`--rootfs <path>` given ones) |
+| Measure hafend's idle memory and CPU | `cargo xtask sign --release && bench/idle-memory.sh` (VM running, 60 s idle; results in `bench/memory.md`) |
 | Query the daemon and VM state | `cargo run -p hafen-cli -- status` |
 | Benchmark installed engines | `cargo run -p hafen-cli -- bench` (methodology: `bench/methodology.md`) |
 | Compare two benchmark runs (regression gate, ADR-010) | `cargo run -p hafen-cli -- bench compare --base <FILE>… --head <FILE>…` |
@@ -68,7 +69,7 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | `guest/rootfs` | Root file system: read-only erofs image with `hafen-init`, mounted by the kernel as `root=/dev/vda`; reproducible Docker build (`README.md` there) | builds reproducibly; `hafend`, `vm-test` and `bench-vm` boot it |
 | `xtask/` | Build automation, deliberately dependency-free | done |
 | `rfcs/` | RFC process and template | done |
-| `bench/` | Benchmark methodology, sources, reference hardware, VM boot results (`vm.md`), regression gate script (`gate.sh`) | started |
+| `bench/` | Benchmark methodology, sources, reference hardware, VM boot results (`vm.md`), idle memory (`memory.md`, `idle-memory.sh`), regression gate script (`gate.sh`) | started |
 | `docs/` | User docs: Astro Starlight site (npm, lockfile committed); built by the `Docs · build` CI job, deployed to GitHub Pages by `.github/workflows/docs.yml` | started |
 | `tests/`, `design/` | E2E, design | empty |
 
@@ -128,7 +129,8 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - Virtualization.framework boots only **uncompressed** arm64 kernels, and neither the rootfs nor the test initramfs has modules: virtio-vsock, virtio-console, virtio-blk and erofs must be built in. Never call a `VzVm` from its own dispatch queue (deadlock).
 - The root parameters (`root=/dev/vda rootfstype=erofs ro`) belong only to a boot from the root disk: use `GuestRoot::apply` instead of adding the disk or the parameters by hand, so the erofs image is always disk 0 and an initramfs boot never carries them.
 - `cargo xtask vm-test` and `bench-vm` rebuild the initramfs but not the rootfs (Docker, minutes): after changing `hafen-init`, run `cargo xtask rootfs` first, or the rootfs tests boot the old `hafen-init`.
-- Do not replace `rootfs.erofs` while a saved VM state refers to it; a restored guest still describes the old image.
+- Do not replace `rootfs.erofs` while a saved VM state refers to it; a restored guest still describes the old image. `cargo xtask install-vm` replaces the files atomically, but a running `hafend` keeps the old ones until it restarts.
+- `hafend` re-executes itself once at start with `MallocSpaceEfficient=1` (macOS allocator): without it, memory Virtualization.framework frees while creating the VM stays dirty and the idle footprint triples (`bench/memory.md`). Measure memory as `phys_footprint` (`footprint`, Activity Monitor), not RSS, which counts shared framework pages.
 - `com.apple.vm.networking` (vmnet bridging) must be requested from Apple and needs a Developer ID certificate. Do not add it to the entitlements until it is granted.
 - Running `hafen-init` on the Mac deliberately exits with an error; check guest code only via the Linux target. Its pure logic (`control`, `mounts`, `nftables`, `ports`, `shutdown`) is tested on the Mac; the Linux runtime (`pid1`, `netlink`) and `tests/connection.rs`, `tests/nftables.rs` only run on Linux (CI guest job). `tests/nftables.rs` loads the ruleset into a real kernel inside an unprivileged user + network namespace (`unshare`) and skips itself where user namespaces or `NETLINK_NETFILTER` (qemu-user) are unavailable; with `nft` installed it also compares the loaded ruleset with `nftables::render`.
 - `cargo xtask guest` needs `cargo-zigbuild` and `zig` (`brew bundle`). CI builds natively on an ARM Linux runner instead.
