@@ -57,13 +57,20 @@ impl<I: ImageStore + Clone, U: Uplink> ImageStore for RegistryGate<I, U> {
         let (sender, receiver) = mpsc::channel(16);
         let gate = self.clone();
         tokio::spawn(async move {
-            gate.wait("pull").await;
-            let mut messages = gate.images.pull(request);
-            while let Some(message) = messages.recv().await {
-                if sender.send(message).await.is_err() {
-                    // The client went away; dropping `messages` ends the pull as before.
-                    return;
+            let forward = async {
+                gate.wait("pull").await;
+                let mut messages = gate.images.pull(request);
+                while let Some(message) = messages.recv().await {
+                    if sender.send(message).await.is_err() {
+                        return;
+                    }
                 }
+            };
+            // A disconnected client must not start a pull when the lease arrives.
+            tokio::select! {
+                biased;
+                () = sender.closed() => {}
+                () = forward => {}
             }
         });
         receiver
@@ -224,6 +231,21 @@ mod tests {
         let mut events = store.events();
         events.sort_unstable();
         assert_eq!(events, ["list", "load", "login", "pull"]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_the_lease_does_not_start_a_pull() {
+        let store = Store::default();
+        let (ready, receiver) = watch::channel(false);
+        let gate = RegistryGate::new(store.clone(), Switch(receiver));
+        let pull = gate.pull(pull_request());
+        drop(gate);
+        tokio::task::yield_now().await;
+        drop(pull);
+        tokio::time::timeout(std::time::Duration::from_secs(2), ready.closed())
+            .await
+            .expect("the network wait was cancelled");
+        assert_eq!(store.events(), [] as [&str; 0]);
     }
 
     #[tokio::test]

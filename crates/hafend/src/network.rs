@@ -84,23 +84,21 @@ where
     Fut: Future<Output = Result<Option<UplinkStatus>, NetworkError>>,
 {
     let started = tokio::time::Instant::now();
-    let deadline = started + wait;
-    loop {
-        if let Some(address) = guest_address(fetch().await?.as_ref()) {
-            let waited = started.elapsed();
-            if waited >= poll {
-                tracing::debug!(%address, waited_ms = waited.as_millis(), "the guest network is up");
+    // Include the control calls themselves in the deadline. The final one may stall.
+    tokio::time::timeout(wait, async {
+        loop {
+            if let Some(address) = guest_address(fetch().await?.as_ref()) {
+                let waited = started.elapsed();
+                if waited >= poll {
+                    tracing::debug!(%address, waited_ms = waited.as_millis(), "the guest network is up");
+                }
+                return Ok(address);
             }
-            return Ok(address);
+            tokio::time::sleep(poll).await;
         }
-        if tokio::time::Instant::now() + poll > deadline {
-            return Err(NetworkError(format!(
-                "the VM has no network address after {} s",
-                wait.as_secs()
-            )));
-        }
-        tokio::time::sleep(poll).await;
-    }
+    })
+    .await
+    .map_err(|_| NetworkError(format!("the VM has no network address after {} s", wait.as_secs())))?
 }
 
 /// The uplink as the Docker API needs it.
@@ -364,6 +362,16 @@ mod tests {
         assert!(error.0.contains("no network address"), "{error:?}");
         assert!(started.elapsed() <= ADDRESS_WAIT, "{:?}", started.elapsed());
         assert!(started.elapsed() >= ADDRESS_WAIT.saturating_sub(ADDRESS_POLL));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_control_call_cannot_extend_the_deadline() {
+        let started = tokio::time::Instant::now();
+        let error = wait_for_address(std::future::pending, ADDRESS_WAIT, ADDRESS_POLL)
+            .await
+            .expect_err("no answer");
+        assert!(error.0.contains("no network address"), "{error:?}");
+        assert_eq!(started.elapsed(), ADDRESS_WAIT);
     }
 
     #[tokio::test(start_paused = true)]
