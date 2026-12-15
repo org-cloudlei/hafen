@@ -12,8 +12,8 @@ use std::sync::Arc;
 use hafen_api_docker::Api;
 use hafen_core::host::Host;
 use hafen_fuzz::{
-    BODY_TIMEOUT, FuzzEngine, FuzzImages, FuzzRuntime, MAX_REQUESTS, REQUEST_SEPARATOR,
-    parse_request, runtime, split,
+    BODY_TIMEOUT, ContainersDir, FuzzEngine, FuzzImages, FuzzRuntime, MAX_REQUESTS,
+    REQUEST_SEPARATOR, parse_request, runtime, split,
 };
 use http_body_util::BodyExt as _;
 use libfuzzer_sys::fuzz_target;
@@ -38,9 +38,16 @@ fuzz_target!(|data: &[u8]| {
     if requests.is_empty() {
         return;
     }
-    let api =
-        Arc::new(Api::new(host(), FuzzEngine, FuzzRuntime::default()).with_images(FuzzImages));
-    runtime().block_on(async move {
+    // Container logs go to a directory of this process, emptied before each input and after it,
+    // once the API and the runtime with its log writers are gone.
+    let dir = ContainersDir::new();
+    let api = Arc::new(
+        Api::new(host(), FuzzEngine, FuzzRuntime::default())
+            .with_images(FuzzImages)
+            .with_containers_dir(dir.path()),
+    );
+    let runtime = runtime();
+    runtime.block_on(async move {
         for request in requests {
             // Any status is fine (an unknown user fails a start with 500, as in Moby); a panic
             // is not.
@@ -50,4 +57,6 @@ fuzz_target!(|data: &[u8]| {
             let _ = tokio::time::timeout(BODY_TIMEOUT, response.into_body().collect()).await;
         }
     });
+    drop(runtime);
+    drop(dir);
 });

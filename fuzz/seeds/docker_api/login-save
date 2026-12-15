@@ -1,0 +1,15 @@
+POST /v1.51/auth
+Content-Type: application/json
+
+{"username":"me","password":"s3cret","serveraddress":"ghcr.io"}
+=====
+POST /v1.51/auth
+Content-Type: application/json
+
+{}
+=====
+GET /v1.51/images/get?names=alpine%3Alatest&names=ghcr.io%2Forg%2Fapp%3Av1.2
+
+=====
+GET /v1.51/images/missing/get
+

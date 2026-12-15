@@ -1,0 +1,29 @@
+POST /v1.51/volumes/create
+Content-Type: application/json
+
+{"Name":"data","Driver":"local","DriverOpts":{},"Labels":{"com.example":"fuzz"}}
+=====
+POST /v1.51/containers/create?name=app
+Content-Type: application/json
+
+{"User":"app","AttachStdout":true,"AttachStderr":true,"Tty":false,"OpenStdin":false,"Env":[],"Cmd":["warn","hello"],"Image":"alpine","Volumes":{"/home/app":{}},"Labels":{},"HostConfig":{"Binds":["data:/var/lib/app"],"Mounts":[{"Type":"tmpfs","Target":"/run/cache","TmpfsOptions":{"SizeBytes":1048576}}],"NetworkMode":"bridge","RestartPolicy":{"Name":"no","MaximumRetryCount":0},"ConsoleSize":[24,80]}}
+=====
+POST /v1.51/containers/app/start
+
+=====
+POST /v1.51/containers/app/exec
+Content-Type: application/json
+
+{"User":"root","Privileged":false,"Tty":true,"ConsoleSize":[24,80],"AttachStdin":true,"AttachStderr":true,"AttachStdout":true,"Detach":false,"DetachKeys":"ctrl-p,ctrl-q","Env":["TERM=xterm"],"WorkingDir":"/tmp","Cmd":["echo","hi"]}
+=====
+GET /v1.51/containers/app/logs?stdout=1&stderr=1&timestamps=1&tail=10
+
+=====
+POST /v1.51/containers/app/resize?h=40&w=120
+
+=====
+POST /v1.51/containers/app/kill?signal=TERM
+
+=====
+GET /v1.51/volumes?filters=%7B%22dangling%22%3A%7B%22false%22%3Atrue%7D%7D
+

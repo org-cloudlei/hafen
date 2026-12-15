@@ -10,12 +10,17 @@
 
 use std::time::Duration;
 
-use hafen_fuzz::guest::{NoMounter, RenderingFirewall};
+use std::net::Ipv4Addr;
+
+use hafen_fuzz::guest::{NoMounter, RenderingFirewall, RenderingNet};
 use hafen_guest_api::v1::{
-    HostMessage, RootfsFile, ServiceState, ServiceStatus, host_message, request,
+    DataDiskState, DataDiskStatus, HostMessage, RootfsFile, ServiceState, ServiceStatus,
+    host_message, request,
 };
 use hafen_guest_api::{FrameDecoder, encode_frame};
+use hafen_init::bridge::Networking;
 use hafen_init::control::{self, GuestInfo};
+use hafen_init::network::Lease;
 use hafen_init::ports::PortForwarding;
 use hafen_init::shares::Shares;
 use libfuzzer_sys::fuzz_target;
@@ -28,6 +33,24 @@ fn info() -> GuestInfo {
             state: ServiceState::Running.into(),
             ..ServiceStatus::default()
         },
+        data_disk: DataDiskStatus {
+            state: DataDiskState::Mounted.into(),
+            device: "/dev/vdb".to_owned(),
+            size_bytes: 64 << 30,
+            used_bytes: 1 << 30,
+            available_bytes: 60 << 30,
+            error: String::new(),
+            discard: true,
+        },
+        // VZ's NAT, as its DHCP server leases it.
+        uplink: Some(Lease {
+            address: Ipv4Addr::new(192, 168, 64, 2),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            router: Some(Ipv4Addr::new(192, 168, 64, 1)),
+            dns: vec![Ipv4Addr::new(192, 168, 64, 1)],
+            server: Ipv4Addr::new(192, 168, 64, 1),
+            timing: None,
+        }),
     }
 }
 
@@ -42,6 +65,7 @@ fn is_notify(message: &HostMessage) -> bool {
 fuzz_target!(|data: &[u8]| {
     let mut ports = PortForwarding::new(RenderingFirewall);
     let mut shares = Shares::new(NoMounter);
+    let mut net = Networking::new(RenderingNet::default());
     let mut decoder = FrameDecoder::new();
     // As the event loop reads: in pieces of whatever size the socket returns.
     for chunk in data.chunks(97) {
@@ -61,19 +85,30 @@ fuzz_target!(|data: &[u8]| {
                     info,
                     &mut ports,
                     &mut Shares::new(NoMounter),
+                    &mut net,
                     |_| unreachable!("not a ReadRootfsFiles request"),
+                    |_| unreachable!("not a CopyUp request"),
                 )
             } else {
-                control::handle(message, info, &mut ports, &mut shares, |plan| {
-                    Ok(plan
-                        .paths
-                        .iter()
-                        .map(|_| RootfsFile {
-                            found: false,
-                            content: Vec::new(),
-                        })
-                        .collect())
-                })
+                control::handle(
+                    message,
+                    info,
+                    &mut ports,
+                    &mut shares,
+                    &mut net,
+                    |plan| {
+                        Ok(plan
+                            .paths
+                            .iter()
+                            .map(|_| RootfsFile {
+                                found: false,
+                                content: Vec::new(),
+                            })
+                            .collect())
+                    },
+                    // A checked copy-up plan copies nothing: the target is not empty.
+                    |_| Ok(false),
+                )
             };
             if let Some(handled) = handled {
                 encode_frame(&handled.reply).expect("a reply fits in a frame");

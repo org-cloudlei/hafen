@@ -11,10 +11,14 @@
 use hafen_api_docker::containers::config::CreateBody;
 use hafen_api_docker::containers::runtime::ImageConfig;
 use hafen_api_docker::containers::{spec, user};
+use hafen_api_docker::networks::driver::SandboxPaths;
 use hafen_fuzz::split;
 use libfuzzer_sys::fuzz_target;
 
 const ID: &str = "4f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+/// The guest kernel's release, as `hafen-init` reports it (seccomp rules depend on it).
+const KERNEL: &str = "6.18.68-hafen";
 
 fuzz_target!(|data: &[u8]| {
     let parts = split(data, b"\0", 4);
@@ -40,13 +44,31 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let _ = command.display();
-    let spec = spec::build(&spec::SpecInput {
+    // The sandbox a network driver gives the container; which namespace the spec joins follows
+    // the network mode, as `Containers` decides it.
+    let paths = SandboxPaths {
+        netns: format!("/run/hafen/netns/{ID}"),
+        hostname: format!("/run/hafen/containers/{ID}/hostname"),
+        hosts: format!("/run/hafen/containers/{ID}/hosts"),
+        resolv_conf: format!("/run/hafen/containers/{ID}/resolv.conf"),
+    };
+    let network = match host_config.network_mode.as_str() {
+        "none" => spec::SpecNetwork::Isolated,
+        "host" => spec::SpecNetwork::Host(&paths),
+        _ => spec::SpecNetwork::Namespace(&paths),
+    };
+    // Invalid `--security-opt` values are the client's error (400), not a crash.
+    let Ok(spec) = spec::build(&spec::SpecInput {
         id: ID,
         config: &config,
         host_config: &host_config,
         path: &command.path,
         args: &command.args,
-    });
+        kernel: Some(KERNEL),
+        network,
+    }) else {
+        return;
+    };
     serde_json::to_vec(&spec).expect("the OCI spec serializes");
     // Inspect returns the stored config as JSON.
     serde_json::to_value(&config).expect("the config serializes");
