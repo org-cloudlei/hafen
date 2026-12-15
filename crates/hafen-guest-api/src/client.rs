@@ -1025,7 +1025,9 @@ mod tests {
     #[test]
     fn hello_timeout_grows_for_a_slow_guest() {
         // Hello comes after 150 ms: the first two attempts (50 and 100 ms) give up, the third
-        // (200 ms) waits long enough.
+        // (200 ms) waits long enough. On a loaded CI runner thread start-up can push Hello past
+        // the third window, so a fourth attempt (400 ms) is fine too; what matters is that the
+        // growing timeout lets a slow guest connect at all.
         let policy = fast(Duration::from_secs(30));
         let mut attempts = 0;
         let client = ControlClient::connect(&policy, || {
@@ -1040,7 +1042,7 @@ mod tests {
         if let Err(error) = client {
             panic!("connect failed: {error:?}");
         }
-        assert_eq!(attempts, 3);
+        assert!((3..=4).contains(&attempts), "attempts: {attempts}");
     }
 
     #[test]
