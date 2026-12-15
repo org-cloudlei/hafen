@@ -1,8 +1,10 @@
 # Bind mounts over virtiofs: results and analysis
 
-Results of `cargo xtask bench-fs` (#43). What is measured and how: `methodology.md`, section
-"Bind mounts over virtiofs". SLOs (PLAN.md, chapter 4): reading 1 GB from a bind mount
-**≥ 2 GB/s**, `npm install` on a bind mount **≤ 1.5× native**.
+Results of `cargo xtask bench-fs` (synthetic, below the daemon) and `bench/npm-install.sh`
+(a real `npm ci` in a container on `hafend`), #43. What is measured and how: `methodology.md`,
+sections "Bind mounts over virtiofs" and "Real `npm ci` on a bind mount". SLOs (PLAN.md,
+chapter 4): reading 1 GB from a bind mount **≥ 2 GB/s**, `npm install` on a bind mount
+**≤ 1.5× native**.
 
 ## What exists of the bind mount path today
 
@@ -10,7 +12,7 @@ Results of `cargo xtask bench-fs` (#43). What is measured and how: `methodology.
 |---|---|---|---|
 | 1. Host directory → VM | virtiofs, Virtualization.framework's file server (ADR-004) | `SharedDirectory` in `hafen-vmm`; `hafend` shares `/Users` by default | **yes** |
 | 2. Guest mount | `hafen-init` mounts the share at the same path | `MountShares` | **yes** (at `/mnt/bench`) |
-| 3. Bind mount into the container | `-v /Users/me/app:/app` through the container's mount namespace | does not exist (no containers yet, #44) | no; a bind mount of a mounted directory adds no per-operation cost |
+| 3. Bind mount into the container | `-v /Users/me/app:/app` through the container's mount namespace | works (#41) | **yes**, by `bench/npm-install.sh` (below); `bench-fs` works on the guest mount directly |
 | 4. File change events | `FSEvents` → inotify bridge | `hafen_fs::Bridge` in `hafend` | yes, with `--file-events` |
 
 ## Run
@@ -101,23 +103,125 @@ clean-up between samples add the rest of the ≈ 89 000 paths per round.
 - **Guest side.** The VM size (4 vCPUs, 2 GiB) does not limit the workload: the vCPUs wait for
   the host.
 
+## Real `npm ci` (`bench/npm-install.sh`)
+
+### Run
+
+| | |
+|---|---|
+| Date | 2026-12-15, 20:58–21:03 UTC |
+| Host | Mac17,9, Apple M5 Pro (18 cores), 64 GiB, macOS 27.2, APFS on the internal SSD |
+| Load | **not quiet:** load average 11–21 during the run (other builds on the same Mac) |
+| Revision | `c9f7d96` plus the changes of #43 (`hafen-init` share fix; no change to the file path) |
+| Input | `docs/package-lock.json` of `c9f7d96`, SHA-256 `0357f0f0…a3a19` (394 packages); installed tree 11 669 files, 1 179 directories, 13 links, 155 MB |
+| Node / npm | v26.15.0 / 11.21.3 on both sides; image `node@sha256:4a580776…119ba2f` (`node:26.15.0-bookworm-slim`) |
+| Guest | Linux 6.18.68-hafen (stock config), `hafend`'s default VM (2 vCPUs, 1 GiB), file change bridge on |
+| Samples | 10 per side after 1 warm-up round, alternating; every sample produced the same tree |
+
+Full lockfile hash: `0357f0f077dfaadfd4d60850d46a7fb3814328cd6095bbe60e2da3b4741a3a19`.
+
+### Results
+
+| Side | Median | Best | Worst | Ratio | |
+|---|---|---|---|---|---|
+| `native` | **1568 ms** | 1232 | 2782 | – | `npm ci` on the Mac, same packages (`--os linux …`) |
+| `container` | **7848 ms** | 5480 | 11 168 | **5.01×** | `node_modules` on the bind mount: **the SLO** |
+| `container-volume` | 2213 ms | 2007 | 2714 | 1.41× | workaround, not the SLO: `node_modules` in a named volume |
+
+| SLO | Target | Measured | Verdict |
+|---|---|---|---|
+| `npm install` on a bind mount (real `npm ci`) | ≤ 1.5× native | **5.01×** (7848 / 1568 ms) | **missed** |
+
+The ratio moves with the Mac's load, because the container side waits on Apple's file server
+much more than native npm waits on APFS: in the earlier runs of the same day it was 3.29×
+(load ≈ 17, interleaved A/B below), 4.6–5.7× (load 20–35) and 3.2–5.5× (load 8–15, the vCPU
+runs). The bind mount side spread from 5.5 to 11.2 s in this run, native from 1.2 to 2.8 s. A
+measurement on a quiet Mac is still to do; it will be lower than 5×, but no run came near 1.5×.
+
+**The workaround** (`-v "$PWD:/app" -v modules:/app/node_modules`) puts `node_modules` on the
+VM's disk instead of the Mac: 1.41× native here (2.0–2.7 s), with the project files still on the
+bind mount. The packages are then not visible on the Mac (editors, `node_modules/.bin` tools
+run on the Mac). It is a usage recommendation, not a fix for the bind mount.
+
+### Where the time goes
+
+A traced install (`--trace`, same run) sends **171 963 FUSE requests** to Apple's server,
+≈ 14.7 per installed file, each one synchronous for the calling thread; at least one is in
+flight for 82 % of the run:
+
+| Opcode | Count | Per file | Failed | Mean (traced) | Why |
+|---|---|---|---|---|---|
+| `LOOKUP` | 49 533 | 4.2 | 25 735 `ENOENT` | 97 µs | path walks; misses are never cached |
+| `WRITE` | 29 030 | 2.5 | | 110 µs | file contents (no write-back cache) |
+| `GETXATTR` | 20 867 | 1.8 | all `ENODATA` | 109 µs | the kernel checks `security.capability` before each write |
+| `GETATTR` | 18 223 | 1.6 | | 91 µs | times are invalid after a write |
+| `SETATTR` | 14 327 | 1.2 | | 112 µs | `chmod`/`utimes` by npm's tar |
+| `CREATE` | 11 669 | 1 | | 182 µs | |
+| `RELEASE`, `FLUSH` | 11 693 each | 1 + 1 | | 120 / 83 µs | every `close`; virtiofs makes `RELEASE` synchronous |
+| others | 4 921 | | | | `STATX`, `MKDIR`, directory reads, `SYMLINK`, `READ` |
+
+Measured with a kprobe on `fuse_change_entry_timeout`: Apple's server answers lookups with an
+**entry and attribute timeout of 1 s**. Inferred from the trace (the `INIT` reply itself was
+not captured): it does not enable `WRITEBACK_CACHE` (writes go out synchronously, attributes
+are fetched again after them) or `HANDLE_KILLPRIV_V2` (which makes the kernel set `SB_NOSEC`;
+forcing `SB_NOSEC` in the experiment below removed 9 000 `GETXATTR`s, so it was not set), and
+it implements `FLUSH` (the kernel stops sending it after an `ENOSYS`). Virtualization.framework
+has no setting for any of this.
+
+The guest's CPUs are not the limit: 31–50 % busy on 2 vCPUs during the bind mount install
+(`cpu_busy`), 55–66 % for the volume install, which does the same CPU work faster.
+
+### Synthetic vs. real
+
+`cargo xtask bench-fs -s virtiofs-npm,native-npm -n 10` right after the real run (21:03–21:06
+UTC, load average 15–23, its own VM with 4 vCPUs and 2 GiB):
+
+| Workload | Guest | Native | Ratio |
+|---|---|---|---|
+| synthetic (`bench-fs`, 1500 packages, 20 906 files, 4 threads) | 9049 ms (extract 7437 / resolve 692 / scan 889) | 972 ms | **9.31×** |
+| real `npm ci` (`npm-install.sh`, 394 packages, 11 669 files) | 7848 ms | 1568 ms | **5.01×** |
+
+Both miss the target by far. The real install's ratio is lower, as expected: npm also reads and
+decompresses tarballs from its cache, checks integrity and runs JavaScript, which costs the same
+in the guest and natively, and it writes fewer, larger files. The synthetic workload stays the
+pessimistic bound and the cheap regression check; the real install is the SLO's measure. (The
+synthetic ratio was 6.76× at load 4.8–6.4 in the first run above; both depend on the load.)
+
+### Guest-side experiments (not shipped)
+
+To see what the guest can do against Apple's server, an experimental kernel (the pinned one
+plus runtime switches in `fs/fuse`, all off by default; not in the repository) was measured
+with `--variant`: one VM, every round the native install and one container install per
+variant, 5 rounds, load average ≈ 17 (21:20–21:24 UTC):
+
+| Variant | Median | Ratio | Requests |
+|---|---|---|---|
+| native | 1425 ms | – | – |
+| stock behavior | 4695 ms | 3.29× | 171 001 |
+| asynchronous `RELEASE` + `SB_NOSEC` (cache the absent `security.capability` until the next attribute refresh) | 4905 ms | 3.44× | 161 310 |
+| + negative entries cached for 1 s | 4585 ms | 3.22× | 147 277 |
+| + entry/attribute timeouts raised to 10 s | 4634 ms | 3.25× | 146 790 |
+
+They remove up to 14 % of the requests and **do not change the time** beyond the spread of the
+samples. Longer timeouts remove almost nothing: most lookups are for names the guest has not
+seen before, not expired ones. What remains are the requests that create and change files,
+whose number only the server decides. Negative caching would also need an invalidation from
+the file change bridge (a file created on the Mac after a miss would stay invisible), which is
+not worth its risk without a gain. Nothing of this is shipped.
+
+**More vCPUs:** 6 instead of 2 (a temporary build, same kernel, alternating runs of 3 samples)
+gave 8035 / 6840 ms against 8111 / 7540 ms; the guest was 15–17 % busy with 6 vCPUs and
+26–48 % with 2. No gain.
+
 ## Leads to reach the `npm install` target
 
-None of these is in this change; each needs a decision or an RFC.
-
-1. **Measure a real `npm install`** once containers exist (#44). This workload leaves out
-   downloads, decompression and JavaScript, which cost the same in the guest and natively, so a
-   real install will show a lower ratio. How much lower is unknown; do not assume it closes the
-   gap.
-2. **Our own virtio-fs server.** Virtualization.framework's server is the limit: no negative
-   entry caching, no DAX, a round trip per operation. A server in `hafend` could set entry and
-   attribute timeouts, cache negative lookups and serve reads through a DAX window. Whether a
-   custom virtio device is possible on macOS 14+ (or only on newer releases) needs a spike, and
-   emulating our own device inside Virtualization.framework goes beyond ADR-004, so it is an
-   RFC.
-3. **Negative dentry caching in the guest kernel** for virtiofs (a small patch to the FUSE
-   client to keep negative entries for a short time). Would remove most of `resolve`'s cost
-   (≈ 7 % of the total), not the extract cost. Risk: a file created on the host stays invisible
-   to the guest until the entry expires, unless the bridge invalidates it.
-4. **Sync mode** (a guest-local copy kept in sync with the host): the "later" tier in PLAN.md
+1. **A file server of our own:** [RFC 0001](../rfcs/0001-own-file-server.md) proposes a spike
+   for a FUSE server in `hafend` over vsock that negotiates write-back caching, server-side
+   privilege dropping, negative entries and no `FLUSH`, with precise invalidation from
+   `FSEvents`: ≈ 3–4 synchronous requests per file instead of ≈ 14.7. Stays within
+   Virtualization.framework (ADR-004).
+2. **Guest kernel tuning against Apple's server:** measured above, no gain. Not pursued.
+3. **Sync mode** (a guest-local copy kept in sync with the host): the "later" tier in PLAN.md
    chapter 5, out of scope for v1.0.
+4. **Until then:** keep `node_modules` in a named volume where it matters (above, 1.41× here);
+   the user docs say so.

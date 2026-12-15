@@ -81,8 +81,25 @@ forwards the changed paths into the VM, where each one raises an inotify event:
 
 ## Performance
 
-Reading large files from a share is fast (over 4 GB/s on an M5 Pro). Work with many small files,
-such as `npm install` into a bind-mounted project, is several times slower than on the Mac
-itself, because every file operation crosses into macOS. Keep `node_modules` and build caches in
-a named volume instead of the bind mount when that matters. Numbers and methodology:
+Reading large files from a share is fast (over 4 GB/s on an M5 Pro). Work with many small files
+is several times slower than on the Mac itself, because every file operation crosses into
+macOS: a real `npm ci` (394 packages, about 11 700 files) took **7.8 s with `node_modules` on
+the bind mount against 1.6 s on the Mac** (5×; median of 10 on a busy M5 Pro, December 2026).
+
+Where that matters, keep `node_modules` in a named volume and bind-mount only the project:
+
+```sh
+docker volume create app_modules
+docker run --rm -v "$PWD:/app" -v app_modules:/app/node_modules -w /app node:26 npm ci
+```
+
+Measured the same way, this took **2.2 s (1.4× the Mac)**. Both figures come from
+`bench/npm-install.sh`: `node:26.15.0-bookworm-slim` against the same Node and npm on the Mac,
+`npm ci --offline --ignore-scripts` from a warm npm cache (a volume at `/root/.npm` in the
+container), no network; downloads would add to both sides.
+
+With the volume, the packages live in the VM, not in your project directory on the Mac: tools
+that run on the Mac (your editor's TypeScript server, `node_modules/.bin` scripts) do not see
+them, and the volume has to be removed separately (`docker volume rm app_modules`). Build caches
+can be kept in a volume the same way. Numbers and methodology:
 [bench/fs.md](https://github.com/org-cloudlei/hafen/blob/main/bench/fs.md).
