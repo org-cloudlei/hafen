@@ -9,14 +9,22 @@ const base = process.env.DOCS_BASE || '/';
 
 const repo = 'https://github.com/org-cloudlei/hafen';
 
+const socialImage = new URL(`${base.replace(/\/$/, '')}/hafen-social.png`, site).href;
+
 export default defineConfig({
   site,
   base,
-  // The docs use no raster images; this avoids pulling in an image pipeline at build time.
+  // All brand images are exported at their final sizes.
   image: { service: passthroughImageService() },
   integrations: [
     starlight({
       title: 'Hafen',
+      logo: { src: './src/assets/hafen.svg' },
+      head: [
+        { tag: 'meta', attrs: { property: 'og:image', content: socialImage } },
+        { tag: 'meta', attrs: { name: 'twitter:card', content: 'summary_large_image' } },
+        { tag: 'meta', attrs: { name: 'twitter:image', content: socialImage } },
+      ],
       description: 'Open-source containers and Kubernetes on the Mac.',
       social: [{ icon: 'github', label: 'GitHub', href: repo }],
       editLink: { baseUrl: `${repo}/edit/main/docs/` },

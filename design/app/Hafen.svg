@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="sea" x2=".28" y2="1"><stop stop-color="#148bff"/><stop offset=".54" stop-color="#0053d4"/><stop offset="1" stop-color="#001b68"/></linearGradient>
+<linearGradient id="glass" x2="0" y2="1"><stop stop-color="white"/><stop offset=".36" stop-color="#ecffff"/><stop offset=".69" stop-color="#72faeb"/><stop offset="1" stop-color="#12d7de"/></linearGradient>
+<linearGradient id="rim" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".58"/><stop offset=".44" stop-color="#92eaff" stop-opacity=".1"/><stop offset="1" stop-color="#0782ff" stop-opacity=".65"/></linearGradient>
+<filter id="shadow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="13"/></filter>
+</defs>
+<path transform="translate(0 16)" filter="url(#shadow)" opacity=".29" d="M512 100 C696 100 774 100 848 174 S924 328 924 512 S922 776 848 850 S696 924 512 924 S250 924 176 850 S100 696 100 512 S102 248 176 174 S328 100 512 100Z"/>
+<path fill="url(#sea)" stroke="url(#rim)" stroke-width="8" d="M512 100 C696 100 774 100 848 174 S924 328 924 512 S922 776 848 850 S696 924 512 924 S250 924 176 850 S100 696 100 512 S102 248 176 174 S328 100 512 100Z"/>
+<g filter="url(#shadow)" opacity=".44"><path transform="translate(192 210) scale(6.4)" fill="#000e4a" fill-rule="evenodd" d="M 14 12 Q 14 8 18 8 H 31 Q 35 8 35 12 V 39 H 65 V 12 Q 65 8 69 8 H 82 Q 86 8 86 12 V 53 C 86 76 69 82 50 94 C 31 82 14 76 14 53 Z M 36 57 C 37 63 42 67 50 72 C 58 67 63 63 64 57 Z"/></g>
+<path transform="translate(192 200) scale(6.4)" fill="#008bbd" fill-rule="evenodd" d="M 14 12 Q 14 8 18 8 H 31 Q 35 8 35 12 V 39 H 65 V 12 Q 65 8 69 8 H 82 Q 86 8 86 12 V 53 C 86 76 69 82 50 94 C 31 82 14 76 14 53 Z M 36 57 C 37 63 42 67 50 72 C 58 67 63 63 64 57 Z"/>
+<path transform="translate(192 184) scale(6.4)" fill="url(#glass)" fill-rule="evenodd" d="M 14 12 Q 14 8 18 8 H 31 Q 35 8 35 12 V 39 H 65 V 12 Q 65 8 69 8 H 82 Q 86 8 86 12 V 53 C 86 76 69 82 50 94 C 31 82 14 76 14 53 Z M 36 57 C 37 63 42 67 50 72 C 58 67 63 63 64 57 Z"/>
+</svg>
