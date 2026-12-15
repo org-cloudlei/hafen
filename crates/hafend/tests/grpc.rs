@@ -32,6 +32,8 @@ fn hafend(socket: &Path) -> Command {
         // Next to the gRPC socket, so parallel tests do not share the default.
         .arg("--docker-socket")
         .arg(socket.with_extension("docker.sock"))
+        .arg("--containers-dir")
+        .arg(socket.with_extension("containers"))
         .env("HAFEN_LOG", "warn")
         .kill_on_drop(true);
     command

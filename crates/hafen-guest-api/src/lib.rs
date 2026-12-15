@@ -18,6 +18,7 @@ use prost::Message;
 
 #[cfg(all(feature = "client", unix))]
 pub mod client;
+pub mod stdio;
 
 /// Package `hafen.guest.v1`.
 #[allow(
@@ -40,6 +41,11 @@ pub const CONTROL_PORT: u32 = 1024;
 /// gRPC socket (`/run/containerd/containerd.sock`). The host speaks containerd's own API over it
 /// (`hafen-containerd`); the control protocol of this crate is not involved.
 pub const CONTAINERD_PORT: u32 = 1025;
+
+/// vsock port on which `hafen-init` connects the standard streams of container processes: every
+/// connection creates FIFOs for one process and relays them ([`stdio`], `StdioOpen` in
+/// `control.proto`).
+pub const STDIO_PORT: u32 = 1026;
 
 /// Size of the length prefix in front of every frame.
 pub const HEADER_LEN: usize = 4;

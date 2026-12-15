@@ -4,7 +4,8 @@
 //! can talk to Hafen (`DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock`). It answers the system
 //! endpoints (`/_ping`, `/version`, `/info`, with API version negotiation, [`version`]) and the
 //! container lifecycle ([`containers`]: create, start, stop, kill, restart, wait, inspect, list,
-//! remove). Everything else is a Docker-style `404`.
+//! remove), the standard streams of containers (attach, logs, exec, resize; [`hijack`],
+//! [`stdcopy`]) and images ([`images`]). Everything else is a Docker-style `404`.
 //!
 //! [`Api`] maps a request to a response; only the container operations reach out, through the
 //! [`ContainerRuntime`] trait, so routing and JSON shapes are tested with a fake runtime.
@@ -17,9 +18,12 @@
 pub mod body;
 pub mod containerd;
 pub mod containers;
+pub mod hijack;
 pub mod images;
 pub mod query;
 pub mod server;
+pub mod stdcopy;
+mod streaming;
 pub mod types;
 pub mod version;
 
@@ -27,6 +31,7 @@ mod serde_util;
 mod time;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -106,6 +111,9 @@ pub struct ApiRequest {
     /// The body as a stream, for endpoints that take large uploads ([`is_upload`]); `body` is
     /// empty then.
     pub upload: Option<Upload>,
+    /// The connection, if the client asked to take it over (`Connection: Upgrade`; attach and
+    /// exec start, [`hijack`]).
+    pub upgrade: Option<hijack::Upgrade>,
 }
 
 impl ApiRequest {
@@ -125,6 +133,7 @@ impl ApiRequest {
             headers: HeaderMap::new(),
             body: Bytes::new(),
             upload: None,
+            upgrade: None,
         }
     }
 
@@ -157,6 +166,10 @@ enum Endpoint<'a> {
     Container(&'a str),
     ContainerInspect(&'a str),
     ContainerAction(&'a str, &'a str),
+    /// `logs` (`GET`), `attach`, `resize` and `exec` (`POST`): [`streaming`].
+    ContainerStream(&'a str, &'a str),
+    /// `/exec/{id}/start`, `/exec/{id}/resize`, `/exec/{id}/json`.
+    Exec(&'a str, &'a str),
 }
 
 impl<'a> Endpoint<'a> {
@@ -175,6 +188,14 @@ impl<'a> Endpoint<'a> {
                 id,
                 action @ ("start" | "stop" | "restart" | "kill" | "wait"),
             ] if !id.is_empty() => Self::ContainerAction(id, action),
+            [
+                "containers",
+                id,
+                action @ ("attach" | "logs" | "resize" | "exec"),
+            ] if !id.is_empty() => Self::ContainerStream(id, action),
+            ["exec", id, action @ ("start" | "resize" | "json")] if !id.is_empty() => {
+                Self::Exec(id, action)
+            }
             _ => return None,
         })
     }
@@ -185,7 +206,11 @@ impl<'a> Endpoint<'a> {
             Self::Version | Self::Info | Self::ContainerList | Self::ContainerInspect(_) => {
                 &[Method::GET]
             }
-            Self::ContainerCreate | Self::ContainerAction(..) => &[Method::POST],
+            Self::ContainerStream(_, "logs") | Self::Exec(_, "json") => &[Method::GET],
+            Self::ContainerCreate
+            | Self::ContainerAction(..)
+            | Self::ContainerStream(..)
+            | Self::Exec(..) => &[Method::POST],
             Self::Container(_) => &[Method::DELETE],
         }
     }
@@ -193,12 +218,15 @@ impl<'a> Endpoint<'a> {
 
 impl<E: Engine, R: ContainerRuntime> Api<E, R> {
     /// The API without an image store: the image endpoints fail (see [`Api::with_images`]).
+    /// Container logs go to a directory of this process under the system's temporary directory
+    /// until [`Api::with_containers_dir`] names another one.
     #[must_use]
     pub fn new(host: Host, engine: E, runtime: R) -> Self {
+        let dir = std::env::temp_dir().join(format!("hafen-containers-{}", std::process::id()));
         Self {
             host,
             engine,
-            containers: Containers::new(runtime),
+            containers: Containers::new(runtime, dir),
             images: NoImageStore,
         }
     }
@@ -214,6 +242,19 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
             containers: self.containers,
             images,
         }
+    }
+
+    /// The same API with each container's directory (its `json-file` log) in `dir`.
+    ///
+    /// # Panics
+    ///
+    /// If the API has served requests already.
+    #[must_use]
+    pub fn with_containers_dir(mut self, dir: PathBuf) -> Self {
+        Arc::get_mut(&mut self.containers)
+            .expect("the containers directory is set before the API serves requests")
+            .set_dir(dir);
+        self
     }
 
     /// Answers a request.
@@ -278,6 +319,11 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
             Endpoint::ContainerAction(id, action) => {
                 self.container_action(id, action, &query).await
             }
+            Endpoint::ContainerStream(id, "attach") => self.attach(request, id, &query),
+            Endpoint::ContainerStream(id, "logs") => self.logs(id, &query),
+            Endpoint::ContainerStream(id, "resize") => self.resize(id, &query).await,
+            Endpoint::ContainerStream(id, _) => self.exec_create(request, id),
+            Endpoint::Exec(id, action) => self.exec_action(request, id, action, &query).await,
         };
         result.unwrap_or_else(|error| container_error(&error))
     }
@@ -527,7 +573,7 @@ fn ping(method: &Method) -> ApiResponse {
 }
 
 /// Whether a `Content-Type` is JSON (`application/json`, parameters allowed).
-fn is_json(content_type: &str) -> bool {
+pub(crate) fn is_json(content_type: &str) -> bool {
     content_type
         .split(';')
         .next()
@@ -544,7 +590,7 @@ pub(crate) fn json_response(status: StatusCode, body: &impl Serialize) -> ApiRes
     }
 }
 
-fn no_content() -> ApiResponse {
+pub(crate) fn no_content() -> ApiResponse {
     let mut response = Response::new(body::full(Bytes::new()));
     *response.status_mut() = StatusCode::NO_CONTENT;
     response
@@ -559,7 +605,10 @@ fn container_error(error: &containers::Error) -> ApiResponse {
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             return response;
         }
-        Error::NoSuchContainer(_) | Error::NoSuchImage(_) => StatusCode::NOT_FOUND,
+        Error::NoSuchContainer(_) | Error::NoSuchImage(_) | Error::NoSuchExec(_) => {
+            StatusCode::NOT_FOUND
+        }
+        Error::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
         Error::Conflict(_) => StatusCode::CONFLICT,
         Error::InvalidParameter(_) => StatusCode::BAD_REQUEST,
         Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,

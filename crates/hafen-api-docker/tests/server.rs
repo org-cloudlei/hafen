@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::future::Future;
 
 use hafen_api_docker::containers::runtime::{
-    ContainerRuntime, CreateRequest, Exit, Image, RuntimeError,
+    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, RuntimeError, Started, Stdio,
 };
 use hafen_api_docker::containers::user::ProcessUser;
 use hafen_api_docker::{Api, Engine, SystemState, server};
@@ -50,7 +50,33 @@ impl ContainerRuntime for NoImages {
         &self,
         _: &str,
         _: &ProcessUser,
-    ) -> impl Future<Output = Result<u32, RuntimeError>> + Send {
+        _: Stdio,
+    ) -> impl Future<Output = Result<Started, RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+    fn exec(
+        &self,
+        _: &str,
+        _: &str,
+        _: ExecProcess,
+        _: Stdio,
+    ) -> impl Future<Output = Result<Started, RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+    fn wait_exec(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> impl Future<Output = Result<Exit, RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+    fn resize(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: u32,
+        _: u32,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(Err(unsupported()))
     }
     fn kill(&self, _: &str, _: i32) -> impl Future<Output = Result<(), RuntimeError>> + Send {

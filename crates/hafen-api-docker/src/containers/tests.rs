@@ -4,7 +4,7 @@ use http_body_util::BodyExt as _;
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use super::fake::{FakeRuntime, IMAGE_ID};
+use super::fake::{FakeRuntime, IMAGE_ID, ScratchDir};
 use super::user::ProcessUser;
 use crate::{Api, ApiRequest, Engine, SystemState};
 
@@ -22,13 +22,17 @@ impl Engine for Running {
 struct Harness {
     api: Api<Running, FakeRuntime>,
     runtime: FakeRuntime,
+    _dir: ScratchDir,
 }
 
 fn harness() -> Harness {
     let runtime = FakeRuntime::default();
+    let dir = ScratchDir::new();
     Harness {
-        api: Api::new(hafen_core::host::Host::detect(), Running, runtime.clone()),
+        api: Api::new(hafen_core::host::Host::detect(), Running, runtime.clone())
+            .with_containers_dir(dir.path().to_owned()),
         runtime,
+        _dir: dir,
     }
 }
 

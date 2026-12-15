@@ -263,21 +263,21 @@ compares the images (`rootfs.erofs` and both test images). The `Guest rootfs` CI
 The image hash changes with every change to `hafen-init`, so the reference below documents one
 point in time; CI is what enforces reproducibility.
 
-Reference (2026-12-15, #40 on top of #43, #44 and #38: `hafen-init` with containerd
-supervision, the containerd relay, virtiofs shares, root file system reads and DHCP, the `/Users`
+Reference (2026-12-15, #39 on top of #40, #43, #44 and #38: `hafen-init` with containerd
+supervision, the containerd relay, the stdio relay, virtiofs shares, root file system reads and DHCP, the `/Users`
 mount point, containerd 2.4.3, youki 0.8.0, the CA bundle and `/etc/hosts`, Rust 1.100.1,
 erofs-utils 1.8.6; built on an Apple Silicon Mac, OrbStack):
 
 ```
-244ed2894769aab450a8e73b714cd372d605de057126eee1718525307df8600c  rootfs.erofs
+9db713f0d426e3d59b99965ad90c1f2943e456052b6ad80c4fb61e118065e01f  rootfs.erofs
 ```
 
 ## Numbers
 
 | Metric | Value |
 |---|---|
-| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 27.9 MiB (29 302 784 bytes); 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
-| `hafen-init` in it, uncompressed | 1.79 MiB (1 874 344 bytes) |
+| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 28.0 MiB (29 323 264 bytes); 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
+| `hafen-init` in it, uncompressed | 1.86 MiB (1 949 000 bytes) |
 | `/etc/ssl/certs/ca-certificates.crt`, uncompressed | 218 KiB (222 849 bytes) |
 | `containerd`, uncompressed | 35.6 MiB (37 365 800 bytes) |
 | `containerd-shim-runc-v2`, uncompressed | 7.7 MiB (8 061 088 bytes) |

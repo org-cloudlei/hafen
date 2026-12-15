@@ -75,7 +75,18 @@ pub(super) fn human_duration(duration: Duration) -> String {
 }
 
 /// `GET /containers/{id}/json`.
-pub(super) fn inspect(record: &Record, state: &State, size: bool, _now: SystemTime) -> Value {
+pub(super) fn inspect(
+    record: &Record,
+    state: &State,
+    exec_ids: &[String],
+    size: bool,
+    _now: SystemTime,
+) -> Value {
+    let log_path = record
+        .log_path
+        .as_ref()
+        .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+    let exec_ids = (!exec_ids.is_empty()).then_some(exec_ids);
     let mut body = json!({
         "Id": record.id,
         "Created": rfc3339_nanos(record.created),
@@ -98,7 +109,7 @@ pub(super) fn inspect(record: &Record, state: &State, size: bool, _now: SystemTi
         "ResolvConfPath": "",
         "HostnamePath": "",
         "HostsPath": "",
-        "LogPath": "",
+        "LogPath": log_path,
         "Name": record.name,
         "RestartCount": 0,
         "Driver": DRIVER,
@@ -106,7 +117,7 @@ pub(super) fn inspect(record: &Record, state: &State, size: bool, _now: SystemTi
         "MountLabel": "",
         "ProcessLabel": "",
         "AppArmorProfile": "",
-        "ExecIDs": null,
+        "ExecIDs": exec_ids,
         "HostConfig": record.host_config,
         "GraphDriver": {"Data": null, "Name": DRIVER},
         "Mounts": [],

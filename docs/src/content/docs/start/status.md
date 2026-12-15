@@ -17,9 +17,12 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
   against `hafend`, and so do the image commands: `docker pull` (Docker Hub and private
   registries, with credentials already in the Docker CLI's configuration or its credential
   helpers), `docker load`, `docker images`,
-  `docker image inspect`, `docker tag` and `docker rmi`. The container endpoints (create, start,
-  stop, kill, restart, wait, inspect, list, remove) are there too; their output cannot be
-  attached yet.
+  `docker image inspect`, `docker tag` and `docker rmi`. The container commands work as well:
+  `docker run` (also `-it` with a terminal and `-d`), `docker start -a`, `docker stop`,
+  `docker kill`, `docker restart`, `docker wait`, `docker inspect`, `docker ps`, `docker rm`,
+  `docker logs` (with `-f`, `--since`, `--until`, `--tail` and `-t`), `docker exec` (also `-it`,
+  `-u`, `-e`, `-w`) and `docker attach` with the detach keys (`ctrl-p ctrl-q`). Container logs
+  are kept in Docker's `json-file` format under `~/.hafen/containers`.
 - [File sharing](../../reference/file-sharing/): `hafend` shares `/Users` with its VM over
   virtiofs and forwards file changes from the Mac as inotify events.
 - Underneath: a minimal guest kernel and root file system that `hafend` boots in a
@@ -29,7 +32,7 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 ## Not available yet
 
 - An installer or Homebrew cask.
-- The rest of the Docker Engine API: logs, attach, exec, networks, volumes, `docker login`,
+- The rest of the Docker Engine API: networks, volumes, `docker cp`, `docker stats`, `docker login`,
   `docker push`, `docker save`.
 - Networking, local domains, Kubernetes, the desktop app and the MCP server.
 
