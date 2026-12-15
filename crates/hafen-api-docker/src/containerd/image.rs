@@ -289,6 +289,25 @@ fn select_platform(entries: &[IndexEntry]) -> Option<(String, String)> {
         .map(|entry| (entry.media_type.clone(), entry.digest.clone()))
 }
 
+/// Fuzzing hook (`fuzz/`, `--cfg fuzzing`): manifest and index parsing, platform selection
+/// and the image config, as [`resolve_target`] does them on blobs from a registry.
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(media_type: &str, blob: &[u8]) {
+    if let Ok(Manifest::Index(entries)) = parse_manifest(media_type, blob) {
+        let _ = select_platform(&entries);
+    }
+    if let Ok(config) = serde_json::from_slice::<Value>(blob) {
+        let resolved = ResolvedImage {
+            name: String::new(),
+            target_digest: String::new(),
+            manifest_digest: String::new(),
+            config_digest: String::new(),
+            config,
+        };
+        let _ = resolved.to_image();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

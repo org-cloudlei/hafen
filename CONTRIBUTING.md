@@ -37,6 +37,7 @@ cargo xtask ci       # check everything CI checks
 | `cargo xtask bench-net` | Measure host ↔ guest network throughput through `hafen-vmm` (opt-in, signed; virtio-net NAT with and without DNAT, vsock; boots the test-only `guest/hafen-netbench` initramfs; results in [bench/network.md](./bench/network.md)) |
 | `cargo xtask bench-fs` | Measure bind mounts over virtiofs through `hafen-vmm` (opt-in, signed; 1 GiB read and an npm-like workload in the guest vs. native; boots the test-only `guest/hafen-fsbench` initramfs; results in [bench/fs.md](./bench/fs.md)) |
 | `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny (not the VM boot test) |
+| `cargo xtask fuzz [--time <s>] [<target>…]` | Run the cargo-fuzz targets in `fuzz/` (every parser of untrusted input; default all, 60 s each); needs `rustup toolchain install nightly` and `cargo install cargo-fuzz`, see [fuzz/README.md](./fuzz/README.md) |
 | `cargo xtask fmt` | Format |
 | `cd docs && npm ci && npm run dev` | Preview the documentation site (Node version in `docs/.nvmrc`, details in [docs/README.md](./docs/README.md)) |
 
@@ -45,6 +46,7 @@ cargo xtask ci       # check everything CI checks
 - **Compatibility before speed.** An optimization needs a benchmark that shows the gain **and** green conformance tests (PLAN.md, chapter 9).
 - **New features need a tier** (v1.0 / v1.x / later). Larger projects start with an RFC in `rfcs/`.
 - **`unsafe`** is forbidden in the workspace. Crates with FFI (Virtualization.framework, helper, guest init) allow it selectively via `#![allow(unsafe_code)]` and justify every block with a `// SAFETY:` comment.
+- **Parsers of untrusted input** (Docker API requests, registry documents, the guest control protocol, anything `hafen-init` reads) get a fuzz target in `fuzz/`, or an existing target is extended to reach them ([fuzz/README.md](./fuzz/README.md)). A crash a fuzzer finds is fixed in the parser, with a regression unit test.
 - **Dependencies** are versioned only in the workspace `Cargo.toml`. Justify new dependencies in the PR; the license must satisfy `deny.toml`.
 - **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat(net): …`, `fix(cli): …`).
 - **All frontends talk to the gRPC API** via `hafen-client`, no FFI between app and daemon (ADR-003).

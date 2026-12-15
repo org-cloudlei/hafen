@@ -3,6 +3,7 @@
 //! Everything CI does can be run locally with the same commands.
 
 mod cpio;
+mod fuzz;
 mod install;
 mod vm;
 
@@ -22,6 +23,7 @@ cargo xtask <command>
 Commands:
   setup         Enable git hooks and check required tools
   ci            Run all CI checks locally: fmt, clippy (host + guest), tests, cargo-deny
+                (the fuzz targets need nightly: `fuzz`)
   fmt           Format the code
   guest         Build hafen-init for the guest VM (static, aarch64-linux-musl)
   kernel [--verify] [--jobs N]
@@ -56,6 +58,9 @@ Commands:
                 Measure host ↔ guest network throughput (virtio-net NAT + DNAT, vsock) through
                 hafen-vmm, booting the test-only guest/hafen-netbench initramfs;
                 `cargo xtask bench-net --help` lists the options, see bench/network.md
+  fuzz [--time <seconds>] [--build] [--list] [<target>...]
+                Run the cargo-fuzz targets in fuzz/ (default: all, 60 s each) from their seeds;
+                needs nightly and cargo-fuzz (`cargo xtask fuzz --help`, fuzz/README.md)
   bench-fs [--kernel <path>] [<benchmark options>]
                 Measure virtiofs bind mounts (1 GiB sequential read, an npm-install-like
                 many-small-files workload vs. native macOS) through hafen-vmm, booting the
@@ -70,7 +75,9 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("setup") => setup(),
         Some("ci") => ci(),
-        Some("fmt") => cargo(&["fmt", "--all"]),
+        Some("fmt") => cargo(&["fmt", "--all"])
+            .and_then(|()| cargo(&["fmt", "--all", "--manifest-path", "fuzz/Cargo.toml"])),
+        Some("fuzz") => fuzz::fuzz(&args[1..]),
         Some("guest") => guest(),
         Some("kernel") => kernel::kernel(&args[1..]),
         Some("rootfs") => rootfs::rootfs(&args[1..]),
@@ -159,6 +166,14 @@ fn setup() -> Result {
 
 fn ci() -> Result {
     cargo(&["fmt", "--all", "--check"])?;
+    // The fuzz crate is its own workspace (nightly only); formatting it needs no nightly.
+    cargo(&[
+        "fmt",
+        "--all",
+        "--check",
+        "--manifest-path",
+        "fuzz/Cargo.toml",
+    ])?;
     cargo(&[
         "clippy",
         "--workspace",

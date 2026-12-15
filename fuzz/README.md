@@ -1,0 +1,72 @@
+# Fuzz targets
+
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets (libFuzzer, AddressSanitizer)
+for every parser of untrusted input in Hafen (PLAN.md, chapters 11 and 12). Each target feeds
+random inputs, mutated from the committed seeds, into the parser and fails on any panic,
+overflow, assertion or memory error.
+
+## Running
+
+The fuzzers need a nightly toolchain; the rest of the repository stays on the toolchain of
+`rust-toolchain.toml`, so never change that file for fuzzing.
+
+```sh
+rustup toolchain install nightly --profile minimal
+cargo install cargo-fuzz --locked
+
+cargo xtask fuzz                        # every target, 60 s each
+cargo xtask fuzz --time 600 docker_api  # one target, 10 minutes
+cargo xtask fuzz --list                 # the targets
+cargo xtask fuzz --build                # build only
+
+# By hand, from the repository root (new inputs go to the first directory):
+cargo +nightly fuzz run dhcp fuzz/corpus/dhcp fuzz/seeds/dhcp -- -max_total_time=60
+# Reproduce a crash:
+cargo +nightly fuzz run dhcp fuzz/artifacts/dhcp/crash-<hash>
+```
+
+`HAFEN_FUZZ_TOOLCHAIN` makes `cargo xtask fuzz` use another toolchain than `nightly` (CI pins a
+dated nightly in `.github/workflows/fuzz.yml`). Works on Apple Silicon Macs and on Linux.
+
+The working corpus (`corpus/`), crashes (`artifacts/`) and the build (`target/`) are ignored by
+git. When a run finds an input worth keeping (a new shape, a crash that was fixed), copy it into
+`seeds/<target>/`, ideally minimized (`cargo +nightly fuzz tmin <target> <file>`).
+
+## Targets
+
+| Target | Parses | Input |
+|---|---|---|
+| `docker_api` | The Docker Engine API end to end (`Api::handle`): routing, version prefixes, query strings and filters, `POST /containers/create` bodies (validation, image merge, OCI spec), the container lifecycle with user resolution, image endpoints with `X-Registry-Auth`, pull, tag and load; in-memory runtime and image store on a paused clock | Up to 8 requests, `METHOD /target`, header lines, a blank line, the body; separated by `\n=====\n` |
+| `container_config` | A create body together with an image's config, `/etc/passwd` and `/etc/group`: `validate_and_default`, `merge_image`, `spec::build`, `user::resolve` | `body JSON \0 image config JSON \0 passwd \0 group` |
+| `docker_query` | `version::split_path`, `Query` (decoding, `bool`, `int`, `filters`), signals, wait conditions, container names, platforms, pull and tag queries, image routes | `path?query` |
+| `image_reference` | Docker's reference grammar (round trip through every rendering), `containerd::reference::normalize`/`id_prefix`, pull progress messages | A reference, then `event\|media type\|digest\|progress\|total` lines |
+| `registry_auth` | `X-Registry-Auth`: lenient base64 of `AuthConfig` JSON, credential choice | The header value |
+| `image_manifest` | Registry documents as read back from containerd: index/manifest parsing, platform selection, image config, manifest sizes, RFC 3339 `created` (through `hafen_api_docker::fuzzing`, `cfg(fuzzing)`) | `media type \n blob` |
+| `guest_control` | `hafen-init`'s side of the control protocol: frame decoder, `HostMessage` Protobuf, `control::handle` with port mappings (nftables rendering and netlink batch), shares, `ReadRootfsFiles` planning, shutdown | The host's byte stream |
+| `guest_client` | `hafend`'s side: `ControlClient` handshake and every call against a guest that sends arbitrary bytes | The guest's byte stream |
+| `dhcp` | DHCP answers (`dhcp::parse`), the lease, its timing, `resolv.conf` | One UDP payload |
+| `guest_parsers` | Kernel command line, `/proc/self/mountinfo` (unmount order), cgroup files, `/proc/uptime`, interface names, nf_tables netlink replies | A selector byte, then the content |
+
+The seeds are real shapes: request bodies as the `docker` CLI 28 sends them for `docker run`,
+pulls with credentials, OCI and Docker manifests and image configs as registries serve them,
+the control frames `hafend` and `hafen-init` exchange, DHCP offers and ACKs as VZ's NAT
+(`bootpd`) sends them, and `/proc` files of a running guest.
+
+## Adding a target
+
+1. Add `fuzz_targets/<name>.rs` and a `[[bin]]` entry in `Cargo.toml`; shared fakes go into
+   `src/lib.rs`. A target must not do I/O beyond what the code under test does (no files, no
+   network), so every crash is the parser's.
+2. Add seeds in `seeds/<name>/` and the target to the matrix in `.github/workflows/fuzz.yml`.
+3. A parser private to its crate gets a small hook behind `#[cfg(fuzzing)]` there (see
+   `crates/hafen-api-docker/src/fuzzing.rs`), not a public API.
+4. Run it for a few minutes. Fix every crash in the parser itself, with a regression unit test
+   next to it.
+
+## Crashes found so far
+
+| Target | Where | Fix |
+|---|---|---|
+| `container_config` | `spec::build`: `NanoCpus * 100000` overflowed for large `NanoCpus` | Divide instead (`nano_cpus / 10_000`), same result |
+| `image_manifest` | `oci::unix_seconds`: out-of-range fields of a registry's `created` time overflowed | Every field is checked against its RFC 3339 range |
+| (review while writing `image_manifest`) | Image size: manifest, config and layer sizes from the registry were summed without overflow checks | `Manifest::content_size` saturates, negative sizes count as 0 |

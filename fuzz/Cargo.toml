@@ -1,0 +1,117 @@
+[package]
+name = "hafen-fuzz"
+description = "Fuzz targets (cargo-fuzz, libFuzzer) for every parser of untrusted input."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not a member of the main workspace (`exclude` there): libFuzzer needs nightly and sanitizer
+# flags, and the stable `cargo xtask ci` must not build it. Versions follow the root
+# `[workspace.dependencies]`; keep them in step when that changes.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+hafen-api-docker = { path = "../crates/hafen-api-docker" }
+hafen-core = { path = "../crates/hafen-core" }
+hafen-guest-api = { path = "../crates/hafen-guest-api", features = ["client"] }
+hafen-init = { path = "../guest/hafen-init" }
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", default-features = false }
+prost = "0.14.6"
+serde_json = "1.0.157"
+# `test-util`: the API runs on a paused clock, so stop timeouts and waits cost no real time.
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync", "time", "test-util"] }
+
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+missing_panics_doc = "allow"
+
+[lib]
+path = "src/lib.rs"
+test = false
+doc = false
+
+[profile.release]
+# Overflow checks and assertions are on in `cargo fuzz` builds (`--debug-assertions`).
+debug = 1
+
+[[bin]]
+name = "docker_api"
+path = "fuzz_targets/docker_api.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "container_config"
+path = "fuzz_targets/container_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "docker_query"
+path = "fuzz_targets/docker_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_reference"
+path = "fuzz_targets/image_reference.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "registry_auth"
+path = "fuzz_targets/registry_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_manifest"
+path = "fuzz_targets/image_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "guest_control"
+path = "fuzz_targets/guest_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "guest_client"
+path = "fuzz_targets/guest_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dhcp"
+path = "fuzz_targets/dhcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "guest_parsers"
+path = "fuzz_targets/guest_parsers.rs"
+test = false
+doc = false
+bench = false

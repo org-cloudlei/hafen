@@ -1,0 +1,1 @@
+console=hvc0 root=/dev/vda rootfstype=erofs ro quiet hafen.data=/dev/vdb hafen.selftest=/dev/../vdc "hafen.x=a b"

@@ -384,7 +384,8 @@ fn resources(host: &HostConfig) -> Value {
         cpu.insert("period".to_owned(), json!(CPU_PERIOD_US));
         cpu.insert(
             "quota".to_owned(),
-            json!(host.nano_cpus * CPU_PERIOD_US / 1_000_000_000),
+            // `nano_cpus * period / 1e9` without the overflow (the period divides 1e9).
+            json!(host.nano_cpus / (1_000_000_000 / CPU_PERIOD_US)),
         );
     } else {
         if host.cpu_period > 0 {
@@ -566,5 +567,26 @@ mod tests {
         );
         assert_eq!(resources["pids"], json!({"limit": 100}));
         assert_eq!(spec["root"]["readonly"], true);
+    }
+
+    #[test]
+    fn huge_nano_cpus_do_not_overflow() {
+        // Found by the `container_config` fuzz target: `NanoCpus * 100000` overflowed.
+        let host = HostConfig {
+            nano_cpus: i64::MAX,
+            ..HostConfig::default()
+        };
+        assert_eq!(
+            spec(&Config::default(), &host)["linux"]["resources"]["cpu"]["quota"],
+            json!(i64::MAX / 10_000)
+        );
+        let host = HostConfig {
+            nano_cpus: 1,
+            ..HostConfig::default()
+        };
+        assert_eq!(
+            spec(&Config::default(), &host)["linux"]["resources"]["cpu"]["quota"],
+            json!(0)
+        );
     }
 }

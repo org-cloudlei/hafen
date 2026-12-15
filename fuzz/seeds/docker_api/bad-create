@@ -1,0 +1,14 @@
+POST /containers/create
+Content-Type: text/plain
+
+{}
+=====
+POST /containers/create
+Content-Type: application/json
+
+{"Image":""}
+=====
+POST /containers/create?name=bad%20name
+Content-Type: application/json
+
+{"Image":"alpine","HostConfig":{"RestartPolicy":{"Name":"always"},"AutoRemove":true}}
