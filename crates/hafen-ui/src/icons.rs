@@ -30,6 +30,10 @@ pub enum Icon {
     Search,
     /// Arrow down (follow the end of a log).
     ArrowDown,
+    /// Start a container.
+    Play,
+    /// Stop a container.
+    Stop,
 }
 
 impl Icon {
@@ -48,6 +52,8 @@ impl Icon {
             Self::Refresh => "icons/refresh.svg",
             Self::Search => "icons/search.svg",
             Self::ArrowDown => "icons/arrow-down.svg",
+            Self::Play => "icons/play.svg",
+            Self::Stop => "icons/stop.svg",
         })
     }
 }
@@ -83,6 +89,10 @@ fn svg_for(path: &str) -> Option<String> {
             r#"<circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3.25 3.25"/>"#
         }
         "icons/arrow-down.svg" => r#"<path d="M8 2.5v11M3.5 9 8 13.5 12.5 9"/>"#,
+        "icons/play.svg" => {
+            r#"<path d="M5 3.2v9.6a.5.5 0 0 0 .76.43l7.6-4.8a.5.5 0 0 0 0-.86l-7.6-4.8A.5.5 0 0 0 5 3.2Z"/>"#
+        }
+        "icons/stop.svg" => r#"<rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/>"#,
         _ => return None,
     };
     Some(format!(
@@ -108,7 +118,7 @@ impl AssetSource for Assets {
     }
 }
 
-const ALL: [Icon; 11] = [
+const ALL: [Icon; 13] = [
     Icon::Harbor,
     Icon::Gauge,
     Icon::Container,
@@ -120,6 +130,8 @@ const ALL: [Icon; 11] = [
     Icon::Refresh,
     Icon::Search,
     Icon::ArrowDown,
+    Icon::Play,
+    Icon::Stop,
 ];
 
 #[cfg(test)]

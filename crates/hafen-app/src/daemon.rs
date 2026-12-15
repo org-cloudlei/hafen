@@ -7,15 +7,18 @@
 //! goes away, the link retries with exponential back-off (1 s up to 15 s), or at once when the user
 //! asks. The UI reads [`Snapshot`]s from a `watch` channel and sends [`Command`]s.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use hafen_client::Client;
 use hafen_client::v1::{
-    DataDiskState, GetInfoRequest, GetInfoResponse, ListContainersRequest, SubscribeEventsRequest,
+    ContainerLogsRequest, DataDiskState, GetInfoRequest, GetInfoResponse, ListContainersRequest,
+    RestartContainerRequest, StartContainerRequest, StopContainerRequest, SubscribeEventsRequest,
     VmState,
 };
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 
 /// How the app is connected to the daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +176,10 @@ pub(crate) struct Snapshot {
     pub(crate) updated: Option<SystemTime>,
     /// `hafend`'s Docker API socket, if known and present (for `DOCKER_HOST` examples).
     pub(crate) docker_socket: Option<PathBuf>,
+    /// Operations in flight, by container ID.
+    pub(crate) busy: BTreeMap<String, Op>,
+    /// The last failed operation: container ID and Docker's message.
+    pub(crate) action_error: Option<(String, String)>,
 }
 
 impl Snapshot {
@@ -186,6 +193,8 @@ impl Snapshot {
             last_event: None,
             updated: None,
             docker_socket: None,
+            busy: BTreeMap::new(),
+            action_error: None,
         }
     }
 
@@ -198,13 +207,60 @@ impl Snapshot {
     }
 }
 
-/// Requests from the UI.
+/// A lifecycle operation on one container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Op {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl Op {
+    /// "Starting…" while it runs.
+    #[must_use]
+    pub(crate) fn progress(self) -> &'static str {
+        match self {
+            Self::Start => "Starting…",
+            Self::Stop => "Stopping…",
+            Self::Restart => "Restarting…",
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn verb(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+/// What a log subscription delivers.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LogEvent {
+    /// Raw bytes of one stream (may end mid-line).
+    Chunk { data: Vec<u8>, stderr: bool },
+    /// The stream ended: `None` normally (the container stopped or was not running), or why not.
+    End(Option<String>),
+}
+
+/// Requests from the UI.
+#[derive(Debug)]
 pub(crate) enum Command {
     /// Read `GetInfo` and the list again now.
     Refresh,
     /// Retry the connection now (while disconnected).
     Reconnect,
+    /// Start, stop or restart a container (by full ID).
+    Container { id: String, op: Op },
+    /// Stream a container's log: the last `tail` entries (0: all), then new output while it runs.
+    /// Dropping the receiver cancels the stream.
+    Logs {
+        id: String,
+        tail: u32,
+        events: mpsc::UnboundedSender<LogEvent>,
+    },
 }
 
 /// Retry delays: 1, 2, 4, 8, 15, 15, … seconds.
@@ -256,6 +312,13 @@ impl DaemonLink {
             commands,
             snapshots,
         })
+    }
+
+    /// Subscribes to a container's log; drop the receiver to stop.
+    pub(crate) fn logs(&self, id: String, tail: u32) -> mpsc::UnboundedReceiver<LogEvent> {
+        let (events, receiver) = mpsc::unbounded_channel();
+        self.send(Command::Logs { id, tail, events });
+        receiver
     }
 
     pub(crate) fn send(&self, command: Command) {
@@ -423,6 +486,10 @@ async fn session(
         Ok(response) => response.into_inner(),
         Err(status) => return Flow::Reconnect(format!("event stream: {}", status.message())),
     };
+    // Operations run beside the event loop (a stop may take the container's stop timeout); they
+    // end with the session, as their results would describe a daemon that went away.
+    let mut actions: JoinSet<(String, Op, Result<(), String>)> = JoinSet::new();
+    let _clear_busy = ClearBusy(snapshots);
     loop {
         let transitional = vm.is_transitional();
         tokio::select! {
@@ -444,6 +511,41 @@ async fn session(
             command = commands.recv() => match command {
                 None => return Flow::Quit,
                 Some(Command::Refresh | Command::Reconnect) => {}
+                Some(Command::Container { id, op }) => {
+                    let started = snapshots.send_if_modified(|s| {
+                        if s.busy.contains_key(&id) {
+                            return false;
+                        }
+                        s.busy.insert(id.clone(), op);
+                        s.action_error = None;
+                        true
+                    });
+                    if started {
+                        let client = client.clone();
+                        actions.spawn(async move {
+                            let result = container_op(&client, &id, op).await;
+                            (id, op, result)
+                        });
+                    }
+                    continue;
+                }
+                Some(Command::Logs { id, tail, events }) => {
+                    tokio::spawn(stream_logs(client.clone(), id, tail, events));
+                    continue;
+                }
+            },
+            Some(done) = actions.join_next(), if !actions.is_empty() => {
+                if let Ok((id, op, result)) = done {
+                    if let Err(message) = &result {
+                        tracing::info!(container = %id, op = op.verb(), %message, "operation failed");
+                    }
+                    snapshots.send_modify(|s| {
+                        s.busy.remove(&id);
+                        if let Err(message) = result {
+                            s.action_error = Some((id, message));
+                        }
+                    });
+                }
             },
             () = tokio::time::sleep(Duration::from_secs(1)), if transitional => {}
         }
@@ -451,6 +553,83 @@ async fn session(
             Ok(vm) => vm,
             Err(reason) => return Flow::Reconnect(reason),
         };
+    }
+}
+
+/// Clears the busy markers when a session ends, so no button stays disabled after a reconnect.
+struct ClearBusy<'a>(&'a watch::Sender<Snapshot>);
+
+impl Drop for ClearBusy<'_> {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|s| {
+            let had = !s.busy.is_empty();
+            s.busy.clear();
+            had
+        });
+    }
+}
+
+async fn container_op(client: &Client, id: &str, op: Op) -> Result<(), String> {
+    let mut containers = client.containers();
+    let id = id.to_owned();
+    let result = match op {
+        Op::Start => containers
+            .start(StartContainerRequest { id })
+            .await
+            .map(|_| ()),
+        Op::Stop => containers
+            .stop(StopContainerRequest { id })
+            .await
+            .map(|_| ()),
+        Op::Restart => containers
+            .restart(RestartContainerRequest { id })
+            .await
+            .map(|_| ()),
+    };
+    result.map_err(|status| status.message().to_owned())
+}
+
+/// Forwards a container's log to `events` until it ends or the receiver goes away.
+async fn stream_logs(
+    client: Client,
+    id: String,
+    tail: u32,
+    events: mpsc::UnboundedSender<LogEvent>,
+) {
+    let request = ContainerLogsRequest {
+        id,
+        tail,
+        follow: true,
+    };
+    let call = async {
+        let mut stream = client
+            .containers()
+            .logs(request)
+            .await
+            .map_err(|status| status.message().to_owned())?
+            .into_inner();
+        loop {
+            match stream.message().await {
+                Ok(Some(chunk)) => {
+                    let event = LogEvent::Chunk {
+                        data: chunk.data,
+                        stderr: chunk.stderr,
+                    };
+                    if events.send(event).is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(status) => return Err(status.message().to_owned()),
+            }
+        }
+    };
+    tokio::select! {
+        result = call => {
+            events.send(LogEvent::End(result.err())).ok();
+        }
+        // The view went away (another container, another tab): cancel the call.
+        () = events.closed() => {}
     }
 }
 

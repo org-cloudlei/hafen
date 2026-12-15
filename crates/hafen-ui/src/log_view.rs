@@ -26,6 +26,10 @@ pub enum Level {
     Info,
     Warn,
     Error,
+    /// A container's standard output (its log has no levels).
+    Stdout,
+    /// A container's standard error.
+    Stderr,
 }
 
 impl Level {
@@ -36,16 +40,18 @@ impl Level {
             Self::Info => "INFO",
             Self::Warn => "WARN",
             Self::Error => "ERROR",
+            Self::Stdout => "OUT",
+            Self::Stderr => "ERR",
         }
     }
 
     fn color(self, theme: &Theme) -> Hsla {
         let c = &theme.colors;
         match self {
-            Self::Debug => c.text_faint,
+            Self::Debug | Self::Stdout => c.text_faint,
             Self::Info => c.accent,
             Self::Warn => c.warning,
-            Self::Error => c.danger,
+            Self::Error | Self::Stderr => c.danger,
         }
     }
 }
@@ -110,6 +116,41 @@ impl LogModel {
         self.lines.get(index).map(|line| (index + 1, line))
     }
 
+    /// Appends `new` lines and drops the oldest beyond `capacity`; returns how many were dropped.
+    pub fn append(&mut self, new: Vec<Line>, capacity: usize) -> usize {
+        let needle = self.filter.trim().to_ascii_lowercase();
+        let lines = Rc::make_mut(&mut self.lines);
+        let start = lines.len();
+        lines.extend(new);
+        let dropped = lines.len().saturating_sub(capacity.max(1));
+        if let Some(visible) = &mut self.visible {
+            visible.extend(
+                (start..lines.len())
+                    .filter(|&i| matches_filter(&lines[i], &needle))
+                    .map(|i| u32::try_from(i).unwrap_or(u32::MAX)),
+            );
+        }
+        if dropped > 0 {
+            lines.drain(..dropped);
+            if let Some(visible) = &mut self.visible {
+                let shift = u32::try_from(dropped).unwrap_or(u32::MAX);
+                visible.retain(|&i| i >= shift);
+                for i in visible.iter_mut() {
+                    *i -= shift;
+                }
+            }
+        }
+        dropped
+    }
+
+    /// Removes every line (the filter stays).
+    pub fn clear(&mut self) {
+        self.lines = Rc::new(Vec::new());
+        if self.visible.is_some() {
+            self.visible = Some(Vec::new());
+        }
+    }
+
     /// Shows only lines whose text or level contains `filter` (ASCII case-insensitive).
     pub fn set_filter(&mut self, filter: &str) {
         filter.clone_into(&mut self.filter);
@@ -118,19 +159,21 @@ impl LogModel {
             self.visible = None;
             return;
         }
-        let matches = |line: &Line| {
-            contains_ignore_ascii_case(&line.text, &needle)
-                || line.level.label().eq_ignore_ascii_case(&needle)
-        };
         self.visible = Some(
             self.lines
                 .iter()
                 .enumerate()
-                .filter(|(_, line)| matches(line))
+                .filter(|(_, line)| matches_filter(line, &needle))
                 .map(|(i, _)| u32::try_from(i).unwrap_or(u32::MAX))
                 .collect(),
         );
     }
+}
+
+fn matches_filter(line: &Line, lowercase_needle: &str) -> bool {
+    lowercase_needle.is_empty()
+        || contains_ignore_ascii_case(&line.text, lowercase_needle)
+        || line.level.label().eq_ignore_ascii_case(lowercase_needle)
 }
 
 fn contains_ignore_ascii_case(haystack: &str, lowercase_needle: &str) -> bool {
@@ -222,6 +265,34 @@ impl LogView {
         self.model.set_filter(filter);
         self.cursor = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// Appends lines, keeping at most `capacity`. If the current line was the last one (or the
+    /// log was empty), it follows to the new last line, so a live log stays at its end.
+    pub fn append(&mut self, lines: Vec<Line>, capacity: usize, cx: &mut Context<'_, Self>) {
+        if lines.is_empty() {
+            return;
+        }
+        let at_end = self.model.is_empty() || self.cursor + 1 >= self.model.len();
+        let dropped = self.model.append(lines, capacity);
+        let len = self.model.len();
+        if len == 0 {
+            self.cursor = 0;
+        } else if at_end {
+            self.cursor = len - 1;
+            self.scroll
+                .scroll_to_item(self.cursor, ScrollStrategy::Bottom);
+        } else {
+            self.cursor = self.cursor.saturating_sub(dropped).min(len - 1);
+        }
+        cx.notify();
+    }
+
+    /// Removes every line.
+    pub fn clear(&mut self, cx: &mut Context<'_, Self>) {
+        self.model.clear();
+        self.cursor = 0;
         cx.notify();
     }
 
@@ -453,5 +524,33 @@ mod tests {
         assert_eq!(model.len(), 1);
         model.set_filter("missing");
         assert!(model.is_empty());
+    }
+
+    #[test]
+    fn append_is_bounded_and_keeps_the_filter() {
+        let mut model = LogModel::new(vec![line(Level::Stdout, "a1"), line(Level::Stderr, "b1")]);
+        model.set_filter("a");
+        assert_eq!(model.len(), 1);
+        let dropped = model.append(
+            vec![
+                line(Level::Stdout, "a2"),
+                line(Level::Stdout, "c"),
+                line(Level::Stdout, "a3"),
+            ],
+            4,
+        );
+        assert_eq!(dropped, 1);
+        assert_eq!(model.total(), 4);
+        // "a1" fell out; the filter still shows the a-lines, numbered within the kept log.
+        let shown: Vec<_> = (0..model.len())
+            .filter_map(|r| model.row(r).map(|(n, l)| (n, l.text.to_string())))
+            .collect();
+        assert_eq!(shown, [(2, "a2".to_owned()), (4, "a3".to_owned())]);
+        assert!(model.row(0).is_some_and(|(_, l)| l.level == Level::Stdout));
+        model.clear();
+        assert_eq!((model.total(), model.len()), (0, 0));
+        model.set_filter("");
+        model.append(vec![line(Level::Stderr, "x")], 4);
+        assert_eq!(model.len(), 1);
     }
 }

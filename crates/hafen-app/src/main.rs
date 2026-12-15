@@ -19,6 +19,7 @@
 mod bench;
 mod daemon;
 mod fixtures;
+mod logs;
 mod present;
 
 #[cfg(target_os = "macos")]

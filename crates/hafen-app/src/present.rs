@@ -230,6 +230,8 @@ mod tests {
             last_event: None,
             updated: None,
             docker_socket: None,
+            busy: std::collections::BTreeMap::new(),
+            action_error: None,
         }
     }
 

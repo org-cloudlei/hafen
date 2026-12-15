@@ -14,17 +14,18 @@ use hafen_ui::components::{
 };
 use hafen_ui::gpui::{
     AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    MouseButton, Role, SharedString, StatefulInteractiveElement, Subscription, Window, actions,
-    div, prelude::*, px,
+    MouseButton, Role, SharedString, StatefulInteractiveElement, Subscription, Task, Window,
+    actions, div, prelude::*, px,
 };
 use hafen_ui::icons::Icon;
-use hafen_ui::log_view::LogView;
+use hafen_ui::log_view::{Line, LogView};
 use hafen_ui::terminal::{Command as ShellCommand, TerminalView};
 use hafen_ui::text_input::{TextInput, TextInputEvent};
 use hafen_ui::theme::{Radius, Spacing, Theme, Type};
 
-use crate::daemon::{Command, Container, Link, Snapshot, Vm};
+use crate::daemon::{Command, Container, Link, LogEvent, Op, Snapshot, Vm};
 use crate::fixtures;
+use crate::logs;
 use crate::present::{self, START_HINT};
 use crate::shared::Shared;
 
@@ -127,6 +128,8 @@ pub(crate) struct Workspace {
     tabs_focus: FocusHandle,
     selected: Option<String>,
     detail_tab: usize,
+    /// The selected container's log while its Logs tab is open.
+    live_log: Option<LiveLog>,
     log: Option<Entity<LogView>>,
     filter: Entity<TextInput>,
     terminal: Option<Entity<TerminalView>>,
@@ -136,6 +139,28 @@ pub(crate) struct Workspace {
     switch_on: bool,
     presses: u32,
     subscriptions: Vec<Subscription>,
+}
+
+/// Where a log subscription stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LogState {
+    Streaming,
+    /// Ended normally (the container stopped or was not running).
+    Ended,
+    /// Ended with an error.
+    Failed(String),
+}
+
+/// A container log subscription shown in the Logs tab.
+struct LiveLog {
+    id: String,
+    view: Entity<LogView>,
+    /// Receives the stream; dropping it cancels the call in the link.
+    _task: Task<()>,
+    state: LogState,
+    /// The container was seen not running since the subscription: when it runs again, the log
+    /// is read again (a finished stream does not follow a restart).
+    seen_stopped: bool,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -205,6 +230,7 @@ impl Workspace {
             tabs_focus: cx.focus_handle().tab_stop(true),
             selected,
             detail_tab: 0,
+            live_log: None,
             log: None,
             filter,
             terminal: None,
@@ -966,12 +992,227 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Keeps the log subscription in step with what is shown: the selected container's Logs tab
+    /// while connected, nothing otherwise.
+    fn sync_logs(&mut self, cx: &mut Context<'_, Self>) {
+        let snapshot = &Shared::get(cx).snapshot;
+        let container = (self.page == Page::Containers
+            && self.detail_tab == 1
+            && snapshot.link == Link::Connected)
+            .then(|| {
+                snapshot
+                    .containers
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|c| Some(&c.id) == self.selected.as_ref())
+            })
+            .flatten()
+            .cloned();
+        let Some(container) = container else {
+            self.live_log = None;
+            return;
+        };
+        let running = container.is_running();
+        match &mut self.live_log {
+            Some(live) if live.id == container.id => {
+                if !running {
+                    live.seen_stopped = true;
+                }
+                if live.state != LogState::Streaming && running && live.seen_stopped {
+                    let view = live.view.clone();
+                    self.subscribe_logs(&container, Some(view), cx);
+                }
+            }
+            _ => self.subscribe_logs(&container, None, cx),
+        }
+    }
+
+    fn subscribe_logs(
+        &mut self,
+        container: &Container,
+        view: Option<Entity<LogView>>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let view = if let Some(view) = view {
+            view.update(cx, LogView::clear);
+            view
+        } else {
+            let label = format!("Log of {}", container.name);
+            cx.new(|cx| LogView::new(label, Vec::new(), cx))
+        };
+        let mut events = Shared::get(cx).link.logs(container.id.clone(), logs::TAIL);
+        let target = view.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let mut assembler = logs::Assembler::default();
+            loop {
+                let Some(first) = events.recv().await else {
+                    // The link dropped the request: not connected any more.
+                    let rest = assembler.finish();
+                    this.update(cx, |this, cx| {
+                        this.log_batch(
+                            &target,
+                            rest,
+                            Some(LogState::Failed("not connected".to_owned())),
+                            cx,
+                        );
+                    })
+                    .ok();
+                    return;
+                };
+                // Take whatever else is already queued, so a burst is one update.
+                let mut lines: Vec<Line> = Vec::new();
+                let mut end = None;
+                let queued = std::iter::from_fn(|| events.try_recv().ok());
+                for event in std::iter::once(first).chain(queued) {
+                    match event {
+                        LogEvent::Chunk { data, stderr } => {
+                            lines.extend(assembler.push(&data, stderr));
+                        }
+                        LogEvent::End(error) => {
+                            lines.extend(assembler.finish());
+                            end = Some(error.map_or(LogState::Ended, LogState::Failed));
+                            break;
+                        }
+                    }
+                }
+                let ended = end.is_some();
+                let alive = this
+                    .update(cx, |this, cx| this.log_batch(&target, lines, end, cx))
+                    .is_ok();
+                if ended || !alive {
+                    return;
+                }
+            }
+        });
+        self.live_log = Some(LiveLog {
+            id: container.id.clone(),
+            view,
+            _task: task,
+            state: LogState::Streaming,
+            seen_stopped: !container.is_running(),
+        });
+    }
+
+    fn log_batch(
+        &mut self,
+        view: &Entity<LogView>,
+        lines: Vec<Line>,
+        end: Option<LogState>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        view.update(cx, |log, cx| log.append(lines, logs::CAPACITY, cx));
+        if let Some(end) = end
+            && let Some(live) = self.live_log.as_mut().filter(|l| &l.view == view)
+        {
+            live.state = end;
+            cx.notify();
+        }
+    }
+
+    /// Start, or Stop and Restart, for the selected container.
+    fn container_actions(container: &Container, snapshot: &Snapshot) -> Div {
+        let connected = snapshot.link == Link::Connected;
+        let busy = snapshot.busy.get(&container.id).copied();
+        let button = |op: Op, label: &'static str, icon_name: Icon, style: ButtonStyle| {
+            let id = container.id.clone();
+            let label = match busy {
+                Some(current) if current == op => current.progress(),
+                _ => label,
+            };
+            Button::new(SharedString::from(format!("action-{}", op.verb())), label)
+                .icon(icon_name)
+                .style(style)
+                .description(format!("{label} {}", container.name))
+                .disabled(!connected || busy.is_some())
+                .on_press(move |_, cx| {
+                    Shared::send(Command::Container { id: id.clone(), op }, cx);
+                })
+        };
+        let row = div().flex().flex_none().gap(px(Spacing::SM));
+        if container.is_running() {
+            row.child(button(Op::Stop, "Stop", Icon::Stop, ButtonStyle::Secondary))
+                .child(button(
+                    Op::Restart,
+                    "Restart",
+                    Icon::Refresh,
+                    ButtonStyle::Secondary,
+                ))
+        } else {
+            row.child(button(Op::Start, "Start", Icon::Play, ButtonStyle::Primary))
+        }
+    }
+
+    fn logs_panel(&self, container: &Container, cx: &mut Context<'_, Self>) -> AnyElement {
+        let c = Theme::get(cx).colors.clone();
+        let Some(live) = self.live_log.as_ref().filter(|l| l.id == container.id) else {
+            return div()
+                .id("container-logs")
+                .role(Role::TabPanel)
+                .aria_label("Logs")
+                .flex_1()
+                .p(px(Spacing::XL))
+                .child(label("logs-state", "Not connected to hafend.").text_color(c.text_muted))
+                .into_any_element();
+        };
+        let (shown, empty) = {
+            let model = live.view.read(cx).model();
+            (model.total(), model.is_empty())
+        };
+        let state = match (&live.state, container.is_running()) {
+            (LogState::Streaming, true) => {
+                format!("Following new output · {} lines", present::grouped(shown))
+            }
+            (LogState::Streaming, false) => "Reading the log…".to_owned(),
+            (LogState::Ended, true) => {
+                "Stream ended; it resumes when the container runs again".to_owned()
+            }
+            (LogState::Ended, false) => format!(
+                "Not running · {} lines (the last {} entries, at most {})",
+                present::grouped(shown),
+                present::grouped(logs::TAIL as usize),
+                present::grouped(logs::CAPACITY)
+            ),
+            (LogState::Failed(error), _) => format!("Log unavailable: {error}"),
+        };
+        div()
+            .id("container-logs")
+            .role(Role::TabPanel)
+            .aria_label("Logs")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(Spacing::SM))
+            .p(px(Spacing::MD))
+            .child(
+                label("logs-state", state)
+                    .px(px(Spacing::SM))
+                    .text_size(px(Type::CAPTION))
+                    .text_color(c.text_faint),
+            )
+            .child(if empty && live.state != LogState::Streaming {
+                label("logs-empty", "No output.")
+                    .p(px(Spacing::SM))
+                    .text_color(c.text_muted)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(live.view.clone())
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "one declarative element tree: header, actions, tabs"
     )]
     fn container_detail(&self, container: &Container, cx: &mut Context<'_, Self>) -> AnyElement {
         let c = Theme::get(cx).colors.clone();
+        let snapshot = &Shared::get(cx).snapshot.clone();
         let view = cx.entity().downgrade();
         let tabs = TabBar::new(
             "container-tabs",
@@ -1019,27 +1260,7 @@ impl Workspace {
                 ))
                 .into_any_element()
         } else {
-            div()
-                .id("container-logs")
-                .role(Role::TabPanel)
-                .aria_label("Logs")
-                .flex_1()
-                .p(px(Spacing::XL))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(Spacing::SM))
-                .text_color(c.text_muted)
-                .child(icon(Icon::Lines, 24., c.text_faint))
-                .child("Container logs need hafend's log stream (ContainerService.Logs), which is not in this build yet.")
-                .child(
-                    div()
-                        .text_size(px(Type::CAPTION))
-                        .text_color(c.text_faint)
-                        .child("The log view itself is ready: see Spike lab › Log stress test."),
-                )
-                .into_any_element()
+            self.logs_panel(container, cx)
         };
         div()
             .flex_1()
@@ -1055,9 +1276,38 @@ impl Workspace {
                 div()
                     .px(px(Spacing::LG))
                     .pt(px(Spacing::LG))
-                    .text_size(px(Type::TITLE + 1.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(container.name.clone()),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(Spacing::MD))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(Type::TITLE + 1.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(container.name.clone()),
+                    )
+                    .child(Self::container_actions(container, snapshot)),
+            )
+            .when_some(
+                snapshot
+                    .action_error
+                    .as_ref()
+                    .filter(|(id, _)| *id == container.id)
+                    .map(|(_, message)| message.clone()),
+                |el, message| {
+                    el.child(
+                        label("action-error", format!("Could not complete: {message}"))
+                            .role(Role::Alert)
+                            .mx(px(Spacing::LG))
+                            .mt(px(Spacing::SM))
+                            .px(px(Spacing::MD))
+                            .py(px(Spacing::SM))
+                            .rounded(px(Radius::MD))
+                            .bg(c.danger.opacity(0.1))
+                            .text_color(c.danger),
+                    )
+                },
             )
             .child(tabs)
             .child(body)
@@ -1318,6 +1568,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.sync_logs(cx);
         let theme = Theme::get(cx).clone();
         let snapshot = Shared::get(cx).snapshot.clone();
         let page = match self.page {
