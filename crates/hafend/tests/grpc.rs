@@ -95,6 +95,34 @@ async fn serves_get_info_and_cleans_up() {
     assert!(!docker_socket.exists(), "Docker API socket was not removed");
 }
 
+/// The desktop stays connected while the user stops the engine from a terminal.
+#[tokio::test]
+async fn shutdown_with_an_open_event_stream() {
+    let socket = socket_path("live-events");
+    let daemon = hafend(&socket)
+        .arg("--no-vm")
+        .spawn()
+        .expect("start hafend");
+    let client = connect(&socket).await;
+    let mut stream = client
+        .events()
+        .subscribe(SubscribeEventsRequest::default())
+        .await
+        .expect("Subscribe")
+        .into_inner();
+
+    terminate(daemon, &socket).await;
+    assert!(!socket.exists());
+    assert!(!socket.with_extension("docker.sock").exists());
+    assert!(
+        stream
+            .message()
+            .await
+            .expect("clean end of stream")
+            .is_none()
+    );
+}
+
 /// `EventService.Subscribe` streams until `until_unix_nano` and checks its window.
 #[tokio::test]
 async fn streams_events_until_the_window_ends() {
