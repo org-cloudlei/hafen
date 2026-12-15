@@ -209,7 +209,7 @@ impl<'a> Endpoint<'a> {
             [
                 "containers",
                 id,
-                action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update"),
+                action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update" | "rename"),
             ] if !id.is_empty() => Self::ContainerAction(id, action),
             [
                 "containers",
@@ -542,6 +542,18 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             "stop" => self.containers.stop(id, timeout()?, signal).await?,
             "restart" => self.containers.restart(id, timeout()?, signal).await?,
             "kill" => self.containers.kill(id, signal).await?,
+            "rename" => {
+                // The old name stays reserved during the guest DNS update. Finish the
+                // rename or its rollback even if the HTTP client disconnects meanwhile.
+                let containers = Arc::clone(&self.containers);
+                let id = id.to_owned();
+                let name = query.get("name").unwrap_or_default().to_owned();
+                tokio::spawn(async move { containers.rename(&id, &name).await })
+                    .await
+                    .map_err(|error| {
+                        containers::Error::Internal(format!("rename failed: {error}"))
+                    })??;
+            }
             "update" => {
                 let body: containers::config::UpdateBody = if request.body.is_empty() {
                     containers::config::UpdateBody::default()

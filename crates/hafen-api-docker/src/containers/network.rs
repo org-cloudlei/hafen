@@ -257,7 +257,7 @@ pub(crate) fn plan(
 /// The names a container answers to on a user network: its name, aliases, short ID and
 /// hostname (Moby's `buildEndpointDNSNames`).
 pub(crate) fn dns_names(record: &Record, aliases: &[String]) -> Vec<String> {
-    let mut names = vec![record.name.trim_start_matches('/').to_owned()];
+    let mut names = vec![record.name.bare()];
     names.extend(aliases.iter().cloned());
     names.push(record.id[..names::SHORT_ID_LEN].to_owned());
     if !record.config.hostname.is_empty() {
@@ -495,7 +495,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 match self.networks.allocate(
                     &attachment.network_id,
                     &record.id,
-                    &record.name,
+                    &record.name.get(),
                     attachment.ipv4,
                     attachment.mac_address.as_deref(),
                 ) {
@@ -618,6 +618,66 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         self.release(id, &active.interfaces);
     }
 
+    /// Gives a running container's interfaces the DNS names of its current name (after
+    /// `rename`, as Moby's `UpdateDNSNames`) and shows the name on its networks' endpoints. The
+    /// caller holds the container's operation lock. Without interfaces nothing changes.
+    pub(super) async fn rename_network(&self, container: &Container) -> Result<(), Error> {
+        let _ops = self.net_ops.lock().await;
+        let state = container.net_state();
+        let Some(mut active) = state.active.clone() else {
+            return Ok(());
+        };
+        let record = &container.record;
+        let mut changed = false;
+        for interface in &mut active.interfaces {
+            record
+                .name
+                .bare()
+                .clone_into(&mut interface.endpoint.container_name);
+            if interface.dns_names.is_empty() {
+                continue;
+            }
+            let aliases = state
+                .attachments
+                .iter()
+                .find(|a| a.network_id == interface.endpoint.network_id)
+                .map_or(&[][..], |a| a.aliases.as_slice());
+            let names = dns_names(record, aliases);
+            if names != interface.dns_names {
+                interface.dns_names = names;
+                changed = true;
+            }
+        }
+        if changed {
+            let uplink = self.uplink().await;
+            self.apply(record, &state, &mut active, &uplink, false)
+                .await?;
+        }
+        self.networks
+            .rename_endpoints(container.id(), &record.name.get());
+        container.net_mut().active = Some(active);
+        Ok(())
+    }
+
+    /// Pushes the running container's current interfaces to the driver again (after a failed
+    /// rename was rolled back). Failures are only logged.
+    pub(super) async fn reapply_network(&self, container: &Container) {
+        let _ops = self.net_ops.lock().await;
+        let state = container.net_state();
+        let Some(mut active) = state.active.clone() else {
+            return;
+        };
+        let uplink = self.uplink().await;
+        if let Err(error) = self
+            .apply(&container.record, &state, &mut active, &uplink, false)
+            .await
+        {
+            tracing::warn!(container = %container.id(), %error, "cannot restore the sandbox");
+        }
+        self.networks
+            .rename_endpoints(container.id(), &container.record.name.get());
+    }
+
     /// `POST /networks/{id}/connect`.
     pub async fn connect(
         &self,
@@ -637,7 +697,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     .to_owned(),
             ));
         }
-        let name = container.record.name.trim_start_matches('/');
+        let name = container.record.name.bare();
         if state.attachments.iter().any(|a| a.network_id == network.id) {
             return Err(Error::Forbidden(format!(
                 "endpoint with name {name} already exists in network {}",
@@ -651,7 +711,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             let endpoint = self.networks.allocate(
                 &network.id,
                 container.id(),
-                &container.record.name,
+                &container.record.name.get(),
                 attachment.ipv4,
                 attachment.mac_address.as_deref(),
             )?;

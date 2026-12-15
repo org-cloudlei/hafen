@@ -710,3 +710,77 @@ async fn networks_and_container_attachments_survive_a_restart() {
         ["app", "bridge", "host", "none"]
     );
 }
+
+/// `docker rename` is stored (the name survives a restart, the old one is free) and published
+/// as Moby's `rename` event with `oldName`.
+#[tokio::test]
+async fn renames_are_stored_and_published() {
+    let dir = ScratchDir::new();
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let api = daemon(&dir, &store, &FakeRuntime::default());
+    let id = run(&api, "web", &["sleep", "60"]).await;
+    let (_, mut subscription) = api
+        .events()
+        .subscribe(EventFilter::default(), Window::default());
+    let (status, body) = post(&api, "/containers/web/rename?name=api").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let events = drain(&mut subscription).await;
+    assert_eq!(actions(&events), ["rename"]);
+    assert_eq!(events[0].actor_id, id);
+    assert_eq!(events[0].attributes["name"], "api");
+    assert_eq!(events[0].attributes["oldName"], "/web");
+    assert_eq!(events[0].attributes["image"], "alpine");
+    assert_eq!(
+        store.container(&id).expect("read").expect("stored").name,
+        "/api"
+    );
+    drop(api);
+
+    let api = daemon(&dir, &store, &FakeRuntime::default());
+    assert_eq!(list_all(&api).await, pairs(&[("/api", "exited")]));
+    assert_eq!(inspect(&api, "api").await["Id"], id);
+    create(&api, "web", json!({"Image": "alpine"})).await;
+    let (status, _) = post(&api, "/containers/api/start").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// If the store refuses the new name, the container keeps its old one, in memory and stored.
+#[tokio::test]
+async fn a_rename_the_store_refuses_is_rolled_back() {
+    let dir = ScratchDir::new();
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    // A row the daemon cannot read still holds its name in the database.
+    store
+        .put_container(&ContainerRow {
+            id: "a".repeat(64),
+            name: "/broken".to_owned(),
+            created_nanos: 0,
+            config: "{}".to_owned(),
+            state: "{}".to_owned(),
+        })
+        .expect("put");
+    let api = daemon(&dir, &store, &FakeRuntime::default());
+    let id = create(&api, "web", json!({"Image": "alpine"})).await;
+    let (_, mut subscription) = api
+        .events()
+        .subscribe(EventFilter::default(), Window::default());
+    let (status, body) = post(&api, "/containers/web/rename?name=broken").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(actions(&drain(&mut subscription).await), Vec::<&str>::new());
+    assert_eq!(inspect(&api, "web").await["Id"], id);
+    assert_eq!(list_all(&api).await, pairs(&[("/web", "created")]));
+    assert_eq!(
+        store.container(&id).expect("read").expect("stored").name,
+        "/web"
+    );
+    // Neither name is left reserved by the failed attempt.
+    let (status, body) = call(
+        &api,
+        ApiRequest::new(Method::POST, "/containers/create?name=web")
+            .json(&json!({"Image": "alpine"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = post(&api, "/containers/web/rename?name=api").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}

@@ -1428,3 +1428,180 @@ async fn a_lost_task_is_not_restarted_until_boot() {
         assert!(!h.runtime.has_task(id));
     }
 }
+
+/// `docker rename` of a running container (Moby's `TestStartAttachWithRename`,
+/// `TestRenameRunningContainerAndReuse`): the ID, process, waiters, exec instances and logs stay;
+/// the old name is free at once.
+#[tokio::test(start_paused = true)]
+async fn rename_keeps_the_running_container() {
+    let h = harness();
+    let id = h.run("before", &["ignore-term"]).await;
+    let (status, exec) = h
+        .call(
+            ApiRequest::new(Method::POST, "/containers/before/exec")
+                .json(&json!({"Cmd": ["true"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{exec}");
+    // A waiter subscribed under the old name sees the exit under the new one.
+    let waiter = {
+        let response = h
+            .api
+            .handle(ApiRequest::new(Method::POST, "/containers/before/wait"))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::spawn(response.into_body().collect())
+    };
+
+    let (status, body) = h.post("/containers/before/rename?name=after").await;
+    assert_eq!((status, body), (StatusCode::NO_CONTENT, Value::Null));
+    let inspect = h.inspect("after").await;
+    assert_eq!(inspect["Id"], id);
+    assert_eq!(inspect["Name"], "/after");
+    assert_eq!(inspect["State"]["Status"], "running");
+    assert!(h.runtime.has_task(&id), "the process keeps running");
+    let (status, body) = h.get("/containers/before/json").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(message(&body), "No such container: before");
+    assert_eq!(h.names("").await, ["/after"]);
+    assert_eq!(h.names("?filters={\"name\":[\"after\"]}").await, ["/after"]);
+    assert_eq!(
+        h.names("?filters={\"name\":[\"before\"]}").await,
+        Vec::<String>::new()
+    );
+    let exec_id = exec["Id"].as_str().expect("Id");
+    let (status, exec) = h.get(&format!("/exec/{exec_id}/json")).await;
+    assert_eq!(status, StatusCode::OK, "{exec}");
+    assert_eq!(exec["ContainerID"], id);
+    let (status, _) = h.get("/containers/after/logs?stdout=1").await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The old name can be used again right away.
+    let reuse = h.create("before", json!({"Image": "alpine"})).await;
+    assert_ne!(reuse, id);
+
+    // `docker stop --time=2 after`: the process ignores SIGTERM and is killed.
+    assert_eq!(
+        h.post("/containers/after/stop?t=2").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let collected = waiter.await.expect("task").expect("body");
+    let result: Value = serde_json::from_slice(&collected.to_bytes()).expect("JSON");
+    assert_eq!(result, json!({"StatusCode": 137}));
+    assert_eq!(h.inspect(&id).await["State"]["ExitCode"], 137);
+}
+
+/// A client can disconnect after the new name is reserved but before DNS is updated.
+#[tokio::test]
+async fn dropping_a_rename_request_does_not_leave_both_names_reserved() {
+    let h = harness();
+    let id = h.create("before", json!({"Image": "alpine"})).await;
+    let containers = &h.api.containers;
+    let container = containers.get(&id).unwrap();
+    let network = containers.net_ops.lock().await;
+    tokio::select! {
+        _ = h.post("/containers/before/rename?name=after") => panic!("network is locked"),
+        () = async {
+            while containers.get("after").is_err() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+        () = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("name not reserved"),
+    }
+    // The request is gone. Let the operation finish before inspecting the index.
+    drop(network);
+    let _operation = container.ops.lock().await;
+    assert!(containers.get("before").is_err());
+    assert_eq!(containers.get("after").unwrap().id(), id);
+}
+
+/// Moby's checks and messages; a failed rename changes nothing.
+#[tokio::test]
+async fn rename_errors_keep_the_old_name() {
+    let h = harness();
+    let web = h.create("web", json!({"Image": "alpine"})).await;
+    let db = h.create("db", json!({"Image": "alpine"})).await;
+    let cases = [
+        (
+            "/containers/web/rename",
+            StatusCode::BAD_REQUEST,
+            "Neither old nor new names may be empty".to_owned(),
+        ),
+        (
+            "/containers/web/rename?name=",
+            StatusCode::BAD_REQUEST,
+            "Neither old nor new names may be empty".to_owned(),
+        ),
+        (
+            "/containers/web/rename?name=web",
+            StatusCode::BAD_REQUEST,
+            "Renaming a container with the same name as its current name".to_owned(),
+        ),
+        (
+            &*format!("/containers/{}/rename?name=/web", &web[..12]),
+            StatusCode::BAD_REQUEST,
+            "Renaming a container with the same name as its current name".to_owned(),
+        ),
+        (
+            "/containers/web/rename?name=new:invalid",
+            StatusCode::BAD_REQUEST,
+            "Invalid container name (/new:invalid), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"
+                .to_owned(),
+        ),
+        (
+            "/containers/web/rename?name=x",
+            StatusCode::BAD_REQUEST,
+            "Invalid container name (/x), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed".to_owned(),
+        ),
+        (
+            "/containers/web/rename?name=db",
+            StatusCode::CONFLICT,
+            format!(
+                "Error when allocating new name: Conflict. The container name \"/db\" is already \
+                 in use by container \"{db}\". You have to remove (or rename) that container to \
+                 be able to reuse that name."
+            ),
+        ),
+        (
+            "/containers/nothing/rename?name=other",
+            StatusCode::NOT_FOUND,
+            "No such container: nothing".to_owned(),
+        ),
+    ];
+    for (target, status, text) in cases {
+        let (got, body) = h.post(target).await;
+        assert_eq!(got, status, "{target}: {body}");
+        assert_eq!(message(&body), text, "{target}");
+    }
+    let mut names = h.names("?all=1").await;
+    names.sort();
+    assert_eq!(names, ["/db", "/web"]);
+    assert_eq!(h.inspect("web").await["Id"], web);
+
+    // A leading `/` is accepted; renaming twice works (moby#47186); a stopped container too.
+    for (from, to) in [("web", "/c1"), ("c1", "c2")] {
+        let (status, body) = h
+            .post(&format!("/containers/{from}/rename?name={to}"))
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    assert_eq!(h.inspect("c2").await["Id"], web);
+    let mut names = h.names("?all=1").await;
+    names.sort();
+    assert_eq!(names, ["/c2", "/db"]);
+    for free in ["web", "c1"] {
+        h.create(free, json!({"Image": "alpine"})).await;
+    }
+    assert_eq!(
+        h.post("/containers/c2/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        h.delete("/containers/c2?force=1").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        h.post("/containers/c2/rename?name=c3").await.0,
+        StatusCode::NOT_FOUND
+    );
+}

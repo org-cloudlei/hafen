@@ -207,6 +207,16 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Renames a container (`docker rename`); returns whether it exists. Fails if another
+    /// container has the name.
+    pub fn set_container_name(&self, id: &str, name: &str) -> Result<bool, StoreError> {
+        let changed = self.connection().execute(
+            "UPDATE containers SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Deletes a container; returns whether it existed.
     pub fn delete_container(&self, id: &str) -> Result<bool, StoreError> {
         let changed = self
@@ -376,6 +386,19 @@ mod tests {
             .put_container(&row("b", "/web", 2))
             .expect_err("duplicate name");
         assert!(error.to_string().contains("UNIQUE"), "{error}");
+        store
+            .put_container(&row("b", "/db", 2))
+            .expect("put another");
+        let error = store
+            .set_container_name("b", "/web")
+            .expect_err("rename to a taken name");
+        assert!(error.to_string().contains("UNIQUE"), "{error}");
+        assert!(store.set_container_name("b", "/api").expect("rename"));
+        assert!(!store.set_container_name("c", "/x").expect("rename missing"));
+        assert_eq!(
+            store.containers().expect("list"),
+            [row("a", "/web", 1), row("b", "/api", 2)]
+        );
     }
 
     #[test]

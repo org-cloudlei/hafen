@@ -139,6 +139,14 @@ fn requested_name(name: Option<&str>) -> Result<Option<String>, Error> {
     Ok(Some(format!("/{bare}")))
 }
 
+/// Moby's `nameConflictError`.
+fn name_conflict(name: &str, owner: &str) -> Error {
+    Error::Conflict(format!(
+        "Conflict. The container name \"{name}\" is already in use by container \"{owner}\". \
+         You have to remove (or rename) that container to be able to reuse that name."
+    ))
+}
+
 fn internal(error: &std::io::Error) -> Error {
     Error::Internal(error.to_string())
 }
@@ -255,13 +263,44 @@ impl State {
     }
 }
 
-/// The fixed part of a container (its configuration can change only through `rename`/`update`,
-/// which are not served yet).
+/// A container's name, with the leading `/` as Docker reports names. `rename` changes it while
+/// the container lives; clones of a [`Record`] share it.
+#[derive(Debug, Clone)]
+pub(crate) struct Name(Arc<Mutex<String>>);
+
+impl Name {
+    pub(crate) fn new(name: String) -> Self {
+        Self(Arc::new(Mutex::new(name)))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The current name, with the leading `/`.
+    pub(crate) fn get(&self) -> String {
+        self.lock().clone()
+    }
+
+    /// The current name without the leading `/` (event attributes, DNS, network endpoints).
+    pub(crate) fn bare(&self) -> String {
+        self.lock().trim_start_matches('/').to_owned()
+    }
+
+    /// Changes the name; only under the index lock, so lookups by name stay consistent.
+    fn set(&self, name: String) {
+        *self.lock() = name;
+    }
+}
+
+/// The fixed part of a container: only its name changes (`rename`; the restart policy that
+/// `update` changes lives in [`State`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Record {
     id: String,
-    /// With the leading `/`, as Docker reports names.
-    name: String,
+    name: Name,
     created: SystemTime,
     command: Command,
     config: Config,
@@ -565,7 +604,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     .clone()
                     .map(|path| (path, record.log_config)),
             );
-            index.names.insert(record.name.clone(), record.id.clone());
+            index.names.insert(record.name.get(), record.id.clone());
             index.by_id.insert(
                 record.id.clone(),
                 Arc::new(Container {
@@ -621,10 +660,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     fn emit(&self, record: &Record, action: &str, extra: &[(&str, String)]) {
         let mut attributes: BTreeMap<String, String> = record.config.labels.clone();
         attributes.insert("image".to_owned(), record.config.image.clone());
-        attributes.insert(
-            "name".to_owned(),
-            record.name.trim_start_matches('/').to_owned(),
-        );
+        attributes.insert("name".to_owned(), record.name.bare());
         for (key, value) in extra {
             attributes.insert((*key).to_owned(), value.clone());
         }
@@ -850,11 +886,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let mut index = self.index();
         if let Some(name) = name {
             if let Some(owner) = index.names.get(&name) {
-                return Err(Error::Conflict(format!(
-                    "Conflict. The container name \"{name}\" is already in use by container \
-                     \"{owner}\". You have to remove (or rename) that container to be able to \
-                     reuse that name."
-                )));
+                return Err(name_conflict(&name, owner));
             }
             index.names.insert(name.clone(), id.to_owned());
             return Ok(name);
@@ -979,7 +1011,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let state = State::new(host_config.restart_policy.clone());
         let record = Record {
             id: id.clone(),
-            name,
+            name: Name::new(name),
             created: SystemTime::now(),
             command,
             config,
@@ -1528,7 +1560,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 return Err(Error::Conflict(format!(
                     "cannot remove container \"{}\": container is {what}: stop the container \
                      before removing or force remove",
-                    container.record.name
+                    container.record.name.get()
                 )));
             }
             container.stopped_by_hand(true);
@@ -1571,7 +1603,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         {
             let mut index = self.index();
             index.by_id.remove(container.id());
-            index.names.remove(&container.record.name);
+            index.names.remove(&container.record.name.get());
         }
         self.execs()
             .retain(|_, exec| exec.container_id != container.id());
@@ -1620,6 +1652,94 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         self.update_state(&container, |state| state.restart_policy = policy);
         self.emit(&container.record, "update", &[]);
         Ok(Vec::new())
+    }
+
+    /// `POST /containers/{id}/rename` (Moby's `ContainerRename`): gives the container `new_name`
+    /// and frees its old name. The ID, state, process, logs, exec instances, mounts and
+    /// addresses stay; a running container's interfaces answer to the new name at once. Any
+    /// failure leaves the old name in place.
+    pub async fn rename(&self, reference: &str, new_name: &str) -> Result<(), Error> {
+        if reference.is_empty() || new_name.is_empty() {
+            return Err(Error::InvalidParameter(
+                "Neither old nor new names may be empty".to_owned(),
+            ));
+        }
+        let container = self.get(reference)?;
+        let _ops = container.ops.lock().await;
+        if container.state().removed {
+            return Err(Error::NoSuchContainer(reference.to_owned()));
+        }
+        let new_name = if new_name.starts_with('/') {
+            new_name.to_owned()
+        } else {
+            format!("/{new_name}")
+        };
+        let old_name = container.record.name.get();
+        if new_name == old_name {
+            return Err(Error::InvalidParameter(
+                "Renaming a container with the same name as its current name".to_owned(),
+            ));
+        }
+        if !names::is_valid_name(&new_name[1..]) {
+            return Err(Error::InvalidParameter(format!(
+                "Invalid container name ({new_name}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"
+            )));
+        }
+        self.reserve_rename(&container, &new_name)
+            .map_err(|error| match error {
+                Error::Conflict(message) => {
+                    Error::Conflict(format!("Error when allocating new name: {message}"))
+                }
+                other => other,
+            })?;
+        if let Err(error) = self.store.rename(container.id(), &new_name) {
+            self.end_rename(&container, &new_name, &old_name);
+            return Err(Error::Internal(format!(
+                "cannot store the new name of container {}: {error}",
+                container.id()
+            )));
+        }
+        if let Err(error) = self.rename_network(&container).await {
+            self.end_rename(&container, &new_name, &old_name);
+            if let Err(error) = self.store.rename(container.id(), &old_name) {
+                tracing::error!(container = %container.id(), %error, "cannot store the old name again");
+            }
+            self.reapply_network(&container).await;
+            return Err(error);
+        }
+        self.end_rename(&container, &old_name, &new_name);
+        tracing::info!(container = %container.id(), old = %old_name, new = %new_name, "renamed");
+        self.emit(&container.record, "rename", &[("oldName", old_name)]);
+        Ok(())
+    }
+
+    /// Reserves `name` for `container` and makes it the container's name, in one step under the
+    /// index lock; its old name stays reserved for it until [`Self::end_rename`]. Fails with a
+    /// conflict if another container has `name`.
+    fn reserve_rename(&self, container: &Container, name: &str) -> Result<(), Error> {
+        let mut index = self.index();
+        if let Some(owner) = index.names.get(name) {
+            return Err(name_conflict(name, owner));
+        }
+        index
+            .names
+            .insert(name.to_owned(), container.id().to_owned());
+        container.record.name.set(name.to_owned());
+        Ok(())
+    }
+
+    /// Ends a rename that [`Self::reserve_rename`] began: frees `release` and leaves the
+    /// container named `keep` (the new name on success, the old one to roll back).
+    fn end_rename(&self, container: &Container, release: &str, keep: &str) {
+        let mut index = self.index();
+        if index
+            .names
+            .get(release)
+            .is_some_and(|owner| owner == container.id())
+        {
+            index.names.remove(release);
+        }
+        container.record.name.set(keep.to_owned());
     }
 
     /// Starts the containers that their restart policy brings back once the runtime is up again
