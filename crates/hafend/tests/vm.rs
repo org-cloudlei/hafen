@@ -495,32 +495,17 @@ fn docker_request(
 
     let mut stream = std::os::unix::net::UnixStream::connect(socket).expect("connect Docker API");
     let (content_type, body) = body.unwrap_or(("text/plain", b""));
-    // With a body, wait for `100 Continue` first, as curl and the Docker CLI do.
-    let expect = if body.is_empty() {
-        ""
-    } else {
-        "Expect: 100-continue\r\n"
-    };
-    write!(
-        stream,
+    // Head and body in one write (#133): the server must not depend on how they arrive.
+    let mut request = format!(
         "{method} {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\
-         Content-Type: {content_type}\r\nContent-Length: {}\r\n{expect}\r\n",
+         Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     )
-    .expect("write head");
+    .into_bytes();
+    request.extend_from_slice(body);
+    stream.write_all(&request).expect("write request");
     let mut raw = Vec::new();
     let mut buf = vec![0; 64 << 10];
-    if !body.is_empty() {
-        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = stream.read(&mut buf).expect("read 100 Continue");
-            assert!(n > 0, "{method} {path}: no 100 Continue");
-            raw.extend_from_slice(&buf[..n]);
-        }
-        if raw.starts_with(b"HTTP/1.1 100") {
-            raw.clear();
-            stream.write_all(body).expect("write body");
-        }
-    }
     // Read until the response is complete rather than until EOF: the server may keep the
     // connection open while it drains the rest of a request body it did not need.
     let end = loop {
