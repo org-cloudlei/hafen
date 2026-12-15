@@ -12,7 +12,8 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 hafen-containerd.workspace = true
-hafen-core.workspace = true
+# `state`: containers are kept in its SQLite store.
+hafen-core = { workspace = true, features = ["state"] }
 # Messages and chunk framing of the guest's stdio port (`containerd::stdio`).
 hafen-guest-api.workspace = true
 # HTTP/1.1 server; hyper is in the graph through tonic already, these only enable features.

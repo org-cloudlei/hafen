@@ -1,5 +1,9 @@
-//! The image endpoints as HTTP: requests to [`ImageStore`] calls, results to Docker's responses.
+//! The image endpoints as HTTP: requests to [`ImageStore`] calls, results to Docker's responses,
+//! and Docker's image events (`pull`, `load`, `tag`, `untag`, `delete`) for what succeeded.
 
+use std::collections::BTreeMap;
+
+use hafen_core::events::{Event, EventBus, EventType};
 use hyper::body::Bytes;
 use hyper::header::{self, HeaderValue};
 use hyper::{Response, StatusCode};
@@ -18,11 +22,47 @@ fn image_error(error: &ImageError) -> ApiResponse {
     error_response(error.status(), error.to_string())
 }
 
+/// What a streamed request publishes once it succeeded.
+#[derive(Debug, Clone)]
+enum Done {
+    /// `pull` of this reference (familiar form).
+    Pull(String),
+    /// `load` of every image a `Loaded image` message names.
+    Load,
+}
+
+/// An image event; `name` and the image's labels are its attributes, as Moby sends them.
+fn image_event(action: &str, id: &str, name: &str, labels: BTreeMap<String, String>) -> Event {
+    let mut attributes = labels;
+    attributes.insert("name".to_owned(), name.to_owned());
+    Event::now(EventType::Image, action, id, attributes)
+}
+
+/// The ID and labels of image `name`, for the events of a change to it.
+async fn identify<I: ImageStore>(
+    store: &I,
+    name: &str,
+) -> Option<(String, BTreeMap<String, String>)> {
+    let image = store.inspect(name).await.ok()?;
+    let labels = image
+        .config
+        .get("Labels")
+        .and_then(serde_json::Value::as_object)
+        .map_or_else(BTreeMap::new, |labels| {
+            labels
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect()
+        });
+    Some((image.id, labels))
+}
+
 /// Answers one image request.
 pub(crate) async fn handle<I: ImageStore>(
     store: &I,
     route: Route<'_>,
     request: &ApiRequest,
+    events: &EventBus,
 ) -> ApiResponse {
     let query = Query::parse(request.query.as_deref());
     let result = match route {
@@ -57,12 +97,15 @@ pub(crate) async fn handle<I: ImageStore>(
                     String::from_utf8_lossy(value.as_bytes()).into_owned()
                 });
             match PullRequest::from_query(query.pairs(), &auth) {
-                Ok(pull) => Ok(streamed(store.pull(pull)).await),
+                Ok(pull) => {
+                    let done = Done::Pull(pull.reference.familiar());
+                    Ok(streamed(store.pull(pull), events.clone(), done).await)
+                }
                 Err(error) => Err(error),
             }
         }
         Route::Load => match request.upload.as_ref().and_then(super::Upload::take) {
-            Some(archive) => Ok(streamed(store.load(archive)).await),
+            Some(archive) => Ok(streamed(store.load(archive), events.clone(), Done::Load).await),
             None => Err(ImageError::InvalidArgument(
                 "the request has no archive".into(),
             )),
@@ -75,16 +118,29 @@ pub(crate) async fn handle<I: ImageStore>(
             .inspect(name)
             .await
             .map(|image| json_response(StatusCode::OK, &image)),
-        Route::Remove(name) => store
-            .remove(name, query.bool("force"))
-            .await
-            .map(|items| json_response(StatusCode::OK, &delete_items(&items))),
+        Route::Remove(name) => {
+            let image = identify(store, name).await;
+            store.remove(name, query.bool("force")).await.map(|items| {
+                publish_removal(events, image, &items);
+                json_response(StatusCode::OK, &delete_items(&items))
+            })
+        }
         Route::Tag(name) => match tag_target(query.pairs()) {
-            Ok(target) => store.tag(name, target).await.map(|()| {
-                let mut response = Response::new(body::full(Bytes::new()));
-                *response.status_mut() = StatusCode::CREATED;
-                response
-            }),
+            Ok(target) => {
+                let new_name = target.familiar();
+                match store.tag(name, target).await {
+                    Ok(()) => {
+                        let (id, labels) = identify(store, &new_name)
+                            .await
+                            .unwrap_or_else(|| (name.to_owned(), BTreeMap::new()));
+                        events.publish(image_event("tag", &id, &new_name, labels));
+                        let mut response = Response::new(body::full(Bytes::new()));
+                        *response.status_mut() = StatusCode::CREATED;
+                        Ok(response)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             Err(error) => Err(error),
         },
     };
@@ -118,6 +174,34 @@ fn tar_response(mut chunks: SaveStream) -> ApiResponse {
     response
 }
 
+/// `untag` and `delete` events for what a removal did, in its order. `image` is what the name
+/// referred to before.
+fn publish_removal(
+    events: &EventBus,
+    image: Option<(String, BTreeMap<String, String>)>,
+    items: &[DeleteItem],
+) {
+    let deleted = items.iter().find_map(|item| match item {
+        DeleteItem::Deleted(id) => Some(id.clone()),
+        DeleteItem::Untagged(_) => None,
+    });
+    let (id, labels) = image.unwrap_or_else(|| (deleted.unwrap_or_default(), BTreeMap::new()));
+    for item in items {
+        let event = match item {
+            DeleteItem::Untagged(name) => image_event("untag", &id, name, labels.clone()),
+            DeleteItem::Deleted(deleted) => image_event("delete", deleted, deleted, labels.clone()),
+        };
+        events.publish(event);
+    }
+}
+
+/// The image a `Loaded image: …` (or `Loaded image ID: …`) message names.
+fn loaded_image(message: &JsonMessage) -> Option<&str> {
+    let text = message.stream.trim_end();
+    text.strip_prefix("Loaded image ID: ")
+        .or_else(|| text.strip_prefix("Loaded image: "))
+}
+
 /// `[{"Untagged": "…"}, {"Deleted": "…"}]`.
 fn delete_items(items: &[DeleteItem]) -> Vec<serde_json::Value> {
     items
@@ -131,8 +215,9 @@ fn delete_items(items: &[DeleteItem]) -> Vec<serde_json::Value> {
 
 /// The messages as a streamed `200` (`application/json`, one message per line), or an error
 /// status if the first message is an error. A later error ends the stream with an error
-/// message, as Moby does once the status line is out.
-async fn streamed(mut messages: PullStream) -> ApiResponse {
+/// message, as Moby does once the status line is out. The events of `done` are published once
+/// the stream ended without an error.
+async fn streamed(mut messages: PullStream, events: EventBus, done: Done) -> ApiResponse {
     let first = match messages.recv().await {
         Some(Ok(message)) => Some(message),
         Some(Err(error)) => return image_error(&error),
@@ -140,19 +225,39 @@ async fn streamed(mut messages: PullStream) -> ApiResponse {
     };
     let (sender, body) = body::stream(STREAM_BUFFER);
     tokio::spawn(async move {
-        if let Some(first) = first
-            && sender.send(Bytes::from(first.to_line())).await.is_err()
-        {
-            return;
+        let mut loaded = Vec::new();
+        let mut note = |message: &JsonMessage| {
+            if let Some(image) = loaded_image(message) {
+                loaded.push(image.to_owned());
+            }
+        };
+        if let Some(first) = first {
+            note(&first);
+            if sender.send(Bytes::from(first.to_line())).await.is_err() {
+                return;
+            }
         }
         while let Some(message) = messages.recv().await {
             let (line, last) = match message {
-                Ok(message) => (message.to_line(), false),
+                Ok(message) => {
+                    note(&message);
+                    (message.to_line(), false)
+                }
                 Err(error) => (JsonMessage::error(error.to_string()).to_line(), true),
             };
             // A failed send means the client is gone; dropping `messages` stops the producer.
             if sender.send(Bytes::from(line)).await.is_err() || last {
                 return;
+            }
+        }
+        match done {
+            Done::Pull(reference) => {
+                events.publish(image_event("pull", &reference, &reference, BTreeMap::new()));
+            }
+            Done::Load => {
+                for image in loaded {
+                    events.publish(image_event("load", &image, &image, BTreeMap::new()));
+                }
             }
         }
     });
@@ -189,7 +294,7 @@ mod tests {
             .send(Err(ImageError::NotFound("pull access denied".into())))
             .await
             .expect("open");
-        let (status, body) = text(streamed(receiver).await).await;
+        let (status, body) = text(streamed(receiver, EventBus::new(), Done::Load).await).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body, "{\"message\":\"pull access denied\"}\n");
     }
@@ -210,8 +315,19 @@ mod tests {
             .await
             .expect("open");
         drop(sender);
-        let (status, body) = text(streamed(receiver).await).await;
+        let bus = EventBus::new();
+        let (_, mut subscription) = bus.subscribe(
+            hafen_core::events::EventFilter::default(),
+            hafen_core::events::Window::default(),
+        );
+        let (status, body) =
+            text(streamed(receiver, bus.clone(), Done::Pull("a".into())).await).await;
         assert_eq!(status, StatusCode::OK);
+        drop(bus);
+        assert!(
+            subscription.next().await.is_none(),
+            "no pull event after an error"
+        );
         assert_eq!(
             body,
             "{\"status\":\"a\"}\r\n{\"errorDetail\":{\"message\":\"broke\"},\"error\":\"broke\"}\r\n"
@@ -241,6 +357,65 @@ mod tests {
         assert_eq!(
             collected.err().map(|e| e.to_string()).as_deref(),
             Some("gone")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_stream_publishes_its_events() {
+        let (sender, receiver) = mpsc::channel(4);
+        sender
+            .send(Ok(JsonMessage::stream("Loaded image: alpine:latest\n")))
+            .await
+            .expect("open");
+        sender
+            .send(Ok(JsonMessage::stream("Loaded image ID: sha256:1\n")))
+            .await
+            .expect("open");
+        drop(sender);
+        let bus = EventBus::new();
+        let (_, mut subscription) = bus.subscribe(
+            hafen_core::events::EventFilter::default(),
+            hafen_core::events::Window::default(),
+        );
+        let (status, _) = text(streamed(receiver, bus, Done::Load).await).await;
+        assert_eq!(status, StatusCode::OK);
+        for expected in ["alpine:latest", "sha256:1"] {
+            let event = subscription.next().await.expect("load event");
+            assert_eq!(
+                (event.action.as_str(), event.actor_id.as_str()),
+                ("load", expected)
+            );
+            assert_eq!(event.attributes["name"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn removals_publish_untag_and_delete() {
+        let bus = EventBus::new();
+        let (_, mut subscription) = bus.subscribe(
+            hafen_core::events::EventFilter::default(),
+            hafen_core::events::Window::default(),
+        );
+        let labels = BTreeMap::from([("team".to_owned(), "infra".to_owned())]);
+        publish_removal(
+            &bus,
+            Some(("sha256:1".into(), labels)),
+            &[
+                DeleteItem::Untagged("alpine:latest".into()),
+                DeleteItem::Deleted("sha256:1".into()),
+            ],
+        );
+        let untag = subscription.next().await.expect("untag");
+        assert_eq!(
+            (untag.action.as_str(), untag.actor_id.as_str()),
+            ("untag", "sha256:1")
+        );
+        assert_eq!(untag.attributes["name"], "alpine:latest");
+        assert_eq!(untag.attributes["team"], "infra");
+        let delete = subscription.next().await.expect("delete");
+        assert_eq!(
+            (delete.action.as_str(), delete.actor_id.as_str()),
+            ("delete", "sha256:1")
         );
     }
 

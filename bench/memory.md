@@ -225,3 +225,25 @@ KiB:
 Within the range of #41 and #113 with the default share; other sessions were building under
 `/Users` during the runs, and the spread again follows the file change bridge's CPU time (the
 quietest run, 3616 KiB at 60 ms, matches the quiet runs before).
+
+## State database and event bus (#45)
+
+`hafend` now keeps containers in a SQLite database in WAL mode (`rusqlite` with bundled SQLite,
+256 KiB page cache) and runs an event bus (a broadcast channel plus the last 256 events). Both
+are idle without subscribers: SQLite has no background thread, and the bus holds no timers.
+Release build of the branch rebased on `3b6084f`, with its rootfs (`2811c42b…`), kernel
+(`514b44c0…`) and data disk template via `HAFEN_KERNEL`/`HAFEN_ROOTFS`/`HAFEN_DATA_TEMPLATE`,
+default configuration (`/Users` shared, bridge on, data disk), private `--state`, 60 s idle,
+3 runs each. KiB:
+
+| VM | phys_footprint | Peak | RSS | CPU in 60 s | Wakeups | Threads |
+|---|---|---|---|---|---|---|
+| running | 4032, 4480, 6240 | 13 312–19 136 | 26 272–33 952 | 40, 160, 380 ms | 0 | 5 |
+| `--no-vm` | 2256 (2240–2288) | 2320 | 12 352 | 0 ms | 0 | 1 |
+
+Without the VM, where nothing else disturbs the measurement, the database and the bus cost about
+350 KiB of footprint (1904 KiB in the #37 measurement): the open connection, its page cache and
+the WAL index mapping. RSS grows by about 2.5 MiB of clean code pages (SQLite's code). With the
+VM, the runs spread with the file change bridge's CPU time again (other sessions were building
+under `/Users`); the quietest run (4032 KiB at 40 ms) is about 300 KiB above the quietest #41
+runs, the same difference as without the VM. Still far below the 15 MB target.

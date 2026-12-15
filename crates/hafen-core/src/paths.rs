@@ -13,6 +13,8 @@ pub const DOCKER_SOCKET_ENV: &str = "HAFEN_DOCKER_SOCKET";
 
 /// Environment variable that overrides the containers directory (tests, multiple instances).
 pub const CONTAINERS_DIR_ENV: &str = "HAFEN_CONTAINERS_DIR";
+/// Environment variable that overrides the state database path (tests, multiple instances).
+pub const STATE_ENV: &str = "HAFEN_STATE";
 
 /// Maximum length of a Unix socket path on macOS (`sun_path`), including the NUL byte.
 pub const MAX_SOCKET_PATH: usize = 104;
@@ -96,6 +98,16 @@ pub fn data_template_path() -> Option<PathBuf> {
 #[must_use]
 pub fn console_log_path() -> Option<PathBuf> {
     vm_dir().map(|d| d.join("console.log"))
+}
+
+/// Path of `hafend`'s state database (SQLite, WAL): `$HAFEN_STATE` or
+/// `~/.hafen/state/hafen.db`. SQLite keeps its `-wal` and `-shm` files next to it.
+#[must_use]
+pub fn state_db_path() -> Option<PathBuf> {
+    match std::env::var_os(STATE_ENV) {
+        Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
+        _ => home_dir().map(|h| h.join("state").join("hafen.db")),
+    }
 }
 
 #[cfg(test)]

@@ -7,7 +7,10 @@
 //! pools ([`ipam`]). Containers get their addresses when they start and give them back when
 //! they stop, so a network's endpoints are its running containers.
 //!
-//! State is kept in memory, like the containers' (persistence: #45).
+//! State is kept in memory and every network written through to a [`NetworkStore`] (`hafend`:
+//! the state database), from which [`Networks::load`] reads them again; the predefined networks
+//! keep their IDs across restarts, as in Docker. Endpoints are not stored: a container gets its
+//! addresses again when it starts.
 
 pub mod driver;
 pub mod ipam;
@@ -15,10 +18,11 @@ pub mod ports;
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
-use serde::Deserialize;
+use hafen_core::state::NetworkRow;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use self::driver::BridgeSpec;
@@ -44,7 +48,7 @@ const DEFAULT_MTU: u32 = 1500;
 const MAX_IFNAME_LEN: usize = 15;
 
 /// A network driver, as `Driver` reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Driver {
     Bridge,
     Host,
@@ -63,7 +67,7 @@ impl Driver {
 }
 
 /// One IPAM configuration of a network, as configured or allocated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpamConfig {
     pub subnet: Ipv4Net,
     pub ip_range: Option<Ipv4Net>,
@@ -71,8 +75,8 @@ pub struct IpamConfig {
     pub aux: BTreeMap<String, Ipv4Addr>,
 }
 
-/// A network.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A network (also its document in the state database).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "mirrors Docker's network, whose flags are separate fields"
@@ -259,10 +263,45 @@ pub struct IpamConfigBody {
     pub auxiliary_addresses: BTreeMap<String, String>,
 }
 
+/// Persistent storage of networks. The methods block briefly (a local SQLite write).
+pub trait NetworkStore: Send + Sync + 'static {
+    /// Every stored network.
+    fn load(&self) -> Result<Vec<NetworkRow>, String>;
+
+    /// Stores a network (or replaces it).
+    fn put(&self, row: &NetworkRow) -> Result<(), String>;
+
+    /// Forgets a network.
+    fn remove(&self, id: &str) -> Result<(), String>;
+}
+
+impl NetworkStore for hafen_core::state::Store {
+    fn load(&self) -> Result<Vec<NetworkRow>, String> {
+        self.networks().map_err(|e| e.to_string())
+    }
+
+    fn put(&self, row: &NetworkRow) -> Result<(), String> {
+        self.put_network(row).map_err(|e| e.to_string())
+    }
+
+    fn remove(&self, id: &str) -> Result<(), String> {
+        self.delete_network(id).map(drop).map_err(|e| e.to_string())
+    }
+}
+
 /// All networks of the daemon.
-#[derive(Debug)]
 pub struct Networks {
     store: Mutex<Store>,
+    /// Where networks are written through to; `None`: kept in memory only.
+    persist: Option<Arc<dyn NetworkStore>>,
+}
+
+impl std::fmt::Debug for Networks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Networks")
+            .field("store", &self.store)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Networks {
@@ -340,6 +379,114 @@ impl Networks {
                 ],
                 avoid: vec![VZ_NAT_SUBNET],
             }),
+            persist: None,
+        }
+    }
+
+    /// The networks in `persist`, kept there: the predefined ones with their stored IDs (stored
+    /// now if they are not yet), and the user's networks with their subnets. Rows that cannot be
+    /// read are logged and skipped.
+    pub fn load(persist: Arc<dyn NetworkStore>) -> Result<Self, String> {
+        let mut networks = Self::new();
+        let mut stored: Vec<Network> = Vec::new();
+        for row in persist.load()? {
+            match serde_json::from_str::<Network>(&row.config) {
+                Ok(network) if network.id == row.id && network.name == row.name => {
+                    stored.push(network);
+                }
+                Ok(_) => {
+                    tracing::error!(network = %row.id, "skipping a stored network whose ID or name does not match");
+                }
+                Err(error) => {
+                    tracing::error!(network = %row.id, %error, "skipping a stored network");
+                }
+            }
+        }
+        stored.sort_by_key(|network| network.created);
+        {
+            let store = networks
+                .store
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            for network in stored {
+                if let Some(entry) = store
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.network.name == network.name)
+                {
+                    if entry.network.predefined() {
+                        entry.network.id = network.id;
+                        entry.network.created = network.created;
+                    } else {
+                        tracing::error!(network = %network.name, "skipping a second stored network of this name");
+                    }
+                    continue;
+                }
+                let pool = match network.ipam.as_ref().map(|config| {
+                    Pool::new(
+                        config.subnet,
+                        config.gateway,
+                        config.ip_range,
+                        config.aux.values().copied(),
+                    )
+                }) {
+                    Some(Ok(pool)) => Some(pool),
+                    None => None,
+                    Some(Err(error)) => {
+                        tracing::error!(network = %network.name, %error, "skipping a stored network");
+                        continue;
+                    }
+                };
+                store.entries.push(Entry {
+                    network,
+                    pool,
+                    endpoints: BTreeMap::new(),
+                });
+            }
+        }
+        networks.persist = Some(persist);
+        let predefined: Vec<Network> = networks
+            .store()
+            .entries
+            .iter()
+            .filter(|entry| entry.network.predefined())
+            .map(|entry| entry.network.clone())
+            .collect();
+        for network in &predefined {
+            networks.save(network);
+        }
+        tracing::info!(
+            networks = networks.store().entries.len(),
+            "loaded the stored networks"
+        );
+        Ok(networks)
+    }
+
+    /// Writes `network` to the store, if there is one.
+    fn save(&self, network: &Network) {
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let row = serde_json::to_string(network)
+            .map_err(|error| error.to_string())
+            .and_then(|config| {
+                persist.put(&NetworkRow {
+                    id: network.id.clone(),
+                    name: network.name.clone(),
+                    config,
+                })
+            });
+        if let Err(error) = row {
+            tracing::warn!(network = %network.name, %error, "could not store the network");
+        }
+    }
+
+    /// Deletes `network` from the store, if there is one.
+    fn forget(&self, network: &Network) {
+        if let Some(persist) = &self.persist
+            && let Err(error) = persist.remove(&network.id)
+        {
+            tracing::warn!(network = %network.name, %error, "could not delete the stored network");
         }
     }
 
@@ -445,6 +592,7 @@ impl Networks {
             masquerade,
         };
         tracing::info!(network = %network.name, id = %id, subnet = %pool.subnet(), "network created");
+        self.save(&network);
         store.entries.push(Entry {
             network,
             pool: Some(pool),
@@ -471,6 +619,7 @@ impl Networks {
             )));
         }
         let entry = store.entries.remove(i);
+        self.forget(&entry.network);
         tracing::info!(network = %entry.network.name, "network removed");
         Ok(entry.network)
     }
@@ -501,11 +650,15 @@ impl Networks {
                     .iter()
                     .any(|f| label_matches(f, &network.labels));
             if prune {
-                removed.push(network.name.clone());
+                removed.push(network.clone());
             }
             !prune
         });
-        Ok(removed)
+        drop(store);
+        for network in &removed {
+            self.forget(network);
+        }
+        Ok(removed.into_iter().map(|network| network.name).collect())
     }
 
     /// Gives container `container_id` an address on network `network_id`: `address` if given
