@@ -57,11 +57,11 @@ prost-types = "0.14.6"
 protox = "0.10.0"
 # The daemon's state store (hafen-core `state`): SQLite compiled in (`bundled`), so every Mac runs
 # the same, tested version, independent of the one macOS ships.
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 # Guest only (hafen-init): TLS for registry connections the host asks for (`REGISTRY_PORT`,
 # `docker pull --all-tags`), verified against the guest's CA bundle. `ring` instead of the default
 # aws-lc-rs: no cmake or Go in the guest build, and ring is already what rustls is tested with on musl.
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
-rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 # `docker import` (hafen-api-docker): the host recompresses plain, xz and bzip2 root file system
 # tarballs to gzip as Moby does (pure Rust: flate2 with miniz_oxide, lzma-rust2, bzip2-rs).
 bzip2-rs = "0.1.2"

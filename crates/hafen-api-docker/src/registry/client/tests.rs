@@ -437,6 +437,53 @@ async fn redirects_to_another_origin_drop_credentials() {
 }
 
 #[tokio::test]
+async fn challenges_after_a_redirect_to_another_origin_get_no_credentials() {
+    // Whatever the redirect target asks for, even a token from the registry's own origin, the
+    // registry's credentials are not used to answer it.
+    for challenge in [
+        r#"Basic realm="cdn""#,
+        r#"Bearer realm="https://cdn.example/token",service="cdn""#,
+        r#"Bearer realm="https://r.example/token",service="r.example""#,
+    ] {
+        let fake = Fake::default()
+            .host("r.example", |seen| {
+                assert!(
+                    !seen.path.starts_with("/token"),
+                    "a token was fetched for the redirect target's challenge"
+                );
+                (
+                    307,
+                    vec![("location", "https://cdn.example/v2/a/tags/list".into())],
+                    String::new(),
+                )
+            })
+            .host("cdn.example", move |seen| {
+                assert_eq!(
+                    seen.authorization, None,
+                    "credentials leaked to the redirect target"
+                );
+                (
+                    401,
+                    vec![("www-authenticate", challenge.into())],
+                    String::new(),
+                )
+            });
+        let client = Client::new(&fake, &[]);
+        let error = client
+            .tags("r.example", "a", &user_password())
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(&error, RegistryError::Refused(m) if m.contains("cdn.example")),
+            "{challenge}: {error:?}"
+        );
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 2, "{challenge}: {seen:?}");
+        assert!(seen.iter().all(|s| s.authorization.is_none()), "{seen:?}");
+    }
+}
+
+#[tokio::test]
 async fn empty_and_null_tag_lists() {
     let fake = Fake::default().host("r.example", |_| ok_json(r#"{"name":"a","tags":null}"#));
     let client = Client::new(&fake, &[]);

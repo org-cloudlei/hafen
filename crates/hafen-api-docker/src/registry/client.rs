@@ -219,6 +219,14 @@ impl<'a> Client<'a> {
             let (final_url, response) = self
                 .get_following(&url, authorization.as_deref(), &origin)
                 .await?;
+            if response.status == StatusCode::UNAUTHORIZED && !final_url.same_origin(&origin) {
+                // A redirect target is not the registry: its challenge must never get the
+                // registry's credentials.
+                return Err(RegistryError::Refused(format!(
+                    "refusing to authenticate to {final_url}, where the registry {origin} \
+                     redirected the tag list of {repository}"
+                )));
+            }
             if response.status == StatusCode::UNAUTHORIZED && !challenged {
                 // Once per page: a token that expired between pages is renewed.
                 challenged = true;

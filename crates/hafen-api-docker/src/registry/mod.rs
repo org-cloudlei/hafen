@@ -17,7 +17,9 @@
 //!   challenge names, and only over HTTPS (plain HTTP only if that server is itself an
 //!   `--insecure-registry` or the registry's own origin);
 //! - pagination `Link`s must stay on the registry's origin; a redirect to another origin is
-//!   followed without credentials, and a redirect from HTTPS to HTTP is refused.
+//!   followed without credentials, and a redirect from HTTPS to HTTP is refused;
+//! - only the registry's own origin may challenge: a `401` from a redirect target is refused,
+//!   never answered with the registry's credentials or a token.
 
 mod client;
 pub mod headers;
