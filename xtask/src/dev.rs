@@ -69,16 +69,24 @@ fn listening(path: &Path) -> Result<bool> {
     }
 }
 
-fn open(socket: &Path) -> Result {
+/// Launch Services does not inherit the shell's environment. Pass the endpoints explicitly
+/// and never guess a custom daemon's second socket.
+fn launch_command(app: &Path, socket: &Path, docker: Option<&Path>, new: bool) -> Command {
     let mut command = Command::new("/usr/bin/open");
-    if env::var_os("HAFEN_SOCKET").is_some() {
+    if new {
         // A running app connected to another socket must keep its own connection.
         command.arg("-n");
     }
-    let status = command
-        .arg(root().join(APP))
-        .args(["--args", "--socket"])
-        .arg(socket)
+    command.arg(app).args(["--args", "--socket"]).arg(socket);
+    if let Some(path) = docker {
+        command.arg("--docker-socket").arg(path);
+    }
+    command
+}
+
+fn open(socket: &Path, docker: Option<&Path>) -> Result {
+    let new = env::var_os("HAFEN_SOCKET").is_some_and(|path| !path.is_empty());
+    let status = launch_command(&root().join(APP), socket, docker, new)
         .status()
         .map_err(|e| format!("opening Hafen.app: {e}"))?;
     if !status.success() {
@@ -87,17 +95,21 @@ fn open(socket: &Path) -> Result {
     Ok(())
 }
 
-fn open_when_ready(daemon: &mut Child, socket: &Path) -> Result {
+fn open_when_ready(daemon: &mut Child, socket: &Path, docker: &Path) -> Result {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(status) = daemon.try_wait().map_err(|e| e.to_string())? {
             return Err(format!("hafend exited during startup ({status})"));
         }
-        if listening(socket)? {
-            return open(socket);
+        if listening(socket)? && listening(docker)? {
+            return open(socket, Some(docker));
         }
         if Instant::now() >= deadline {
-            return Err(format!("hafend did not listen on {}", socket.display()));
+            return Err(format!(
+                "hafend did not open {} and {}",
+                socket.display(),
+                docker.display()
+            ));
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -142,7 +154,8 @@ pub(crate) fn start(args: &[String]) -> Result {
             "→ connecting to the existing daemon at {}",
             socket.display()
         );
-        return open(&socket);
+        // GetInfo reports the Docker socket of a running daemon.
+        return open(&socket, None);
     }
     if listening(&docker)? {
         return Err(format!(
@@ -174,7 +187,7 @@ pub(crate) fn start(args: &[String]) -> Result {
         .arg(&docker)
         .spawn()
         .map_err(|e| format!("starting hafend: {e}"))?;
-    if let Err(error) = open_when_ready(&mut daemon, &socket) {
+    if let Err(error) = open_when_ready(&mut daemon, &socket, &docker) {
         // Request a graceful shutdown of our own child if Launch Services failed.
         if matches!(daemon.try_wait(), Ok(None)) {
             let _ = Command::new("/bin/kill")
@@ -200,6 +213,36 @@ pub(crate) fn start(args: &[String]) -> Result {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn launch_keeps_paths_intact_and_reuses_only_the_default_instance() {
+        let app = Path::new("/path with spaces/Hafen.app");
+        let socket = Path::new("/tmp/a b/api");
+        let docker = Path::new("/tmp/a b/docker");
+        let command = launch_command(app, socket, Some(docker), true);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "-n",
+                "/path with spaces/Hafen.app",
+                "--args",
+                "--socket",
+                "/tmp/a b/api",
+                "--docker-socket",
+                "/tmp/a b/docker"
+            ]
+        );
+        let reuse = launch_command(app, socket, None, false);
+        assert_eq!(
+            reuse.get_args().collect::<Vec<_>>(),
+            [
+                "/path with spaces/Hafen.app",
+                "--args",
+                "--socket",
+                "/tmp/a b/api"
+            ]
+        );
+    }
 
     #[test]
     fn detects_live_and_stale_sockets_and_leaves_other_files_alone() {
