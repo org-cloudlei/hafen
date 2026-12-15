@@ -36,6 +36,7 @@ cargo xtask ci       # check everything CI checks
 | `cargo xtask bench-vm` | Measure VM cold start and wake through `hafen-vmm` (opt-in, signed; boots the rootfs, `--root initramfs` the initramfs; [bench/methodology.md](./bench/methodology.md), results in [bench/vm.md](./bench/vm.md)) |
 | `cargo xtask bench-net` | Measure host ↔ guest network throughput through `hafen-vmm` (opt-in, signed; virtio-net NAT with and without DNAT, vsock; boots the test-only `guest/hafen-netbench` initramfs; results in [bench/network.md](./bench/network.md)) |
 | `cargo xtask bench-fs` | Measure bind mounts over virtiofs through `hafen-vmm` (opt-in, signed; 1 GiB read and an npm-like workload in the guest vs. native; boots the test-only `guest/hafen-fsbench` initramfs; results in [bench/fs.md](./bench/fs.md)) |
+| `cargo xtask moby run` | Run the curated Moby integration tests against a running `hafend` (or `--docker-host`); see [tests/moby/README.md](./tests/moby/README.md) |
 | `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny (not the VM boot test) |
 | `cargo xtask fuzz [--time <s>] [<target>…]` | Run the cargo-fuzz targets in `fuzz/` (every parser of untrusted input; default all, 60 s each); needs `rustup toolchain install nightly` and `cargo install cargo-fuzz`, see [fuzz/README.md](./fuzz/README.md) |
 | `cargo xtask fmt` | Format |

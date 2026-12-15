@@ -1,0 +1,421 @@
+---
+// Moby compatibility dashboard, rendered at build time from the committed results in
+// src/data/moby/ (written by `cargo xtask moby run --publish`). No client-side code.
+import {
+  AREAS,
+  type Area,
+  type Counts,
+  type Results,
+  engineLabel,
+  formatRate,
+  parseHistory,
+  parseResults,
+  passRate,
+} from '../lib/moby';
+
+const files = import.meta.glob<unknown>('../data/moby/*.json', { eager: true, import: 'default' });
+const historyFiles = import.meta.glob<string>('../data/moby/history.jsonl', {
+  eager: true,
+  query: '?raw',
+  import: 'default',
+});
+const load = (name: string): Results | null => {
+  const raw = files[`../data/moby/${name}`];
+  return raw === undefined ? null : parseResults(raw, `src/data/moby/${name}`);
+};
+const latest = load('latest.json');
+const reference = load('reference.json');
+const history = parseHistory(historyFiles['../data/moby/history.jsonl'] ?? '', 'src/data/moby/history.jsonl');
+
+const repo = 'https://github.com/org-cloudlei/hafen';
+const shortCommit = (c: string | null) => (c === null ? 'unknown' : c.replace(/^([0-9a-f]{9})[0-9a-f]*/, '$1'));
+const day = (d: string) => d.slice(0, 10);
+const areaCounts = (r: Results | null, a: Area): Counts | undefined => r?.areas.find((x) => x.area === a);
+
+// Trend: overall pass rate per run (one series, y fixed to 0–100 %).
+const W = 640;
+const H = 200;
+const pad = { left: 44, right: 16, top: 12, bottom: 28 };
+const runs = history.map((h) => ({ date: h.date, rate: passRate(h.totals), entry: h }));
+const plotted = runs.filter((r) => r.rate !== null) as { date: string; rate: number; entry: (typeof history)[number] }[];
+const x = (i: number) =>
+  pad.left + (plotted.length === 1 ? (W - pad.left - pad.right) / 2 : (i * (W - pad.left - pad.right)) / (plotted.length - 1));
+const y = (rate: number) => pad.top + ((100 - rate) * (H - pad.top - pad.bottom)) / 100;
+const path = plotted.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(p.rate).toFixed(1)}`).join(' ');
+const labelEvery = Math.max(1, Math.ceil(plotted.length / 6));
+
+const problemsByArea = (r: Results) =>
+  AREAS.map((a) => ({
+    area: a,
+    problems: r.tests.filter((t) => t.area === a && (t.status === 'fail' || t.status === 'blocked')),
+    skipped: r.tests.filter((t) => t.area === a && t.status === 'skip'),
+  })).filter((g) => g.problems.length + g.skipped.length > 0);
+---
+
+<div class="moby">
+  {
+    latest === null ? (
+      <p class="note">
+        No Hafen run has been published yet. Runs happen on an Apple Silicon Mac with <code>hafend</code> running
+        (see below); this page updates when their results are committed.
+      </p>
+    ) : (
+      <>
+        <div class="hero not-content">
+          <div>
+            <div class="hero-number">{formatRate(passRate(latest.totals))}</div>
+            <div class="hero-label">of the applicable tests pass</div>
+          </div>
+          <dl class="facts">
+            <dt>Engine</dt>
+            <dd>{engineLabel(latest.engine)} (API {latest.engine.api_version}, {latest.engine.os}/{latest.engine.arch})</dd>
+            <dt>Run</dt>
+            <dd>
+              {day(latest.date)} · Hafen{' '}
+              {latest.hafen_commit === null ? (
+                'unknown commit'
+              ) : (
+                <a href={`${repo}/commit/${latest.hafen_commit.replace(/-dirty$/, '')}`}>
+                  <code>{shortCommit(latest.hafen_commit)}</code>
+                </a>
+              )}
+            </dd>
+            <dt>Suite</dt>
+            <dd>
+              Moby <a href={`https://github.com/moby/moby/tree/${latest.moby.tag}/integration`}>{latest.moby.tag}</a>,{' '}
+              {latest.totals.total} tests: {latest.totals.pass} pass, {latest.totals.fail} fail,{' '}
+              {latest.totals.blocked} blocked, {latest.totals.skip} skipped
+            </dd>
+          </dl>
+        </div>
+
+        {latest.setup.blocked.length > 0 && (
+          <p class="note warn">
+            <strong>Setup blocked</strong> by missing endpoint(s) {latest.setup.blocked.join(', ')}: no test could run.
+          </p>
+        )}
+        {latest.setup.stubbed.length > 0 && (
+          <p class="note">
+            The suite's setup lists networks, volumes and plugins before every test. The engine does not serve{' '}
+            {latest.setup.stubbed.map((s, i) => (
+              <>
+                {i > 0 && ', '}
+                <code>{s}</code>
+              </>
+            ))}{' '}
+            yet, so the harness answered with an empty list for this run; the tests of those areas still talk to the engine.
+          </p>
+        )}
+      </>
+    )
+  }
+
+  <h2 id="areas">By area</h2>
+  <table class="areas">
+    <thead>
+      <tr>
+        <th scope="col">Area</th>
+        <th scope="col">Pass rate</th>
+        <th scope="col" class="num">Pass</th>
+        <th scope="col" class="num">Fail</th>
+        <th scope="col" class="num">Blocked</th>
+        <th scope="col" class="num">Skipped</th>
+        <th scope="col" class="num">Total</th>
+        {reference && <th scope="col" class="num">Docker (reference)</th>}
+      </tr>
+    </thead>
+    <tbody>
+      {
+        AREAS.map((a) => {
+          const c = areaCounts(latest, a);
+          const rate = c ? passRate(c) : null;
+          const ref = areaCounts(reference, a);
+          return (
+            <tr>
+              <th scope="row">{a}</th>
+              <td class="nowrap">
+                <span class="bar" aria-hidden="true">
+                  <span class="fill" style={`width: ${rate ?? 0}%`} />
+                </span>
+                <span class="rate">{formatRate(rate)}</span>
+              </td>
+              <td class="num">{c?.pass ?? '–'}</td>
+              <td class="num">{c?.fail ?? '–'}</td>
+              <td class="num">{c?.blocked ?? '–'}</td>
+              <td class="num">{c?.skip ?? '–'}</td>
+              <td class="num">{c?.total ?? '–'}</td>
+              {reference && <td class="num">{ref ? formatRate(passRate(ref)) : '–'}</td>}
+            </tr>
+          );
+        })
+      }
+    </tbody>
+  </table>
+  <p class="small">
+    Pass rate = passed / (passed + failed + blocked). Skipped tests do not apply to this setup: Moby skips them itself,
+    mostly because they need a daemon on the test machine.{' '}
+    {
+      reference && (
+        <>
+          The reference column is {engineLabel(reference.engine)} ({reference.engine.os}/{reference.engine.arch}) run
+          through the same harness on {day(reference.date)}; it shows what is reachable at all in this setup.
+        </>
+      )
+    }
+  </p>
+
+  <h2 id="trend">Trend</h2>
+  {
+    plotted.length < 2 ? (
+      <p class="small">The trend chart appears once two runs are published ({plotted.length} so far).</p>
+    ) : (
+      <figure class="trend">
+        <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-labelledby="trend-title">
+          <title id="trend-title">Overall pass rate per run, in percent</title>
+          {[0, 25, 50, 75, 100].map((t) => (
+            <g class="grid">
+              <line x1={pad.left} x2={W - pad.right} y1={y(t)} y2={y(t)} />
+              <text x={pad.left - 6} y={y(t) + 4} text-anchor="end">
+                {t} %
+              </text>
+            </g>
+          ))}
+          <path class="line" d={path} />
+          {plotted.map((p, i) => (
+            <g class="point">
+              <circle cx={x(i)} cy={y(p.rate)} r="12" class="hit">
+                <title>
+                  {`${day(p.date)} · ${p.rate.toFixed(1)} % · ${p.entry.totals.pass}/${p.entry.totals.total} pass · ${shortCommit(p.entry.hafen_commit)}`}
+                </title>
+              </circle>
+              <circle cx={x(i)} cy={y(p.rate)} r="4" class="dot" />
+              {i % labelEvery === 0 && (
+                <text x={x(i)} y={H - 8} text-anchor="middle" class="axis">
+                  {day(p.date).slice(5)}
+                </text>
+              )}
+            </g>
+          ))}
+        </svg>
+        <figcaption class="small">Overall pass rate per published run. Hover a point for its numbers.</figcaption>
+      </figure>
+    )
+  }
+  {
+    history.length > 0 && (
+      <details>
+        <summary>All runs as a table</summary>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Date</th>
+              <th scope="col">Commit</th>
+              <th scope="col" class="num">Pass rate</th>
+              {AREAS.map((a) => (
+                <th scope="col" class="num">{a}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {[...history].reverse().map((h) => (
+              <tr>
+                <td>{day(h.date)}</td>
+                <td>
+                  <code>{shortCommit(h.hafen_commit)}</code>
+                </td>
+                <td class="num">{formatRate(passRate(h.totals))}</td>
+                {AREAS.map((a) => (
+                  <td class="num">{h.areas[a] ? formatRate(passRate(h.areas[a])) : '–'}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
+    )
+  }
+
+  {
+    latest && (
+      <>
+        <h2 id="tests">Failing and blocked tests</h2>
+        {problemsByArea(latest).map((g) => (
+          <details>
+            <summary>
+              {g.area}: {g.problems.length} failing or blocked, {g.skipped.length} skipped
+            </summary>
+            <ul class="tests">
+              {g.problems.map((t) => (
+                <li>
+                  <code>{t.name}</code> <span class={`tag ${t.status}`}>{t.status}</span>{' '}
+                  <span class="small">{t.package}</span>
+                  {t.message && <pre>{t.message}</pre>}
+                </li>
+              ))}
+            </ul>
+            {g.skipped.length > 0 && (
+              <details class="nested">
+                <summary>Skipped</summary>
+                <ul class="tests">
+                  {g.skipped.map((t) => (
+                    <li>
+                      <code>{t.name}</code> <span class="small">{t.message ?? ''}</span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </details>
+        ))}
+        {latest.excluded.length > 0 && (
+          <details>
+            <summary>Not run: {latest.excluded.length} exclusions from the curated list</summary>
+            <ul class="tests">
+              {latest.excluded.map((e) => (
+                <li>
+                  <code>{e.pattern}</code> <span class="small">{e.package}</span>: {e.reason}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </>
+    )
+  }
+</div>
+
+<style>
+  .moby {
+    --moby-track: var(--sl-color-gray-5);
+    --moby-fill: var(--sl-color-accent);
+  }
+  .hero {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1.5rem 2.5rem;
+    align-items: center;
+  }
+  .hero-number {
+    font-size: 2.75rem;
+    font-weight: 600;
+    line-height: 1.1;
+    color: var(--sl-color-white);
+    font-variant-numeric: tabular-nums;
+  }
+  .hero-label,
+  .small {
+    font-size: var(--sl-text-sm);
+    color: var(--sl-color-gray-3);
+  }
+  .facts {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0.25rem 1rem;
+    margin: 0;
+    font-size: var(--sl-text-sm);
+  }
+  .facts dt {
+    color: var(--sl-color-gray-3);
+  }
+  .facts dd {
+    margin: 0;
+  }
+  .note {
+    border-inline-start: 3px solid var(--sl-color-accent);
+    padding: 0.5rem 0.75rem;
+    background: var(--sl-color-gray-6);
+    font-size: var(--sl-text-sm);
+  }
+  .note.warn {
+    border-color: var(--sl-color-orange);
+  }
+  table {
+    font-size: var(--sl-text-sm);
+  }
+  .num {
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+  }
+  .bar {
+    display: inline-block;
+    width: 6rem;
+    height: 0.5rem;
+    border-radius: 4px;
+    background: var(--moby-track);
+    vertical-align: middle;
+    overflow: hidden;
+  }
+  .fill {
+    display: block;
+    height: 100%;
+    border-radius: 4px;
+    background: var(--moby-fill);
+  }
+  .nowrap {
+    white-space: nowrap;
+  }
+  .rate {
+    margin-inline-start: 0.5rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .trend svg {
+    width: 100%;
+    max-width: 40rem;
+    height: auto;
+  }
+  .trend .grid line {
+    stroke: var(--sl-color-gray-5);
+    stroke-width: 1;
+  }
+  .trend text {
+    fill: var(--sl-color-gray-3);
+    font-size: 11px;
+  }
+  .trend .line {
+    fill: none;
+    stroke: var(--moby-fill);
+    stroke-width: 2;
+  }
+  .trend .dot {
+    fill: var(--moby-fill);
+    stroke: var(--sl-color-bg);
+    stroke-width: 2;
+    pointer-events: none;
+  }
+  .trend .hit {
+    fill: transparent;
+  }
+  .trend .point:hover .dot {
+    r: 6;
+  }
+  details {
+    margin-block: 0.5rem;
+  }
+  details.nested {
+    margin-inline-start: 1rem;
+  }
+  summary {
+    cursor: pointer;
+  }
+  ul.tests {
+    font-size: var(--sl-text-sm);
+  }
+  ul.tests pre {
+    font-size: var(--sl-text-xs);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    margin-block: 0.25rem 0.75rem;
+  }
+  .tag {
+    font-size: var(--sl-text-xs);
+    padding: 0 0.4rem;
+    border-radius: 4px;
+    border: 1px solid var(--sl-color-gray-4);
+  }
+  .tag.blocked {
+    border-color: var(--sl-color-orange);
+  }
+  .tag.fail {
+    border-color: var(--sl-color-red);
+  }
+</style>

@@ -5,6 +5,7 @@
 mod cpio;
 mod fuzz;
 mod install;
+mod moby;
 mod vm;
 
 use std::env;
@@ -45,6 +46,11 @@ Commands:
                 Boot the guest under QEMU (HVF on a Mac, KVM on arm64 Linux, else TCG) and run
                 the container self-test (containerd + youki) without and with a data disk;
                 needs target/kernel/Image (or --kernel) and the `rootfs` outputs
+  moby <list|build|run> [options]
+                Moby's integration tests (pinned release, curated list in tests/moby/suite.txt)
+                against a Docker-compatible engine, by default the running hafend; results as
+                JSON + Markdown, --publish updates the docs dashboard;
+                `cargo xtask moby help` lists the options, see tests/moby/README.md
   sign [--release]
                 Ad-hoc sign hafend with entitlements (required for Virtualization.framework)
   initramfs [--init <path>]
@@ -86,6 +92,7 @@ fn main() -> ExitCode {
         Some("rootfs") => rootfs::rootfs(&args[1..]),
         Some("install-vm") => install::install_vm(&args[1..]),
         Some("qemu-test") => qemu::qemu_test(&args[1..]),
+        Some("moby") => moby::main(&args[1..]),
         Some("sign") => sign(args.iter().any(|a| a == "--release")),
         Some(
             command @ ("initramfs" | "vm-test" | "bench-vm" | "bench-net" | "bench-fs"
