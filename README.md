@@ -97,6 +97,8 @@ created from the installed template on the first start and never reformatted
 `hafend` shares `/Users` with the VM over virtiofs (mounted at `/Users`) and forwards file
 changes from the Mac as inotify events; `--share PATH[:ro]` shares other directories,
 `--no-share` none ([docs](./docs/src/content/docs/reference/file-sharing.md)).
+Trusted containers can access Hafen's Docker API with
+`-v /var/run/docker.sock:/var/run/docker.sock`, even with `--no-share`.
 Containers get Docker's bridge networks with name resolution on user-defined networks, and
 ports published with `-p`/`-P` are reachable at `localhost` on the Mac
 ([docs](./docs/src/content/docs/reference/networking.md)). Bridge interfaces default to MTU 65535

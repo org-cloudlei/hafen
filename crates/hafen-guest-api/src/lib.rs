@@ -46,6 +46,15 @@ pub const CONTAINERD_PORT: u32 = 1025;
 /// connection creates FIFOs for one process and relays them ([`stdio`], `StdioOpen` in
 /// `control.proto`).
 pub const STDIO_PORT: u32 = 1026;
+
+/// hafend keeps one connection ready on this guest port. On receiving [`DOCKER_CONNECTED`]
+/// it serves the Docker API on that stream (raw bytes, including upgrades) and opens another.
+pub const DOCKER_PORT: u32 = 1027;
+/// One byte sent by PID 1 when a client connects to [`DOCKER_SOCKET`].
+pub const DOCKER_CONNECTED: u8 = 1;
+/// Bind source inside the guest, on the writable /run tmpfs.
+pub const DOCKER_SOCKET: &str = "/run/docker.sock";
+
 /// Directory in the guest where `hafen-init` bind-mounts the network namespace of every sandbox
 /// (`ConfigureSandbox`) as `<dir>/<container id>`; containers join it by this path.
 pub const NETNS_DIR: &str = "/run/hafen/netns";

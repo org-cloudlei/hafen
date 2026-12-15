@@ -32,6 +32,8 @@
 //! Processes spawned from PID 1 get an empty signal mask (the standard library resets the
 //! inherited one), since PID 1 blocks every signal.
 
+mod docker;
+
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -160,6 +162,9 @@ fn run() -> Result<PowerAction> {
         listener: Some(listener),
         containerd_listener,
         relays: Relays::new("containerd", MAX_CONTAINERD_RELAYS),
+        docker: docker::DockerSocket::bind()
+            .inspect_err(|error| error!(%error, "cannot listen for Docker API clients"))
+            .ok(),
         stdio_listener,
         stdio: Sessions::new(MAX_STDIO_SESSIONS),
         connections: Vec::new(),
@@ -273,6 +278,7 @@ struct Init {
     /// `None` if it could not be created or a shutdown has started.
     stdio_listener: Option<OwnedFd>,
     stdio: Sessions,
+    docker: Option<docker::DockerSocket>,
     connections: Vec<Connection>,
     /// Published ports; applied to `nf_tables` on every change.
     ports: PortForwarding<NftFirewall>,
@@ -312,6 +318,10 @@ impl Init {
                 fds.push(PollFd::new(stdio.as_fd(), PollFlags::POLLIN));
                 fds.len() - 1
             });
+            let docker = self.docker.as_ref().map(|socket| {
+                fds.push(PollFd::new(socket.listener(), PollFlags::POLLIN));
+                fds.len() - 1
+            });
             match poll(&mut fds, PollTimeout::NONE) {
                 Ok(_) | Err(Errno::EINTR) => {}
                 Err(error) => return Err(error).context("poll failed"),
@@ -341,6 +351,12 @@ impl Init {
             }
             if stdio.is_some_and(|index| ready[index]) {
                 self.accept_stdio_connections();
+            }
+            if docker.is_some_and(|index| ready[index])
+                && let Some(socket) = &mut self.docker
+                && let Err(error) = socket.accept()
+            {
+                warn!(%error, "cannot relay a Docker socket connection");
             }
         }
     }
@@ -505,6 +521,7 @@ impl Init {
         self.listener = None;
         self.containerd_listener = None;
         self.stdio_listener = None;
+        self.docker = None;
         self.connections.clear();
         self.containerd.stop();
         info!(?plan, "stopping all processes");

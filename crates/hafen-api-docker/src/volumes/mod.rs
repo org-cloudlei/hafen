@@ -481,7 +481,7 @@ impl<R: VolumeRuntime> Volumes<R> {
             match point.kind {
                 MountType::Tmpfs => {}
                 MountType::Bind => {
-                    let guest = shares.resolve(&point.source, point.create_source)?;
+                    let guest = shares.resolve_bind(&point.source, point.create_source)?;
                     point.backing = Backing::Path(guest);
                 }
                 MountType::Volume => {

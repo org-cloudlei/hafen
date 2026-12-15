@@ -23,7 +23,7 @@ use hafen_containerd::Containerd;
 use hafen_containerd::types::Mount;
 use hafen_guest_api::client::ControlClient;
 use hafen_guest_api::v1::{GetInfoResponse, RootfsMount, ServiceState, ServiceStatus};
-use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT, STDIO_PORT};
+use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, STDIO_PORT};
 use hafen_vmm::{VmmError, VsockStream};
 use tokio::net::UnixStream;
 
@@ -69,6 +69,12 @@ impl GuestLink {
             .clone()
     }
 
+    /// Keep a stream ready for PID 1 to pair with the next Docker socket client.
+    pub(crate) async fn accept_docker(&self) -> io::Result<UnixStream> {
+        let stream = self.dial(DOCKER_PORT, "Docker socket relay").await?;
+        docker_client(stream).await
+    }
+
     /// A connection to `port` in the guest, `what` naming the service in errors. The blocking
     /// vsock connect runs on tokio's blocking pool.
     async fn dial(&self, port: u32, what: &str) -> io::Result<UnixStream> {
@@ -89,6 +95,18 @@ impl GuestLink {
         socket.set_nonblocking(true)?;
         UnixStream::from_std(socket)
     }
+}
+
+async fn docker_client(mut stream: UnixStream) -> io::Result<UnixStream> {
+    use tokio::io::AsyncReadExt as _;
+
+    if stream.read_u8().await? != DOCKER_CONNECTED {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Docker relay greeting",
+        ));
+    }
+    Ok(stream)
 }
 
 /// How long reading root file system files may take, handshake included.
@@ -245,6 +263,24 @@ mod tests {
             self.peers.lock().expect("lock").push(theirs);
             Ok(VsockStream::from_fd(ours.into()))
         }
+    }
+
+    #[tokio::test]
+    async fn docker_relay_consumes_only_the_greeting() {
+        let (client, mut guest) = UnixStream::pair().expect("pair");
+        guest
+            .write_all(&[DOCKER_CONNECTED, 0, 255])
+            .await
+            .expect("send");
+        let mut client = docker_client(client).await.expect("greeting");
+        let mut bytes = [0; 2];
+        client.read_exact(&mut bytes).await.expect("payload");
+        assert_eq!(bytes, [0, 255]);
+        guest.write_u8(0).await.expect("invalid greeting");
+        assert_eq!(
+            docker_client(client).await.expect_err("invalid").kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[tokio::test]

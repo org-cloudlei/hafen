@@ -1,7 +1,7 @@
-//! Bind mounts of Mac paths.
+//! Bind mounts of Mac paths and the guest Docker socket.
 //!
 //! The VM sees the Mac only through the directories `hafend` shares over virtiofs (by default
-//! `/Users`), each mounted at its own path in the guest. A bind source must lie in one of them:
+//! `/Users`), each mounted at its own path in the guest. A Mac bind source must lie in one of them:
 //! its canonical path on the Mac (symbolic links resolved, `/tmp` → `/private/tmp`) is mapped to
 //! the same place below the share's mount point in the guest. Anything else is refused with a
 //! clear error: shares are fixed while the VM runs (Virtualization.framework configures its
@@ -91,6 +91,17 @@ impl Shares {
         }
     }
 
+    /// Only these exact bind sources refer to the VM. Never follow a Mac socket symlink
+    /// (which might point at another engine) or create a directory for either spelling.
+    pub(super) fn resolve_bind(&self, source: &str, create: bool) -> Result<String, BindError> {
+        match source {
+            "/var/run/docker.sock" | hafen_guest_api::DOCKER_SOCKET => {
+                Ok(hafen_guest_api::DOCKER_SOCKET.to_owned())
+            }
+            _ => self.resolve(source, create),
+        }
+    }
+
     /// The guest path of the bind source `source` (absolute and clean). `create` makes a missing
     /// directory first, as `-v` does.
     pub fn resolve(&self, source: &str, create: bool) -> Result<String, BindError> {
@@ -172,6 +183,25 @@ mod tests {
     }
 
     #[test]
+    fn only_docker_socket_aliases_bypass_shares() {
+        let map = Shares::default();
+        for create in [false, true] {
+            for source in ["/var/run/docker.sock", "/run/docker.sock"] {
+                assert_eq!(
+                    map.resolve_bind(source, create),
+                    Ok("/run/docker.sock".into())
+                );
+            }
+        }
+        for source in ["/run", "/run/docker.sock/other", "/var/run/other.sock"] {
+            assert!(matches!(
+                map.resolve_bind(source, true),
+                Err(BindError::NotShared { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn maps_paths_inside_a_share_to_the_share_in_the_guest() {
         let temp = TempDir::new("map");
         let shared = temp.0.join("shared");
@@ -179,7 +209,7 @@ mod tests {
         let map = shares(&shared);
         let source = shared.join("project").display().to_string();
         assert_eq!(
-            map.resolve(&source, false),
+            map.resolve_bind(&source, false),
             Ok(shared.join("project").display().to_string())
         );
         assert_eq!(
