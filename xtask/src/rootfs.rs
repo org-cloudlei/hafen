@@ -17,12 +17,7 @@ const BUILD_IMAGE: &str = "hafen-rootfs-build";
 const IMAGE: &str = "rootfs.erofs";
 
 /// Every image `build.sh` writes; `--verify` compares all of them.
-const IMAGES: &[&str] = &[
-    IMAGE,
-    "selftest.erofs",
-    "selftest-data.ext4",
-    "selftest.tar",
-];
+const IMAGES: &[&str] = &[IMAGE, "selftest.erofs", "data.ext4", "selftest.tar"];
 
 pub(crate) fn rootfs(args: &[String]) -> Result {
     let options = Options::parse(args)?;

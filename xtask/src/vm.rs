@@ -31,7 +31,7 @@ const ROOTFS: &str = "target/rootfs/rootfs.erofs";
 /// variables the VM test reads them from.
 const SELFTEST_IMAGES: [(&str, &str); 3] = [
     ("HAFEN_TEST_SELFTEST", "selftest.erofs"),
-    ("HAFEN_TEST_DATA_DISK", "selftest-data.ext4"),
+    ("HAFEN_TEST_DATA_DISK", "data.ext4"),
     // The OCI image inside the self-test disk, for tests that import it through containerd.
     ("HAFEN_TEST_IMAGE", "selftest.tar"),
 ];

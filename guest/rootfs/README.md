@@ -6,7 +6,7 @@ reproducibly in Docker.
 
 ```sh
 cargo xtask rootfs           # → target/rootfs/rootfs.erofs, rootfs.erofs.sha256, manifest.txt,
-                             #   plus the test images selftest.erofs, selftest-data.ext4
+                             #   plus the data disk template data.ext4 and the test image selftest.erofs
                              #   and selftest.tar
 cargo xtask rootfs --verify  # build twice from scratch, fail unless all images are identical
 cargo xtask qemu-test        # run the container self-test under QEMU (see "Self-test" below)
@@ -83,38 +83,55 @@ straight from the erofs disk keeps the initrd slot empty, so there is no `switch
 `hafen-init`. The kernel needs `CONFIG_EROFS_FS` and `CONFIG_EROFS_FS_ZIP` built in
 (`guest/kernel/config/40-fs.config`).
 
-## Writable state: data disk or tmpfs (#44)
+## Writable state: data disk or tmpfs (#44, #113)
 
 `hafen-init` mounts one writable file system on `/var/lib`, the only writable place besides the
 tmpfs mounts:
 
 | Kernel command line | `/var/lib` | Lifetime |
 |---|---|---|
-| (nothing, today's default) | tmpfs | until the VM stops |
-| `hafen.data=/dev/vdb` | that disk, ext4 | persistent |
+| `hafen.data=/dev/vdb` (what `hafend` passes) | that disk, ext4 | persistent |
+| (nothing: `hafend --no-data-disk`, the test initramfs) | tmpfs | until the VM stops |
 
-The device is named explicitly instead of probing `/dev/vdb`: the existing VM tests attach an
-unrelated scratch disk there, and a guest must never mount (or later format) a disk the host did
-not mean as its data disk. If the disk cannot be mounted (not formatted, wrong file system),
-`hafen-init` logs an error and falls back to the tmpfs, so containers still run. At shutdown it
-unmounts container mounts and then `/var/lib`, so the ext4 needs no journal recovery at the next
-boot (`cargo xtask qemu-test` checks that).
+The device is named explicitly instead of probing `/dev/vdb`: the VM tests attach unrelated
+scratch disks, and a guest must never mount (or format) a disk the host did not mean as its data
+disk. If the disk cannot be mounted (not formatted, wrong file system), `hafen-init` logs an
+error and falls back to the tmpfs, so containers still run; `GetInfo` reports it
+(`DataDiskStatus`, state `FAILED` with the error) and `hafen status`/`hafen doctor` show it. At
+shutdown it unmounts container mounts and then `/var/lib`, so the ext4 needs no journal recovery
+at the next boot (`cargo xtask qemu-test` checks that).
 
-Decision for the prototype: **the guest supports both, `hafend` does not attach a data disk
-yet**, so container state lives in memory and is lost when the VM stops. Attaching the disk is
-host work (`hafend` creates and attaches a sparse disk image; `hafen-vmm` already supports
-writable disks) and is tracked as a follow-up. Who formats the disk:
+**Who formats the disk: the build.** `cargo xtask rootfs` builds `data.ext4`, an empty, sparse
+1 GiB ext4 image (`mke2fs` with fixed UUID, hash seed and time, so it is reproducible);
+`cargo xtask install-vm` installs it as `~/.hafen/vm/data.ext4`. On its first start `hafend`
+clones it to `~/.hafen/vm/data.img` (`std::fs::copy` is `clonefile` on APFS: instant, stays
+sparse), sets the image's length to the configured size (`--data-size`, 64 GiB by default; only
+the apparent size changes), attaches it writable after the root disk and passes `hafen.data=`.
+It never replaces or reformats an existing image: one that is not ext4 is not attached. A larger
+`--data-size` grows an existing image at the next start, a smaller one is ignored. The guest
+needs no `mke2fs` (e2fsprogs: ~1 MiB of tools and GPL code in the image) and macOS needs no ext4
+tools. Formatting in the guest on first boot was rejected: it needs `mke2fs` in the read-only
+image and a rule for when a disk may be formatted, which is exactly what must never go wrong.
 
-- **Host ships a pre-formatted image (chosen direction).** The rootfs build already produces an
-  empty, sparse ext4 image reproducibly (`selftest-data.ext4`, 1 GiB, `mke2fs` with fixed UUID,
-  hash seed and time); `hafend` would copy a larger one with an APFS clone on first start. The
-  guest needs no `mke2fs` (e2fsprogs: ~1 MiB of tools and GPL code in the image) and macOS
-  needs no ext4 tools.
-- Formatting in the guest on first boot was rejected: it needs `mke2fs` in the read-only image
-  and a rule for when a disk may be formatted, which is exactly what must never go wrong.
+**Growing.** Before mounting, `hafen-init` reads the ext4 super block (block size and count) and
+the disk's size (`/sys/class/block/vdb/size`); after mounting, if the disk is larger, it grows
+the file system online with the `EXT4_IOC_RESIZE_FS` ioctl (no `resize2fs` in the image). The
+template's `resize_inode` reserves enough group descriptor blocks for 1024 times its size.
+Measured under VZ: 1 GiB → 64 GiB in 42 ms at boot. The image stays sparse: 2.8 MiB allocated
+for a fresh 64 GiB disk, unchanged after two idle minutes (the inode tables of the new groups
+are not written out).
 
-Growing the disk (`resize2fs`) and reclaiming space (`fstrim`, discard, PLAN.md 5.3) belong to
-the storage work.
+**Space reclamation (PLAN.md 5.3).** Virtualization.framework's virtio-blk passes discard
+through (`queue/discard_max_bytes` is non-zero under VZ) and punches holes into the image file.
+`hafen-init` mounts the disk with `discard` when the device supports it, so ext4 discards freed
+blocks when their transaction commits; no `fstrim` timer runs. Measured: pulling
+`python:3.13-slim` grew the image from 2.8 MiB to 140 MiB on the host; after `docker rmi` it
+was back at 12 MiB within ten seconds.
+
+**Save/restore.** A saved VM state describes the disk as it was. Like `rootfs.erofs`, the image
+must not change (nor be grown) between `save_state` and `restore_state`; `hafend` does not save
+VM states yet. While a VM runs, Virtualization.framework holds an exclusive lock on the image,
+so a second `hafend` finds it locked and does not attach it.
 
 ## Network: the uplink
 
@@ -199,13 +216,13 @@ reports containerd's state, PID, restart count and last exit.
 
 ## Self-test: containers without a network (#44)
 
-`cargo xtask rootfs` also builds two images for tests, next to the rootfs. Neither ends up in
-`rootfs.erofs`:
+`cargo xtask rootfs` also builds images for tests next to the rootfs, and the tests use the data
+disk template. None of them ends up in `rootfs.erofs`:
 
 | Image | Contents |
 |---|---|
 | `selftest.erofs` | `run` (the test script, `selftest/run`), busybox (static, Debian `busybox-static`) as its shell, `ctr` from the same containerd release, and a tiny OCI image `hafen.test/selftest:1` (busybox, `/etc/passwd` and `/etc/group` on one uncompressed layer, built by `scripts/oci-image.sh` with fixed timestamps) |
-| `selftest-data.ext4` | An empty 1 GiB sparse ext4 file system for `hafen.data=` |
+| `data.ext4` | The empty 1 GiB sparse ext4 data disk template (a product, see above); the self-test attaches copies of it with `hafen.data=` |
 | `selftest.tar` | The same OCI image `hafen.test/selftest:1` as a plain OCI archive, for host-side tests that import it through containerd's transfer service (`crates/hafen-api-docker/tests/containerd.rs`) |
 
 With `hafen.selftest=<disk>` on the kernel command line, `hafen-init` mounts that disk on
@@ -222,7 +239,7 @@ Two drivers boot it:
 
 - `cargo xtask qemu-test`: QEMU (`qemu-system-aarch64`; HVF on a Mac, KVM on arm64 Linux,
   otherwise TCG emulation). Three boots: without a data disk (tmpfs), with a fresh copy of
-  `selftest-data.ext4`, and with the same disk again (the image must still be there, and the
+  `data.ext4`, and with the same disk again (the image must still be there, and the
   file system must not need journal recovery). Console logs in `target/rootfs/qemu-test/`.
 - `cargo xtask vm-test` on the Mac: `runs_containers_with_containerd_and_youki` in
   `crates/hafen-vmm/tests/boot.rs` does the same under Virtualization.framework (two boots with
@@ -263,28 +280,30 @@ compares the images (`rootfs.erofs` and both test images). The `Guest rootfs` CI
 The image hash changes with every change to `hafen-init`, so the reference below documents one
 point in time; CI is what enforces reproducibility.
 
-Reference (2026-12-15, #39 on top of #40, #43, #44 and #38: `hafen-init` with containerd
-supervision, the containerd relay, the stdio relay, virtiofs shares, root file system reads and DHCP, the `/Users`
-mount point, containerd 2.4.3, youki 0.8.0, the CA bundle and `/etc/hosts`, Rust 1.100.1,
-erofs-utils 1.8.6; built on an Apple Silicon Mac, OrbStack):
+Reference (2026-12-15, #113 on top of #39, #40, #43, #44 and #38: `hafen-init` with containerd
+supervision, the containerd relay, the stdio relay, virtiofs shares, root file system reads,
+DHCP and the data disk's online growth and discard, the `/Users` mount point, containerd 2.4.3,
+youki 0.8.0, the CA bundle and `/etc/hosts`, Rust 1.100.1, erofs-utils 1.8.6; built on an Apple
+Silicon Mac, OrbStack; `--verify` reproducible):
 
 ```
-9db713f0d426e3d59b99965ad90c1f2943e456052b6ad80c4fb61e118065e01f  rootfs.erofs
+1cb680a8c67e051fac5f07ba082fd3c9753fd831c60763a9a769cbd7f8a125c1  rootfs.erofs
+73214bfbf76e43aefaddd5e44baa15181b987de68dd8ffc9e5a7b193cbe2497e  data.ext4
 ```
 
 ## Numbers
 
 | Metric | Value |
 |---|---|
-| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 28.0 MiB (29 323 264 bytes); 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
-| `hafen-init` in it, uncompressed | 1.86 MiB (1 949 000 bytes) |
+| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 28.0 MiB (29 335 552 bytes); 28.0 MiB (29 323 264 bytes) before #113, 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
+| `hafen-init` in it, uncompressed | 1.87 MiB (1 961 936 bytes) |
 | `/etc/ssl/certs/ca-certificates.crt`, uncompressed | 218 KiB (222 849 bytes) |
 | `containerd`, uncompressed | 35.6 MiB (37 365 800 bytes) |
 | `containerd-shim-runc-v2`, uncompressed | 7.7 MiB (8 061 088 bytes) |
 | `youki`, uncompressed | 7.0 MiB (7 291 448 bytes) |
 | `selftest.erofs` (tests only) | 13.6 MiB (14 311 424 bytes) |
 | `selftest.tar` (tests only) | 2.1 MiB |
-| `selftest-data.ext4` (tests only) | 1 GiB apparent, 868 KiB allocated (sparse) |
+| `data.ext4` (data disk template) | 1 GiB apparent, 868 KiB allocated (sparse) |
 | Build time (`--verify`, x86-64 host emulating arm64, 16 jobs) | ~9 min per build, almost all of it compiling `hafen-init` (fat LTO) |
 
 The image is read through the page cache on demand (only touched blocks), so its size costs

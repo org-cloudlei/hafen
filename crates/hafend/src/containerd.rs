@@ -17,11 +17,12 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use hafen_api::v1::{GuestService, GuestServiceState};
 use hafen_api_docker::containerd::Guest;
 use hafen_containerd::Containerd;
 use hafen_containerd::types::Mount;
 use hafen_guest_api::client::ControlClient;
-use hafen_guest_api::v1::RootfsMount;
+use hafen_guest_api::v1::{GetInfoResponse, RootfsMount, ServiceState, ServiceStatus};
 use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT, STDIO_PORT};
 use hafen_vmm::{VmmError, VsockStream};
 use tokio::net::UnixStream;
@@ -134,6 +135,48 @@ impl Guest for GuestLink {
     }
 }
 
+impl GuestLink {
+    /// What `hafen-init` reports (`GetInfo`: containerd's supervision, the data disk), over a
+    /// control connection of its own, within `timeout`.
+    pub(crate) async fn guest_info(&self, timeout: Duration) -> Result<GetInfoResponse, String> {
+        let vm = self
+            .current()
+            .ok_or_else(|| "the VM is not running".to_owned())?;
+        tokio::task::spawn_blocking(move || {
+            let stream = vm
+                .connect_port(CONTROL_PORT)
+                .map_err(|error| format!("cannot reach the guest: {error}"))?;
+            let mut client = ControlClient::handshake(stream, timeout)
+                .map_err(|error| format!("cannot reach the guest: {error}"))?;
+            client
+                .set_request_timeout(timeout)
+                .map_err(|error| error.to_string())?;
+            client
+                .get_info()
+                .map_err(|error| format!("the guest did not report its state: {error}"))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+/// The API's view of containerd's supervision in the guest.
+pub(crate) fn api_service(status: &ServiceStatus) -> GuestService {
+    let state = match status.state() {
+        ServiceState::Unspecified => GuestServiceState::Unspecified,
+        ServiceState::Running => GuestServiceState::Running,
+        ServiceState::Restarting => GuestServiceState::Restarting,
+        ServiceState::Unavailable => GuestServiceState::Unavailable,
+        ServiceState::Stopped => GuestServiceState::Stopped,
+    };
+    GuestService {
+        state: state.into(),
+        pid: status.pid,
+        restarts: status.restarts,
+        last_exit: status.last_exit.clone(),
+    }
+}
+
 /// The daemon's containerd handle, dialing through `link`. Must be called inside the runtime.
 pub(crate) fn connect(link: GuestLink) -> Containerd {
     Containerd::lazy(move || {
@@ -199,6 +242,41 @@ mod tests {
             link.dial(CONTAINERD_PORT, "containerd").await.is_err(),
             "detached"
         );
+    }
+
+    #[test]
+    fn maps_containerds_supervision_to_the_api() {
+        let status = ServiceStatus {
+            state: ServiceState::Restarting.into(),
+            pid: 0,
+            restarts: 3,
+            last_exit: "exited with status 1".into(),
+        };
+        assert_eq!(
+            api_service(&status),
+            GuestService {
+                state: GuestServiceState::Restarting.into(),
+                pid: 0,
+                restarts: 3,
+                last_exit: "exited with status 1".into(),
+            }
+        );
+        let running = ServiceStatus {
+            state: ServiceState::Running.into(),
+            pid: 42,
+            ..ServiceStatus::default()
+        };
+        assert_eq!(api_service(&running).state(), GuestServiceState::Running);
+        assert_eq!(api_service(&running).pid, 42);
+    }
+
+    #[tokio::test]
+    async fn guest_info_without_a_vm_fails() {
+        let error = GuestLink::default()
+            .guest_info(Duration::from_secs(1))
+            .await
+            .expect_err("no VM");
+        assert!(error.contains("not running"), "{error}");
     }
 
     #[tokio::test]

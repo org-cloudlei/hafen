@@ -26,6 +26,69 @@ message GetInfoResponse {
   string containerd_version = 5;
   // Why containerd did not answer while the VM is running; empty otherwise.
   string containerd_error = 6;
+  // The persistent data disk: the guest's /var/lib with containerd's images and containers.
+  // Unset by daemons older than this field.
+  DataDisk data_disk = 7;
+  // containerd's supervision by the guest init, while the VM is running and the guest answered;
+  // unset otherwise.
+  GuestService containerd = 8;
+}
+
+// The data disk image on the host and the file system on it in the guest.
+message DataDisk {
+  DataDiskState state = 1;
+  // The image file on the host (e.g. ~/.hafen/vm/data.img); empty when disabled.
+  string path = 2;
+  // The image's size, which is the disk's size in the guest. The image is sparse.
+  uint64 image_size_bytes = 3;
+  // What the image takes on the host's disk.
+  uint64 image_allocated_bytes = 4;
+  // Size, used and available space of the guest's /var/lib (statvfs), while the VM is running:
+  // the data disk's file system, or the tmpfs that replaces it.
+  uint64 fs_size_bytes = 5;
+  uint64 fs_used_bytes = 6;
+  uint64 fs_available_bytes = 7;
+  // Why the state is DATA_DISK_STATE_FAILED, or a problem growing the mounted file system;
+  // empty otherwise.
+  string error = 8;
+  // The guest discards freed blocks, so the image shrinks on the host when data is deleted.
+  bool discard = 9;
+}
+
+enum DataDiskState {
+  DATA_DISK_STATE_UNSPECIFIED = 0;
+  // No data disk (hafend runs without a VM or with `--no-data-disk`): container data lives in
+  // the guest's memory and is lost when the VM stops.
+  DATA_DISK_STATE_DISABLED = 1;
+  // Attached to the VM; the guest has not reported it yet (the VM is not running).
+  DATA_DISK_STATE_ATTACHED = 2;
+  // Mounted on /var/lib in the guest: container data persists.
+  DATA_DISK_STATE_MOUNTED = 3;
+  // Missing, broken, in use or not mountable (see `error`): container data lives in memory.
+  // A disk is never reformatted.
+  DATA_DISK_STATE_FAILED = 4;
+}
+
+// A long-running process in the guest that the guest init supervises.
+message GuestService {
+  GuestServiceState state = 1;
+  // Process ID in the guest while it runs, 0 otherwise.
+  uint32 pid = 2;
+  // How often the guest init restarted it since the VM booted.
+  uint32 restarts = 3;
+  // How the last run ended (e.g. "exited with status 1"); empty while the first run is going.
+  string last_exit = 4;
+}
+
+enum GuestServiceState {
+  GUEST_SERVICE_STATE_UNSPECIFIED = 0;
+  GUEST_SERVICE_STATE_RUNNING = 1;
+  // Ended or could not be started; the guest init starts it again after a back-off.
+  GUEST_SERVICE_STATE_RESTARTING = 2;
+  // Not part of the guest (e.g. a test initramfs without it).
+  GUEST_SERVICE_STATE_UNAVAILABLE = 3;
+  // Stopped because the guest is shutting down.
+  GUEST_SERVICE_STATE_STOPPED = 4;
 }
 
 // Lifecycle state of the guest VM as hafend sees it.

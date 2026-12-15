@@ -63,9 +63,9 @@ cargo run -p hafen-cli -- status
 ```
 
 `status` connects to `hafend` over gRPC on its Unix socket (`~/.hafen/run/hafend.sock`, or
-`$HAFEN_SOCKET` if set) and prints the daemon version and whether the VM is running. In Phase 0
-the daemon does not start a VM yet, so the VM is always reported as stopped. The command exits
-with `1` if the daemon is not reachable.
+`$HAFEN_SOCKET` if set) and prints the daemon version, the VM's state, containerd's version and
+the [data disk](../../reference/storage/) with its usage. The command exits with `1` if the
+daemon is not reachable.
 
 ## Use the `docker` CLI: the Docker Engine API
 

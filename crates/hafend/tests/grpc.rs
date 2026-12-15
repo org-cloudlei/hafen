@@ -132,6 +132,8 @@ async fn expect_vm_failure(name: &str, vm_args: &[&std::ffi::OsStr], missing: &s
         // Not the user's `~/.hafen/vm/mac-address`.
         .arg("--mac-file")
         .arg(&mac_file)
+        // Never the user's data disk.
+        .arg("--no-data-disk")
         .spawn()
         .expect("start hafend");
     let client = connect(&socket).await;

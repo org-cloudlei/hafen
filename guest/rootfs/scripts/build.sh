@@ -6,10 +6,10 @@
 #   /cache  cargo and release download cache (target/rootfs/cache)
 #   /out    output directory (target/rootfs/...)
 #
-# Outputs: rootfs.erofs (the product), its checksum and manifest, plus the self-test disk
-# selftest.erofs and an empty ext4 data disk image selftest-data.ext4 for the tests
-# (`cargo xtask qemu-test`, hafen-vmm's VM test). Nothing of the self-test goes into
-# rootfs.erofs.
+# Outputs: rootfs.erofs (the product), its checksum and manifest, the empty ext4 data disk
+# template data.ext4 (also a product: hafend clones it into ~/.hafen/vm/data.img, #113), plus
+# the self-test disk selftest.erofs for the tests (`cargo xtask qemu-test`, hafen-vmm's VM
+# test). Nothing of the self-test goes into rootfs.erofs.
 #
 # Optional environment: JOBS (parallel jobs, default: all CPUs), OWNER (uid:gid that gets the
 # output and the cache, default: root).
@@ -135,25 +135,29 @@ install -m 0755 "$releases/containerd/bin/ctr" "$selftest/bin/ctr"
 chmod 0755 "$selftest"
 erofs "$selftest" "$BUILD/selftest.erofs" hafen-selftest "$SELFTEST_UUID"
 
-# 6. An empty ext4 data disk for the tests (sparse, 1 GiB), as the host would attach it with
-# `hafen.data=` (#44). Fixed UUID, hash seed and time, so it is reproducible too.
-rm -f "$BUILD/selftest-data.ext4"
+# 6. The empty ext4 data disk template (sparse, 1 GiB): hafend clones it on first start, makes
+# the clone as large as configured and attaches it with `hafen.data=`; hafen-init grows the file
+# system to the disk online (#113). The tests attach it as it is. Fixed UUID, hash seed and
+# time, so it is reproducible too. Every Hafen installation starts from the same UUID; nothing
+# looks the disk up by it (the host names the device on the command line).
+rm -f "$BUILD/data.ext4"
 E2FSPROGS_FAKE_TIME="$SOURCE_DATE_EPOCH" mke2fs -q -F -t ext4 -L hafen-data -U "$DATA_UUID" \
     -E "root_owner=0:0,hash_seed=$DATA_UUID,lazy_itable_init=0,lazy_journal_init=0" \
-    "$BUILD/selftest-data.ext4" 1G
+    "$BUILD/data.ext4" 1G
 
 # 7. Outputs: the images, checksums and a manifest of the rootfs contents (mode, size, path).
 cp "$BUILD/rootfs.erofs" "$BUILD/selftest.erofs" "$OUT/"
 # The self-test image on its own, for host-side tests that import it through containerd's API.
 cp "$selftest/images/selftest.tar" "$OUT/"
-cp --sparse=always "$BUILD/selftest-data.ext4" "$OUT/"
+cp --sparse=always "$BUILD/data.ext4" "$OUT/"
 (cd "$tree" && find . -mindepth 1 -printf '%P\t%M\t%y\t%s\t%l\n') | sort | awk -F '\t' '{
     size = ($3 == "f") ? $4 : "-"
     link = ($5 != "") ? " -> " $5 : ""
     printf "%s %9s /%s%s\n", $2, size, $1, link
 }' > "$OUT/manifest.txt"
 (cd "$OUT" && sha256sum rootfs.erofs > rootfs.erofs.sha256)
-(cd "$OUT" && sha256sum selftest.erofs selftest-data.ext4 selftest.tar > selftest.sha256)
+(cd "$OUT" && sha256sum data.ext4 > data.ext4.sha256)
+(cd "$OUT" && sha256sum selftest.erofs selftest.tar > selftest.sha256)
 if [ -n "${OWNER:-}" ]; then
     chown -R "$OWNER" "$OUT" "$CACHE"
 fi

@@ -1,8 +1,11 @@
 //! `hafen`: the command line for everything the Docker CLI does not cover.
 
 mod bench;
+mod data_disk;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
@@ -11,6 +14,8 @@ use hafen_client::v1::{GetInfoRequest, GetInfoResponse, VmState};
 use hafen_core::host::Host;
 use hafen_core::paths;
 use serde::Serialize;
+
+use crate::data_disk::{DataDiskCheck, DataDiskReport, ServiceReport};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -31,7 +36,7 @@ struct Cli {
 enum Command {
     /// Show the CLI version.
     Version,
-    /// Check whether this system can run Hafen.
+    /// Check whether this system can run Hafen, and the data disk.
     Doctor,
     /// Show whether the daemon and its VM are running.
     Status,
@@ -48,6 +53,10 @@ struct DoctorReport {
     host: Host,
     supported: bool,
     problem: Option<String>,
+    /// The data disk on the host (`~/.hafen/vm/data.img`).
+    data_disk: DataDiskCheck,
+    /// Why the running daemon could not use the data disk.
+    data_disk_daemon_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,6 +73,10 @@ struct StatusReport {
     containerd_version: Option<String>,
     /// Why containerd did not answer while the VM runs.
     containerd_error: Option<String>,
+    /// containerd's supervision in the guest, while the VM runs.
+    containerd: Option<ServiceReport>,
+    /// The persistent data disk (the guest's `/var/lib`).
+    data_disk: Option<DataDiskReport>,
     error: Option<String>,
 }
 
@@ -98,14 +111,61 @@ fn main() -> anyhow::Result<ExitCode> {
     }
 }
 
+/// The data disk and its template where `hafend` looks by default (or `HAFEN_DATA_DISK` and
+/// `HAFEN_DATA_TEMPLATE`, as for `hafend`).
+fn data_disk_paths() -> Option<(PathBuf, PathBuf)> {
+    let env_or = |name: &str, default: fn() -> Option<PathBuf>| {
+        std::env::var_os(name)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(default)
+    };
+    Some((
+        env_or("HAFEN_DATA_DISK", paths::data_disk_path)?,
+        env_or("HAFEN_DATA_TEMPLATE", paths::data_template_path)?,
+    ))
+}
+
+/// The daemon's `GetInfo`, if it runs.
+fn get_info(timeout: Duration) -> anyhow::Result<GetInfoResponse> {
+    let socket = paths::socket_path().context("could not determine the home directory")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        tokio::time::timeout(timeout, async {
+            let client = Client::connect(&socket).await?;
+            let info = client.system().get_info(GetInfoRequest {}).await?;
+            anyhow::Ok(info.into_inner())
+        })
+        .await
+        .context("hafend did not answer in time")?
+    })
+}
+
 fn doctor(json: bool) -> anyhow::Result<ExitCode> {
     let host = Host::detect();
     let problem = host.check_supported().err().map(|e| e.to_string());
+    let (image, template) = data_disk_paths().context("could not determine the home directory")?;
+    let data_disk = DataDiskCheck::run(&image, &template);
+    // A running daemon knows whether the guest could mount the disk.
+    let data_disk_daemon_error = get_info(Duration::from_secs(5))
+        .ok()
+        .and_then(|info| info.data_disk)
+        .map(|disk| DataDiskReport::from_api(&disk))
+        .filter(|disk| disk.state == "failed")
+        .map(|disk| disk.error.unwrap_or_else(|| "failed".to_owned()));
     let report = DoctorReport {
         supported: problem.is_none(),
         host,
         problem,
+        data_disk,
+        data_disk_daemon_error,
     };
+    // A missing template only means Hafen is not installed yet; a broken disk needs the user.
+    let healthy = report.supported
+        && report.data_disk.state != "broken"
+        && report.data_disk_daemon_error.is_none();
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -121,21 +181,17 @@ fn doctor(json: bool) -> anyhow::Result<ExitCode> {
             None => println!("Result:  ✅ supported"),
             Some(p) => println!("Result:  ❌ {p}"),
         }
+        println!("Data:    {}", report.data_disk.line(&image));
+        if let Some(error) = &report.data_disk_daemon_error {
+            println!("         ❌ hafend: {error}");
+        }
     }
-    Ok(exit_code(report.supported))
+    Ok(exit_code(healthy))
 }
 
 fn status(json: bool) -> anyhow::Result<ExitCode> {
     let socket = paths::socket_path().context("could not determine the home directory")?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let info = runtime.block_on(async {
-        let client = Client::connect(&socket).await?;
-        let info = client.system().get_info(GetInfoRequest {}).await?;
-        anyhow::Ok(info.into_inner())
-    });
-    let report = match info {
+    let report = match get_info(Duration::from_secs(10)) {
         Ok(info) => StatusReport {
             running: true,
             socket: socket.display().to_string(),
@@ -143,6 +199,8 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
             vm_error: Some(info.vm_error).filter(|e| !e.is_empty()),
             containerd_version: Some(info.containerd_version).filter(|v| !v.is_empty()),
             containerd_error: Some(info.containerd_error).filter(|e| !e.is_empty()),
+            containerd: info.containerd.as_ref().map(ServiceReport::from_api),
+            data_disk: info.data_disk.as_ref().map(DataDiskReport::from_api),
             daemon_version: Some(info.version),
             vm_running: Some(info.vm_running),
             error: None,
@@ -156,6 +214,8 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
             vm_error: None,
             containerd_version: None,
             containerd_error: None,
+            containerd: None,
+            data_disk: None,
             error: Some(format!("{e:#}")),
         },
     };
@@ -168,10 +228,17 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
             Some(error) => println!("VM:      ❌ {vm}: {error}"),
             None => println!("VM:      {vm}"),
         }
+        let supervision = report.containerd.as_ref().and_then(ServiceReport::suffix);
         match (&report.containerd_version, &report.containerd_error) {
-            (Some(version), _) => println!("containerd: {version}"),
+            (Some(version), _) => match supervision {
+                Some(supervision) => println!("containerd: {version} ({supervision})"),
+                None => println!("containerd: {version}"),
+            },
             (None, Some(error)) => println!("containerd: ❌ {error}"),
             (None, None) => {}
+        }
+        if let Some(disk) = &report.data_disk {
+            println!("Data:    {}", disk.line());
         }
     } else {
         println!("hafend:  ❌ not running ({})", report.socket);

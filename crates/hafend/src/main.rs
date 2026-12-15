@@ -6,6 +6,7 @@
 //! in the guest is reached through [`containerd`].
 
 mod containerd;
+mod data_disk;
 mod mac;
 mod vm;
 
@@ -25,7 +26,8 @@ use hafen_containerd::Containerd;
 use hafen_core::host::Host;
 use hafen_core::paths;
 use hafen_vmm::{
-    BootConfig, ConsoleOutput, GuestRoot, KernelCmdline, Network, SharedDirectory, VmConfig,
+    BootConfig, ConsoleOutput, DiskConfig, GuestRoot, KernelCmdline, Network, SharedDirectory,
+    VmConfig,
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -43,6 +45,10 @@ const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTAINERD_INFO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Parser)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent command line flags"
+)]
 #[command(name = "hafend", version, about = "The Hafen daemon")]
 struct Args {
     /// Log filter, e.g. `info` or `hafend=debug,hafen_core=trace`.
@@ -118,6 +124,26 @@ struct Args {
         value_delimiter = ','
     )]
     insecure_registries: Vec<String>,
+
+    /// The persistent data disk, the guest's `/var/lib` (images, containers). Created from the
+    /// template on the first start, never replaced or reformatted [default: ~/.hafen/vm/data.img].
+    #[arg(long, env = "HAFEN_DATA_DISK", conflicts_with = "no_vm")]
+    data_disk: Option<PathBuf>,
+
+    /// The empty ext4 template a new data disk is cloned from (`cargo xtask install-vm`)
+    /// [default: ~/.hafen/vm/data.ext4].
+    #[arg(long, env = "HAFEN_DATA_TEMPLATE", conflicts_with = "no_vm")]
+    data_template: Option<PathBuf>,
+
+    /// Size of the data disk, e.g. `64G`; the image is sparse and only takes what the guest
+    /// writes. Grows an existing disk, never shrinks one.
+    #[arg(long, env = "HAFEN_DATA_SIZE", default_value = "64G", value_parser = data_disk::parse_size)]
+    data_size: u64,
+
+    /// Run without a data disk: container data lives in the VM's memory and is lost when it
+    /// stops. `--data-disk` and `--data-template` (or their variables) are then ignored.
+    #[arg(long)]
+    no_data_disk: bool,
 }
 
 /// Files the VM boots from, and the directories it shares.
@@ -129,6 +155,8 @@ struct VmFiles {
     /// Where the guest's MAC address is kept.
     mac_file: PathBuf,
     shares: Vec<HostShare>,
+    /// The prepared data disk image ([`data_disk::prepare`]), attached writable after the root.
+    data_disk: Option<PathBuf>,
 }
 
 /// The directory shared by default: where macOS keeps home directories and projects.
@@ -202,6 +230,7 @@ impl VmFiles {
             console_log: or_default(&args.console_log, paths::console_log_path)?,
             mac_file: or_default(&args.mac_file, paths::mac_address_path)?,
             shares,
+            data_disk: None,
         })
     }
 
@@ -251,6 +280,9 @@ fn noisy_paths() -> Vec<PathBuf> {
 struct System {
     vm: watch::Receiver<VmStatus>,
     containerd: Containerd,
+    /// Asks `hafen-init` for its state (containerd's supervision, the data disk).
+    link: containerd::GuestLink,
+    data_disk: data_disk::Attachment,
 }
 
 impl System {
@@ -267,6 +299,18 @@ impl System {
                 format!("no answer within {CONTAINERD_INFO_TIMEOUT:?}"),
             ),
         }
+    }
+
+    /// What `hafen-init` reports, while the VM is running and it answers in time.
+    async fn guest_info(&self) -> Option<hafen_guest_api::v1::GetInfoResponse> {
+        if self.vm.borrow().phase != Phase::Running {
+            return None;
+        }
+        self.link
+            .guest_info(CONTAINERD_INFO_TIMEOUT)
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "no guest state for GetInfo"))
+            .ok()
     }
 }
 
@@ -293,8 +337,15 @@ impl SystemService for System {
         &self,
         _request: Request<GetInfoRequest>,
     ) -> Result<Response<GetInfoResponse>, Status> {
-        let (containerd_version, containerd_error) = self.containerd_version().await;
+        let ((containerd_version, containerd_error), guest) =
+            tokio::join!(self.containerd_version(), self.guest_info());
         let (vm_running, vm_state, vm_error) = api_vm_state(&self.vm.borrow());
+        let image = match &self.data_disk {
+            data_disk::Attachment::Disabled => None,
+            data_disk::Attachment::Attached(path) | data_disk::Attachment::Failed { path, .. } => {
+                data_disk::usage(path)
+            }
+        };
         Ok(Response::new(GetInfoResponse {
             version: hafen_core::VERSION.to_owned(),
             vm_running,
@@ -302,6 +353,15 @@ impl SystemService for System {
             vm_error,
             containerd_version,
             containerd_error,
+            data_disk: Some(data_disk::api_status(
+                &self.data_disk,
+                guest.as_ref().and_then(|g| g.data_disk.as_ref()),
+                image,
+            )),
+            containerd: guest
+                .as_ref()
+                .and_then(|g| g.containerd.as_ref())
+                .map(containerd::api_service),
         }))
     }
 }
@@ -419,11 +479,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         .clone()
         .or_else(paths::containers_dir)
         .ok_or_else(home)?;
-    let vm_files = if args.no_vm {
-        None
-    } else {
-        Some(VmFiles::from_args(&args)?)
-    };
+    let (vm_files, data_attachment) = vm_files(&args)?;
     let listener = bind(&socket).await?;
     let docker_listener = match bind(&docker_socket).await {
         Ok(listener) => listener,
@@ -460,6 +516,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         containerd.clone(),
         args.insecure_registries.clone(),
     ));
+    let info_link = guest_link.clone();
     let supervisor = vm_files.map(|files| spawn_vm(files, &args, vm_status, guest_link));
 
     // The APIs keep answering while the VM shuts down, so clients see `stopping`.
@@ -486,6 +543,8 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         .add_service(SystemServiceServer::new(System {
             vm: vm_status_rx,
             containerd,
+            link: info_link,
+            data_disk: data_attachment,
         }))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
         .await
@@ -498,6 +557,54 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     remove_socket(&docker_socket);
     tracing::info!("hafend stopped");
     result
+}
+
+/// The VM's files (none with `--no-vm`) with the data disk attached, and how it is attached.
+fn vm_files(args: &Args) -> anyhow::Result<(Option<VmFiles>, data_disk::Attachment)> {
+    if args.no_vm {
+        return Ok((None, data_disk::Attachment::Disabled));
+    }
+    let mut files = VmFiles::from_args(args)?;
+    let attachment = attach_data_disk(args, &mut files)?;
+    Ok((Some(files), attachment))
+}
+
+/// Prepares the data disk ([`data_disk::prepare`]) and adds it to `files`. A disk that cannot
+/// be used is reported, and the VM runs without one; never reformatted.
+fn attach_data_disk(args: &Args, files: &mut VmFiles) -> anyhow::Result<data_disk::Attachment> {
+    if args.no_data_disk {
+        return Ok(data_disk::Attachment::Disabled);
+    }
+    let home = || anyhow::anyhow!("could not determine the home directory");
+    let path = args
+        .data_disk
+        .clone()
+        .or_else(paths::data_disk_path)
+        .ok_or_else(home)?;
+    let template = args
+        .data_template
+        .clone()
+        .or_else(paths::data_template_path)
+        .ok_or_else(home)?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    Ok(match data_disk::prepare(&path, &template, args.data_size) {
+        Ok(()) => {
+            files.data_disk = Some(path.clone());
+            data_disk::Attachment::Attached(path)
+        }
+        Err(error) => {
+            let error = error.to_string();
+            tracing::error!(%error, "no data disk: container data lives in memory");
+            data_disk::Attachment::Failed { path, error }
+        }
+    })
 }
 
 fn remove_socket(socket: &Path) {
@@ -531,6 +638,20 @@ fn vm_config(files: &VmFiles) -> VmConfig {
     };
     // The erofs image as `/dev/vda` (plus `root=`), or the initramfs.
     files.root.apply(&mut config);
+    // The data disk after the root, named for hafen-init on the command line.
+    if let Some(path) = &files.data_disk {
+        if let Some(device) = data_disk::guest_device(config.disks.len()) {
+            config.disks.push(DiskConfig {
+                path: path.clone(),
+                read_only: false,
+            });
+            if let Err(error) = config.boot.cmdline.push("hafen.data", &device) {
+                tracing::error!(%error, "cannot name the data disk on the command line");
+            }
+        } else {
+            tracing::error!("too many disks; the data disk is not attached");
+        }
+    }
     config
 }
 
@@ -753,6 +874,60 @@ mod tests {
         let files = files(&["--kernel", "/vm/Image", "--rootfs", "/vm/root.erofs"])
             .expect("valid arguments");
         assert_eq!(vm_config(&files).network, Network::Nat { mac: None });
+    }
+
+    #[test]
+    fn the_data_disk_follows_the_root_and_is_named_on_the_command_line() {
+        let mut erofs = files(&["--kernel", "/vm/Image", "--rootfs", "/vm/root.erofs"])
+            .expect("valid arguments");
+        assert!(vm_config(&erofs).boot.cmdline.get("hafen.data").is_none());
+        erofs.data_disk = Some("/vm/data.img".into());
+        let config = vm_config(&erofs);
+        assert_eq!(
+            config.disks,
+            [
+                DiskConfig::read_only("/vm/root.erofs"),
+                DiskConfig {
+                    path: "/vm/data.img".into(),
+                    read_only: false
+                }
+            ]
+        );
+        assert_eq!(
+            config.boot.cmdline.get("hafen.data"),
+            Some(Some("/dev/vdb"))
+        );
+
+        // Without a root disk, the data disk is the first one.
+        let mut initramfs = files(&["--kernel", "/vm/Image", "--initramfs", "/vm/i.cpio"])
+            .expect("valid arguments");
+        initramfs.data_disk = Some("/vm/data.img".into());
+        let config = vm_config(&initramfs);
+        assert_eq!(config.disks.len(), 1);
+        assert_eq!(
+            config.boot.cmdline.get("hafen.data"),
+            Some(Some("/dev/vda"))
+        );
+    }
+
+    #[test]
+    fn data_disk_options() {
+        let args = |list: &[&str]| {
+            Args::try_parse_from(std::iter::once("hafend").chain(list.iter().copied()))
+        };
+        let defaults = args(&[]).expect("valid arguments");
+        assert_eq!(defaults.data_size, 64 << 30);
+        assert!(!defaults.no_data_disk);
+        let sized = args(&["--data-size", "8G", "--data-disk", "/d.img"]).expect("valid");
+        assert_eq!(sized.data_size, 8 << 30);
+        assert_eq!(sized.data_disk, Some(PathBuf::from("/d.img")));
+        assert!(args(&["--data-size", "1M"]).is_err());
+        let off = args(&["--no-data-disk", "--data-disk", "/d.img"]).expect("valid");
+        assert!(
+            off.no_data_disk,
+            "wins over a disk from the environment or the command line"
+        );
+        assert!(args(&["--no-vm", "--data-disk", "/d.img"]).is_err());
     }
 
     #[test]

@@ -539,6 +539,7 @@ dependencies = [
  "hafen-guest-api",
  "hafen-vmm",
  "serde_json",
+ "thiserror",
  "tokio",
  "tokio-stream",
  "tonic",

@@ -55,7 +55,7 @@ jobs:
           {
             echo "### Guest rootfs"
             echo '```'
-            cat target/rootfs/rootfs.erofs.sha256
+            cat target/rootfs/rootfs.erofs.sha256 target/rootfs/data.ext4.sha256
             echo '```'
             echo "Image size: $(stat -c %s target/rootfs/rootfs.erofs) bytes"
             echo "Self-test disk size: $(stat -c %s target/rootfs/selftest.erofs) bytes"
@@ -71,7 +71,8 @@ jobs:
             target/rootfs/rootfs.erofs.sha256
             target/rootfs/manifest.txt
             target/rootfs/selftest.erofs
-            target/rootfs/selftest-data.ext4
+            target/rootfs/data.ext4
+            target/rootfs/data.ext4.sha256
             target/rootfs/selftest.sha256
           if-no-files-found: error
           retention-days: 14

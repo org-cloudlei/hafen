@@ -165,3 +165,28 @@ default configuration (`/Users` shared, bridge on), 3 runs, 60 s idle. KiB:
 
 About 80 KiB above the #43 measurement of the same configuration, within the 15 MB target. The
 CPU time is again the file change bridge forwarding changes other sessions made under `/Users`.
+
+## Data disk (#113)
+
+`hafend` now attaches the persistent data disk (a fresh 64 GiB sparse clone of `data.ext4` per
+run; the script puts it in its temporary directory) and `hafen-init` grows it at boot. Release
+build of the branch before its rebase onto #39 (same data disk code), rootfs `2bee05b5…`, kernel `514b44c0…`, 60 s idle, data disk and no data
+disk (`--no-data-disk`) alternating. KiB:
+
+| VM | Configuration | phys_footprint | Peak | RSS | CPU in 60 s | Wakeups | Threads |
+|---|---|---|---|---|---|---|---|
+| running | `--no-share`, data disk (2 runs) | 3552, 3632 | 12 928, 13 040 | 23 816 | 0 ms | 0 | 4 |
+| running | `--no-share`, `--no-data-disk` | 3696 | 8992 | 20 384 | 0 ms | 0 | 4 |
+| running | default share, data disk (3 runs) | 4384–8256 | ≈ 13 300 | 25 456–31 424 | 150–420 ms | 0 | 5 |
+| running | default share, `--no-data-disk` (3 runs) | 4192–7280 | 9152–11 696 | 21 632–25 104 | 90–310 ms | 0 | 5 |
+
+Without the share, where nothing else disturbs the measurement, the data disk costs nothing
+while idle: the same footprint (3.5–3.6 MiB), no CPU time and no wakeups. ext4 runs with
+`discard` and no timer; the guest's work on the disk happens in Virtualization.framework's
+process, not in `hafend`. The peak during start is about 4 MiB higher (Virtualization.framework
+opens and probes a second disk image), and the boot takes about 60 ms longer here, since every
+run grows a fresh 1 GiB file system to 64 GiB (42 ms; later starts of the same disk skip that).
+
+With the default `/Users` share, both configurations spread widely because other sessions
+building under `/Users` drove the file change bridge during the runs (see the previous
+section); the spread overlaps between them.
