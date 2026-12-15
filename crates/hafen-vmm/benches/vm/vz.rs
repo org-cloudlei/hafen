@@ -97,9 +97,9 @@ struct Args {
     memory_mib: u64,
 
     /// Fixed delay between vsock connection attempts while the guest boots, in milliseconds.
-    /// 0 uses the default backoff of `RetryPolicy` (10 ms doubling up to 500 ms), as `hafend`
-    /// does today.
-    #[arg(long, default_value_t = 1)]
+    /// 0 uses `RetryPolicy::default()` (1 ms during the first 2 s, then backing off), as
+    /// `hafend` does.
+    #[arg(long, default_value_t = 0)]
     retry_delay_ms: u64,
 
     /// How long the VM stays paused (resume) or saved (restore) before each wake, untimed.
@@ -365,8 +365,10 @@ impl Bench<'_> {
             let delay = Duration::from_millis(self.args.retry_delay_ms);
             RetryPolicy {
                 timeout: TIMEOUT,
-                initial_delay: delay,
-                max_delay: delay,
+                interval: delay,
+                fast_for: TIMEOUT,
+                max_interval: delay,
+                ..RetryPolicy::default()
             }
         }
     }

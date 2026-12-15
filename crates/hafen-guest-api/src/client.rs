@@ -11,8 +11,9 @@
 //! timeout API and `hafen-vmm` does not have to depend on this crate (or the other way round).
 //!
 //! How to obtain a stream is the caller's business: [`ControlClient::connect`] takes a closure
-//! that makes one attempt and retries it with exponential backoff ([`RetryPolicy`]) until the
-//! guest answers with `Hello` or the timeout runs out.
+//! that makes one attempt and retries it ([`RetryPolicy`]: every millisecond while the guest
+//! boots, slower later) until the guest answers with `Hello` or the timeout runs out. A
+//! connection on which `Hello` does not come in time is dropped and retried.
 //!
 //! ```no_run
 //! use std::os::unix::net::UnixStream;
@@ -53,53 +54,97 @@ use crate::{FrameDecoder, FrameError, PROTOCOL_VERSION, encode_frame};
 /// Boxed error from the caller's connect closure.
 pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 
+/// Frame of an empty `HostMessage`, which the guest ignores. The host sends it right after
+/// connecting, before it waits for `Hello`.
+///
+/// A connection can be dead on the guest side while the host still sees it open: after a VM is
+/// restored from a saved state, Virtualization.framework resets the guest's vsock transport
+/// (`VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`), and a connection the guest kernel accepted just before
+/// it processed that event is reset with it. The guest sends no RST for it, so the host would wait
+/// for a `Hello` that never comes. Any packet on such a connection makes the guest kernel answer
+/// with RST, which closes the host's end, so the probe turns the silent connection into a closed
+/// one that [`ControlClient::connect`] retries at once. If the probe itself arrives before the
+/// reset, it is lost with the connection; the per-attempt `Hello` timeout
+/// ([`RetryPolicy::hello_timeout`]) catches that case.
+const PROBE: [u8; 4] = [0; 4];
+
 /// Default time a request may take until its response arrives.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long and how often [`ControlClient::connect`] retries while the guest boots.
 ///
-/// The delay starts at `initial_delay` and doubles after every failed attempt up to `max_delay`;
-/// the last delay is cut so that no attempt starts after `timeout`. Waiting is a plain sleep:
-/// the host cannot learn that the guest listens before a connection succeeds, but it does not
-/// spin either.
+/// The host cannot learn that the guest listens before a connection succeeds, so it polls, but
+/// only for a bounded time: attempts follow each other every `interval` during the first
+/// `fast_for` (a booting guest starts listening within ≈ 150 ms, and every millisecond of
+/// delay adds to the cold start), then the delay doubles up to `max_interval`, so a guest that
+/// never comes up costs few wakeups. Nothing is attempted after `timeout`.
+///
+/// A connection that the guest accepts but stays silent on is given up after `hello_timeout`
+/// and retried on a fresh connection; the per-attempt timeout doubles after every silent
+/// connection, so a guest that is merely slow still gets enough time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// Total time for all attempts, including waiting for `Hello`.
     pub timeout: Duration,
-    /// Delay after the first failed attempt.
-    pub initial_delay: Duration,
-    /// Upper bound for a single delay.
-    pub max_delay: Duration,
+    /// Delay between attempts during the first `fast_for`.
+    pub interval: Duration,
+    /// How long attempts follow each other at `interval`.
+    pub fast_for: Duration,
+    /// Upper bound for a single delay once the fast phase is over.
+    pub max_interval: Duration,
+    /// How long the first connection may stay silent before `Hello`.
+    pub hello_timeout: Duration,
 }
 
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(30),
-            initial_delay: Duration::from_millis(10),
-            max_delay: Duration::from_millis(500),
+            interval: Duration::from_millis(1),
+            fast_for: Duration::from_secs(2),
+            max_interval: Duration::from_millis(100),
+            hello_timeout: Duration::from_millis(100),
         }
     }
 }
 
 impl RetryPolicy {
-    /// Delay after failed attempt number `attempt` (1 for the first), ignoring the deadline.
+    /// Delay after a failed attempt, `elapsed` after the first one started, ignoring the
+    /// deadline: `interval` during the fast phase, then twice that, doubling again every 100 ms,
+    /// up to `max_interval`.
     #[must_use]
-    pub fn delay(&self, attempt: u32) -> Duration {
-        let doublings = attempt.saturating_sub(1).min(31);
-        self.initial_delay
+    pub fn delay(&self, elapsed: Duration) -> Duration {
+        let interval = self.interval.min(self.max_interval);
+        let Some(past) = elapsed.checked_sub(self.fast_for) else {
+            return interval;
+        };
+        let doublings = u32::try_from(past.as_millis() / 100 + 1)
+            .unwrap_or(u32::MAX)
+            .min(31);
+        interval
+            .max(Duration::from_millis(1))
             .saturating_mul(1 << doublings)
-            .min(self.max_delay)
+            .min(self.max_interval)
     }
 
     /// Delay before the next attempt, or `None` when `elapsed` has used up the timeout.
     #[must_use]
-    pub fn next_delay(&self, attempt: u32, elapsed: Duration) -> Option<Duration> {
+    pub fn next_delay(&self, elapsed: Duration) -> Option<Duration> {
         let remaining = self
             .timeout
             .checked_sub(elapsed)
             .filter(|remaining| !remaining.is_zero())?;
-        Some(self.delay(attempt).min(remaining))
+        Some(self.delay(elapsed).min(remaining))
+    }
+
+    /// How long connection number `silent + 1` may wait for `Hello`, after `silent` connections
+    /// stayed silent, with `remaining` time left. At least 1 ms.
+    #[must_use]
+    pub fn hello_timeout(&self, silent: u32, remaining: Duration) -> Duration {
+        self.hello_timeout
+            .saturating_mul(1 << silent.min(31))
+            .min(remaining)
+            .max(Duration::from_millis(1))
     }
 }
 
@@ -240,25 +285,34 @@ pub struct ControlClient<S> {
 
 impl<S: Read + Write + AsFd> ControlClient<S> {
     /// Connects with retries: calls `connect` until it returns a stream on which the guest sends
-    /// a compatible `Hello`, sleeping with backoff in between, bounded by `policy.timeout`.
+    /// a compatible `Hello`, sleeping in between as [`RetryPolicy`] says, bounded by
+    /// `policy.timeout`.
     ///
-    /// Failed attempts and connections that close or stay silent before `Hello` are retried;
-    /// a fatal [`AttemptError`] and a wrong protocol version end the loop at once.
+    /// Failed attempts and connections that close before `Hello` are retried, and so are
+    /// connections that stay silent for the per-attempt `Hello` timeout: such a connection is
+    /// dropped instead of waiting out the whole timeout on it. A fatal [`AttemptError`] and a
+    /// wrong protocol version end the loop at once.
     pub fn connect<F>(policy: &RetryPolicy, mut connect: F) -> Result<Self, ClientError>
     where
         F: FnMut() -> Result<S, AttemptError>,
     {
         let start = Instant::now();
         let mut attempts = 0;
+        let mut silent = 0;
         loop {
             attempts += 1;
             let last: BoxError = match connect() {
                 Ok(stream) => {
                     let remaining = policy.timeout.saturating_sub(start.elapsed());
-                    match Self::handshake(stream, remaining.max(Duration::from_millis(1))) {
+                    match Self::handshake(stream, policy.hello_timeout(silent, remaining)) {
                         Ok(client) => return Ok(client),
                         Err(error @ ClientError::ProtocolVersion { .. }) => return Err(error),
-                        Err(error) => error.into(),
+                        Err(error) => {
+                            if matches!(error, ClientError::Timeout(_)) {
+                                silent += 1;
+                            }
+                            error.into()
+                        }
                     }
                 }
                 Err(AttemptError {
@@ -267,7 +321,7 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
                 }) => source,
                 Err(AttemptError { source, .. }) => return Err(ClientError::Connect(source)),
             };
-            let Some(delay) = policy.next_delay(attempts, start.elapsed()) else {
+            let Some(delay) = policy.next_delay(start.elapsed()) else {
                 return Err(ClientError::ConnectTimeout {
                     timeout: policy.timeout,
                     attempts,
@@ -292,6 +346,10 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             broken: false,
         };
+        // See `PROBE` for why the host speaks first. If the write fails, the guest has closed
+        // its end already; reading still returns what it sent before (possibly `Hello`), then
+        // end of file.
+        let _ = client.stream.write_all(&PROBE);
         let deadline = Instant::now() + timeout;
         loop {
             match client.receive(deadline, timeout)?.message {
@@ -573,19 +631,26 @@ mod tests {
             });
         }
 
-        /// Next request, or `None` once the host closed its end.
-        fn request(&mut self) -> Option<Request> {
+        /// Next host message (the probe included), or `None` once the host closed its end.
+        fn message(&mut self) -> Option<HostMessage> {
             let mut buf = [0; 1024];
             loop {
                 if let Some(message) = self.decoder.next_frame::<HostMessage>().expect("frame") {
-                    let Some(host_message::Message::Request(request)) = message.message else {
-                        panic!("host sent no request");
-                    };
-                    return Some(request);
+                    return Some(message);
                 }
                 match self.stream.read(&mut buf).expect("guest read") {
                     0 => return None,
                     n => self.decoder.push(&buf[..n]),
+                }
+            }
+        }
+
+        /// Next request, skipping messages without one (the probe) like hafen-init does, or
+        /// `None` once the host closed its end.
+        fn request(&mut self) -> Option<Request> {
+            loop {
+                if let Some(host_message::Message::Request(request)) = self.message()?.message {
+                    return Some(request);
                 }
             }
         }
@@ -655,37 +720,89 @@ mod tests {
         ControlClient::handshake(stream, Duration::from_secs(5))
     }
 
+    /// A policy for tests: fast retries, short timeouts.
+    fn fast(timeout: Duration) -> RetryPolicy {
+        RetryPolicy {
+            timeout,
+            interval: Duration::from_millis(1),
+            fast_for: timeout,
+            max_interval: Duration::from_millis(5),
+            hello_timeout: Duration::from_millis(50),
+        }
+    }
+
     #[test]
-    fn delay_doubles_up_to_the_maximum() {
+    fn delay_is_fixed_in_the_fast_phase_then_doubles_up_to_the_maximum() {
+        let policy = RetryPolicy::default();
+        let ms = Duration::from_millis;
+        for elapsed in [0, 1, 150, 1999] {
+            assert_eq!(policy.delay(ms(elapsed)), ms(1), "at {elapsed} ms");
+        }
+        let later: Vec<_> = [2000, 2099, 2100, 2200, 2300, 2500, 2600, 2700, 60_000]
+            .map(|e| policy.delay(ms(e)).as_millis())
+            .to_vec();
+        assert_eq!(later, [2, 2, 4, 8, 16, 64, 100, 100, 100]);
+        assert_eq!(policy.delay(Duration::MAX), ms(100));
+    }
+
+    #[test]
+    fn delay_stays_bounded_by_the_maximum_interval() {
         let policy = RetryPolicy {
-            timeout: Duration::from_secs(30),
-            initial_delay: Duration::from_millis(10),
-            max_delay: Duration::from_millis(500),
+            interval: Duration::from_millis(50),
+            max_interval: Duration::from_millis(20),
+            ..RetryPolicy::default()
         };
-        let delays: Vec<_> = (1..=8).map(|a| policy.delay(a).as_millis()).collect();
-        assert_eq!(delays, [10, 20, 40, 80, 160, 320, 500, 500]);
-        assert_eq!(policy.delay(0), Duration::from_millis(10));
-        assert_eq!(policy.delay(u32::MAX), Duration::from_millis(500));
+        assert_eq!(policy.delay(Duration::ZERO), Duration::from_millis(20));
+        assert_eq!(
+            policy.delay(Duration::from_secs(5)),
+            Duration::from_millis(20)
+        );
+        // A zero interval polls in the fast phase only, then backs off like a 1 ms one.
+        let policy = RetryPolicy {
+            interval: Duration::ZERO,
+            ..RetryPolicy::default()
+        };
+        assert_eq!(policy.delay(Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            policy.delay(Duration::from_secs(3)),
+            Duration::from_millis(100)
+        );
     }
 
     #[test]
     fn next_delay_respects_the_deadline() {
         let policy = RetryPolicy {
             timeout: Duration::from_secs(1),
-            initial_delay: Duration::from_millis(100),
-            max_delay: Duration::from_millis(400),
+            interval: Duration::from_millis(100),
+            fast_for: Duration::from_secs(1),
+            max_interval: Duration::from_millis(400),
+            ..RetryPolicy::default()
         };
         assert_eq!(
-            policy.next_delay(1, Duration::ZERO),
+            policy.next_delay(Duration::ZERO),
             Some(Duration::from_millis(100))
         );
         assert_eq!(
-            policy.next_delay(5, Duration::from_millis(900)),
-            Some(Duration::from_millis(100)),
+            policy.next_delay(Duration::from_millis(950)),
+            Some(Duration::from_millis(50)),
             "cut to the remaining time"
         );
-        assert_eq!(policy.next_delay(1, Duration::from_secs(1)), None);
-        assert_eq!(policy.next_delay(1, Duration::from_secs(2)), None);
+        assert_eq!(policy.next_delay(Duration::from_secs(1)), None);
+        assert_eq!(policy.next_delay(Duration::from_secs(2)), None);
+    }
+
+    #[test]
+    fn hello_timeout_doubles_per_silent_connection_within_the_remaining_time() {
+        let policy = RetryPolicy::default();
+        let ms = Duration::from_millis;
+        let remaining = Duration::from_secs(30);
+        let timeouts: Vec<_> = (0..4)
+            .map(|silent| policy.hello_timeout(silent, remaining).as_millis())
+            .collect();
+        assert_eq!(timeouts, [100, 200, 400, 800]);
+        assert_eq!(policy.hello_timeout(u32::MAX, remaining), remaining);
+        assert_eq!(policy.hello_timeout(1, ms(150)), ms(150));
+        assert_eq!(policy.hello_timeout(0, Duration::ZERO), ms(1));
     }
 
     #[test]
@@ -742,6 +859,38 @@ mod tests {
     }
 
     #[test]
+    fn handshake_sends_the_probe_before_any_request() {
+        let (host, guest) = spawn_guest(|guest| {
+            guest.hello(PROTOCOL_VERSION);
+            assert_eq!(guest.message(), Some(HostMessage::default()), "the probe");
+            let Some(HostMessage {
+                message: Some(host_message::Message::Request(request)),
+            }) = guest.message()
+            else {
+                panic!("expected the ping");
+            };
+            guest.respond(request.id, response::Kind::Ping(PingResponse {}));
+        });
+        let mut client = handshake(host).expect("handshake");
+        client.ping().expect("ping");
+        guest.join().expect("guest thread");
+    }
+
+    #[test]
+    fn probe_turns_a_dead_connection_into_a_closed_one() {
+        // A guest end that resets the connection on the first packet it gets, like the guest
+        // kernel does for a connection that the transport reset killed: Closed, not Timeout.
+        let (host, guest) = spawn_guest(|guest| {
+            let _ = guest.message();
+        });
+        let started = Instant::now();
+        let result = ControlClient::handshake(host, Duration::from_secs(5));
+        assert!(matches!(result, Err(ClientError::Closed)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        guest.join().expect("guest thread");
+    }
+
+    #[test]
     fn wrong_protocol_version_is_rejected() {
         let (host, _guest) = spawn_guest(|guest| guest.hello(PROTOCOL_VERSION + 1));
         assert!(matches!(
@@ -794,11 +943,7 @@ mod tests {
 
     #[test]
     fn connect_retries_until_the_guest_listens() {
-        let policy = RetryPolicy {
-            timeout: Duration::from_secs(5),
-            initial_delay: Duration::from_millis(1),
-            max_delay: Duration::from_millis(5),
-        };
+        let policy = fast(Duration::from_secs(5));
         let mut attempts = 0;
         let mut client = ControlClient::connect(&policy, || {
             attempts += 1;
@@ -818,11 +963,7 @@ mod tests {
 
     #[test]
     fn connect_retries_a_connection_closed_before_hello() {
-        let policy = RetryPolicy {
-            timeout: Duration::from_secs(5),
-            initial_delay: Duration::from_millis(1),
-            max_delay: Duration::from_millis(5),
-        };
+        let policy = fast(Duration::from_secs(5));
         let mut attempts = 0;
         let client = ControlClient::connect(&policy, || {
             attempts += 1;
@@ -842,11 +983,103 @@ mod tests {
     }
 
     #[test]
+    fn connect_drops_a_silent_connection_and_retries() {
+        let policy = RetryPolicy {
+            hello_timeout: SHORT,
+            ..fast(Duration::from_secs(30))
+        };
+        let mut attempts = 0;
+        let mut silent_guests = Vec::new();
+        let started = Instant::now();
+        let mut client = ControlClient::connect(&policy, || {
+            attempts += 1;
+            let first = attempts == 1;
+            let (host, guest) = spawn_guest(move |guest| {
+                if first {
+                    // Accepted but never greeted, like the stale connection after a restore:
+                    // wait until the host gives up and closes it.
+                    assert!(guest.request().is_none());
+                } else {
+                    guest.hello(PROTOCOL_VERSION);
+                    guest.serve();
+                }
+            });
+            if first {
+                silent_guests.push(guest);
+            }
+            Ok(host)
+        })
+        .expect("connect");
+        let elapsed = started.elapsed();
+        assert_eq!(attempts, 2);
+        assert!(
+            elapsed >= SHORT && elapsed < Duration::from_secs(5),
+            "gave up on the silent connection after its own timeout, not the total: {elapsed:?}"
+        );
+        client.ping().expect("ping");
+        for guest in silent_guests {
+            guest.join().expect("the silent connection was closed");
+        }
+    }
+
+    #[test]
+    fn hello_timeout_grows_for_a_slow_guest() {
+        // Hello comes after 150 ms: the first two attempts (50 and 100 ms) give up, the third
+        // (200 ms) waits long enough.
+        let policy = fast(Duration::from_secs(30));
+        let mut attempts = 0;
+        let client = ControlClient::connect(&policy, || {
+            attempts += 1;
+            let (host, _guest) = spawn_guest(|guest| {
+                thread::sleep(Duration::from_millis(150));
+                guest.hello(PROTOCOL_VERSION);
+                guest.serve();
+            });
+            Ok(host)
+        });
+        if let Err(error) = client {
+            panic!("connect failed: {error:?}");
+        }
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn silent_connections_end_at_the_total_timeout() {
+        let policy = RetryPolicy {
+            timeout: Duration::from_millis(300),
+            ..fast(Duration::from_millis(300))
+        };
+        let started = Instant::now();
+        let mut guests = Vec::new();
+        let result = ControlClient::connect(&policy, || {
+            let (host, guest) = spawn_guest(|guest| assert!(guest.request().is_none()));
+            guests.push(guest);
+            Ok(host)
+        });
+        let elapsed = started.elapsed();
+        let Err(ClientError::ConnectTimeout { attempts, last, .. }) = result else {
+            panic!("expected ConnectTimeout, got {result:?}");
+        };
+        // 50 + 100 + 150 (cut to the remaining time) ms.
+        assert_eq!(attempts, 3, "{last}");
+        assert!(matches!(
+            last.downcast_ref::<ClientError>(),
+            Some(ClientError::Timeout(_))
+        ));
+        assert!(elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(3));
+        for guest in guests {
+            guest.join().expect("every silent connection was closed");
+        }
+    }
+
+    #[test]
     fn connect_gives_up_after_the_timeout() {
         let policy = RetryPolicy {
             timeout: SHORT,
-            initial_delay: Duration::from_millis(5),
-            max_delay: Duration::from_millis(20),
+            interval: Duration::from_millis(5),
+            fast_for: Duration::ZERO,
+            max_interval: Duration::from_millis(20),
+            ..RetryPolicy::default()
         };
         let started = Instant::now();
         let result = ControlClient::<UnixStream>::connect(&policy, || {

@@ -29,7 +29,10 @@ let stream = vm.connect_vsock(hafen_guest_api::CONTROL_PORT)?;
 ```
 
 To talk to `hafen-init`, use `hafen_guest_api::client::ControlClient` (feature `client`): its
-`connect` retries `connect_vsock` with backoff while the guest boots and waits for `Hello`.
+`connect` retries `connect_vsock` (every 1 ms while the guest boots) and waits for `Hello`,
+reconnecting when a connection stays silent. After `restore_state`, connections from before the
+save are dead and a new one can be reset by the guest right after `resume`; `connect` handles
+that (see `bench/vm.md`, "Update (#98)").
 
 The process needs the `com.apple.security.virtualization` entitlement
 (`crates/hafend/entitlements.plist`, `cargo xtask sign`).
@@ -39,8 +42,8 @@ The process needs the `com.apple.security.virtualization` entitlement
 `tests/boot.rs` boots a VM with a kernel and an initramfs that contains `hafen-init` as `/init`,
 connects with `hafen_guest_api::client::ControlClient` (retry, `Hello` check), sends `Ping`,
 `GetInfo` and `Shutdown`, and checks that the guest
-powers the VM off by itself. It also covers pause/resume, save/restore, a host stop and a
-restart. The tests are `#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
+powers the VM off by itself. It also covers pause/resume, save/restore (including 40 rounds of
+boot, save, restore and reconnect for #98), a host stop and a restart. The tests are `#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
 
 ```sh
 cargo xtask kernel    # once: builds Hafen's guest kernel → target/kernel/Image (needs Docker)

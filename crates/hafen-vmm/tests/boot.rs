@@ -61,18 +61,29 @@ impl Drop for Scratch {
 /// Opens a control connection, retrying while the guest boots. A backend error means the guest
 /// does not listen yet; anything else (or a VM that is no longer running) ends the retries.
 fn connect(vm: &impl VirtualMachine) -> ControlClient<VsockStream> {
+    connect_counting(vm).0
+}
+
+/// Like [`connect`], also counting the streams the framework handed out: more than one means a
+/// connection was closed or stayed silent before `Hello` and had to be replaced.
+fn connect_counting(vm: &impl VirtualMachine) -> (ControlClient<VsockStream>, u32) {
+    let mut streams = 0;
     let policy = RetryPolicy {
         timeout: BOOT_TIMEOUT,
         ..RetryPolicy::default()
     };
-    ControlClient::connect(&policy, || match vm.connect_vsock(CONTROL_PORT) {
-        Ok(stream) => Ok(stream),
+    let client = ControlClient::connect(&policy, || match vm.connect_vsock(CONTROL_PORT) {
+        Ok(stream) => {
+            streams += 1;
+            Ok(stream)
+        }
         Err(error @ VmmError::Backend { .. }) if vm.state() == VmState::Running => {
             Err(AttemptError::retry(error))
         }
         Err(error) => Err(AttemptError::fatal(error)),
     })
-    .unwrap_or_else(|error| panic!("no control connection: {error:?}"))
+    .unwrap_or_else(|error| panic!("no control connection: {error:?}"));
+    (client, streams)
 }
 
 fn console_log(path: &Path) -> String {
@@ -245,4 +256,73 @@ fn saves_and_restores_a_vm() {
         drop(client);
         vm.stop().expect("stop after restore");
     }
+}
+
+/// Regression test for #98: right after a restore, the guest kernel resets its vsock transport,
+/// and a connection it accepted just before that dies without the host noticing, so `Hello`
+/// never came (in about 1 of 10 restores). `ControlClient` must notice such a connection at once
+/// (probe) or after its short per-attempt timeout and reconnect. Every round boots a fresh VM,
+/// saves it right after closing the control connection, restores it and reconnects.
+#[test]
+#[ignore = "needs the entitlement (cargo xtask vm-test)"]
+fn wakes_from_a_fresh_save_every_time() {
+    const ROUNDS: u32 = 40;
+    let kernel = env_path("HAFEN_TEST_KERNEL");
+    let initramfs = env_path("HAFEN_TEST_INITRAMFS");
+    let scratch = Scratch::new("rounds");
+    let state = scratch.0.join("vm.state");
+    let console = scratch.0.join("console.log");
+    let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
+    let mut boot = BootConfig::new(&kernel);
+    boot.initrd = Some(initramfs);
+    boot.cmdline = KernelCmdline::new()
+        .with("panic", "-1")
+        .and_then(|c| c.with("HAFEN_LOG", "debug"))
+        .expect("valid cmdline");
+    let config = VmConfig {
+        memory_mib: 512,
+        console: ConsoleOutput::File(console.clone()),
+        ..VmConfig::new(boot)
+    };
+    let mut retried = 0;
+    let mut slowest = Duration::ZERO;
+    for round in 1..=ROUNDS {
+        let vm = hypervisor.create_vm(&config).expect("create VM");
+        vm.start().expect("start");
+        let (mut client, _) = connect_counting(&vm);
+        client.ping().expect("ping");
+        // Close and save at once, as the benchmark does: the guest may not have seen the close.
+        drop(client);
+        vm.pause().expect("pause");
+        let _ = fs::remove_file(&state);
+        vm.save_state(&state).expect("save state");
+        vm.stop().expect("stop");
+
+        vm.restore_state(&state).expect("restore state");
+        vm.resume().expect("resume");
+        let woke = Instant::now();
+        let (mut client, streams) = connect_counting(&vm);
+        let took = woke.elapsed();
+        client.ping().expect("ping after restore");
+        drop(client);
+        vm.stop().expect("stop after restore");
+        slowest = slowest.max(took);
+        if streams > 1 {
+            retried += 1;
+            // hafen-init's view: the connection it could not greet, then the one that worked.
+            let log = console_log(&console);
+            let init: Vec<&str> = log.lines().filter(|l| l.contains("hafen_init")).collect();
+            eprintln!(
+                "round {round}: Hello after {took:?} on connection {streams}; hafen-init:\n{}",
+                init[init.len().saturating_sub(4)..].join("\n")
+            );
+        }
+    }
+    eprintln!("{ROUNDS} rounds, {retried} needed another connection, slowest wake {slowest:?}");
+    // Before the fix such a round waited the whole 30 s timeout. A reconnect costs about 2 ms
+    // (probe) or the 100 ms per-attempt timeout; allow for a loaded host.
+    assert!(
+        slowest < Duration::from_secs(1),
+        "a restored guest answers within 1 s, slowest took {slowest:?}"
+    );
 }

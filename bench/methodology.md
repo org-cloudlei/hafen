@@ -149,9 +149,9 @@ the VM (#89), an end-to-end variant through the daemon belongs in `hafen bench`.
   sleep and wake it on a schedule fine enough to time it.
 - The VM: 2 vCPUs, 1024 MiB (`VmConfig` defaults), vsock, virtio-rng and virtio-balloon, no
   console, no disk, kernel command line `panic=-1`. While the guest boots, the host retries the
-  vsock connection every 1 ms (`--retry-delay-ms`), so the measurement shows when the guest is
-  ready, not the retry schedule; `--retry-delay-ms 0` uses `RetryPolicy`'s default backoff
-  instead, as `hafend` would today.
+  vsock connection with `RetryPolicy::default()`, as `hafend` does: every 1 ms, so the
+  measurement shows when the guest is ready, not the retry schedule. `--retry-delay-ms <n>` uses
+  a fixed delay of n ms instead.
 - Each scenario runs its warm-up and measured iterations in one block (sequential order): the
   cold start creates a new VM per iteration, resume and restore reuse one VM each. No other VM of
   the benchmark runs at the same time.
