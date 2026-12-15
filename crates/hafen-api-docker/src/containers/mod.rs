@@ -210,9 +210,9 @@ pub(crate) struct State {
     oom_killed: bool,
     started_at: Option<SystemTime>,
     finished_at: Option<SystemTime>,
-    /// When the last run started, on the monotonic clock: the restart back-off resets after a
-    /// long run.
-    started: Option<tokio::time::Instant>,
+    /// Monotonic start time while the task is live. Cleared as soon as the runtime reports
+    /// its exit, before the monitor drains output and publishes the final state.
+    live_since: Option<tokio::time::Instant>,
     /// Number of exits so far, for `condition=next-exit`.
     exits: u64,
     /// Removed from the daemon, for `condition=removed`.
@@ -236,7 +236,7 @@ impl State {
             oom_killed: false,
             started_at: None,
             finished_at: None,
-            started: None,
+            live_since: None,
             exits: 0,
             removed: false,
             restart_policy,
@@ -1213,7 +1213,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     state.error.clear();
                     state.oom_killed = false;
                     state.started_at = Some(SystemTime::now());
-                    state.started = Some(tokio::time::Instant::now());
+                    state.live_since = Some(tokio::time::Instant::now());
                 });
                 tracing::info!(container = %container.id(), pid, "started");
                 self.emit(&container.record, "start", &[]);
@@ -1278,6 +1278,18 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     ) {
         let id = container.id().to_owned();
         let exit = self.runtime.wait(&id).await;
+        // The task cannot be signalled after wait succeeds. Its shim can close during
+        // delete_task, while stop, restart and rm still need to wait for this cleanup.
+        // Count only the running time towards the restart back-off reset.
+        let mut ran_for = Duration::ZERO;
+        if exit.is_ok() {
+            container.state.send_modify(|state| {
+                ran_for = state
+                    .live_since
+                    .take()
+                    .map_or(Duration::ZERO, |at| at.elapsed());
+            });
+        }
         if tokio::time::timeout(DRAIN_TIMEOUT, drained).await.is_err() {
             tracing::debug!(container = %id, "output still open after the exit");
         }
@@ -1296,7 +1308,6 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     state.exit_code = exit.code;
                     state.oom_killed = exit.oom_killed;
                     state.finished_at = Some(exit.at);
-                    let ran_for = state.started.map_or(Duration::ZERO, |at| at.elapsed());
                     let policy = Policy::from_config(&state.restart_policy);
                     let exit = state.exit_info(ran_for);
                     pending = state.restart.should_restart(policy, &exit);
@@ -1304,6 +1315,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 Err(error) => {
                     // The task is gone without an exit status (e.g. the VM stopped). No restart
                     // now: the runtime is likely gone too; `start_at_boot` brings it back.
+                    state.live_since = None;
                     state.exit_code = LOST_EXIT_CODE;
                     state.error = error.to_string();
                     state.finished_at = Some(SystemTime::now());
@@ -1476,14 +1488,26 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         }
     }
 
-    /// Sends `signal`; a task that is gone already is no error (its exit is on the way).
-    async fn signal(&self, container: &Container, signal: i32) -> Result<(), Error> {
+    /// An exit can arrive before or during the signal RPC. In either case the monitor
+    /// already has the outcome. Never emit a kill event for an undelivered signal.
+    async fn signal_task(&self, container: &Container, signal: i32) -> Result<(), RuntimeError> {
+        if container.state.borrow().live_since.is_none() {
+            return Ok(());
+        }
         match self.runtime.kill(container.id(), signal).await {
             Ok(()) => {
                 self.emit_kill(&container.record, signal);
                 Ok(())
             }
-            Err(RuntimeError::NotFound(_)) => Ok(()),
+            Err(_) if container.state.borrow().live_since.is_none() => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// For stop and forced removal a missing task is no error. Both wait for cleanup.
+    async fn signal(&self, container: &Container, signal: i32) -> Result<(), Error> {
+        match self.signal_task(container, signal).await {
+            Ok(()) | Err(RuntimeError::NotFound(_)) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
@@ -1525,8 +1549,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             // No process to signal.
             return Ok(());
         }
-        match self.runtime.kill(container.id(), signal).await {
-            Ok(()) => self.emit_kill(&container.record, signal),
+        match self.signal_task(&container, signal).await {
+            Ok(()) => {}
             Err(RuntimeError::NotFound(_)) => return Err(not_running()),
             Err(error) => return Err(error.into()),
         }

@@ -1254,6 +1254,45 @@ async fn back_off_resets_after_ten_seconds_of_running() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stop_waits_for_cleanup_without_signalling_an_exited_task() {
+    let h = harness();
+    let id = h
+        .run_with_policy("web", &["sleep", "inf"], json!({"Name": "always"}))
+        .await;
+    let output = h.runtime.hold_output(&id);
+    h.runtime.exit(&id, 1);
+    settle().await;
+    // The monitor knows the process is gone, but cannot publish the exit until the
+    // last output is logged. Its shim can already be closing at this point.
+    h.runtime.fail_next_signal(&id, "ttrpc: closed");
+    let stop = h.post("/containers/web/stop");
+    tokio::pin!(stop);
+    tokio::select! {
+        result = &mut stop => panic!("stop returned before cleanup: {result:?}"),
+        () = settle() => {}
+    }
+    drop(output);
+    assert_eq!(stop.await.0, StatusCode::NO_CONTENT);
+    sleep_ms(1000).await;
+    assert_eq!(h.restart_state("web").await, ("exited".to_owned(), 0));
+    assert_eq!(h.inspect("web").await["State"]["ExitCode"], 1);
+
+    // No signal was attempted, so the injected error still applies to the next
+    // run. The same failure on a live process must reach the caller.
+    assert_eq!(
+        h.post("/containers/web/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, error) = h.post("/containers/web/stop").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error["message"], "ttrpc: closed");
+    assert_eq!(
+        h.post("/containers/web/stop").await.0,
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn stop_and_kill_disable_restarts_until_the_next_start() {
     let h = harness();
     let id = h
