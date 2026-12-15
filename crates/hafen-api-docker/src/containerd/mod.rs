@@ -12,6 +12,7 @@
 //! `/dev/null`.
 
 pub mod image;
+pub mod images;
 pub mod reference;
 
 use std::collections::HashMap;

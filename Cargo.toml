@@ -27,6 +27,8 @@ hafen-vmm = { path = "crates/hafen-vmm" }
 
 # External crates: versions are maintained only here; crates use `{ workspace = true }`.
 anyhow = "1.0.105"
+# X-Registry-Auth (base64url JSON) in hafen-api-docker; already in the graph through tonic.
+base64 = "0.22.1"
 # macOS only (hafen-vmm): Objective-C bindings for Virtualization.framework (ADR-004, PLAN.md 7.1).
 block2 = "0.6.2"
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }

@@ -14,8 +14,12 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 - `hafen status`: queries the `hafend` daemon over its gRPC API.
 - `hafen bench`: benchmarks installed container engines through their Docker API.
 - The Docker Engine API on `~/.hafen/run/docker.sock`: `docker version` and `docker info` work
-  against `hafend`. The container endpoints (create, start, stop, kill, restart, wait, inspect,
-  list, remove) are there too, but without image pulls there is nothing to run yet.
+  against `hafend`, and so do the image commands: `docker pull` (Docker Hub and private
+  registries, with credentials already in the Docker CLI's configuration or its credential
+  helpers), `docker load`, `docker images`,
+  `docker image inspect`, `docker tag` and `docker rmi`. The container endpoints (create, start,
+  stop, kill, restart, wait, inspect, list, remove) are there too; their output cannot be
+  attached yet.
 - [File sharing](../../reference/file-sharing/): `hafend` shares `/Users` with its VM over
   virtiofs and forwards file changes from the Mac as inotify events.
 - Underneath: a minimal guest kernel and root file system that `hafend` boots in a
@@ -25,7 +29,8 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 ## Not available yet
 
 - An installer or Homebrew cask.
-- Running containers from the outside: image pulls and the rest of the Docker Engine API (logs, exec, networks, volumes).
+- The rest of the Docker Engine API: logs, attach, exec, networks, volumes, `docker login`,
+  `docker push`, `docker save`.
 - Networking, local domains, Kubernetes, the desktop app and the MCP server.
 
 ## Planned for v1.0

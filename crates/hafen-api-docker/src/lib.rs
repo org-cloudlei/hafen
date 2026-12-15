@@ -17,6 +17,7 @@
 pub mod body;
 pub mod containerd;
 pub mod containers;
+pub mod images;
 pub mod query;
 pub mod server;
 pub mod types;
@@ -31,7 +32,7 @@ use std::time::SystemTime;
 
 use hafen_core::host::Host;
 use hyper::body::Bytes;
-use hyper::header::{self, HeaderValue};
+use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Response, StatusCode};
 use serde::Serialize;
 use serde_json::json;
@@ -40,6 +41,7 @@ pub use crate::body::ApiBody;
 use crate::containers::config::CreateBody;
 pub use crate::containers::runtime::ContainerRuntime;
 use crate::containers::{Containers, WaitCondition};
+pub use crate::images::{ImageStore, NoImageStore, Upload};
 use crate::query::Query;
 use crate::types::{
     Commit, ComponentVersion, ErrorResponse, IndexInfo, Info, Platform, PluginsInfo,
@@ -89,7 +91,7 @@ pub trait Engine: Send + Sync + 'static {
     fn system(&self) -> SystemState;
 }
 
-/// One HTTP request, its body read completely.
+/// One HTTP request, its body read completely (except for uploads, see [`Upload`]).
 #[derive(Debug, Clone)]
 pub struct ApiRequest {
     pub method: Method,
@@ -98,7 +100,12 @@ pub struct ApiRequest {
     /// The raw query string, without `?`.
     pub query: Option<String>,
     pub content_type: Option<String>,
+    /// All request headers (e.g. `X-Registry-Auth`).
+    pub headers: HeaderMap,
     pub body: Bytes,
+    /// The body as a stream, for endpoints that take large uploads ([`is_upload`]); `body` is
+    /// empty then.
+    pub upload: Option<Upload>,
 }
 
 impl ApiRequest {
@@ -115,7 +122,9 @@ impl ApiRequest {
             path: path.to_owned(),
             query,
             content_type: None,
+            headers: HeaderMap::new(),
             body: Bytes::new(),
+            upload: None,
         }
     }
 
@@ -130,10 +139,11 @@ impl ApiRequest {
 
 /// The Docker Engine API of one daemon.
 #[derive(Debug)]
-pub struct Api<E, R> {
+pub struct Api<E, R, I = NoImageStore> {
     host: Host,
     engine: E,
     containers: Arc<Containers<R>>,
+    images: I,
 }
 
 /// The endpoints, by path.
@@ -182,12 +192,27 @@ impl<'a> Endpoint<'a> {
 }
 
 impl<E: Engine, R: ContainerRuntime> Api<E, R> {
+    /// The API without an image store: the image endpoints fail (see [`Api::with_images`]).
     #[must_use]
     pub fn new(host: Host, engine: E, runtime: R) -> Self {
         Self {
             host,
             engine,
             containers: Containers::new(runtime),
+            images: NoImageStore,
+        }
+    }
+}
+
+impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
+    /// The same API with the image endpoints served by `images`.
+    #[must_use]
+    pub fn with_images<J: ImageStore>(self, images: J) -> Api<E, R, J> {
+        Api {
+            host: self.host,
+            engine: self.engine,
+            containers: self.containers,
+            images,
         }
     }
 
@@ -211,6 +236,9 @@ impl<E: Engine, R: ContainerRuntime> Api<E, R> {
             && let Err(error) = version::check(requested)
         {
             return error_response(StatusCode::BAD_REQUEST, error.to_string());
+        }
+        if let Some(route) = images::Route::parse(&request.method, path) {
+            return images::api::handle(&self.images, route, request).await;
         }
         let Some(endpoint) = Endpoint::parse(path) else {
             return error_response(StatusCode::NOT_FOUND, "page not found".to_owned());
@@ -506,7 +534,7 @@ fn is_json(content_type: &str) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
 }
 
-fn json_response(status: StatusCode, body: &impl Serialize) -> ApiResponse {
+pub(crate) fn json_response(status: StatusCode, body: &impl Serialize) -> ApiResponse {
     match serde_json::to_vec(body) {
         Ok(json) => json_bytes(status, json),
         Err(error) => error_response(

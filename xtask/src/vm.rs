@@ -319,6 +319,7 @@ fn vm_test(kernel: Option<String>, rootfs: Option<String>) -> Result {
     for (package, test) in [
         ("hafen-vmm", "boot"),
         ("hafen-api-docker", "containerd"),
+        ("hafen-api-docker", "images"),
         ("hafend", "vm"),
     ] {
         run(signed

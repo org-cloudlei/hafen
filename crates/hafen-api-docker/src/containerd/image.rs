@@ -136,7 +136,8 @@ async fn get(
     }
 }
 
-async fn resolve_target(
+/// Resolves the image record `image` (named `name`) to its platform manifest and config.
+pub(crate) async fn resolve_target(
     containerd: &Containerd,
     name: String,
     image: hafen_containerd::services::images::v1::Image,

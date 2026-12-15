@@ -1,0 +1,382 @@
+//! The image endpoints: pull (`POST /images/create`), load (`POST /images/load`), list
+//! (`GET /images/json`), inspect (`GET /images/{name}/json`), remove (`DELETE /images/{name}`)
+//! and tag (`POST /images/{name}/tag`).
+//!
+//! The daemon's image store comes in through [`ImageStore`] (in `hafend`: containerd's image,
+//! content and transfer services). This module parses requests, normalizes references
+//! ([`reference`]), decodes credentials ([`auth`]) and maps results and errors to Docker's
+//! shapes; it does no I/O itself.
+
+pub(crate) mod api;
+pub mod auth;
+pub mod progress;
+pub mod reference;
+pub mod types;
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use http_body_util::BodyExt as _;
+use hyper::body::{Bytes, Incoming};
+use hyper::{Method, StatusCode};
+use tokio::sync::mpsc;
+
+pub use self::auth::{AuthConfig, Credentials};
+pub use self::progress::{JsonMessage, PullProgress, TransferEvent};
+pub use self::reference::{Reference, ReferenceError};
+pub use self::types::{
+    DeleteItem, ImageInspect, ImageSummary, ManifestImageData, ManifestSize, ManifestSummary,
+    OciDescriptor, OciPlatform, UnpackedSize,
+};
+
+/// Header with the registry credentials of a pull (base64url JSON).
+pub const REGISTRY_AUTH_HEADER: &str = "X-Registry-Auth";
+
+/// Why an image request failed; the HTTP status follows from the kind.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ImageError {
+    /// 404: no such image, or the registry has no such repository, tag or manifest.
+    #[error("{0}")]
+    NotFound(String),
+    /// 409: e.g. an image a container uses, or one with several names removed by id.
+    #[error("{0}")]
+    Conflict(String),
+    /// 400: an invalid reference, platform or parameter.
+    #[error("{0}")]
+    InvalidArgument(String),
+    /// 401/403 from the registry.
+    #[error("{0}")]
+    Unauthorized(String),
+    /// 500: the engine failed (VM not running, containerd unreachable, ...).
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl ImageError {
+    /// The HTTP status Docker answers with.
+    #[must_use]
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::InvalidArgument(_) => StatusCode::BAD_REQUEST,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// Docker's message for a name or id that matches no image.
+    #[must_use]
+    pub fn no_such_image(name: &str) -> Self {
+        Self::NotFound(format!("No such image: {name}"))
+    }
+}
+
+impl From<ReferenceError> for ImageError {
+    fn from(error: ReferenceError) -> Self {
+        Self::InvalidArgument(error.to_string())
+    }
+}
+
+/// An OCI platform (`linux/arm64/v8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Platform {
+    pub os: String,
+    pub architecture: String,
+    pub variant: String,
+}
+
+impl Platform {
+    /// The platform of the guest, which pulls default to.
+    #[must_use]
+    pub fn guest() -> Self {
+        Self {
+            os: "linux".into(),
+            architecture: "arm64".into(),
+            variant: String::new(),
+        }
+    }
+
+    /// Parses `os[/arch[/variant]]` as `docker pull --platform` sends it; `arch` defaults to the
+    /// guest's. `aarch64` and `x86_64` are accepted as aliases, as containerd does.
+    pub fn parse(s: &str) -> Result<Self, ImageError> {
+        let invalid = || ImageError::InvalidArgument(format!("invalid platform {s:?}"));
+        let mut parts = s.split('/');
+        let os = parts
+            .next()
+            .filter(|os| !os.is_empty())
+            .ok_or_else(invalid)?;
+        let architecture = match parts.next() {
+            None => Self::guest().architecture,
+            Some("aarch64") => "arm64".into(),
+            Some("x86_64" | "x86-64") => "amd64".into(),
+            Some(arch) if !arch.is_empty() => arch.to_owned(),
+            Some(_) => return Err(invalid()),
+        };
+        let variant = parts.next().unwrap_or_default().to_owned();
+        if parts.next().is_some() || os != os.to_ascii_lowercase() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            os: os.to_owned(),
+            architecture,
+            variant,
+        })
+    }
+}
+
+/// A validated `POST /images/create?fromImage=…` (pull).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequest {
+    /// The normalized reference, with a tag or digest.
+    pub reference: Reference,
+    /// `None`: the guest's platform.
+    pub platform: Option<Platform>,
+    pub auth: AuthConfig,
+}
+
+impl PullRequest {
+    /// Builds a pull from the query of `POST /images/create` and the `X-Registry-Auth` header.
+    /// Importing (`fromSrc`) is not supported yet.
+    pub fn from_query(query: &[(String, String)], auth_header: &str) -> Result<Self, ImageError> {
+        let get = |key: &str| {
+            query
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+                .filter(|v| !v.is_empty())
+        };
+        if get("fromSrc").is_some() {
+            return Err(ImageError::InvalidArgument(
+                "importing images (fromSrc) is not supported yet".into(),
+            ));
+        }
+        let from_image = get("fromImage").ok_or_else(|| {
+            ImageError::InvalidArgument("fromImage or fromSrc must be specified".into())
+        })?;
+        let mut reference = Reference::parse(from_image)?;
+        if let Some(tag) = get("tag") {
+            // `tag` may also be a digest (`docker pull alpine@sha256:…` sends it there).
+            reference = if reference::is_digest(tag) {
+                reference.with_digest(tag)
+            } else {
+                Reference::parse(&format!("{}:{tag}", reference.name()))?
+            };
+        }
+        if reference.tag().is_none() && reference.digest().is_none() {
+            // Moby pulls every tag of the repository here (`docker pull --all-tags`).
+            return Err(ImageError::InvalidArgument(
+                "pulling all tags of a repository is not supported yet; name a tag".into(),
+            ));
+        }
+        let platform = get("platform").map(Platform::parse).transpose()?;
+        let auth = AuthConfig::from_header(auth_header)
+            .map_err(|error| ImageError::InvalidArgument(error.to_string()))?;
+        Ok(Self {
+            reference,
+            platform,
+            auth,
+        })
+    }
+}
+
+/// Messages of a running pull, in order. An `Err` ends the stream; the sender is dropped when
+/// the pull is done.
+pub type PullStream = mpsc::Receiver<Result<JsonMessage, ImageError>>;
+
+/// The daemon's image store.
+///
+/// Names are what clients send: a reference (normalized here or by the store), a full image id
+/// (`sha256:…`) or a unique id prefix.
+pub trait ImageStore: Send + Sync + 'static {
+    /// Starts a pull and returns its messages. The store sends the first message only once
+    /// the image is resolved, so an `Err` as the first item becomes an HTTP error status (Docker
+    /// answers `404` for an unknown repository before streaming anything).
+    fn pull(&self, request: PullRequest) -> PullStream;
+
+    /// All images, one entry per image id.
+    fn list(&self) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send;
+
+    /// One image by name, id or id prefix.
+    fn inspect(&self, name: &str) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send;
+
+    /// Removes a name, or an image by id (with all its names if `force`).
+    fn remove(
+        &self,
+        name: &str,
+        force: bool,
+    ) -> impl Future<Output = Result<Vec<DeleteItem>, ImageError>> + Send;
+
+    /// Gives the image `source` the additional name `target` (replacing what had it).
+    fn tag(
+        &self,
+        source: &str,
+        target: Reference,
+    ) -> impl Future<Output = Result<(), ImageError>> + Send;
+
+    /// Imports the images of a `docker save` (or OCI layout) tar and returns the messages: one
+    /// `Loaded image: …` per name. As with [`pull`](Self::pull), the first message waits until
+    /// the import succeeded or failed, so an `Err` first becomes an HTTP error.
+    fn load(&self, archive: Archive) -> PullStream;
+}
+
+/// The chunks of an uploaded body; an `Err` means the upload broke off.
+pub type Archive = mpsc::Receiver<Result<Bytes, String>>;
+
+/// Store of a daemon without images: every image request fails.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoImageStore;
+
+fn no_images() -> ImageError {
+    ImageError::Internal("this daemon has no image store".into())
+}
+
+fn failed_stream() -> PullStream {
+    let (sender, receiver) = mpsc::channel(1);
+    let _ = sender.try_send(Err(no_images()));
+    receiver
+}
+
+impl ImageStore for NoImageStore {
+    fn pull(&self, _request: PullRequest) -> PullStream {
+        failed_stream()
+    }
+
+    fn list(&self) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send {
+        std::future::ready(Ok(Vec::new()))
+    }
+
+    fn inspect(&self, name: &str) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send {
+        std::future::ready(Err(ImageError::no_such_image(name)))
+    }
+
+    fn remove(
+        &self,
+        name: &str,
+        _force: bool,
+    ) -> impl Future<Output = Result<Vec<DeleteItem>, ImageError>> + Send {
+        std::future::ready(Err(ImageError::no_such_image(name)))
+    }
+
+    fn tag(
+        &self,
+        source: &str,
+        _target: Reference,
+    ) -> impl Future<Output = Result<(), ImageError>> + Send {
+        std::future::ready(Err(ImageError::no_such_image(source)))
+    }
+
+    fn load(&self, _archive: Archive) -> PullStream {
+        failed_stream()
+    }
+}
+
+/// Chunks the server reads ahead of a slow import.
+const UPLOAD_BUFFER: usize = 8;
+
+/// A request body handed to the endpoint as it arrives (`docker load` sends whole images).
+/// Cloning shares it; the first [`take`](Self::take) gets it.
+#[derive(Debug, Clone)]
+pub struct Upload(Arc<Mutex<Option<Archive>>>);
+
+impl Upload {
+    /// The chunks of `archive`.
+    #[must_use]
+    pub fn new(archive: Archive) -> Self {
+        Self(Arc::new(Mutex::new(Some(archive))))
+    }
+
+    /// Streams a hyper body: a task reads it as the consumer takes chunks.
+    #[must_use]
+    pub fn from_body(mut body: Incoming) -> Self {
+        let (sender, receiver) = mpsc::channel(UPLOAD_BUFFER);
+        tokio::spawn(async move {
+            while let Some(frame) = body.frame().await {
+                let chunk = match frame {
+                    Ok(frame) => match frame.into_data() {
+                        Ok(data) => Ok(data),
+                        // Trailers.
+                        Err(_) => continue,
+                    },
+                    Err(error) => Err(format!("cannot read the request body: {error}")),
+                };
+                let failed = chunk.is_err();
+                if sender.send(chunk).await.is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Self::new(receiver)
+    }
+
+    /// The chunks, once.
+    #[must_use]
+    pub fn take(&self) -> Option<Archive> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+/// Is `method` + `path` (with or without the version prefix) an endpoint whose body is streamed
+/// instead of read into memory?
+#[must_use]
+pub fn is_upload(method: &Method, path: &str) -> bool {
+    let (_, endpoint) = crate::version::split_path(path);
+    Route::parse(method, endpoint) == Some(Route::Load)
+}
+
+/// An image endpoint, from method and path (after the version prefix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route<'a> {
+    Create,
+    Load,
+    List,
+    Inspect(&'a str),
+    Remove(&'a str),
+    Tag(&'a str),
+}
+
+impl<'a> Route<'a> {
+    /// The image endpoint `method` + `endpoint` names, if any. Image names may contain `/`
+    /// (`ghcr.io/org/app:v1`), so they are taken between prefix and suffix.
+    #[must_use]
+    pub fn parse(method: &Method, endpoint: &'a str) -> Option<Self> {
+        let rest = endpoint.strip_prefix("/images/")?;
+        match (method, rest) {
+            (&Method::POST, "create") => Some(Self::Create),
+            (&Method::POST, "load") => Some(Self::Load),
+            (&Method::GET, "json") => Some(Self::List),
+            (&Method::GET, _) => rest
+                .strip_suffix("/json")
+                .filter(|name| !name.is_empty())
+                .map(Self::Inspect),
+            (&Method::POST, _) => rest
+                .strip_suffix("/tag")
+                .filter(|name| !name.is_empty())
+                .map(Self::Tag),
+            (&Method::DELETE, _) if !rest.is_empty() => Some(Self::Remove(rest)),
+            _ => None,
+        }
+    }
+}
+
+/// `POST /images/{name}/tag?repo=…&tag=…`: the new name.
+pub fn tag_target(query: &[(String, String)]) -> Result<Reference, ImageError> {
+    let get = |key: &str| {
+        query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or("", |(_, v)| v.as_str())
+    };
+    let repo = Reference::parse(get("repo"))?;
+    if repo.digest().is_some() {
+        return Err(ImageError::InvalidArgument(
+            "refusing to create a tag with a digest reference".into(),
+        ));
+    }
+    Ok(match get("tag") {
+        "" => repo.with_default_tag(),
+        tag => Reference::parse(&format!("{}:{tag}", repo.name()))?,
+    })
+}
+
+#[cfg(test)]
+mod tests;

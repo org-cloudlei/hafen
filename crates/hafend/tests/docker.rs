@@ -167,7 +167,17 @@ async fn serves_ping_version_info_and_negotiates() {
     assert_eq!(containers.status, 200, "{containers:?}");
     assert_eq!(containers.json(), serde_json::json!([]));
 
-    let missing = request(socket, "GET", "/v1.51/images/json").await;
+    // Images live in containerd in the guest; without a VM there is no store to list.
+    let images = request(socket, "GET", "/v1.51/images/json").await;
+    assert_eq!(images.status, 500, "{images:?}");
+    assert!(
+        images.json()["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Hafen VM")),
+        "{images:?}"
+    );
+
+    let missing = request(socket, "GET", "/v1.51/networks").await;
     assert_eq!(missing.status, 404, "{missing:?}");
     assert_eq!(
         missing.json(),

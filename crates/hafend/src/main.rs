@@ -18,12 +18,14 @@ use clap::Parser;
 use hafen_api::v1::system_service_server::{SystemService, SystemServiceServer};
 use hafen_api::v1::{GetInfoRequest, GetInfoResponse, VmState};
 use hafen_api_docker::containerd::ContainerdRuntime;
+use hafen_api_docker::containerd::images::ContainerdImages;
 use hafen_api_docker::{Api as DockerApi, Engine as DockerEngine, SystemState};
 use hafen_containerd::Containerd;
 use hafen_core::host::Host;
 use hafen_core::paths;
-use hafen_vmm::{BootConfig, ConsoleOutput, GuestRoot, KernelCmdline, Network, SharedDirectory,
-    VmConfig};
+use hafen_vmm::{
+    BootConfig, ConsoleOutput, GuestRoot, KernelCmdline, Network, SharedDirectory, VmConfig,
+};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -95,6 +97,16 @@ struct Args {
     /// Seconds the guest gets to shut down in order before the VM is stopped hard.
     #[arg(long, value_name = "SECONDS", default_value_t = 15)]
     stop_timeout: u64,
+
+    /// A registry reached over plain HTTP instead of HTTPS (`host:port`), as dockerd's
+    /// `--insecure-registry`; repeat for several. `localhost` registries always are.
+    #[arg(
+        long = "insecure-registry",
+        value_name = "HOST:PORT",
+        env = "HAFEN_INSECURE_REGISTRIES",
+        value_delimiter = ','
+    )]
+    insecure_registries: Vec<String>,
 }
 
 /// Files the VM boots from, and the directories it shares.
@@ -423,7 +435,11 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
             }),
         },
         ContainerdRuntime::new(containerd.clone(), guest_link.clone()),
-    );
+    )
+    .with_images(ContainerdImages::new(
+        containerd.clone(),
+        args.insecure_registries.clone(),
+    ));
     let supervisor = vm_files.map(|files| spawn_vm(files, &args, vm_status, guest_link));
 
     // The APIs keep answering while the VM shuts down, so clients see `stopping`.

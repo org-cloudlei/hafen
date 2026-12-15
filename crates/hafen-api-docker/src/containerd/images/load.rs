@@ -1,0 +1,245 @@
+//! `docker load` through containerd's transfer service: the uploaded tar (`docker save` or OCI
+//! layout) is streamed to containerd's importer, which stores the content, names the images and
+//! unpacks them into the snapshotter.
+//!
+//! The tar travels on a stream of the streaming service with containerd's flow control: the
+//! importer grants a window (`WindowUpdate`) and the client sends at most that many bytes as
+//! `Data` before it waits for the next grant; closing the stream ends the tar.
+
+use crate::images::{Archive, ImageError, JsonMessage, Platform, PullStream, Reference};
+use hafen_containerd::services::transfer::v1::{TransferOptions, TransferRequest};
+use hafen_containerd::types::transfer::{
+    Data, ImageImportStream, ImageReference, ImageStore, Progress, UnpackConfiguration,
+    WindowUpdate,
+};
+use hafen_containerd::{Stream, from_any, stream_id, to_any};
+use tokio::sync::mpsc;
+use tonic::codegen::Bytes;
+
+use super::{ContainerdImages, DANGLING_PREFIX, SNAPSHOTTER, image_error, platform_proto};
+
+/// Largest `Data` message, as containerd's own client sends them.
+const MAX_DATA: usize = 32 << 10;
+
+/// Starts loading and returns the messages.
+pub(super) fn start(images: ContainerdImages, archive: Archive) -> PullStream {
+    let (sender, receiver) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let result = run(&images, archive).await;
+        match result {
+            Ok(loaded) => {
+                for message in loaded {
+                    if sender.send(Ok(message)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::info!(%error, "load failed");
+                let _ = sender.send(Err(error)).await;
+            }
+        }
+    });
+    receiver
+}
+
+/// Sends the archive on `stream` within the windows containerd grants, then closes it and waits
+/// until containerd has closed its side.
+async fn send_archive(mut stream: Stream, mut archive: Archive) -> Result<(), String> {
+    let mut window: usize = 0;
+    let mut pending: Option<Bytes> = None;
+    loop {
+        // Wait for a grant whenever the window is spent.
+        while window == 0 {
+            match stream.receiver.message().await {
+                Ok(Some(any)) => {
+                    if let Some(update) = from_any::<WindowUpdate>(&any) {
+                        window += usize::try_from(update.update).unwrap_or(0);
+                    }
+                }
+                Ok(None) => return Err("containerd stopped reading the archive".into()),
+                Err(status) => return Err(status.message().to_owned()),
+            }
+        }
+        let mut chunk: Bytes = match pending.take() {
+            Some(chunk) => chunk,
+            None => match archive.recv().await {
+                Some(Ok(bytes)) => bytes,
+                Some(Err(error)) => return Err(error),
+                None => break,
+            },
+        };
+        let piece = chunk.split_to(chunk.len().min(window).min(MAX_DATA));
+        window -= piece.len();
+        if !chunk.is_empty() {
+            pending = Some(chunk);
+        }
+        if stream
+            .sender
+            .send(to_any(&Data {
+                data: piece.to_vec(),
+            }))
+            .await
+            .is_err()
+        {
+            return Err("containerd closed the archive stream".into());
+        }
+    }
+    // End of the tar: close our side, then let containerd finish reading before the call ends.
+    let Stream {
+        sender,
+        mut receiver,
+    } = stream;
+    drop(sender);
+    while let Ok(Some(_)) = receiver.message().await {}
+    Ok(())
+}
+
+/// What `docker load` prints for a stored image name.
+fn loaded_message(name: &str, target: &str) -> JsonMessage {
+    if name.starts_with(DANGLING_PREFIX) {
+        return JsonMessage::stream(format!("Loaded image ID: {target}"));
+    }
+    match Reference::parse(name) {
+        Ok(reference) => JsonMessage::stream(format!("Loaded image: {}", reference.familiar())),
+        Err(_) => JsonMessage::stream(format!("Loaded image: {name}")),
+    }
+}
+
+async fn run(images: &ContainerdImages, archive: Archive) -> Result<Vec<JsonMessage>, ImageError> {
+    let containerd = &images.containerd;
+    let data_id = stream_id("import");
+    let data = containerd
+        .open_stream(&data_id)
+        .await
+        .map_err(|s| image_error(&s))?;
+    let progress_id = stream_id("progress");
+    let mut progress = containerd
+        .open_stream(&progress_id)
+        .await
+        .map_err(|s| image_error(&s))?;
+
+    let platform = platform_proto(&Platform::guest());
+    let request = TransferRequest {
+        source: Some(to_any(&ImageImportStream {
+            stream: data_id,
+            media_type: String::new(),
+            force_compress: false,
+        })),
+        destination: Some(to_any(&ImageStore {
+            platforms: vec![platform.clone()],
+            // Images the archive names keep their names; the others are kept by digest.
+            extra_references: vec![ImageReference {
+                name: DANGLING_PREFIX.trim_end_matches('@').to_owned(),
+                is_prefix: true,
+                allow_overwrite: true,
+                add_digest: true,
+                skip_named_digest: true,
+            }],
+            unpacks: vec![UnpackConfiguration {
+                platform: Some(platform),
+                snapshotter: SNAPSHOTTER.to_owned(),
+            }],
+            ..Default::default()
+        })),
+        options: Some(TransferOptions {
+            progress_stream: progress_id,
+        }),
+    };
+
+    let mut client = containerd.transfer();
+    let transfer = client.transfer(request);
+    let upload = tokio::spawn(send_archive(data, archive));
+    tokio::pin!(transfer);
+    let mut saved: Saved = Vec::new();
+    let mut record = |any: &hafen_containerd::Any| {
+        if let Some(event) = from_any::<Progress>(any)
+            && event.event == "saved"
+            && !event.name.is_empty()
+        {
+            let target = event.desc.map_or_else(String::new, |d| d.digest);
+            saved.push((event.name, target));
+        }
+    };
+    let result = loop {
+        tokio::select! {
+            result = &mut transfer => break result,
+            event = progress.receiver.message() => match event {
+                Ok(Some(any)) => record(&any),
+                _ => break (&mut transfer).await,
+            },
+        }
+    };
+    // The importer stops reading on failure; the upload ends with it.
+    let uploaded = upload.await;
+    if let Err(status) = result {
+        if let Ok(Err(error)) = uploaded {
+            return Err(ImageError::InvalidArgument(error));
+        }
+        return Err(image_error(&status));
+    }
+    while let Ok(Ok(Some(any))) = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        progress.receiver.message(),
+    )
+    .await
+    {
+        record(&any);
+    }
+    saved.dedup();
+    let (dangling, named) = split_dangling(saved);
+    let reported = if named.is_empty() {
+        dangling
+    } else {
+        // The importer also keeps the archive's other manifests (the index, a Docker
+        // `manifest.json` entry) by digest; with names present they are noise, as in Docker.
+        for (name, _) in &dangling {
+            if let Err(status) = images.delete(name, false).await {
+                tracing::debug!(image = name, %status, "cannot remove a digest-only name");
+            }
+        }
+        named
+    };
+    tracing::info!(images = reported.len(), "loaded");
+    Ok(reported
+        .iter()
+        .map(|(name, target)| loaded_message(name, target))
+        .collect())
+}
+
+/// Image names with their targets, as the importer saved them.
+type Saved = Vec<(String, String)>;
+
+/// The saved names, split into digest-only (`moby-dangling@…`) and real ones.
+fn split_dangling(saved: Saved) -> (Saved, Saved) {
+    saved
+        .into_iter()
+        .partition(|(name, _)| name.starts_with(DANGLING_PREFIX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_only_names_are_told_apart() {
+        let (dangling, named) = split_dangling(vec![
+            ("moby-dangling@sha256:i".into(), "sha256:i".into()),
+            ("docker.io/library/busybox:1.37".into(), "sha256:m".into()),
+        ]);
+        assert_eq!(dangling.len(), 1);
+        assert_eq!(named[0].0, "docker.io/library/busybox:1.37");
+    }
+
+    #[test]
+    fn loaded_images_read_like_docker() {
+        assert_eq!(
+            loaded_message("docker.io/library/alpine:3", "sha256:t").stream,
+            "Loaded image: alpine:3\n"
+        );
+        assert_eq!(
+            loaded_message("moby-dangling@sha256:t", "sha256:t").stream,
+            "Loaded image ID: sha256:t\n"
+        );
+    }
+}
