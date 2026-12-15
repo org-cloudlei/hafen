@@ -140,6 +140,28 @@ fn loaded_message(name: &str, target: &str) -> JsonMessage {
     }
 }
 
+/// Where an imported archive goes: every platform it carries is stored, like Moby's containerd
+/// image store does for `docker load` (an amd64-only image stays loadable and inspectable on
+/// arm64); only the guest's platform is unpacked.
+fn import_destination() -> ImageStore {
+    ImageStore {
+        platforms: Vec::new(),
+        // Images the archive names keep their names; the others are kept by digest.
+        extra_references: vec![ImageReference {
+            name: DANGLING_PREFIX.trim_end_matches('@').to_owned(),
+            is_prefix: true,
+            allow_overwrite: true,
+            add_digest: true,
+            skip_named_digest: true,
+        }],
+        unpacks: vec![UnpackConfiguration {
+            platform: Some(platform_proto(&Platform::guest())),
+            snapshotter: SNAPSHOTTER.to_owned(),
+        }],
+        ..Default::default()
+    }
+}
+
 async fn run(images: &ContainerdImages, archive: Archive) -> Result<Vec<JsonMessage>, ImageError> {
     let containerd = &images.containerd;
     let data_id = stream_id("import");
@@ -153,29 +175,13 @@ async fn run(images: &ContainerdImages, archive: Archive) -> Result<Vec<JsonMess
         .await
         .map_err(|s| image_error(&s))?;
 
-    let platform = platform_proto(&Platform::guest());
     let request = TransferRequest {
         source: Some(to_any(&ImageImportStream {
             stream: data_id,
             media_type: String::new(),
             force_compress: false,
         })),
-        destination: Some(to_any(&ImageStore {
-            platforms: vec![platform.clone()],
-            // Images the archive names keep their names; the others are kept by digest.
-            extra_references: vec![ImageReference {
-                name: DANGLING_PREFIX.trim_end_matches('@').to_owned(),
-                is_prefix: true,
-                allow_overwrite: true,
-                add_digest: true,
-                skip_named_digest: true,
-            }],
-            unpacks: vec![UnpackConfiguration {
-                platform: Some(platform),
-                snapshotter: SNAPSHOTTER.to_owned(),
-            }],
-            ..Default::default()
-        })),
+        destination: Some(to_any(&import_destination())),
         options: Some(TransferOptions {
             progress_stream: progress_id,
         }),
@@ -250,6 +256,21 @@ fn split_dangling(saved: Saved) -> (Saved, Saved) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_import_keeps_every_platform_and_unpacks_the_guests() {
+        let destination = import_destination();
+        assert!(
+            destination.platforms.is_empty(),
+            "no platform filter on the stored content"
+        );
+        let unpack: Vec<_> = destination
+            .unpacks
+            .iter()
+            .map(|u| u.platform.clone())
+            .collect();
+        assert_eq!(unpack, [Some(platform_proto(&Platform::guest()))]);
+    }
 
     #[tokio::test]
     async fn a_successful_import_does_not_wait_for_the_upload() {
