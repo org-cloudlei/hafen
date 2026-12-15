@@ -11,6 +11,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
+mod support;
+
 /// A running `hafend --no-vm` with private sockets and state; stopped (SIGTERM) by
 /// [`Daemon::stop`].
 struct Daemon {
@@ -45,7 +47,7 @@ impl Daemon {
         // Short paths: Unix sockets on macOS are limited to 104 bytes.
         let socket = PathBuf::from(format!("/tmp/hafend-{name}-{}.sock", std::process::id()));
         let docker_socket = socket.with_extension("docker.sock");
-        let child = Command::new(env!("CARGO_BIN_EXE_hafend"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hafend"))
             .arg("--no-vm")
             .arg("--socket")
             .arg(&socket)
@@ -59,17 +61,15 @@ impl Daemon {
             .kill_on_drop(true)
             .spawn()
             .expect("start hafend");
-        for _ in 0..100 {
-            if UnixStream::connect(&docker_socket).await.is_ok() {
-                return Self {
-                    child,
-                    socket,
-                    docker_socket,
-                };
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        support::connect(&mut child, &docker_socket, || {
+            UnixStream::connect(&docker_socket)
+        })
+        .await;
+        Self {
+            child,
+            socket,
+            docker_socket,
         }
-        panic!("hafend did not open its Docker API socket within 2 s");
     }
 
     async fn stop(mut self) {
