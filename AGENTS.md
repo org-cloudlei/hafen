@@ -29,7 +29,7 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Build host crates | `cargo build` |
 | Test one crate | `cargo nextest run -p <crate>` |
 | Run the CLI | `cargo run -p hafen-cli -- doctor --json` |
-| Sign + start the daemon | `cargo xtask sign && target/debug/hafend` (boots the VM from `~/.hafen/vm/{Image,rootfs.erofs}`; override with `--kernel`/`--rootfs`, `--initramfs <cpio>` boots the test initramfs instead, `--no-vm` serves the API only) |
+| Sign + start the daemon | `cargo xtask sign && target/debug/hafend` (boots the VM from `~/.hafen/vm/{Image,rootfs.erofs}`; override with `--kernel`/`--rootfs`, `--initramfs <cpio>` boots the test initramfs instead, `--no-vm` serves the API only; shares `/Users` over virtiofs by default: `--share PATH[:ro]` (repeatable) replaces it, `--no-share` disables sharing, `--no-file-events` the `FSEvents` → inotify bridge) |
 | Install the guest files for `hafend` | `cargo xtask install-vm` (builds kernel + rootfs, installs them atomically into `~/.hafen/vm`; `--no-build` installs the existing `target/` files, `--kernel`/`--rootfs <path>` given ones) |
 | Measure hafend's idle memory and CPU | `cargo xtask sign --release && bench/idle-memory.sh` (VM running, 60 s idle; results in `bench/memory.md`) |
 | Query the daemon and VM state | `cargo run -p hafen-cli -- status` |
@@ -45,7 +45,8 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Boot a real VM (opt-in) | `cargo xtask vm-test` (hafen-vmm boot tests from the rootfs and the initramfs, the container self-test, + signed `hafend` lifecycle test from the rootfs; kernel: `target/kernel/Image` from `cargo xtask kernel`, or `--kernel <Image>`; rootfs: `target/rootfs/rootfs.erofs` from `cargo xtask rootfs`, or `--rootfs <image>`) |
 | Benchmark VM cold start and wake | `cargo xtask bench-vm` (signed, through `hafen-vmm`; boots the rootfs, `--root initramfs` the initramfs; results in `bench/vm.md`) |
 | Benchmark host ↔ guest network throughput | `cargo xtask bench-net` (signed, through `hafen-vmm`; NAT virtio-net with and without DNAT, vsock; boots the `guest/hafen-netbench` initramfs; results in `bench/network.md`) |
-| Lint guest code (and `hafen-vmm` without its macOS backend) | `cargo clippy -p hafen-init -p hafen-netbench -p hafen-vmm --target aarch64-unknown-linux-musl --all-targets -- -D warnings` |
+| Benchmark virtiofs bind mounts | `cargo xtask bench-fs` (signed, through `hafen-vmm`; 1 GiB read and an npm-like many-small-files workload in the guest vs. native, `stat` hit/miss; boots the `guest/hafen-fsbench` initramfs; `--file-events` runs the bridge too; results in `bench/fs.md`) |
+| Lint guest code (and `hafen-vmm` without its macOS backend) | `cargo clippy -p hafen-init -p hafen-netbench -p hafen-fsbench -p hafen-vmm --target aarch64-unknown-linux-musl --all-targets -- -D warnings` |
 | Build the docs site | `cd docs && npm ci && npm run build` (Node version in `docs/.nvmrc`; preview: `npm run dev`) |
 | Guest Linux-only tests | `cargo test -p hafen-init --target aarch64-unknown-linux-musl` (Linux only; CI runs them on the ARM runner) |
 
@@ -57,23 +58,25 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Path | Contents | Status |
 |---|---|---|
 | `crates/hafen-core` | Engine core, state, events, host detection (`host.rs`), paths (`paths.rs`), shared benchmark statistics, result format and regression gate (`bench/`) | started |
-| `crates/hafend` | Daemon (tokio, current_thread); serves gRPC on `~/.hafen/run/hafend.sock` and the Docker API on `~/.hafen/run/docker.sock`; owns the guest VM (`src/vm.rs`: boot, stop detection, orderly shutdown), booted from kernel + `rootfs.erofs` | `GetInfo` with VM state; Docker system endpoints; VM lifecycle works |
+| `crates/hafend` | Daemon (tokio, current_thread); serves gRPC on `~/.hafen/run/hafend.sock` and the Docker API on `~/.hafen/run/docker.sock`; owns the guest VM (`src/vm.rs`: boot, stop detection, orderly shutdown, shares + file change bridge), booted from kernel + `rootfs.erofs` | `GetInfo` with VM state; Docker system endpoints; VM lifecycle works; `/Users` shared by default |
 | `crates/hafen-cli` | CLI `hafen` (clap), JSON output via `--json`; benchmark harness in `src/bench/` | `version`, `doctor`, `status`, `bench`, `bench compare` |
 | `crates/hafen-api` | gRPC API, `proto/hafen/v1/*.proto`, codegen via `protox` (no `protoc` needed) | `SystemService` |
 | `crates/hafen-client` | gRPC client over the Unix socket, used by app, CLI, TUI, MCP | works |
-| `crates/hafen-guest-api` | Control protocol hafend ↔ hafen-init: `proto/hafen/guest/v1/control.proto`, length-prefixed frames over vsock; host-side `ControlClient` (connect with retry, typed calls) behind feature `client` | `Ping`, `GetInfo`, `Shutdown`, port mappings; client works |
+| `crates/hafen-guest-api` | Control protocol hafend ↔ hafen-init: `proto/hafen/guest/v1/control.proto`, length-prefixed frames over vsock; host-side `ControlClient` (connect with retry, typed calls) behind feature `client` | `Ping`, `GetInfo`, `Shutdown`, port mappings, `MountShares`, `NotifyFileChanges`; client works |
 | `crates/hafen-api-docker` | Docker Engine API (Moby-compatible): pure request → response mapping (`Api`), JSON shapes (`types.rs`), version negotiation (`version.rs`, API 1.44–1.51), hyper HTTP/1.1 server on a Unix socket; daemon state through the `Engine` trait | `/_ping`, `/version`, `/info`; everything else `404` |
-| `crates/hafen-vmm` | `Hypervisor`/`VirtualMachine` traits (platform-independent), Virtualization.framework backend (`vz`, objc2); `GuestRoot` (erofs root disk or initramfs); `Network::Nat` (virtio-net behind VZ's NAT); VM cold start/wake benchmark in `benches/vm/`, network throughput benchmark in `benches/net/` | boots `hafen-init` from the erofs disk, vsock, NAT network, pause/resume and save/restore work |
-| `crates/hafen-net` / `-fs` / `-dns` / `-k8s` / `-mcp` | Networking, file system, domains/CA, Kubernetes, MCP | scaffold |
+| `crates/hafen-vmm` | `Hypervisor`/`VirtualMachine` traits (platform-independent), Virtualization.framework backend (`vz`, objc2); `GuestRoot` (erofs root disk or initramfs); `Network::Nat` (virtio-net behind VZ's NAT); `SharedDirectory` (virtiofs); VM cold start/wake benchmark in `benches/vm/`, network throughput benchmark in `benches/net/`, virtiofs benchmark in `benches/fs/` | boots `hafen-init` from the erofs disk, vsock, NAT network, virtiofs shares, pause/resume and save/restore work |
+| `crates/hafen-fs` | `FSEvents` → inotify bridge: host FSEvents stream (`fsevents.rs`), host → guest path mapping and coalescing (`paths.rs`), echo suppression (`debounce.rs`), the bridge thread (`bridge.rs`) | works (used by `hafend`) |
+| `crates/hafen-net` / `-dns` / `-k8s` / `-mcp` | Networking, domains/CA, Kubernetes, MCP | scaffold |
 | `crates/hafen-helper` | Minimal privileged helper | scaffold |
 | `crates/hafen-ui` / `hafen-app` | GPUI components / desktop app | scaffold, GPUI not added yet |
 | `guest/hafen-init` | PID 1 inside the VM: mounts (incl. `/var/lib` on the data disk or tmpfs), reaping, signals, starts and restarts containerd, stops containers before containerd at shutdown, vsock control channel, power-off, published ports (nftables DNAT over netlink) | boots in a VZ VM (`cargo xtask vm-test`); runs containers (`cargo xtask qemu-test`) |
 | `guest/hafen-netbench` | Test-only `/init` of the network benchmark initramfs: DHCP on `eth0`, sink/source on vsock and TCP, then `exec`s `hafen-init` as PID 1; never in the rootfs | works (`cargo xtask bench-net`, `vm-test`) |
+| `guest/hafen-fsbench` | Test-only `/init` of the file system benchmark initramfs: reads, the npm-like workload, `stat` loops and an inotify watcher over vsock, then `exec`s `hafen-init` as PID 1; never in the rootfs | works (`cargo xtask bench-fs`, `vm-test`) |
 | `guest/kernel` | Guest kernel: pinned Linux LTS, config fragments, reproducible Docker build (`README.md` there) | builds reproducibly, boots under VZ (`cargo xtask vm-test`) |
 | `guest/rootfs` | Root file system: read-only erofs image with `hafen-init`, containerd and youki (ADR-005/006), mounted by the kernel as `root=/dev/vda`; reproducible Docker build; container self-test disk (`README.md` there) | builds reproducibly; `hafend`, `vm-test` and `bench-vm` boot it |
 | `xtask/` | Build automation, deliberately dependency-free | done |
 | `rfcs/` | RFC process and template | done |
-| `bench/` | Benchmark methodology, sources, reference hardware, VM boot results (`vm.md`), idle memory (`memory.md`, `idle-memory.sh`), network throughput results (`network.md`), regression gate script (`gate.sh`) | started |
+| `bench/` | Benchmark methodology, sources, reference hardware, VM boot results (`vm.md`), idle memory (`memory.md`, `idle-memory.sh`), network throughput results (`network.md`), virtiofs results (`fs.md`), regression gate script (`gate.sh`) | started |
 | `docs/` | User docs: Astro Starlight site (npm, lockfile committed); built by the `Docs · build` CI job, deployed to GitHub Pages by `.github/workflows/docs.yml` | started |
 | `tests/`, `design/` | E2E, design | empty |
 
@@ -95,7 +98,7 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - **Language:** code, comments, docs, logs, error messages and commit messages are in **English**.
 - **Rust 2024**, toolchain pinned in `rust-toolchain.toml`. Do not change it on your own.
 - **Lints:** Clippy `all` + `pedantic`, CI runs with `-D warnings`. Do not disable lints wholesale; a local `#[allow(clippy::…)]` needs a `reason = "…"`.
-- **`unsafe`** is `deny` workspace-wide. Only FFI crates (`hafen-vmm`, `hafen-helper`, `hafen-init`, possibly `hafen-fs`; the test-only `hafen-netbench` for `fork` and interface ioctls) opt in with `#![allow(unsafe_code)]`; every block gets a `// SAFETY:` comment.
+- **`unsafe`** is `deny` workspace-wide. Only FFI crates (`hafen-vmm`, `hafen-helper`, `hafen-init`, possibly `hafen-fs`; the test-only `hafen-netbench` for `fork` and interface ioctls, `hafen-fsbench` for `fork`; `hafen-fs` only on macOS, for `FSEvents`) opt in with `#![allow(unsafe_code)]`; every block gets a `// SAFETY:` comment.
 - **Errors:** libraries use `thiserror` with their own error types, binaries use `anyhow` with `.context(…)`. No `unwrap()` outside tests; `expect` only with a meaningful message.
 - **Logging:** `tracing` with structured fields (`tracing::info!(container = %id, "started")`), no `println!` except for CLI output. Log filter via `HAFEN_LOG`.
 - **CLI:** every output is also available as JSON (`--json`); exit codes are meaningful.
@@ -137,6 +140,10 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - `hafend` re-executes itself once at start with `MallocSpaceEfficient=1` (macOS allocator): without it, memory Virtualization.framework frees while creating the VM stays dirty and the idle footprint triples (`bench/memory.md`). Measure memory as `phys_footprint` (`footprint`, Activity Monitor), not RSS, which counts shared framework pages.
 - `com.apple.vm.networking` (vmnet bridging) must be requested from Apple and needs a Developer ID certificate. Do not add it to the entitlements until it is granted.
 - `guest/hafen-netbench` is test-only: it lives in its own initramfs (`cargo xtask bench-net`, `vm-test`), never in the rootfs. It needs `Network::Nat` on the VM and picks the first `eth*` interface (the kernel also creates `dummy0`).
+- `guest/hafen-fsbench` is test-only like `hafen-netbench` (its own initramfs, `cargo xtask bench-fs`, `vm-test`). `vm-test` needs it for the virtiofs test.
+- virtiofs shares: Virtualization.framework runs the file server and has no cache settings; the guest caches positive lookups but **not negative ones** (a missing path costs a host round trip every time), and every create/write/close is a round trip. Metadata-heavy work on a bind mount (`npm install`) is several times slower than native; numbers in `bench/fs.md`. Share tags are at most 35 bytes.
+- `hafen-init` mounts shares at their own path (`/Users` → `/Users`); a mount point in the read-only rootfs must exist in the image (`guest/rootfs/scripts/build.sh`), others are created only if the parent is writable. Mounting `/proc`, `/sys`, `/dev`, `/run` or `/` is refused.
+- File change bridge: host changes reach the guest as `IN_ATTRIB` (the guest `chmod`s the path to its current mode), not as `IN_CREATE`/`IN_MODIFY`/`IN_DELETE`; watchers (webpack, Vite, nodemon, …) react to any event on the path. A deleted path is reported on its closest existing parent. Read-only shares and symlinks get no events. `~/Library` and `~/.Trash` are excluded from the default `/Users` share.
 - Running `hafen-init` on the Mac deliberately exits with an error; check guest code only via the Linux target. Its pure logic (`control`, `mounts`, `nftables`, `ports`, `shutdown`) is tested on the Mac; the Linux runtime (`pid1`, `netlink`) and `tests/connection.rs`, `tests/nftables.rs` only run on Linux (CI guest job). `tests/nftables.rs` loads the ruleset into a real kernel inside an unprivileged user + network namespace (`unshare`) and skips itself where user namespaces or `NETLINK_NETFILTER` (qemu-user) are unavailable; with `nft` installed it also compares the loaded ruleset with `nftables::render`.
 - `cargo xtask guest` needs `cargo-zigbuild` and `zig` (`brew bundle`). CI builds natively on an ARM Linux runner instead.
 - `docs/` is a Node project, not part of the Cargo workspace or `cargo xtask ci`; CI builds it in its own job. Its `.npmrc` sets `ignore-scripts` and `save-exact`; add npm dependencies with an exact version and check their license (same allow-list spirit as `deny.toml`). Link between pages with relative links (`../cli/`), since the site may be served under a base path.

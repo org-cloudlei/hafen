@@ -417,6 +417,17 @@ version = "0.0.0"
 [[package]]
 name = "hafen-fs"
 version = "0.0.0"
+dependencies = [
+ "dispatch2",
+ "tracing",
+]
+
+[[package]]
+name = "hafen-fsbench"
+version = "0.0.0"
+dependencies = [
+ "nix",
+]
 
 [[package]]
 name = "hafen-guest-api"
@@ -476,6 +487,8 @@ dependencies = [
  "clap",
  "dispatch2",
  "hafen-core",
+ "hafen-fs",
+ "hafen-fsbench",
  "hafen-guest-api",
  "hafen-netbench",
  "objc2",
@@ -495,6 +508,7 @@ dependencies = [
  "hafen-api-docker",
  "hafen-client",
  "hafen-core",
+ "hafen-fs",
  "hafen-guest-api",
  "hafen-vmm",
  "serde_json",

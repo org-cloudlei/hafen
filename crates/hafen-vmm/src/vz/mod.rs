@@ -26,8 +26,9 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::{
     VZDiskImageStorageDeviceAttachment, VZFileHandleSerialPortAttachment, VZLinuxBootLoader,
-    VZNATNetworkDeviceAttachment, VZVirtioBlockDeviceConfiguration,
-    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
+    VZNATNetworkDeviceAttachment, VZSharedDirectory, VZSingleDirectoryShare,
+    VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
+    VZVirtioEntropyDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration,
     VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
     VZVirtioSocketDeviceConfiguration, VZVirtioTraditionalMemoryBalloonDeviceConfiguration,
     VZVirtualMachine, VZVirtualMachineConfiguration, VZVirtualMachineState,
@@ -121,6 +122,8 @@ struct Files {
     kernel: PathBuf,
     initrd: Option<PathBuf>,
     disks: Vec<(PathBuf, bool)>,
+    /// `(tag, canonical directory, read-only)`.
+    shares: Vec<(String, PathBuf, bool)>,
     console: Option<OwnedFd>,
 }
 
@@ -137,6 +140,11 @@ impl Files {
             .disks
             .iter()
             .map(|d| Ok((existing_file("disk", &d.path)?, d.read_only)))
+            .collect::<Result<_, VmmError>>()?;
+        let shares = config
+            .shares
+            .iter()
+            .map(|s| Ok((s.tag.clone(), existing_dir(&s.path)?, s.read_only)))
             .collect::<Result<_, VmmError>>()?;
         let console = match &config.console {
             ConsoleOutput::None => None,
@@ -158,6 +166,7 @@ impl Files {
             kernel,
             initrd,
             disks,
+            shares,
             console,
         })
     }
@@ -173,6 +182,26 @@ fn existing_file(what: &'static str, path: &Path) -> Result<PathBuf, VmmError> {
     let canonical = fs::canonicalize(path).map_err(file_error)?;
     if !fs::metadata(&canonical).map_err(file_error)?.is_file() {
         return Err(file_error(io::Error::other("not a regular file")));
+    }
+    if canonical.to_str().is_none() {
+        return Err(file_error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not valid UTF-8",
+        )));
+    }
+    Ok(canonical)
+}
+
+/// Canonical path of an existing directory (a share).
+fn existing_dir(path: &Path) -> Result<PathBuf, VmmError> {
+    let file_error = |source| VmmError::File {
+        what: "shared directory",
+        path: path.to_owned(),
+        source,
+    };
+    let canonical = fs::canonicalize(path).map_err(file_error)?;
+    if !fs::metadata(&canonical).map_err(file_error)?.is_dir() {
+        return Err(file_error(io::Error::other("not a directory")));
     }
     if canonical.to_str().is_none() {
         return Err(file_error(io::Error::new(
@@ -299,6 +328,27 @@ fn build_machine(
                 vz.setNetworkDevices(&NSArray::from_slice(&[&**network]));
             }
         }
+        let mut shares = Vec::with_capacity(files.shares.len());
+        for (tag, path, read_only) in &files.shares {
+            let directory = VZSharedDirectory::initWithURL_readOnly(
+                VZSharedDirectory::alloc(),
+                &file_url(path),
+                *read_only,
+            );
+            let share = VZSingleDirectoryShare::initWithDirectory(
+                VZSingleDirectoryShare::alloc(),
+                &directory,
+            );
+            let device = VZVirtioFileSystemDeviceConfiguration::initWithTag(
+                VZVirtioFileSystemDeviceConfiguration::alloc(),
+                &NSString::from_str(tag),
+            );
+            device.setShare(Some(&share));
+            shares.push(device);
+        }
+        let shares: Vec<_> = shares.iter().map(|d| &***d).collect();
+        vz.setDirectorySharingDevices(&NSArray::from_slice(&shares));
+
         if config.entropy {
             let entropy = VZVirtioEntropyDeviceConfiguration::new();
             vz.setEntropyDevices(&NSArray::from_slice(&[&**entropy]));
@@ -632,6 +682,24 @@ mod tests {
         assert!(
             matches!(error, VmmError::File { what: "kernel", .. }),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn shared_directories_must_be_directories() {
+        let error = existing_dir(Path::new("/etc/hosts")).expect_err("a file");
+        assert!(matches!(
+            error,
+            VmmError::File {
+                what: "shared directory",
+                ..
+            }
+        ));
+        assert!(existing_dir(Path::new("/nonexistent/hafen")).is_err());
+        assert_eq!(
+            existing_dir(Path::new("/tmp")).expect("a directory"),
+            Path::new("/private/tmp"),
+            "canonical"
         );
     }
 

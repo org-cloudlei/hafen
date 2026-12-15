@@ -9,12 +9,14 @@ use std::time::Duration;
 use hafen_guest_api::PROTOCOL_VERSION;
 use hafen_guest_api::v1::{
     self, AddPortMappingsRequest, AddPortMappingsResponse, Error, ErrorCode, GetInfoResponse,
-    GuestMessage, Hello, HostMessage, IpFamily, ListPortMappingsResponse, PingResponse,
-    PortProtocol, RemovePortMappingsRequest, RemovePortMappingsResponse, Response, ServiceStatus,
-    ShutdownResponse, guest_message, host_message, request, response,
+    GuestMessage, Hello, HostMessage, IpFamily, ListPortMappingsResponse, MountSharesResponse,
+    NotifyFileChangesResponse, PingResponse, PortProtocol, RemovePortMappingsRequest,
+    RemovePortMappingsResponse, Response, ServiceStatus, ShutdownResponse, guest_message,
+    host_message, request, response,
 };
 
 use crate::ports::{self, Family, Firewall, PortError, PortForwarding, Protocol, Selector};
+use crate::shares::{Mounter, ShareError, Shares};
 use crate::shutdown::ShutdownPlan;
 
 /// Version of `hafen-init`, reported in `Hello` and `GetInfo`.
@@ -53,7 +55,7 @@ pub fn hello() -> GuestMessage {
 
 /// Handles one message from the host.
 ///
-/// `info` is called only for `GetInfo`; port requests change `ports`.
+/// `info` is called only for `GetInfo`; port requests change `ports`, share requests `shares`.
 ///
 /// Returns `None` for messages that carry no request (an envelope variant from a newer host):
 /// there is no request id to answer, so they are ignored.
@@ -61,6 +63,7 @@ pub fn handle(
     message: HostMessage,
     info: impl FnOnce() -> GuestInfo,
     ports: &mut PortForwarding<impl Firewall>,
+    shares: &mut Shares<impl Mounter>,
 ) -> Option<Handled> {
     let host_message::Message::Request(request) = message.message?;
     let id = request.id;
@@ -91,6 +94,23 @@ pub fn handle(
             response::Kind::ListPortMappings(ListPortMappingsResponse {
                 mappings: ports.list().iter().map(to_wire).collect(),
             }),
+            None,
+        ),
+        Some(request::Kind::MountShares(mount)) => (
+            match shares.mount(&mount.shares) {
+                Ok(()) => response::Kind::MountShares(MountSharesResponse {}),
+                Err(share_error) => share_error_kind(&share_error),
+            },
+            None,
+        ),
+        Some(request::Kind::NotifyFileChanges(notify)) => (
+            match shares.notify(&notify.paths) {
+                Ok(done) => response::Kind::NotifyFileChanges(NotifyFileChangesResponse {
+                    notified: done.notified,
+                    skipped: done.skipped,
+                }),
+                Err(share_error) => share_error_kind(&share_error),
+            },
             None,
         ),
         None => (
@@ -161,6 +181,15 @@ fn port_error_kind(port_error: &PortError) -> response::Kind {
         PortError::Firewall(_) => ErrorCode::Internal,
     };
     error(code, &port_error.to_string())
+}
+
+fn share_error_kind(share_error: &ShareError) -> response::Kind {
+    let code = match share_error {
+        ShareError::Invalid(_) => ErrorCode::Invalid,
+        ShareError::Conflict(_) => ErrorCode::Conflict,
+        ShareError::Mount(_) => ErrorCode::Internal,
+    };
+    error(code, &share_error.to_string())
 }
 
 fn protocol_from_wire(protocol: i32) -> Result<Protocol, String> {
@@ -273,9 +302,27 @@ mod tests {
         PortForwarding::new(FakeFirewall::default())
     }
 
+    /// Mounts nothing for real; fails for the tag `broken`.
+    #[derive(Debug, Default)]
+    struct FakeMounter;
+
+    impl Mounter for FakeMounter {
+        fn mount(&mut self, share: &crate::shares::Share) -> std::io::Result<()> {
+            if share.tag == "broken" {
+                return Err(std::io::Error::other("no such device"));
+            }
+            Ok(())
+        }
+    }
+
+    fn no_shares() -> Shares<FakeMounter> {
+        Shares::new(FakeMounter)
+    }
+
     /// Handles `kind` as request 1 and returns the reply kind.
     fn call(ports: &mut PortForwarding<FakeFirewall>, kind: request::Kind) -> response::Kind {
-        let handled = handle(request(1, Some(kind)), no_info, ports).expect("reply");
+        let handled =
+            handle(request(1, Some(kind)), no_info, ports, &mut no_shares()).expect("reply");
         assert_eq!(handled.shutdown, None);
         response_kind(&handled, 1).clone()
     }
@@ -347,6 +394,7 @@ mod tests {
             request(42, Some(request::Kind::Ping(PingRequest {}))),
             no_info,
             &mut no_ports(),
+            &mut no_shares(),
         )
         .expect("reply");
         assert_eq!(
@@ -362,6 +410,7 @@ mod tests {
             request(1, Some(request::Kind::GetInfo(GetInfoRequest {}))),
             info,
             &mut no_ports(),
+            &mut no_shares(),
         )
         .expect("reply");
         assert_eq!(
@@ -390,6 +439,7 @@ mod tests {
             request(9, Some(request::Kind::Shutdown(shutdown))),
             no_info,
             &mut no_ports(),
+            &mut no_shares(),
         )
         .expect("reply");
         assert_eq!(
@@ -407,7 +457,8 @@ mod tests {
 
     #[test]
     fn unknown_request_kind_is_unsupported() {
-        let handled = handle(request(5, None), no_info, &mut no_ports()).expect("reply");
+        let handled =
+            handle(request(5, None), no_info, &mut no_ports(), &mut no_shares()).expect("reply");
         let response::Kind::Error(error) = response_kind(&handled, 5) else {
             panic!("expected an error");
         };
@@ -418,7 +469,12 @@ mod tests {
     #[test]
     fn message_without_request_is_ignored() {
         assert_eq!(
-            handle(HostMessage::default(), no_info, &mut no_ports()),
+            handle(
+                HostMessage::default(),
+                no_info,
+                &mut no_ports(),
+                &mut no_shares()
+            ),
             None
         );
     }
@@ -580,5 +636,56 @@ mod tests {
         assert_eq!(parse_proc_uptime(""), None);
         assert_eq!(parse_proc_uptime("abc 1.0"), None);
         assert_eq!(parse_proc_uptime("-1.0 1.0"), None);
+    }
+
+    #[test]
+    fn share_requests_mount_and_notify() {
+        use hafen_guest_api::v1::{MountSharesRequest, NotifyFileChangesRequest, Share};
+
+        let mut shares = no_shares();
+        let mut send = |kind| {
+            let handled = handle(
+                request(3, Some(kind)),
+                no_info,
+                &mut no_ports(),
+                &mut shares,
+            )
+            .expect("reply");
+            response_kind(&handled, 3).clone()
+        };
+        let share = |tag: &str, mount_point: &str| Share {
+            tag: tag.into(),
+            mount_point: mount_point.into(),
+            read_only: false,
+        };
+        let mount = |shares| request::Kind::MountShares(MountSharesRequest { shares });
+
+        assert_eq!(
+            send(mount(vec![share("hafen-users", "/hafen-test-share")])),
+            response::Kind::MountShares(MountSharesResponse {})
+        );
+        assert_eq!(
+            error_code(&send(mount(vec![share("bad tag", "/x")]))),
+            ErrorCode::Invalid
+        );
+        assert_eq!(
+            error_code(&send(mount(vec![share("other", "/hafen-test-share")]))),
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            error_code(&send(mount(vec![share("broken", "/y")]))),
+            ErrorCode::Internal
+        );
+
+        // The mount point does not exist on the test host: the path is skipped, not an error.
+        assert_eq!(
+            send(request::Kind::NotifyFileChanges(NotifyFileChangesRequest {
+                paths: vec!["/hafen-test-share/a".into(), "/elsewhere".into()],
+            })),
+            response::Kind::NotifyFileChanges(NotifyFileChangesResponse {
+                notified: 0,
+                skipped: 2,
+            })
+        );
     }
 }

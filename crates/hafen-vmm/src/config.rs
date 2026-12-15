@@ -29,6 +29,8 @@ pub struct VmConfig {
     pub memory_balloon: bool,
     /// virtio-net device and how it is attached on the host.
     pub network: Network,
+    /// Host directories shared with the guest over virtiofs, one device per share.
+    pub shares: Vec<SharedDirectory>,
 }
 
 impl VmConfig {
@@ -46,6 +48,7 @@ impl VmConfig {
             entropy: true,
             memory_balloon: true,
             network: Network::None,
+            shares: Vec::new(),
         }
     }
 
@@ -98,6 +101,13 @@ impl VmConfig {
         {
             return Err(ConfigError::EmptyPath("console"));
         }
+        let mut tags = HashSet::new();
+        for share in &self.shares {
+            share.validate()?;
+            if !tags.insert(share.tag.as_str()) {
+                return Err(ConfigError::DuplicateShareTag(share.tag.clone()));
+            }
+        }
         Ok(())
     }
 }
@@ -142,6 +152,54 @@ impl DiskConfig {
             path: path.into(),
             read_only: true,
         }
+    }
+}
+
+/// A host directory shared with the guest over virtiofs (Virtualization.framework:
+/// `VZVirtioFileSystemDeviceConfiguration` with a `VZSingleDirectoryShare`).
+///
+/// The guest mounts it by its tag: `mount -t virtiofs <tag> <mount point>`. The file server runs
+/// in the hypervisor; it decides the FUSE attribute and entry cache timeouts, the guest has no
+/// mount options for them (see `crates/hafen-fs` for what Hafen tunes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedDirectory {
+    /// Label the guest mounts the share by: not empty, at most [`MAX_SHARE_TAG_LEN`] bytes.
+    pub tag: String,
+    /// The directory on the host. Must exist when the VM is created.
+    pub path: PathBuf,
+    /// The guest cannot change anything in the share.
+    pub read_only: bool,
+}
+
+/// Longest virtiofs tag in bytes (Virtualization.framework accepts "less than 36 bytes").
+pub const MAX_SHARE_TAG_LEN: usize = 35;
+
+impl SharedDirectory {
+    /// `path` under `tag`, writable by the guest.
+    #[must_use]
+    pub fn new(tag: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            tag: tag.into(),
+            path: path.into(),
+            read_only: false,
+        }
+    }
+
+    /// Checks the tag and the path, without touching the file system.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.tag.is_empty()
+            || self.tag.len() > MAX_SHARE_TAG_LEN
+            || self
+                .tag
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(ConfigError::ShareTag(self.tag.clone()));
+        }
+        if self.path.as_os_str().is_empty() {
+            return Err(ConfigError::EmptyPath("shared directory"));
+        }
+        Ok(())
     }
 }
 
@@ -256,6 +314,12 @@ pub enum ConfigError {
     /// The same disk image is attached twice.
     #[error("disk {} is attached more than once", .0.display())]
     DuplicateDisk(PathBuf),
+    /// A share tag is empty, too long or contains whitespace or control characters.
+    #[error("invalid share tag {0:?}: needs 1 to {MAX_SHARE_TAG_LEN} bytes without whitespace")]
+    ShareTag(String),
+    /// Two shares use the same tag.
+    #[error("share tag {0:?} is used more than once")]
+    DuplicateShareTag(String),
     /// The kernel command line is invalid.
     #[error(transparent)]
     Cmdline(#[from] CmdlineError),
@@ -362,6 +426,52 @@ mod tests {
         assert_eq!(
             config.validate(&LIMITS),
             Err(ConfigError::DuplicateDisk("/var/disk.img".into()))
+        );
+    }
+
+    #[test]
+    fn validates_shares() {
+        let mut config = config();
+        config.shares = vec![
+            SharedDirectory::new("hafen-users", "/Users"),
+            SharedDirectory {
+                read_only: true,
+                ..SharedDirectory::new("data", "/Volumes/data")
+            },
+        ];
+        assert_eq!(config.validate(&LIMITS), Ok(()));
+
+        let longest = "t".repeat(MAX_SHARE_TAG_LEN);
+        config.shares = vec![SharedDirectory::new(longest, "/a")];
+        assert_eq!(config.validate(&LIMITS), Ok(()));
+
+        for tag in [
+            "",
+            "with space",
+            "tab\t",
+            &"t".repeat(MAX_SHARE_TAG_LEN + 1),
+        ] {
+            config.shares = vec![SharedDirectory::new(tag, "/a")];
+            assert_eq!(
+                config.validate(&LIMITS),
+                Err(ConfigError::ShareTag(tag.to_owned())),
+                "{tag:?}"
+            );
+        }
+
+        config.shares = vec![SharedDirectory::new("a", "")];
+        assert_eq!(
+            config.validate(&LIMITS),
+            Err(ConfigError::EmptyPath("shared directory"))
+        );
+
+        config.shares = vec![
+            SharedDirectory::new("same", "/a"),
+            SharedDirectory::new("same", "/b"),
+        ];
+        assert_eq!(
+            config.validate(&LIMITS),
+            Err(ConfigError::DuplicateShareTag("same".into()))
         );
     }
 

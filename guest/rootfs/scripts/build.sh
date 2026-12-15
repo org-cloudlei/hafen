@@ -84,6 +84,8 @@ mkdir -p "$tree"
 cd "$tree"
 mkdir -m 0755 dev proc sys run sbin usr usr/bin etc etc/containerd var var/lib
 mkdir -m 1777 tmp
+# Mount point of the default virtiofs share: macOS's /Users at the same path (hafend --share).
+mkdir -m 0755 Users
 mknod -m 0600 dev/console c 5 1
 install -m 0755 "$init" sbin/hafen-init
 # The kernel runs /sbin/init when the command line names no init=.

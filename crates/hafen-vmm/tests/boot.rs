@@ -617,3 +617,152 @@ fn reaches_a_published_port_over_the_nat_network() {
     let log = console_log(&console);
     assert!(log.contains("by DHCP"), "{log}");
 }
+
+/// virtiofs (#43): a host directory shared with the guest, mounted by `hafen-init`
+/// (`MountShares`). The test-only `hafen-fsbench` (in its initramfs, `cargo xtask vm-test` builds
+/// it) reads a host file through the share and watches the share with inotify while the host
+/// changes files; `hafen-fs`'s bridge forwards the `FSEvents` to `hafen-init`
+/// (`NotifyFileChanges`), which must make the guest's watcher fire.
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the fsbench initramfs and the entitlement (cargo xtask vm-test)"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one VM boot covers the whole scenario: mount, read, bridge, watch"
+)]
+fn shares_a_directory_over_virtiofs_and_forwards_host_changes_to_inotify() {
+    use std::io::{BufRead, BufReader, Write};
+
+    use hafen_fs::{Bridge, BridgeConfig, Mapping, ShareMap};
+    use hafen_fsbench::protocol::{self, Caches, FNV_OFFSET, IN_ATTRIB, Request, fnv1a};
+    use hafen_guest_api::v1::Share;
+    use hafen_vmm::SharedDirectory;
+
+    const MOUNT_POINT: &str = "/mnt/share";
+
+    let scratch = Scratch::new("virtiofs");
+    let share = scratch.0.join("share");
+    fs::create_dir_all(&share).expect("share dir");
+    let share = fs::canonicalize(&share).expect("canonical");
+    fs::write(share.join("hello.txt"), b"hello from the Mac\n").expect("write");
+    let console = scratch.0.join("console.log");
+
+    let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
+    let root = GuestRoot::Initramfs(env_path("HAFEN_FSBENCH_INITRAMFS"));
+    let mut config = config(&root, debug_cmdline());
+    config.console = ConsoleOutput::File(console.clone());
+    config.shares = vec![SharedDirectory::new("test", &share)];
+    let vm = std::sync::Arc::new(hypervisor.create_vm(&config).expect("create VM"));
+    vm.start().expect("start");
+    let fail = |what: &str, error: &dyn std::fmt::Display| -> ! {
+        panic!(
+            "{what}: {error}\n--- console ---\n{}",
+            console_log(&console)
+        )
+    };
+
+    let mut client = connect(&*vm);
+    client
+        .mount_shares(vec![Share {
+            tag: "test".into(),
+            mount_point: MOUNT_POINT.into(),
+            read_only: false,
+        }])
+        .unwrap_or_else(|e| fail("mount the share", &e));
+
+    // One request on a new connection to hafen-fsbench; returns the stream for more lines.
+    let request = |request: &Request| {
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        let mut stream = loop {
+            match vm.connect_vsock(protocol::PORT) {
+                Ok(stream) => break stream,
+                Err(error) if Instant::now() > deadline => fail("fsbench vsock", &error),
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        stream
+            .set_read_timeout(Some(BOOT_TIMEOUT))
+            .expect("read timeout");
+        stream
+            .write_all(format!("{}\n", request.encode()).as_bytes())
+            .expect("send request");
+        BufReader::new(stream)
+    };
+    let line = |reader: &mut BufReader<VsockStream>| {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read a line");
+        line
+    };
+    let read = |path: &str| {
+        let mut reader = request(&Request::Read {
+            caches: Caches::Warm,
+            path: path.into(),
+        });
+        protocol::parse_read_reply(&line(&mut reader)).unwrap_or_else(|e| fail("read", &e))
+    };
+
+    // The guest reads what the host wrote.
+    let content = b"hello from the Mac\n";
+    let reply = read(&format!("{MOUNT_POINT}/hello.txt"));
+    assert_eq!(reply.bytes, content.len() as u64);
+    assert_eq!(reply.checksum, fnv1a(FNV_OFFSET, content));
+
+    // The bridge, with its own control connection, like hafend runs it.
+    let notifier_vm = std::sync::Arc::clone(&vm);
+    let mut notifier: Option<ControlClient<VsockStream>> = None;
+    let bridge = Bridge::start(
+        BridgeConfig::new(ShareMap::new(
+            vec![Mapping {
+                host: share.clone(),
+                guest: MOUNT_POINT.into(),
+            }],
+            Vec::new(),
+        )),
+        move |paths| {
+            let client = notifier.get_or_insert_with(|| connect(&*notifier_vm));
+            client
+                .notify_file_changes(paths)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        },
+    )
+    .expect("start the bridge");
+
+    // A watcher in the guest sees a change made on the host: to an existing file, and a new one.
+    let watch = |change: &dyn Fn()| {
+        let mut reader = request(&Request::Watch {
+            timeout: Duration::from_secs(10),
+            dir: MOUNT_POINT.into(),
+        });
+        assert_eq!(line(&mut reader), "ready\n");
+        change();
+        protocol::parse_watch_reply(&line(&mut reader))
+            .unwrap_or_else(|e| fail("no inotify event in the guest", &e))
+    };
+    let changed = b"changed on the Mac, longer than before\n";
+    let event = watch(&|| fs::write(share.join("hello.txt"), changed).expect("write"));
+    assert_eq!(event.name, "hello.txt");
+    assert_ne!(
+        event.mask & IN_ATTRIB,
+        0,
+        "IN_ATTRIB, mask {:#x}",
+        event.mask
+    );
+    let event = watch(&|| fs::write(share.join("new.js"), b"export {}\n").expect("write"));
+    assert_eq!(event.name, "new.js");
+
+    // The guest sees the new content (the bridge refreshed its cached attributes).
+    let reply = read(&format!("{MOUNT_POINT}/hello.txt"));
+    assert_eq!(reply.bytes, changed.len() as u64);
+    assert_eq!(reply.checksum, fnv1a(FNV_OFFSET, changed));
+
+    drop(bridge);
+    client
+        .shutdown(ShutdownAction::PowerOff, Duration::from_millis(500))
+        .expect("shutdown");
+    let reason = vm
+        .wait_for_stop(Some(STOP_TIMEOUT))
+        .unwrap_or_else(|e| fail("stop", &e));
+    assert_eq!(reason, StopReason::Guest);
+    let log = console_log(&console);
+    assert!(log.contains("share mounted"), "{log}");
+}

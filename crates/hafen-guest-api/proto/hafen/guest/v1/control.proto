@@ -52,6 +52,8 @@ message Request {
     AddPortMappingsRequest add_port_mappings = 5;
     RemovePortMappingsRequest remove_port_mappings = 6;
     ListPortMappingsRequest list_port_mappings = 7;
+    MountSharesRequest mount_shares = 8;
+    NotifyFileChangesRequest notify_file_changes = 9;
   }
 }
 
@@ -64,6 +66,8 @@ message Response {
     AddPortMappingsResponse add_port_mappings = 5;
     RemovePortMappingsResponse remove_port_mappings = 6;
     ListPortMappingsResponse list_port_mappings = 7;
+    MountSharesResponse mount_shares = 8;
+    NotifyFileChangesResponse notify_file_changes = 9;
     Error error = 15;
   }
 }
@@ -200,6 +204,55 @@ message ListPortMappingsRequest {}
 message ListPortMappingsResponse {
   // Every published port, ordered by protocol, family and port.
   repeated PortMapping mappings = 1;
+}
+
+// --- Shared directories (virtiofs bind mounts) ------------------------------------------------
+//
+// The host shares directories with the VM as virtiofs devices, each identified by a tag. The guest
+// mounts them when the host asks; the host does that once after `Hello`, before it runs anything
+// that needs them.
+
+// One virtiofs device to mount.
+message Share {
+  // The device's tag (at most 35 bytes).
+  string tag = 1;
+  // Absolute mount point in the guest. It must exist, or its parent must be writable: the root
+  // file system is read-only (`guest/rootfs`).
+  string mount_point = 2;
+  // Mount read-only (`MS_RDONLY`), whatever the device allows.
+  bool read_only = 3;
+}
+
+// Mounts shares, in order. Mounting a share that is already mounted at the same mount point
+// succeeds (retries are safe). Fails with `ERROR_CODE_INVALID` for a malformed share and
+// `ERROR_CODE_INTERNAL` if the kernel refuses a mount; shares mounted before the failing one
+// stay mounted.
+message MountSharesRequest {
+  repeated Share shares = 1;
+}
+
+message MountSharesResponse {}
+
+// --- File change notifications (FSEvents -> inotify bridge) ------------------------------------
+//
+// Changes made on the host do not raise inotify events in the guest: the guest kernel only
+// notifies about changes that pass through its own VFS. The host watches the shared directories
+// (FSEvents) and sends the changed paths; for each one the guest sets the mode of the path to its
+// current value, which raises `IN_ATTRIB` for inotify watchers of the path and of its directory
+// (and refreshes the guest's cached attributes). A path that no longer exists is replaced by its
+// closest existing parent. Paths outside mounted shares and symlinks are skipped.
+
+message NotifyFileChangesRequest {
+  // Absolute guest paths, at most 4096 per request.
+  repeated string paths = 1;
+}
+
+message NotifyFileChangesResponse {
+  // Paths (or parents) that raised an event.
+  uint32 notified = 1;
+  // Paths skipped: outside a share, symlinks, read-only shares, or already notified in this
+  // request.
+  uint32 skipped = 2;
 }
 
 message Error {

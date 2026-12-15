@@ -35,6 +35,7 @@ export default defineConfig({
           items: [
             { label: 'CLI', slug: 'reference/cli' },
             { label: 'System requirements', slug: 'reference/requirements' },
+            { label: 'File sharing', slug: 'reference/file-sharing' },
           ],
         },
         {

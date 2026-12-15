@@ -126,3 +126,27 @@ The footprint is unchanged within the spread of the runs; RSS grows by about 150
 code pages (hyper's HTTP/1 server). After 100 `docker info` and `docker version` calls against a
 daemon with a running VM, the footprint was 3.4 MiB again 60 s later, with no CPU time used
 while idle.
+
+## virtiofs shares and the file change bridge (#43)
+
+`hafend` now shares `/Users` with the VM over virtiofs by default and runs the `FSEvents` →
+inotify bridge on it: one `FSEvents` stream (on a dispatch queue) and one bridge thread that
+blocks on a channel; no timers. Release build of the branch (rebased on a84d236) with the new
+rootfs (`f5ac9ff8…`, `HAFEN_ROOTFS`), 3 runs per configuration, 60 s idle, alternating. Median,
+KiB:
+
+| VM | Configuration | phys_footprint | RSS | CPU in 60 s | Wakeups | Threads |
+|---|---|---|---|---|---|---|
+| running | `--no-share` | 3472 | 19792 | 0 ms | 0 | 4 |
+| running | default: `/Users` shared, bridge on | 3648 | 20128 | 50 ms (40–70) | 0 | 5 |
+
+The share and the bridge cost about 175 KiB of footprint and one thread. Virtualization.framework
+runs the file server itself; it does not show up in `hafend`'s footprint.
+
+**The CPU time is not idle work but forwarded changes.** "Idle" means hafend is idle, not the
+Mac: on this machine other sessions were building and writing under `/Users` the whole time. A
+70 s run with `HAFEN_LOG=hafen_fs=trace` forwarded 11 598 changed paths in 751 batches (≈ 11 per
+second) into the guest. Without changes under `/Users` the bridge sleeps; each batch costs a
+`lstat` per path on the host and a `chmod` per path in the guest. 50 ms per minute is 0.08 % of
+one core. `--no-file-events` turns the bridge off; a later change could forward only paths the
+guest watches (the guest knows its inotify watches) instead of every change under the share.
