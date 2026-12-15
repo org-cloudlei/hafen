@@ -31,7 +31,7 @@ use std::time::Duration;
 pub use cmdline::{CmdlineError, KernelCmdline};
 pub use config::{
     BootConfig, ConfigError, ConsoleOutput, DiskConfig, GuestRoot, Limits, MAX_SHARE_TAG_LEN,
-    Network, SharedDirectory, VmConfig,
+    MacAddress, Network, SharedDirectory, VmConfig,
 };
 pub use vsock::VsockStream;
 

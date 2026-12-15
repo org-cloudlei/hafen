@@ -6,6 +6,7 @@
 //! in the guest is reached through [`containerd`].
 
 mod containerd;
+mod mac;
 mod vm;
 
 use std::os::unix::fs::PermissionsExt as _;
@@ -84,6 +85,11 @@ struct Args {
     #[arg(long, env = "HAFEN_CONSOLE_LOG", conflicts_with = "no_vm")]
     console_log: Option<PathBuf>,
 
+    /// File with the guest's MAC address, generated on the first boot and reused after, so the
+    /// guest keeps its DHCP lease [default: ~/.hafen/vm/mac-address].
+    #[arg(long, env = "HAFEN_MAC_FILE", conflicts_with = "no_vm")]
+    mac_file: Option<PathBuf>,
+
     /// Host directory to share with the VM over virtiofs, mounted at the same path in the guest
     /// so bind mounts need no translation; append `:ro` for read-only. Repeatable. The guest's
     /// root is read-only, so the mount point must exist in it (`/Users`) or inside another
@@ -120,6 +126,8 @@ struct VmFiles {
     kernel: PathBuf,
     root: GuestRoot,
     console_log: PathBuf,
+    /// Where the guest's MAC address is kept.
+    mac_file: PathBuf,
     shares: Vec<HostShare>,
 }
 
@@ -192,6 +200,7 @@ impl VmFiles {
             kernel: or_default(&args.kernel, paths::kernel_path)?,
             root,
             console_log: or_default(&args.console_log, paths::console_log_path)?,
+            mac_file: or_default(&args.mac_file, paths::mac_address_path)?,
             shares,
         })
     }
@@ -516,7 +525,8 @@ fn vm_config(files: &VmFiles) -> VmConfig {
     let mut config = VmConfig {
         console: ConsoleOutput::File(files.console_log.clone()),
         shares,
-        network: Network::Nat,
+        // The stored MAC address is set in `create_vm`.
+        network: Network::Nat { mac: None },
         ..VmConfig::new(boot)
     };
     // The erofs image as `/dev/vda` (plus `root=`), or the initramfs.
@@ -547,7 +557,11 @@ fn create_vm(files: &VmFiles) -> anyhow::Result<hafen_vmm::vz::VzVm> {
     std::fs::File::create(&files.console_log)
         .with_context(|| format!("could not create {}", files.console_log.display()))?;
 
-    let config = vm_config(files);
+    let mut config = vm_config(files);
+    let mac = mac::load_or_create(&files.mac_file)?;
+    if let Network::Nat { mac: slot } = &mut config.network {
+        *slot = Some(mac);
+    }
     tracing::info!(
         kernel = %files.kernel.display(),
         root = files.root.kind(),
@@ -555,6 +569,7 @@ fn create_vm(files: &VmFiles) -> anyhow::Result<hafen_vmm::vz::VzVm> {
         console = %files.console_log.display(),
         cpus = config.cpus,
         memory_mib = config.memory_mib,
+        %mac,
         shares = ?files.shares.iter().map(|s| s.path.display()).collect::<Vec<_>>(),
         "creating the VM"
     );
@@ -737,7 +752,7 @@ mod tests {
     fn the_vm_has_a_nat_network() {
         let files = files(&["--kernel", "/vm/Image", "--rootfs", "/vm/root.erofs"])
             .expect("valid arguments");
-        assert_eq!(vm_config(&files).network, Network::Nat);
+        assert_eq!(vm_config(&files).network, Network::Nat { mac: None });
     }
 
     #[test]

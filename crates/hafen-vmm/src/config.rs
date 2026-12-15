@@ -1,7 +1,9 @@
 //! Platform-independent VM configuration and its validation.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use crate::cmdline::{CmdlineError, KernelCmdline};
 
@@ -256,8 +258,85 @@ pub enum Network {
     /// virtio-net behind the hypervisor's own NAT (Virtualization.framework:
     /// `VZNATNetworkDeviceAttachment`, no entitlement needed). The guest gets an address by DHCP
     /// from the host, the host reaches the guest at that address, and outgoing traffic is
-    /// translated to the host's address. The MAC address is random per VM.
-    Nat,
+    /// translated to the host's address.
+    Nat {
+        /// The device's MAC address; `None` picks a random one per VM. The host's DHCP server
+        /// keys its leases by MAC address, so a VM that boots again with the same address gets
+        /// the same guest address (and does not fill the lease pool).
+        mac: Option<MacAddress>,
+    },
+}
+
+/// A MAC address of a VM's network device: always unicast and locally administered, so it
+/// cannot collide with a vendor-assigned address on the host's network.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MacAddress([u8; 6]);
+
+impl MacAddress {
+    /// The address, if it is unicast and locally administered.
+    pub fn new(bytes: [u8; 6]) -> Result<Self, ConfigError> {
+        // Bit 0 of the first octet: group (multicast/broadcast); bit 1: locally administered.
+        if bytes[0] & 0b01 != 0 || bytes[0] & 0b10 == 0 {
+            return Err(ConfigError::MacAddress(Self(bytes).to_string()));
+        }
+        Ok(Self(bytes))
+    }
+
+    /// A unicast, locally administered address from six random bytes: the two flag bits of the
+    /// first octet are set accordingly, the other 46 bits are taken as they are.
+    #[must_use]
+    pub fn from_random(mut bytes: [u8; 6]) -> Self {
+        bytes[0] = (bytes[0] & !0b01) | 0b10;
+        Self(bytes)
+    }
+
+    /// The six octets.
+    #[must_use]
+    pub fn octets(self) -> [u8; 6] {
+        self.0
+    }
+}
+
+impl fmt::Display for MacAddress {
+    /// `02:ab:cd:ef:01:23`: lowercase hexadecimal, separated by colons.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, byte) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(":")?;
+            }
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for MacAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MacAddress({self})")
+    }
+}
+
+impl FromStr for MacAddress {
+    type Err = ConfigError;
+
+    /// Parses six two-digit hexadecimal octets separated by colons (either case), and checks
+    /// the address as [`MacAddress::new`] does.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let invalid = || ConfigError::MacAddress(text.to_owned());
+        let mut bytes = [0; 6];
+        let mut parts = text.split(':');
+        for byte in &mut bytes {
+            let part = parts.next().ok_or_else(invalid)?;
+            if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid());
+            }
+            *byte = u8::from_str_radix(part, 16).map_err(|_| invalid())?;
+        }
+        if parts.next().is_some() {
+            return Err(invalid());
+        }
+        Self::new(bytes).map_err(|_| invalid())
+    }
 }
 
 /// Where the guest console output goes. The host never writes to the guest console.
@@ -320,6 +399,9 @@ pub enum ConfigError {
     /// Two shares use the same tag.
     #[error("share tag {0:?} is used more than once")]
     DuplicateShareTag(String),
+    /// A MAC address that is malformed, multicast or not locally administered.
+    #[error("invalid MAC address {0:?}: needs a unicast, locally administered xx:xx:xx:xx:xx:xx")]
+    MacAddress(String),
     /// The kernel command line is invalid.
     #[error(transparent)]
     Cmdline(#[from] CmdlineError),
@@ -524,5 +606,60 @@ mod tests {
             config.validate(&LIMITS),
             Err(ConfigError::Cmdline(CmdlineError::TooLong { .. }))
         ));
+    }
+
+    #[test]
+    fn mac_address_parses_and_formats() {
+        let mac: MacAddress = "02:AB:cd:00:7f:ff".parse().expect("valid");
+        assert_eq!(mac.octets(), [0x02, 0xab, 0xcd, 0x00, 0x7f, 0xff]);
+        assert_eq!(mac.to_string(), "02:ab:cd:00:7f:ff");
+        assert_eq!(mac.to_string().parse::<MacAddress>(), Ok(mac));
+    }
+
+    #[test]
+    fn mac_address_rejects_malformed_text() {
+        for text in [
+            "",
+            "02:ab:cd:00:7f",
+            "02:ab:cd:00:7f:ff:00",
+            "02:ab:cd:00:7f:f",
+            "02:ab:cd:00:7f:fff",
+            "02-ab-cd-00-7f-ff",
+            "02:ab:cd:00:7f:fg",
+            "02:ab:cd:00:7f:+f",
+            " 02:ab:cd:00:7f:ff",
+            "02:ab:cd:00:7f:ff\n",
+        ] {
+            assert_eq!(
+                text.parse::<MacAddress>(),
+                Err(ConfigError::MacAddress(text.to_owned())),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mac_address_must_be_unicast_and_locally_administered() {
+        // Universally administered (vendor) address.
+        assert!(MacAddress::new([0x00, 0x1c, 0x42, 0, 0, 1]).is_err());
+        assert!("00:1c:42:00:00:01".parse::<MacAddress>().is_err());
+        // Multicast, locally administered or not.
+        assert!(MacAddress::new([0x03, 0, 0, 0, 0, 1]).is_err());
+        assert!(MacAddress::new([0x01, 0, 0, 0, 0, 1]).is_err());
+        // Broadcast.
+        assert!(MacAddress::new([0xff; 6]).is_err());
+        assert!(MacAddress::new([0x02, 0, 0, 0, 0, 1]).is_ok());
+        assert!(MacAddress::new([0xfe, 0, 0, 0, 0, 1]).is_ok());
+    }
+
+    #[test]
+    fn random_mac_address_sets_only_the_flag_bits() {
+        for first in [0x00, 0x01, 0x02, 0x03, 0xfc, 0xfd, 0xfe, 0xff] {
+            let bytes = [first, 1, 2, 3, 4, 5];
+            let mac = MacAddress::from_random(bytes);
+            assert_eq!(MacAddress::new(mac.octets()), Ok(mac), "{first:#04x}");
+            assert_eq!(mac.octets()[0] & 0xfc, first & 0xfc);
+            assert_eq!(mac.octets()[1..], bytes[1..]);
+        }
     }
 }

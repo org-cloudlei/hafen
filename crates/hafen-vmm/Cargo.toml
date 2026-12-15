@@ -34,6 +34,7 @@ objc2-virtualization = { workspace = true, features = [
   "VZEntropyDeviceConfiguration",
   "VZFileHandleSerialPortAttachment",
   "VZLinuxBootLoader",
+  "VZMACAddress",
   "VZMemoryBalloonDeviceConfiguration",
   "VZNATNetworkDeviceAttachment",
   "VZNetworkDeviceAttachment",

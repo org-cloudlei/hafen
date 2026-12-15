@@ -26,7 +26,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::{
     VZDiskImageStorageDeviceAttachment, VZFileHandleSerialPortAttachment, VZLinuxBootLoader,
-    VZNATNetworkDeviceAttachment, VZSharedDirectory, VZSingleDirectoryShare,
+    VZMACAddress, VZNATNetworkDeviceAttachment, VZNetworkDeviceAttachment,
+    VZNetworkDeviceConfiguration, VZSharedDirectory, VZSingleDirectoryShare,
     VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
     VZVirtioEntropyDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration,
     VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
@@ -256,6 +257,39 @@ fn backend_error(operation: &'static str, error: &NSError) -> VmmError {
     }
 }
 
+/// The virtio-net device for `network`, if any. Must run on the VM's queue, like
+/// [`build_machine`].
+fn network_device(
+    network: Network,
+) -> Result<Option<Retained<VZNetworkDeviceConfiguration>>, VmmError> {
+    // SAFETY: as in `build_machine`, which calls this on the VM's queue: the objects are created
+    // here and only handed to the framework's configuration; all arguments are valid objects.
+    unsafe {
+        let (attachment, mac): (Retained<VZNetworkDeviceAttachment>, _) = match network {
+            Network::None => return Ok(None),
+            Network::Nat { mac } => (
+                Retained::into_super(VZNATNetworkDeviceAttachment::new()),
+                mac,
+            ),
+        };
+        let device = VZVirtioNetworkDeviceConfiguration::new();
+        device.setAttachment(Some(&attachment));
+        if let Some(mac) = mac {
+            // `MacAddress` only holds valid addresses, so VZ never refuses the text.
+            let mac = VZMACAddress::initWithString(
+                VZMACAddress::alloc(),
+                &NSString::from_str(&mac.to_string()),
+            )
+            .ok_or_else(|| VmmError::Backend {
+                operation: "set the MAC address",
+                message: format!("VZ refused {mac}"),
+            })?;
+            device.setMACAddress(&mac);
+        }
+        Ok(Some(Retained::into_super(device)))
+    }
+}
+
 /// Builds the framework configuration and the VM. Must run on `queue`.
 fn build_machine(
     config: &VmConfig,
@@ -319,14 +353,8 @@ fn build_machine(
             let vsock = VZVirtioSocketDeviceConfiguration::new();
             vz.setSocketDevices(&NSArray::from_slice(&[&**vsock]));
         }
-        match config.network {
-            Network::None => {}
-            Network::Nat => {
-                let attachment = VZNATNetworkDeviceAttachment::new();
-                let network = VZVirtioNetworkDeviceConfiguration::new();
-                network.setAttachment(Some(&**attachment));
-                vz.setNetworkDevices(&NSArray::from_slice(&[&**network]));
-            }
+        if let Some(network) = network_device(config.network)? {
+            vz.setNetworkDevices(&NSArray::from_slice(&[&*network]));
         }
         let mut shares = Vec::with_capacity(files.shares.len());
         for (tag, path, read_only) in &files.shares {

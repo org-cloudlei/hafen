@@ -71,6 +71,13 @@ pub fn rootfs_path() -> Option<PathBuf> {
     vm_dir().map(|d| d.join("rootfs.erofs"))
 }
 
+/// The guest's MAC address, generated once and reused on every boot:
+/// `~/.hafen/vm/mac-address`.
+#[must_use]
+pub fn mac_address_path() -> Option<PathBuf> {
+    vm_dir().map(|d| d.join("mac-address"))
+}
+
 /// Default guest console log: `~/.hafen/vm/console.log`.
 #[must_use]
 pub fn console_log_path() -> Option<PathBuf> {
@@ -87,7 +94,12 @@ mod tests {
             return; // no home directory
         };
         assert!(dir.ends_with(".hafen/vm"));
-        for path in [kernel_path(), rootfs_path(), console_log_path()] {
+        for path in [
+            kernel_path(),
+            rootfs_path(),
+            console_log_path(),
+            mac_address_path(),
+        ] {
             assert_eq!(path.expect("home is known").parent(), Some(dir.as_path()));
         }
     }

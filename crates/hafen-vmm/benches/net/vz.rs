@@ -285,7 +285,7 @@ fn vm_config(args: &Args) -> VmConfig {
             .console
             .clone()
             .map_or(ConsoleOutput::None, ConsoleOutput::File),
-        network: Network::Nat,
+        network: Network::Nat { mac: None },
         ..VmConfig::new(boot)
     };
     GuestRoot::Initramfs(args.initramfs.clone()).apply(&mut config);

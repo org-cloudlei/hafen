@@ -124,10 +124,14 @@ async fn expect_vm_failure(name: &str, vm_args: &[&std::ffi::OsStr], missing: &s
     let socket = socket_path(name);
     let console =
         std::env::temp_dir().join(format!("hafend-console-{name}-{}.log", std::process::id()));
+    let mac_file = console.with_extension("mac");
     let daemon = hafend(&socket)
         .args(vm_args)
         .arg("--console-log")
         .arg(&console)
+        // Not the user's `~/.hafen/vm/mac-address`.
+        .arg("--mac-file")
+        .arg(&mac_file)
         .spawn()
         .expect("start hafend");
     let client = connect(&socket).await;
@@ -159,6 +163,7 @@ async fn expect_vm_failure(name: &str, vm_args: &[&std::ffi::OsStr], missing: &s
 
     terminate(daemon).await;
     let _ = std::fs::remove_file(console);
+    let _ = std::fs::remove_file(mac_file);
 }
 
 /// A VM that cannot boot does not stop the daemon: the API reports why.
