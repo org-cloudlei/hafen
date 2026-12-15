@@ -45,8 +45,8 @@ use crate::{
 /// Console device of this backend inside a Linux guest (virtio-console).
 pub const CONSOLE_DEVICE: &str = "hvc0";
 
-/// Upper bound for a single start, stop, pause, resume or connect. Virtualization.framework
-/// always calls the completion handler; this only guards against a hung framework.
+/// Upper bound for a single start, stop, pause, resume or connect. A VM stop also wakes
+/// pending connects in case Virtualization.framework never calls their completion handler.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The Virtualization.framework hypervisor.
@@ -606,6 +606,13 @@ impl VirtualMachine for VzVm {
     fn connect_vsock(&self, port: u32) -> Result<VsockStream, VmmError> {
         const OPERATION: &str = "vsock connect";
         let receiver = self.on_queue(|vm| {
+            let state = state_of(vm);
+            if state != VmState::Running {
+                return Err(VmmError::InvalidState {
+                    operation: OPERATION,
+                    state,
+                });
+            }
             // SAFETY: runs on the VM's queue.
             let devices = unsafe { vm.socketDevices() };
             let Some(device) = devices
@@ -615,6 +622,8 @@ impl VirtualMachine for VzVm {
                 return Err(VmmError::NoVsock);
             };
             let (sender, receiver) = mpsc::sync_channel(1);
+            let sender = Arc::new(sender);
+            self.stop.connecting(&sender)?;
             let handler = RcBlock::new(
                 move |connection: *mut VZVirtioSocketConnection, error: *mut NSError| {
                     // SAFETY: the framework passes nil or valid objects that outlive the call.
