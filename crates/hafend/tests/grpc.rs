@@ -103,9 +103,12 @@ async fn reports_a_vm_that_cannot_boot() {
     }
     let info = info.expect("VM state did not become failed within 2 s");
     assert!(!info.vm_running);
+    // Hosts without nested virtualization (e.g. GitHub's macOS runners, which are VMs themselves)
+    // fail before the kernel path is checked; both errors are a VM that cannot boot.
     assert!(
-        info.vm_error.contains("/nonexistent/hafen/Image"),
-        "error names the kernel: {}",
+        info.vm_error.contains("/nonexistent/hafen/Image")
+            || info.vm_error.contains("virtualization is not available"),
+        "error names the kernel or missing virtualization: {}",
         info.vm_error
     );
 
