@@ -46,9 +46,11 @@ Maximum supported API version is 1.51"}`).
 | `GET`/`HEAD /_ping` | Works: `OK`, with the `Api-Version`, `Ostype` and `Docker-Experimental` headers. |
 | `GET /version` | Works: Hafen version, API versions, `linux`/`arm64`, the guest kernel once the VM runs. |
 | `GET /info` | Works: VM CPUs and memory, guest kernel, VM state as label `com.hafen.vm.state`, a warning while the VM is not running. Container and image counts are `0` until containers can run. |
-| `POST /images/create` | `docker pull`: pulls through containerd in the VM (layers in parallel) and streams Docker's progress messages. Credentials come from the `X-Registry-Auth` header the CLI fills from its configuration and credential helpers; `docker login` itself (`POST /auth`) is not supported yet. Pulling all tags and importing (`fromSrc`) are not supported. |
+| `POST /auth` | `docker login`: checks the credentials with the registry from inside the VM (containerd's registry client, so the same network, CA bundle and `--insecure-registry` settings as pulls) and answers `Login Succeeded`; wrong credentials get `401` with Docker's message. Hafen never stores credentials: the CLI keeps them in its configuration or credential helper and sends them with every pull. |
+| `POST /images/create` | `docker pull`: pulls through containerd in the VM (layers in parallel) and streams Docker's progress messages. Credentials come from the `X-Registry-Auth` header the CLI fills from its configuration and credential helpers. Pulling all tags (`docker pull --all-tags`) and importing (`docker import`, `fromSrc`) are not supported. |
 | `POST /images/load` | `docker load`: imports a `docker save` or OCI archive and prints `Loaded image: …`. |
-| `GET /images/json`, `GET /images/{name}/json` | `docker images`, `docker image inspect`; the image ID is the digest of the image's index or manifest, as with Docker's containerd image store. |
+| `GET /images/get`, `GET /images/{name}/get` | `docker save`: an OCI image layout with Docker's `manifest.json`, as Docker's containerd image store writes it, so both Docker and Hafen load it. Images are saved for `linux/arm64`; an image saved by ID has no name in the archive. |
+| `GET /images/json`, `GET /images/{name}/json` | `docker images`, `docker image inspect`; the image ID is the digest of the image's index or manifest, as with Docker's containerd image store. Sizes follow that store too: `docker images` shows the content (compressed layers) plus the unpacked layers, `docker image inspect` the content. |
 | `POST /images/{name}/tag`, `DELETE /images/{name}` | `docker tag`, `docker rmi`, with Docker's conflicts (an image with several names, or one a container uses). |
 | Everything else | Not yet: `404` with `{"message": "page not found"}`. |
 
