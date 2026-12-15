@@ -12,11 +12,12 @@ publish.workspace = true
 [dependencies]
 hafen-guest-api.workspace = true
 thiserror.workspace = true
+# Also used by the platform-independent `relay` (its threads log), so not Linux-only.
+tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
 nix = { workspace = true, features = ["fs", "inotify", "mount", "poll", "process", "reboot", "signal", "socket", "net", "time"] }
-tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [lints]

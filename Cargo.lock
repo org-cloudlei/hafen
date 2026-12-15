@@ -402,6 +402,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "hafen-containerd"
+version = "0.0.0"
+dependencies = [
+ "hyper-util",
+ "prost",
+ "prost-types",
+ "protox",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "hafen-core"
 version = "0.0.0"
 dependencies = [
@@ -507,6 +525,7 @@ dependencies = [
  "hafen-api",
  "hafen-api-docker",
  "hafen-client",
+ "hafen-containerd",
  "hafen-core",
  "hafen-fs",
  "hafen-guest-api",

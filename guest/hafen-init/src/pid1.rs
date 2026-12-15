@@ -1,10 +1,11 @@
 //! The PID 1 runtime (Linux only): mounts, signals, reaping, containerd, control channel and
 //! power-off.
 //!
-//! Single-threaded and event-driven: one `poll(2)` over a signalfd, the vsock listener,
-//! containerd's restart timer and the open control connections. When idle, PID 1 sleeps in
-//! `poll` with no timeout, so it costs no CPU (the restart timer is only armed while containerd
-//! is down; no polling loops).
+//! Event-driven: one `poll(2)` over a signalfd, the vsock listeners, containerd's restart timer
+//! and the open control connections. When idle, PID 1 sleeps in `poll` with no timeout, so it
+//! costs no CPU (the restart timer is only armed while containerd is down; no polling loops).
+//! The only other threads are the relays to containerd's socket ([`crate::relay`]), which block
+//! in `read(2)`.
 //!
 //! Signals are blocked and read through the signalfd:
 //!
@@ -34,12 +35,13 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
 use std::panic;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use hafen_guest_api::v1::{GuestMessage, HostMessage};
-use hafen_guest_api::{CONTROL_PORT, FrameDecoder, encode_frame};
+use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT, FrameDecoder, encode_frame};
 use nix::errno::Errno;
 use nix::libc::VMADDR_CID_ANY;
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
@@ -66,12 +68,18 @@ use crate::mounts::{
 };
 use crate::netlink::NftFirewall;
 use crate::ports::PortForwarding;
+use crate::relay::Relays;
+use crate::service;
 use crate::shares::{Mounter, Share, Shares};
 use crate::shutdown::{PowerAction, ShutdownPlan};
 use crate::supervisor::{self, Supervised};
 
 /// More concurrent control connections than hafend ever needs; extra ones are closed at once.
 const MAX_CONNECTIONS: usize = 8;
+
+/// More concurrent connections to containerd than hafend ever opens (it keeps one HTTP/2
+/// connection and dials again when that breaks); extra ones are closed at once.
+const MAX_CONTAINERD_RELAYS: usize = 16;
 
 /// How long to wait for processes to die after SIGKILL before powering off anyway (processes
 /// stuck in uninterruptible sleep never die).
@@ -126,10 +134,18 @@ fn run() -> Result<PowerAction> {
     let listener = listen_vsock(CONTROL_PORT)
         .with_context(|| format!("cannot listen on vsock port {CONTROL_PORT}"))?;
     info!(port = CONTROL_PORT, "control channel listening");
+    // Without the forward the host cannot reach containerd, but the control channel still
+    // works (status, shutdown), so this is not fatal.
+    let containerd_listener = listen_vsock(CONTAINERD_PORT)
+        .inspect(|_| info!(port = CONTAINERD_PORT, "forwarding to containerd's socket"))
+        .inspect_err(|error| error!(%error, port = CONTAINERD_PORT, "cannot listen on vsock"))
+        .ok();
 
     let mut init = Init {
         signals,
         listener: Some(listener),
+        containerd_listener,
+        relays: Relays::new("containerd", MAX_CONTAINERD_RELAYS),
         connections: Vec::new(),
         ports: PortForwarding::new(NftFirewall::new()),
         shares: Shares::new(Virtiofs),
@@ -265,6 +281,11 @@ struct Init {
     signals: SignalFd,
     /// `None` once a shutdown has started.
     listener: Option<OwnedFd>,
+    /// vsock listener forwarded to containerd's socket; `None` if it could not be created or a
+    /// shutdown has started.
+    containerd_listener: Option<OwnedFd>,
+    /// The running forwards to containerd.
+    relays: Relays,
     connections: Vec<Connection>,
     /// Published ports; applied to `nf_tables` on every change.
     ports: PortForwarding<NftFirewall>,
@@ -283,7 +304,8 @@ impl Init {
             let Some(listener) = &self.listener else {
                 unreachable!("the listener is only dropped after serve() returns");
             };
-            let mut fds = Vec::with_capacity(3 + self.connections.len());
+            let connections = self.connections.len();
+            let mut fds = Vec::with_capacity(4 + connections);
             fds.push(PollFd::new(self.signals.as_fd(), PollFlags::POLLIN));
             fds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
             fds.push(PollFd::new(self.containerd.timer(), PollFlags::POLLIN));
@@ -292,6 +314,10 @@ impl Init {
                     .iter()
                     .map(|c| PollFd::new(c.as_fd(), PollFlags::POLLIN)),
             );
+            // Last, so the connections keep their indices whether it exists or not.
+            if let Some(forward) = &self.containerd_listener {
+                fds.push(PollFd::new(forward.as_fd(), PollFlags::POLLIN));
+            }
             match poll(&mut fds, PollTimeout::NONE) {
                 Ok(_) | Err(Errno::EINTR) => {}
                 Err(error) => return Err(error).context("poll failed"),
@@ -310,11 +336,14 @@ impl Init {
             if ready[2] {
                 self.containerd.on_timer();
             }
-            if let Some(plan) = self.handle_connections(&ready[3..]) {
+            if let Some(plan) = self.handle_connections(&ready[3..3 + connections]) {
                 return Ok(plan);
             }
             if ready[1] {
                 self.accept_connections();
+            }
+            if ready.get(3 + connections) == Some(&true) {
+                self.accept_containerd_connections();
             }
         }
     }
@@ -422,11 +451,39 @@ impl Init {
         }
     }
 
+    /// Accepts connections to containerd and relays each one to containerd's socket.
+    /// Connecting happens on the relay's thread, so a slow containerd never blocks PID 1; if
+    /// containerd is down, the host sees the connection close and dials again later.
+    fn accept_containerd_connections(&mut self) {
+        let Some(listener) = &self.containerd_listener else {
+            return;
+        };
+        loop {
+            // Blocking: the relay threads block in `read`.
+            match accept4(listener.as_fd(), SockFlag::SOCK_CLOEXEC) {
+                Ok(fd) => {
+                    let client = UnixStream::from(fd);
+                    let connect = || UnixStream::connect(service::containerd::SOCKET);
+                    if let Err(error) = self.relays.spawn(client, connect) {
+                        warn!(%error, "dropping a connection to containerd");
+                    }
+                }
+                Err(Errno::EAGAIN) => return,
+                Err(Errno::EINTR | Errno::ECONNABORTED) => {}
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    return;
+                }
+            }
+        }
+    }
+
     /// Closes the control channel, stops the containers, then sends SIGTERM to every other
     /// process and waits for the rest of the grace period.
     fn stop_processes(mut self, plan: ShutdownPlan) -> Result<()> {
         let start = Instant::now();
         self.listener = None;
+        self.containerd_listener = None;
         self.connections.clear();
         self.containerd.stop();
         info!(?plan, "stopping all processes");

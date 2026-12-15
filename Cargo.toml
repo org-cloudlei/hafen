@@ -17,6 +17,7 @@ publish = false
 hafen-api = { path = "crates/hafen-api" }
 hafen-api-docker = { path = "crates/hafen-api-docker" }
 hafen-client = { path = "crates/hafen-client" }
+hafen-containerd = { path = "crates/hafen-containerd" }
 hafen-core = { path = "crates/hafen-core" }
 hafen-fs = { path = "crates/hafen-fs" }
 hafen-fsbench = { path = "guest/hafen-fsbench" }
@@ -40,6 +41,8 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.1", default-features = false }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 prost = "0.14.6"
+# Well-known Protobuf types (Any, Timestamp) of containerd's API; already in the graph through protox.
+prost-types = "0.14.6"
 protox = "0.10.0"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.230", features = ["derive"] }
