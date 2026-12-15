@@ -1,8 +1,8 @@
 //! The guest side of the control protocol, as `hafen-init` (PID 1) runs it on every vsock
 //! connection: the frame decoder on the host's byte stream, Protobuf decoding of `HostMessage`,
 //! and `control::handle` with its pure parts: port mappings (validation, conflicts, nftables
-//! rendering and the netlink batch), share validation, `ReadRootfsFiles` planning and shutdown
-//! plans. A crash here would take down PID 1 and with it the VM.
+//! rendering and the netlink batch), share validation and shutdown plans. Root file system
+//! operations check the request and build a plan without mounting or changing anything.
 //!
 //! Input: the byte stream the host sends (frames of a 4-byte big-endian length + Protobuf).
 
@@ -14,8 +14,8 @@ use std::net::Ipv4Addr;
 
 use hafen_fuzz::guest::{NoMounter, RenderingFirewall, RenderingNet};
 use hafen_guest_api::v1::{
-    DataDiskState, DataDiskStatus, HostMessage, RootfsFile, ServiceState, ServiceStatus,
-    host_message, request,
+    DataDiskState, DataDiskStatus, GuestMessage, HostMessage, Request, Response, RootfsFile,
+    ServiceState, ServiceStatus, guest_message, host_message, request,
 };
 use hafen_guest_api::{FrameDecoder, encode_frame};
 use hafen_init::bridge::Networking;
@@ -23,6 +23,7 @@ use hafen_init::control::{self, GuestInfo};
 use hafen_init::network::Lease;
 use hafen_init::ports::PortForwarding;
 use hafen_init::shares::Shares;
+use hafen_init::workdir;
 use libfuzzer_sys::fuzz_target;
 
 fn info() -> GuestInfo {
@@ -77,6 +78,23 @@ fuzz_target!(|data: &[u8]| {
                 // The connection is closed after a framing error.
                 Err(_) => return,
             };
+            // PID 1 dispatches MakeWorkdir before the generic handler. Exercise the same
+            // validation and response path with a stand-in for the writable mount.
+            if let Some(host_message::Message::Request(Request {
+                id,
+                kind: Some(request::Kind::MakeWorkdir(request)),
+            })) = &message.message
+            {
+                let kind = control::make_workdir_kind(request, |_| Ok(workdir::Outcome::Created));
+                let reply = GuestMessage {
+                    message: Some(guest_message::Message::Response(Response {
+                        id: *id,
+                        kind: Some(kind),
+                    })),
+                };
+                encode_frame(&reply).expect("a working directory reply fits in a frame");
+                continue;
+            }
             // `NotifyFileChanges` touches paths in mounted shares (a real `chmod`); with no
             // share mounted it only validates them, which is the part to fuzz.
             let handled = if is_notify(&message) {

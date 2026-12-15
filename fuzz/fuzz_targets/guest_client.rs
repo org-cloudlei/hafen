@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use hafen_guest_api::client::ControlClient;
 use hafen_guest_api::v1::{
-    IpFamily, PortMapping, PortMappingKey, PortProtocol, RootfsMount, Share, ShutdownAction,
+    IpFamily, PortMapping, PortMappingKey, PortProtocol, RootfsMount, Sandbox, Share,
+    ShutdownAction,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -68,6 +69,26 @@ fuzz_target!(|data: &[u8]| {
             }],
             String::new(),
         );
+        // Keep the response IDs in seeds/guest_client/session in this order.
+        let mounts = vec![RootfsMount {
+            r#type: "bind".to_owned(),
+            source: "/snapshots/1/fs".to_owned(),
+            options: vec!["rw".to_owned()],
+        }];
+        let _ = client.copy_up(
+            mounts.clone(),
+            "/app".to_owned(),
+            "/snapshots/2/fs".to_owned(),
+        );
+        let _ = client.make_workdir(mounts, "/new/subfolder".to_owned());
+        let _ = client.configure_networks(Vec::new());
+        let id = "a".repeat(64);
+        let _ = client.configure_sandbox(Sandbox {
+            id: id.clone(),
+            host_network: true,
+            ..Sandbox::default()
+        });
+        let _ = client.remove_sandbox(id);
         let _ = client.shutdown(ShutdownAction::PowerOff, Duration::ZERO);
     }
     guest.join().expect("the fake guest does not panic");
