@@ -11,6 +11,8 @@ use crate::daemon::{Command, DaemonLink, Snapshot};
 pub(crate) struct Shared {
     pub(crate) link: DaemonLink,
     pub(crate) snapshot: Snapshot,
+    /// Whether the spike lab pages are shown (`--lab`, benchmarks, renders).
+    pub(crate) lab: bool,
 }
 
 impl Global for Shared {}

@@ -13,8 +13,9 @@ use hafen_ui::components::{
     icon, key_hint, label, status_dot, step_index,
 };
 use hafen_ui::gpui::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, MouseButton, Role,
-    SharedString, StatefulInteractiveElement, Subscription, Window, actions, div, prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    MouseButton, Role, SharedString, StatefulInteractiveElement, Subscription, Window, actions,
+    div, prelude::*, px,
 };
 use hafen_ui::icons::Icon;
 use hafen_ui::log_view::LogView;
@@ -22,7 +23,7 @@ use hafen_ui::terminal::{Command as ShellCommand, TerminalView};
 use hafen_ui::text_input::{TextInput, TextInputEvent};
 use hafen_ui::theme::{Radius, Spacing, Theme, Type};
 
-use crate::daemon::{Command, Container, Link, Snapshot};
+use crate::daemon::{Command, Container, Link, Snapshot, Vm};
 use crate::fixtures;
 use crate::present::{self, START_HINT};
 use crate::shared::Shared;
@@ -53,6 +54,11 @@ pub(crate) enum Page {
 }
 
 impl Page {
+    /// Spike lab pages, shown only with `--lab`.
+    pub(crate) fn is_lab(self) -> bool {
+        !matches!(self, Self::Overview | Self::Containers)
+    }
+
     pub(crate) const ALL: [Self; 6] = [
         Self::Overview,
         Self::Containers,
@@ -222,6 +228,9 @@ impl Workspace {
     }
 
     pub(crate) fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if page.is_lab() && !Shared::get(cx).lab {
+            return;
+        }
         self.page = page;
         match page {
             Page::LogStress => {
@@ -307,15 +316,15 @@ impl Workspace {
             detail,
             shortcut: Some(page.shortcut().into()),
         };
-        let sections = vec![
-            NavSection {
-                title: "Engine".into(),
-                items: vec![
-                    item(Page::Overview, None),
-                    item(Page::Containers, containers_detail),
-                ],
-            },
-            NavSection {
+        let mut sections = vec![NavSection {
+            title: "Engine".into(),
+            items: vec![
+                item(Page::Overview, None),
+                item(Page::Containers, containers_detail),
+            ],
+        }];
+        if Shared::get(cx).lab {
+            sections.push(NavSection {
                 title: "Spike lab".into(),
                 items: vec![
                     item(Page::LogStress, Some("100k".into())),
@@ -323,8 +332,8 @@ impl Workspace {
                     item(Page::TextInput, None),
                     item(Page::Controls, None),
                 ],
-            },
-        ];
+            });
+        }
         let head = present::headline(snapshot);
         let link_text: SharedString = match &snapshot.link {
             Link::Connected => snapshot.engine.as_ref().map_or_else(
@@ -676,6 +685,61 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// The empty list with a copyable `docker run` against this engine's Docker socket.
+    fn first_container(command: &str, cx: &mut Context<'_, Self>) -> AnyElement {
+        let c = Theme::get(cx).colors.clone();
+        let mono = Theme::get(cx).mono_font.clone();
+        let copied = command.to_owned();
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(Spacing::MD))
+            .p(px(Spacing::XL))
+            .child(icon(Icon::Container, 28., c.text_faint))
+            .child(
+                label("empty-title", "No containers yet")
+                    .text_size(px(Type::TITLE))
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(
+                label(
+                    "empty-detail",
+                    "Run one with the docker CLI against this engine:",
+                )
+                .text_color(c.text_muted),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(Spacing::SM))
+                    .max_w_full()
+                    .child(
+                        label("docker-example", command.to_owned())
+                            .min_w_0()
+                            .px(px(Spacing::MD))
+                            .py(px(Spacing::SM))
+                            .rounded(px(Radius::MD))
+                            .bg(c.terminal_background)
+                            .border_1()
+                            .border_color(c.border)
+                            .font_family(mono)
+                            .text_size(px(Type::MONO)),
+                    )
+                    .child(
+                        Button::new("copy-docker-example", "Copy")
+                            .description("Copy the docker command")
+                            .on_press(move |_, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn container_row(
         container: &Container,
         index: usize,
@@ -798,10 +862,24 @@ impl Workspace {
             };
             empty_state("No container data", detail)
         } else if list.is_empty() {
-            empty_state(
-                "No containers yet",
-                "Run one with the docker CLI against Hafen: DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker run -d --name web nginx:alpine".to_owned(),
-            )
+            let vm_running = snapshot
+                .engine
+                .as_ref()
+                .is_some_and(|e| e.vm == Vm::Running);
+            match (&snapshot.link, vm_running, &snapshot.docker_socket) {
+                (Link::Connected, true, Some(docker)) => {
+                    Self::first_container(&present::docker_example(docker), cx)
+                }
+                (Link::Connected, true, None) => empty_state(
+                    "No containers yet",
+                    "Run one with the docker CLI against this hafend's Docker socket.".to_owned(),
+                ),
+                (Link::Connected, false, _) => empty_state(
+                    "No containers",
+                    "Containers run in the VM, which is not running.".to_owned(),
+                ),
+                _ => empty_state("No containers", String::new()),
+            }
         } else {
             let total = list.len();
             let selected = self.selected.clone();
@@ -1375,14 +1453,26 @@ mod tests {
         snapshot: Snapshot,
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, &mut VisualTestContext) {
+        open_with(snapshot, true, cx)
+    }
+
+    fn open_with(
+        snapshot: Snapshot,
+        lab: bool,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, &mut VisualTestContext) {
         cx.update(|cx| {
             cx.set_global(Theme::new(Mode::Light));
             hafen_ui::actions::bind_keys(cx);
-            crate::app::bind_app_keys(cx);
+            crate::app::bind_app_keys(lab, cx);
             // The link dials a socket that does not exist; tests replace its snapshots.
-            let link = DaemonLink::spawn(PathBuf::from("/nonexistent/hafen-app-test.sock"))
+            let link = DaemonLink::spawn(PathBuf::from("/nonexistent/hafen-app-test.sock"), None)
                 .expect("spawn link");
-            cx.set_global(Shared { link, snapshot });
+            cx.set_global(Shared {
+                link,
+                snapshot,
+                lab,
+            });
         });
         let (view, cx) = cx.add_window_view(Workspace::new);
         cx.simulate_accessibility_activation();
@@ -1524,6 +1614,57 @@ mod tests {
         assert!(
             n.iter()
                 .any(|(r, l, _)| r == "Log" && l.starts_with("Synthetic stress log")),
+            "{n:?}"
+        );
+    }
+
+    #[hafen_ui::gpui::test]
+    fn lab_pages_are_hidden_by_default(cx: &mut TestAppContext) {
+        let (_view, cx) = open_with(connected(), false, cx);
+        let n = nodes(cx);
+        assert!(
+            !n.iter()
+                .any(|(_, l, _)| l == "Log stress test" || l == "Controls"),
+            "{n:?}"
+        );
+        cx.simulate_keystrokes("end");
+        assert!(has(&nodes(cx), "Heading", "Containers"));
+        // Lab shortcuts are not bound, and the page cannot be shown directly either.
+        cx.simulate_keystrokes("cmd-3");
+        assert!(has(&nodes(cx), "Heading", "Containers"));
+    }
+
+    #[hafen_ui::gpui::test]
+    fn empty_list_offers_a_docker_example_for_this_engine(cx: &mut TestAppContext) {
+        let mut snapshot = connected();
+        snapshot.containers = Some(Vec::new());
+        snapshot.docker_socket = Some(PathBuf::from("/tmp/hafen-app-test/docker.sock"));
+        let (_view, cx) = open_with(snapshot, false, cx);
+        cx.simulate_keystrokes("cmd-2");
+        let n = nodes(cx);
+        assert!(
+            has(
+                &n,
+                "Label",
+                "DOCKER_HOST=unix:///tmp/hafen-app-test/docker.sock docker run -d --name hello -p 8080:80 nginx:alpine"
+            ),
+            "{n:?}"
+        );
+        assert!(has(&n, "Button", "Copy"), "{n:?}");
+        cx.simulate_keystrokes("tab tab enter");
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        assert!(copied.is_some_and(|t| t.starts_with("DOCKER_HOST=unix:///tmp/hafen-app-test/")));
+    }
+
+    #[hafen_ui::gpui::test]
+    fn empty_list_without_a_known_docker_socket_shows_no_command(cx: &mut TestAppContext) {
+        let mut snapshot = connected();
+        snapshot.containers = Some(Vec::new());
+        let (_view, cx) = open_with(snapshot, false, cx);
+        cx.simulate_keystrokes("cmd-2");
+        let n = nodes(cx);
+        assert!(
+            !n.iter().any(|(_, l, _)| l.contains("DOCKER_HOST")),
             "{n:?}"
         );
     }

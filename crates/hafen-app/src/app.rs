@@ -50,7 +50,7 @@ struct StatusItemHolder(Option<StatusItem>);
 
 impl hafen_ui::gpui::Global for StatusItemHolder {}
 
-pub(crate) fn bind_app_keys(cx: &mut App) {
+pub(crate) fn bind_app_keys(lab: bool, cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-h", Hide, None),
@@ -60,13 +60,17 @@ pub(crate) fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-0", OpenMainWindow, None),
         KeyBinding::new("cmd-1", ShowOverview, Some("Workspace")),
         KeyBinding::new("cmd-2", ShowContainers, Some("Workspace")),
-        KeyBinding::new("cmd-3", ShowLogStress, Some("Workspace")),
-        KeyBinding::new("cmd-4", ShowTerminal, Some("Workspace")),
-        KeyBinding::new("cmd-5", ShowTextInput, Some("Workspace")),
-        KeyBinding::new("cmd-6", ShowControls, Some("Workspace")),
         KeyBinding::new("cmd-r", Refresh, Some("Workspace")),
-        KeyBinding::new("cmd-f", FocusFilter, Some("Workspace")),
     ]);
+    if lab {
+        cx.bind_keys([
+            KeyBinding::new("cmd-3", ShowLogStress, Some("Workspace")),
+            KeyBinding::new("cmd-4", ShowTerminal, Some("Workspace")),
+            KeyBinding::new("cmd-5", ShowTextInput, Some("Workspace")),
+            KeyBinding::new("cmd-6", ShowControls, Some("Workspace")),
+            KeyBinding::new("cmd-f", FocusFilter, Some("Workspace")),
+        ]);
+    }
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
@@ -94,7 +98,23 @@ pub(crate) fn bind_app_keys(cx: &mut App) {
 }
 
 /// The native menu bar (macOS conventions: app, Edit, View, Window).
-fn set_menus(cx: &mut App) {
+fn set_menus(lab: bool, cx: &mut App) {
+    let mut view = vec![
+        MenuItem::action("Overview", ShowOverview),
+        MenuItem::action("Containers", ShowContainers),
+        MenuItem::separator(),
+    ];
+    if lab {
+        view.extend([
+            MenuItem::action("Log Stress Test", ShowLogStress),
+            MenuItem::action("Terminal", ShowTerminal),
+            MenuItem::action("Text & IME", ShowTextInput),
+            MenuItem::action("Controls", ShowControls),
+            MenuItem::separator(),
+            MenuItem::action("Filter Log", FocusFilter),
+        ]);
+    }
+    view.push(MenuItem::action("Refresh", Refresh));
     cx.set_menus([
         Menu::new("Hafen").items([
             MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -113,18 +133,7 @@ fn set_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Emoji & Symbols", text::ShowCharacterPalette),
         ]),
-        Menu::new("View").items([
-            MenuItem::action("Overview", ShowOverview),
-            MenuItem::action("Containers", ShowContainers),
-            MenuItem::separator(),
-            MenuItem::action("Log Stress Test", ShowLogStress),
-            MenuItem::action("Terminal", ShowTerminal),
-            MenuItem::action("Text & IME", ShowTextInput),
-            MenuItem::action("Controls", ShowControls),
-            MenuItem::separator(),
-            MenuItem::action("Filter Log", FocusFilter),
-            MenuItem::action("Refresh", Refresh),
-        ]),
+        Menu::new("View").items(view),
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", Zoom),
@@ -257,7 +266,8 @@ pub(crate) fn run(options: Options) -> ExitCode {
         .clone()
         .or_else(hafen_core::paths::socket_path)
         .unwrap_or_else(|| "hafend.sock".into());
-    let link = match DaemonLink::spawn(socket) {
+    let lab = options.lab_enabled();
+    let link = match DaemonLink::spawn(socket, options.docker_socket()) {
         Ok(link) => link,
         Err(error) => {
             eprintln!("hafen-app: could not start the daemon link: {error}");
@@ -270,10 +280,14 @@ pub(crate) fn run(options: Options) -> ExitCode {
     app.run(move |cx| {
         Theme::install(cx.window_appearance(), cx);
         hafen_ui::actions::bind_keys(cx);
-        bind_app_keys(cx);
-        set_menus(cx);
+        bind_app_keys(lab, cx);
+        set_menus(lab, cx);
         let snapshot = link.current();
-        cx.set_global(Shared { link, snapshot });
+        cx.set_global(Shared {
+            link,
+            snapshot,
+            lab,
+        });
         // Snapshot renders set their own state; everything else follows the daemon.
         if !matches!(mode, Mode::Snapshots { .. }) {
             follow_snapshots(cx);

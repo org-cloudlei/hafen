@@ -7,7 +7,7 @@
 //! goes away, the link retries with exponential back-off (1 s up to 15 s), or at once when the user
 //! asks. The UI reads [`Snapshot`]s from a `watch` channel and sends [`Command`]s.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use hafen_client::Client;
@@ -171,6 +171,8 @@ pub(crate) struct Snapshot {
     /// The last daemon event ("container start web"), for the activity line.
     pub(crate) last_event: Option<String>,
     pub(crate) updated: Option<SystemTime>,
+    /// `hafend`'s Docker API socket, if known and present (for `DOCKER_HOST` examples).
+    pub(crate) docker_socket: Option<PathBuf>,
 }
 
 impl Snapshot {
@@ -183,6 +185,7 @@ impl Snapshot {
             containers_error: None,
             last_event: None,
             updated: None,
+            docker_socket: None,
         }
     }
 
@@ -231,7 +234,7 @@ pub(crate) struct DaemonLink {
 
 impl DaemonLink {
     /// Starts the link thread for the daemon at `socket`.
-    pub(crate) fn spawn(socket: PathBuf) -> std::io::Result<Self> {
+    pub(crate) fn spawn(socket: PathBuf, docker_socket: Option<PathBuf>) -> std::io::Result<Self> {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (snapshot_tx, snapshots) = watch::channel(Snapshot::new(socket.clone()));
         std::thread::Builder::new()
@@ -241,7 +244,9 @@ impl DaemonLink {
                     .enable_all()
                     .build();
                 match runtime {
-                    Ok(runtime) => runtime.block_on(run(socket, command_rx, snapshot_tx)),
+                    Ok(runtime) => {
+                        runtime.block_on(run(socket, docker_socket, command_rx, snapshot_tx));
+                    }
                     Err(error) => {
                         tracing::error!(%error, "could not start the daemon link runtime");
                     }
@@ -277,6 +282,7 @@ enum Flow {
 
 async fn run(
     socket: PathBuf,
+    docker_socket: Option<PathBuf>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     snapshots: watch::Sender<Snapshot>,
 ) {
@@ -287,7 +293,7 @@ async fn run(
             Ok(client) => {
                 tracing::info!(socket = %socket.display(), "connected to hafend");
                 backoff.reset();
-                match session(&client, &mut commands, &snapshots).await {
+                match session(&client, docker_socket.as_deref(), &mut commands, &snapshots).await {
                     Flow::Quit => return,
                     Flow::Reconnect(reason) => reason,
                 }
@@ -335,7 +341,21 @@ fn connect_reason(error: &hafen_client::Error) -> String {
     error.to_string()
 }
 
-async fn refresh(client: &Client, snapshots: &watch::Sender<Snapshot>) -> Result<Vm, String> {
+/// The socket, if it exists and is a socket (hafend may have been started with another one).
+fn usable_socket(path: Option<&Path>) -> Option<PathBuf> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let path = path?;
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_socket())
+        .map(|_| path.to_owned())
+}
+
+async fn refresh(
+    client: &Client,
+    docker_socket: Option<&Path>,
+    snapshots: &watch::Sender<Snapshot>,
+) -> Result<Vm, String> {
     let info = client
         .system()
         .get_info(GetInfoRequest {})
@@ -348,9 +368,11 @@ async fn refresh(client: &Client, snapshots: &watch::Sender<Snapshot>) -> Result
         .containers()
         .list(ListContainersRequest { all: true })
         .await;
+    let docker_socket = usable_socket(docker_socket);
     snapshots.send_modify(|s| {
         s.link = Link::Connected;
         s.engine = Some(engine);
+        s.docker_socket = docker_socket;
         match list {
             Ok(response) => {
                 let mut containers: Vec<Container> = response
@@ -385,10 +407,11 @@ async fn refresh(client: &Client, snapshots: &watch::Sender<Snapshot>) -> Result
 
 async fn session(
     client: &Client,
+    docker_socket: Option<&Path>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     snapshots: &watch::Sender<Snapshot>,
 ) -> Flow {
-    let mut vm = match refresh(client, snapshots).await {
+    let mut vm = match refresh(client, docker_socket, snapshots).await {
         Ok(vm) => vm,
         Err(reason) => return Flow::Reconnect(reason),
     };
@@ -424,7 +447,7 @@ async fn session(
             },
             () = tokio::time::sleep(Duration::from_secs(1)), if transitional => {}
         }
-        vm = match refresh(client, snapshots).await {
+        vm = match refresh(client, docker_socket, snapshots).await {
             Ok(vm) => vm,
             Err(reason) => return Flow::Reconnect(reason),
         };
@@ -489,7 +512,7 @@ mod tests {
     #[test]
     fn missing_daemon_is_reported_as_disconnected() {
         let dir = std::env::temp_dir().join(format!("hafen-app-link-{}", std::process::id()));
-        let link = DaemonLink::spawn(dir.join("missing.sock")).expect("spawn link");
+        let link = DaemonLink::spawn(dir.join("missing.sock"), None).expect("spawn link");
         let mut rx = link.subscribe();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()

@@ -22,6 +22,8 @@ enum Source {
     Live,
     /// The fixture in [`fixture`].
     Fixture,
+    /// The fixture's engine with a running VM but no containers.
+    FixtureEmpty,
     /// The link's socket, but never reached.
     Disconnected,
 }
@@ -56,6 +58,18 @@ const SCENES: &[(&str, Source, Page, Mode)] = &[
         Source::Disconnected,
         Page::Containers,
         Mode::Light,
+    ),
+    (
+        "fixture-empty-containers-light",
+        Source::FixtureEmpty,
+        Page::Containers,
+        Mode::Light,
+    ),
+    (
+        "fixture-empty-containers-dark",
+        Source::FixtureEmpty,
+        Page::Containers,
+        Mode::Dark,
     ),
     (
         "fixture-overview-light",
@@ -210,10 +224,20 @@ async fn render_all(
         let snapshot = match source {
             Source::Live => live.clone(),
             Source::Fixture => fixture(&socket),
+            Source::FixtureEmpty => {
+                let mut snapshot = fixture(&socket);
+                snapshot.containers = Some(Vec::new());
+                snapshot.last_event = None;
+                snapshot.docker_socket = Some(socket.with_file_name("docker.sock"));
+                snapshot
+            }
             Source::Disconnected => disconnected(&socket),
         };
         cx.update(|cx| {
-            cx.global_mut::<Shared>().snapshot = snapshot;
+            let shared = cx.global_mut::<Shared>();
+            shared.snapshot = snapshot;
+            // Engine scenes show the default app; only lab scenes show the lab pages.
+            shared.lab = page.is_lab();
             cx.set_global(Theme::new(*mode));
             handle
                 .update(cx, |workspace, window, cx| {

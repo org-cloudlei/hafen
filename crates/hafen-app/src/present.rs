@@ -160,6 +160,22 @@ pub(crate) fn status_menu(snapshot: &Snapshot) -> (String, Glyph, Vec<Entry>) {
     (tooltip, glyph(snapshot), entries)
 }
 
+/// A first `docker run` against this engine's Docker socket, ready to paste into a shell.
+#[must_use]
+pub(crate) fn docker_example(docker_socket: &std::path::Path) -> String {
+    let path = docker_socket.display().to_string();
+    // Quote only when the shell would split or expand the path.
+    let host = if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+@:,".contains(c))
+    {
+        format!("unix://{path}")
+    } else {
+        format!("'unix://{}'", path.replace('\'', r"'\''"))
+    };
+    format!("DOCKER_HOST={host} docker run -d --name hello -p 8080:80 nginx:alpine")
+}
+
 /// `100000` → `100,000`.
 #[must_use]
 pub(crate) fn grouped(n: usize) -> String {
@@ -213,6 +229,7 @@ mod tests {
             containers_error: None,
             last_event: None,
             updated: None,
+            docker_socket: None,
         }
     }
 
@@ -316,5 +333,17 @@ mod tests {
         assert_eq!(grouped(1000), "1,000");
         assert_eq!(grouped(100_000), "100,000");
         assert_eq!(grouped(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn docker_example_is_shell_safe() {
+        assert_eq!(
+            docker_example(std::path::Path::new("/Users/a/.hafen/run/docker.sock")),
+            "DOCKER_HOST=unix:///Users/a/.hafen/run/docker.sock docker run -d --name hello -p 8080:80 nginx:alpine"
+        );
+        assert!(
+            docker_example(std::path::Path::new("/tmp/my dir/it's.sock"))
+                .starts_with("DOCKER_HOST='unix:///tmp/my dir/it'\\''s.sock' docker")
+        );
     }
 }
