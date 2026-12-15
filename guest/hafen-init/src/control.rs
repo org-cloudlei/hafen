@@ -10,12 +10,13 @@ use hafen_guest_api::PROTOCOL_VERSION;
 use hafen_guest_api::v1::{
     self, AddPortMappingsRequest, AddPortMappingsResponse, Error, ErrorCode, GetInfoResponse,
     GuestMessage, Hello, HostMessage, IpFamily, ListPortMappingsResponse, MountSharesResponse,
-    NotifyFileChangesResponse, PingResponse, PortProtocol, RemovePortMappingsRequest,
-    RemovePortMappingsResponse, Response, ServiceStatus, ShutdownResponse, guest_message,
-    host_message, request, response,
+    NotifyFileChangesResponse, PingResponse, PortProtocol, ReadRootfsFilesRequest,
+    ReadRootfsFilesResponse, RemovePortMappingsRequest, RemovePortMappingsResponse, Response,
+    RootfsFile, ServiceStatus, ShutdownResponse, guest_message, host_message, request, response,
 };
 
 use crate::ports::{self, Family, Firewall, PortError, PortForwarding, Protocol, Selector};
+use crate::rootfs::{self, ReadError};
 use crate::shares::{Mounter, ShareError, Shares};
 use crate::shutdown::ShutdownPlan;
 
@@ -56,6 +57,8 @@ pub fn hello() -> GuestMessage {
 /// Handles one message from the host.
 ///
 /// `info` is called only for `GetInfo`; port requests change `ports`, share requests `shares`.
+/// `info` is called only for `GetInfo`; port requests change `ports`; `read_rootfs` reads the
+/// files of a checked `ReadRootfsFiles` request ([`rootfs::read`] in the guest).
 ///
 /// Returns `None` for messages that carry no request (an envelope variant from a newer host):
 /// there is no request id to answer, so they are ignored.
@@ -64,6 +67,7 @@ pub fn handle(
     info: impl FnOnce() -> GuestInfo,
     ports: &mut PortForwarding<impl Firewall>,
     shares: &mut Shares<impl Mounter>,
+    read_rootfs: impl FnOnce(&rootfs::Plan) -> Result<Vec<RootfsFile>, ReadError>,
 ) -> Option<Handled> {
     let host_message::Message::Request(request) = message.message?;
     let id = request.id;
@@ -113,6 +117,7 @@ pub fn handle(
             },
             None,
         ),
+        Some(request::Kind::ReadRootfsFiles(read)) => (read_rootfs_files(&read, read_rootfs), None),
         None => (
             error(
                 ErrorCode::Unsupported,
@@ -130,6 +135,23 @@ pub fn handle(
         },
         shutdown,
     })
+}
+
+fn read_rootfs_files(
+    request: &ReadRootfsFilesRequest,
+    read: impl FnOnce(&rootfs::Plan) -> Result<Vec<RootfsFile>, ReadError>,
+) -> response::Kind {
+    let plan = match rootfs::plan(request) {
+        Ok(plan) => plan,
+        Err(message) => return error(ErrorCode::Invalid, &message),
+    };
+    match read(&plan) {
+        Ok(files) => response::Kind::ReadRootfsFiles(ReadRootfsFilesResponse { files }),
+        Err(too_large @ ReadError::TooLarge { .. }) => {
+            error(ErrorCode::Invalid, &too_large.to_string())
+        }
+        Err(ReadError::System(message)) => error(ErrorCode::Internal, &message),
+    }
 }
 
 fn add_port_mappings(
@@ -321,8 +343,14 @@ mod tests {
 
     /// Handles `kind` as request 1 and returns the reply kind.
     fn call(ports: &mut PortForwarding<FakeFirewall>, kind: request::Kind) -> response::Kind {
-        let handled =
-            handle(request(1, Some(kind)), no_info, ports, &mut no_shares()).expect("reply");
+        let handled = handle(
+            request(1, Some(kind)),
+            no_info,
+            ports,
+            &mut no_shares(),
+            no_rootfs,
+        )
+        .expect("reply");
         assert_eq!(handled.shutdown, None);
         response_kind(&handled, 1).clone()
     }
@@ -367,6 +395,10 @@ mod tests {
         }
     }
 
+    fn no_rootfs(_: &rootfs::Plan) -> Result<Vec<RootfsFile>, ReadError> {
+        panic!("the root file system must only be read for ReadRootfsFiles")
+    }
+
     fn no_info() -> GuestInfo {
         panic!("info must only be collected for GetInfo")
     }
@@ -395,6 +427,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            no_rootfs,
         )
         .expect("reply");
         assert_eq!(
@@ -411,6 +444,7 @@ mod tests {
             info,
             &mut no_ports(),
             &mut no_shares(),
+            no_rootfs,
         )
         .expect("reply");
         assert_eq!(
@@ -440,6 +474,7 @@ mod tests {
             no_info,
             &mut no_ports(),
             &mut no_shares(),
+            no_rootfs,
         )
         .expect("reply");
         assert_eq!(
@@ -457,13 +492,96 @@ mod tests {
 
     #[test]
     fn unknown_request_kind_is_unsupported() {
-        let handled =
-            handle(request(5, None), no_info, &mut no_ports(), &mut no_shares()).expect("reply");
+        let handled = handle(
+            request(5, None),
+            no_info,
+            &mut no_ports(),
+            &mut no_shares(),
+            no_rootfs,
+        )
+        .expect("reply");
         let response::Kind::Error(error) = response_kind(&handled, 5) else {
             panic!("expected an error");
         };
         assert_eq!(error.code(), ErrorCode::Unsupported);
         assert_eq!(handled.shutdown, None);
+    }
+
+    fn read_request(paths: &[&str]) -> HostMessage {
+        request(
+            3,
+            Some(request::Kind::ReadRootfsFiles(ReadRootfsFilesRequest {
+                mounts: vec![v1::RootfsMount {
+                    r#type: "bind".into(),
+                    source: "/snapshots/1/fs".into(),
+                    options: vec!["rbind".into()],
+                }],
+                paths: paths.iter().map(|&p| p.to_owned()).collect(),
+            })),
+        )
+    }
+
+    #[test]
+    fn reads_rootfs_files_through_the_reader() {
+        let handled = handle(
+            read_request(&["/etc/passwd", "/etc/group"]),
+            no_info,
+            &mut no_ports(),
+            &mut no_shares(),
+            |plan| {
+                assert_eq!(
+                    plan.view,
+                    rootfs::View::Directory("/snapshots/1/fs".to_owned())
+                );
+                Ok(plan
+                    .paths
+                    .iter()
+                    .map(|path| RootfsFile {
+                        found: path == "etc/passwd",
+                        content: Vec::new(),
+                    })
+                    .collect())
+            },
+        )
+        .expect("reply");
+        let response::Kind::ReadRootfsFiles(read) = response_kind(&handled, 3) else {
+            panic!("expected files");
+        };
+        assert_eq!(
+            read.files.iter().map(|f| f.found).collect::<Vec<_>>(),
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn rootfs_errors_are_invalid_or_internal() {
+        let invalid = handle(
+            read_request(&["etc"]),
+            no_info,
+            &mut no_ports(),
+            &mut no_shares(),
+            no_rootfs,
+        )
+        .expect("reply");
+        assert_eq!(error_code(response_kind(&invalid, 3)), ErrorCode::Invalid);
+        let too_large = handle(
+            read_request(&["/a"]),
+            no_info,
+            &mut no_ports(),
+            &mut no_shares(),
+            |_| Err(ReadError::TooLarge { path: "/a".into() }),
+        )
+        .expect("reply");
+        assert_eq!(error_code(response_kind(&too_large, 3)), ErrorCode::Invalid);
+        let failed = handle(
+            read_request(&["/a"]),
+            no_info,
+            &mut no_ports(),
+            &mut no_shares(),
+            |_| Err(ReadError::System("mount failed: EPERM".into())),
+        )
+        .expect("reply");
+        assert_eq!(error_code(response_kind(&failed, 3)), ErrorCode::Internal);
     }
 
     #[test]
@@ -473,7 +591,8 @@ mod tests {
                 HostMessage::default(),
                 no_info,
                 &mut no_ports(),
-                &mut no_shares()
+                &mut no_shares(),
+                no_rootfs
             ),
             None
         );
@@ -649,6 +768,7 @@ mod tests {
                 no_info,
                 &mut no_ports(),
                 &mut shares,
+                no_rootfs,
             )
             .expect("reply");
             response_kind(&handled, 3).clone()

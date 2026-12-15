@@ -2,9 +2,10 @@
 # Usage: oci-image.sh <static busybox> <name> <output.tar>
 #
 # Writes a tiny OCI image (image layout, tar) for the self-test: one uncompressed layer with a
-# static busybox and its applet links in /bin, for linux/arm64. `ctr images import` takes the
-# image name from the `io.containerd.image.name` annotation. Deterministic: fixed timestamps,
-# owners and order, so the self-test disk is reproducible like the rootfs.
+# static busybox and its applet links in /bin, /etc/passwd and /etc/group, for linux/arm64.
+# `ctr images import` takes the image name from the `io.containerd.image.name` annotation.
+# Deterministic: fixed timestamps, owners and order, so the self-test disk is reproducible like
+# the rootfs.
 set -eu
 
 busybox="$1"
@@ -31,6 +32,12 @@ for applet in $("$busybox" --list); do
     [ "$applet" = busybox ] || ln -s busybox "$layer/bin/$applet"
 done
 chmod 1777 "$layer/tmp"
+# Users and groups as in a typical image, so the host can resolve `User` names (#38).
+printf '%s\n' 'root:x:0:0:root:/root:/bin/sh' 'app:x:1000:1000:app:/home/app:/bin/sh' \
+    'nobody:x:65534:65534:nobody:/nonexistent:/bin/false' > "$layer/etc/passwd"
+printf '%s\n' 'root:x:0:root' 'wheel:x:10:root,app' 'staff:x:50:app' 'app:x:1000:' \
+    'nogroup:x:65534:' > "$layer/etc/group"
+chmod 0644 "$layer/etc/passwd" "$layer/etc/group"
 reproducible_tar "$layer" "$work/layer.tar"
 layer_sha="$(sha "$work/layer.tar")"
 

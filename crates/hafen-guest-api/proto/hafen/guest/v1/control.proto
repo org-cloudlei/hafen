@@ -54,6 +54,7 @@ message Request {
     ListPortMappingsRequest list_port_mappings = 7;
     MountSharesRequest mount_shares = 8;
     NotifyFileChangesRequest notify_file_changes = 9;
+    ReadRootfsFilesRequest read_rootfs_files = 10;
   }
 }
 
@@ -68,6 +69,7 @@ message Response {
     ListPortMappingsResponse list_port_mappings = 7;
     MountSharesResponse mount_shares = 8;
     NotifyFileChangesResponse notify_file_changes = 9;
+    ReadRootfsFilesResponse read_rootfs_files = 10;
     Error error = 15;
   }
 }
@@ -253,6 +255,43 @@ message NotifyFileChangesResponse {
   // Paths skipped: outside a share, symlinks, read-only shares, or already notified in this
   // request.
   uint32 skipped = 2;
+}
+
+// --- Files of a container's root file system ---------------------------------------------------
+//
+// Docker resolves a container's `User` (`node`, `www-data:www-data`) and its supplementary groups
+// from the container's own `/etc/passwd` and `/etc/group`. The root file system exists only in the
+// guest (a containerd snapshot), so the guest reads these files for the host: it mounts the
+// snapshot read-only in a private directory, reads the files and unmounts it again.
+
+// One mount of a root file system, as containerd's snapshotter returns it (`snapshots.Mounts`).
+message RootfsMount {
+  // `overlay` or `bind`.
+  string type = 1;
+  string source = 2;
+  repeated string options = 3;
+}
+
+message ReadRootfsFilesRequest {
+  // The root file system: exactly one overlay or bind mount. An overlay is mounted read-only,
+  // with its upper directory as the topmost lower one, so it can be read while unused.
+  repeated RootfsMount mounts = 1;
+  // Absolute paths inside the root file system. Symbolic links are resolved inside it, never
+  // outside. At most `MAX_ROOTFS_FILES` paths.
+  repeated string paths = 2;
+}
+
+message ReadRootfsFilesResponse {
+  // One entry per requested path, in request order.
+  repeated RootfsFile files = 1;
+}
+
+message RootfsFile {
+  // False if the path does not exist in the root file system (or is not a regular file).
+  bool found = 1;
+  // The file's content; a file larger than `MAX_ROOTFS_FILE_LEN` fails the whole request with
+  // `ERROR_CODE_INVALID`.
+  bytes content = 2;
 }
 
 message Error {

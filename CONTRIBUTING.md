@@ -22,7 +22,7 @@ cargo xtask ci       # check everything CI checks
 | `cargo build` | Build host crates (default members, without guest and xtask) |
 | `cargo run -p hafen-cli -- doctor` | Run the CLI |
 | `cargo xtask sign && target/debug/hafend` then `cargo run -p hafen-cli -- status` | Start the daemon (boots the VM from `~/.hafen/vm`, installed by `cargo xtask install-vm`) and query it over gRPC |
-| `DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker info` | Query the running daemon through its Docker Engine API (so far `/_ping`, `/version`, `/info`) |
+| `DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker info` | Query the running daemon through its Docker Engine API (so far `/_ping`, `/version`, `/info` and the container endpoints; no images yet) |
 | `cargo run -p hafen-cli -- bench` | Benchmark the installed engines ([bench/methodology.md](./bench/methodology.md)) |
 | `cargo run -p hafen-cli -- bench compare --base <FILE>… --head <FILE>…` | Compare two runs with the statistical regression gate (ADR-010, [bench/methodology.md](./bench/methodology.md#regression-gate)) |
 | `cargo xtask guest` | Build `hafen-init` as a static Linux binary for the guest VM |

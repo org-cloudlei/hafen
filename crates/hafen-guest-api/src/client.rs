@@ -47,9 +47,9 @@ use std::time::{Duration, Instant};
 use crate::v1::{
     AddPortMappingsRequest, ErrorCode, GetInfoRequest, GetInfoResponse, GuestMessage, Hello,
     HostMessage, ListPortMappingsRequest, MountSharesRequest, NotifyFileChangesRequest,
-    NotifyFileChangesResponse, PingRequest, PortMapping, PortMappingKey, RemovePortMappingsRequest,
-    Request, Response, Share, ShutdownAction, ShutdownRequest, guest_message, host_message,
-    request, response,
+    NotifyFileChangesResponse, PingRequest, PortMapping, PortMappingKey, ReadRootfsFilesRequest,
+    RemovePortMappingsRequest, Request, Response, RootfsMount, Share, ShutdownAction,
+    ShutdownRequest, guest_message, host_message, request, response,
 };
 use crate::{FrameDecoder, FrameError, PROTOCOL_VERSION, encode_frame};
 
@@ -529,6 +529,29 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
         }
     }
 
+    /// Reads `paths` from a container's root file system (`mounts`, as containerd's snapshotter
+    /// returns them). Returns one entry per path, `None` for a path that does not exist.
+    pub fn read_rootfs_files(
+        &mut self,
+        mounts: Vec<RootfsMount>,
+        paths: Vec<String>,
+    ) -> Result<Vec<Option<Vec<u8>>>, ClientError> {
+        let count = paths.len();
+        match self.call(request::Kind::ReadRootfsFiles(ReadRootfsFilesRequest {
+            mounts,
+            paths,
+        }))? {
+            response::Kind::ReadRootfsFiles(response) if response.files.len() == count => {
+                Ok(response
+                    .files
+                    .into_iter()
+                    .map(|file| file.found.then_some(file.content))
+                    .collect())
+            }
+            other => Err(self.unexpected("ReadRootfsFiles", &other)),
+        }
+    }
+
     /// Sends one request and returns the matching response; `Error` becomes [`GuestError`].
     fn call(&mut self, kind: request::Kind) -> Result<response::Kind, ClientError> {
         if self.broken {
@@ -660,7 +683,8 @@ mod tests {
     use super::*;
     use crate::v1::{
         AddPortMappingsResponse, Error as WireError, ListPortMappingsResponse, MountSharesResponse,
-        PingResponse, PortProtocol, RemovePortMappingsResponse, ShutdownResponse,
+        PingResponse, PortProtocol, ReadRootfsFilesResponse, RemovePortMappingsResponse,
+        RootfsFile, ShutdownResponse,
     };
 
     const SHORT: Duration = Duration::from_millis(100);
@@ -764,6 +788,23 @@ mod tests {
                         response::Kind::NotifyFileChanges(NotifyFileChangesResponse {
                             notified: u32::try_from(notify.paths.len()).expect("few paths"),
                             skipped: 0,
+                        })
+                    }
+                    // Every path but `/missing` holds its own name.
+                    Some(request::Kind::ReadRootfsFiles(read)) => {
+                        response::Kind::ReadRootfsFiles(ReadRootfsFilesResponse {
+                            files: read
+                                .paths
+                                .into_iter()
+                                .map(|path| RootfsFile {
+                                    found: path != "/missing",
+                                    content: if path == "/missing" {
+                                        Vec::new()
+                                    } else {
+                                        path.into_bytes()
+                                    },
+                                })
+                                .collect(),
                         })
                     }
                     None => error_kind(ErrorCode::Unsupported, "unknown"),
@@ -895,6 +936,13 @@ mod tests {
         let info = client.get_info().expect("get_info");
         assert_eq!(info.kernel_release, "6.18.0-test");
         assert_eq!(info.uptime_ms, 42);
+        let files = client
+            .read_rootfs_files(
+                vec![RootfsMount::default()],
+                vec!["/etc/passwd".to_owned(), "/missing".to_owned()],
+            )
+            .expect("read_rootfs_files");
+        assert_eq!(files, vec![Some(b"/etc/passwd".to_vec()), None]);
         client
             .shutdown(ShutdownAction::PowerOff, Duration::from_millis(500))
             .expect("shutdown");

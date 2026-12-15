@@ -6,8 +6,8 @@
 //! ([`relay`]).
 //!
 //! The platform-independent logic ([`boot`], [`cgroups`], [`control`], [`mounts`],
-//! [`nftables`], [`ports`], [`relay`], [`service`], [`shares`], [`shutdown`]) is tested on the
-//! host; the Linux runtime
+//! [`nftables`], [`ports`], [`relay`], [`rootfs`] (its planning), [`service`], [`shares`],
+//! [`shutdown`]) is tested on the host; the Linux runtime
 //! (`pid1`, `netlink`, `supervisor`) only builds for the guest (`cargo xtask guest`).
 
 pub mod boot;
@@ -21,6 +21,7 @@ pub mod nftables;
 pub mod pid1;
 pub mod ports;
 pub mod relay;
+pub mod rootfs;
 pub mod service;
 pub mod shares;
 pub mod shutdown;

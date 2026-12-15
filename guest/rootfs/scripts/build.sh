@@ -136,6 +136,8 @@ E2FSPROGS_FAKE_TIME="$SOURCE_DATE_EPOCH" mke2fs -q -F -t ext4 -L hafen-data -U "
 
 # 7. Outputs: the images, checksums and a manifest of the rootfs contents (mode, size, path).
 cp "$BUILD/rootfs.erofs" "$BUILD/selftest.erofs" "$OUT/"
+# The self-test image on its own, for host-side tests that import it through containerd's API.
+cp "$selftest/images/selftest.tar" "$OUT/"
 cp --sparse=always "$BUILD/selftest-data.ext4" "$OUT/"
 (cd "$tree" && find . -mindepth 1 -printf '%P\t%M\t%y\t%s\t%l\n') | sort | awk -F '\t' '{
     size = ($3 == "f") ? $4 : "-"
@@ -143,7 +145,7 @@ cp --sparse=always "$BUILD/selftest-data.ext4" "$OUT/"
     printf "%s %9s /%s%s\n", $2, size, $1, link
 }' > "$OUT/manifest.txt"
 (cd "$OUT" && sha256sum rootfs.erofs > rootfs.erofs.sha256)
-(cd "$OUT" && sha256sum selftest.erofs selftest-data.ext4 > selftest.sha256)
+(cd "$OUT" && sha256sum selftest.erofs selftest-data.ext4 selftest.tar > selftest.sha256)
 if [ -n "${OWNER:-}" ]; then
     chown -R "$OWNER" "$OUT" "$CACHE"
 fi

@@ -7,14 +7,20 @@
 //! runs, requests fail at once with `Unavailable`.
 //!
 //! [`GuestLink`] is how the handle finds the VM: the supervisor ([`crate::vm`]) attaches the VM
-//! when it is running and detaches it when it stops.
+//! when it is running and detaches it when it stops. It also reads files from container root
+//! file systems for the Docker API ([`GuestFiles`]): one control connection per request.
 
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use hafen_api_docker::containerd::GuestFiles;
 use hafen_containerd::Containerd;
-use hafen_guest_api::CONTAINERD_PORT;
+use hafen_containerd::types::Mount;
+use hafen_guest_api::client::ControlClient;
+use hafen_guest_api::v1::RootfsMount;
+use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT};
 use hafen_vmm::{VmmError, VsockStream};
 use tokio::net::UnixStream;
 
@@ -79,6 +85,44 @@ impl GuestLink {
         let socket = std::os::unix::net::UnixStream::from(OwnedFd::from(stream));
         socket.set_nonblocking(true)?;
         UnixStream::from_std(socket)
+    }
+}
+
+/// How long reading root file system files may take, handshake included.
+const READ_FILES_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl GuestFiles for GuestLink {
+    async fn read_rootfs_files(
+        &self,
+        mounts: Vec<Mount>,
+        paths: Vec<String>,
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        let vm = self
+            .current()
+            .ok_or_else(|| "the VM is not running".to_owned())?;
+        let mounts = mounts
+            .into_iter()
+            .map(|mount| RootfsMount {
+                r#type: mount.r#type,
+                source: mount.source,
+                options: mount.options,
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let stream = vm
+                .connect_port(CONTROL_PORT)
+                .map_err(|error| format!("cannot reach the guest: {error}"))?;
+            let mut client = ControlClient::handshake(stream, READ_FILES_TIMEOUT)
+                .map_err(|error| format!("cannot reach the guest: {error}"))?;
+            client
+                .set_request_timeout(READ_FILES_TIMEOUT)
+                .map_err(|error| error.to_string())?;
+            client
+                .read_rootfs_files(mounts, paths)
+                .map_err(|error| format!("the guest cannot read the root file system: {error}"))
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 }
 

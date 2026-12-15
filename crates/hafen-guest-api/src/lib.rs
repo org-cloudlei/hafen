@@ -48,6 +48,13 @@ pub const HEADER_LEN: usize = 4;
 /// misbehaving peer that would make it buffer unbounded amounts of memory.
 pub const MAX_FRAME_LEN: usize = 1 << 20;
 
+/// Most paths one `ReadRootfsFiles` request may name.
+pub const MAX_ROOTFS_FILES: usize = 8;
+
+/// Largest file `ReadRootfsFiles` returns; together with [`MAX_ROOTFS_FILES`] the response stays
+/// below [`MAX_FRAME_LEN`].
+pub const MAX_ROOTFS_FILE_LEN: usize = 96 << 10;
+
 /// Errors while encoding or decoding frames.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {

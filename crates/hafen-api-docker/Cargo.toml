@@ -10,19 +10,28 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+hafen-containerd.workspace = true
 hafen-core.workspace = true
 # HTTP/1.1 server; hyper is in the graph through tonic already, these only enable features.
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util.workspace = true
+prost.workspace = true
+prost-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+# Status and request metadata of containerd calls; already a dependency of hafen-containerd.
+tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+# The VM test (`tests/containerd.rs`, `cargo xtask vm-test`) boots the guest and imports an image.
+hafen-guest-api = { workspace = true, features = ["client"] }
+hafen-vmm.workspace = true
+tokio-stream.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
 
 [lints]
 workspace = true

@@ -1,0 +1,383 @@
+//! Local images in containerd: resolving a Docker reference to the image, its platform manifest
+//! and its config, the way `dockerd` with the containerd image store does.
+//!
+//! The image ID is the digest of the image's target (its index or manifest), as Docker reports it
+//! with the containerd image store.
+
+use hafen_containerd::Containerd;
+use hafen_containerd::services::content::v1::{InfoRequest, ReadContentRequest};
+use hafen_containerd::services::images::v1::{GetImageRequest, ListImagesRequest};
+use serde::Deserialize;
+use serde_json::Value;
+use tonic::{Code, Status};
+
+use super::reference;
+use crate::containers::runtime::{Image, ImageConfig};
+
+/// The platform containers run on.
+pub const OS: &str = "linux";
+pub const ARCHITECTURE: &str = "arm64";
+
+/// Largest manifest or config read into memory.
+const MAX_BLOB_BYTES: usize = 16 << 20;
+
+/// Snapshotter the images are unpacked with.
+pub const SNAPSHOTTER: &str = "overlayfs";
+
+/// An image resolved down to its config for [`ARCHITECTURE`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedImage {
+    /// The image's name in containerd (`docker.io/library/alpine:latest`).
+    pub name: String,
+    /// Digest of the image's target (index or manifest): the image ID.
+    pub target_digest: String,
+    /// Digest of the platform manifest.
+    pub manifest_digest: String,
+    /// Digest of the config blob.
+    pub config_digest: String,
+    /// The OCI image config (`architecture`, `os`, `config`, `rootfs`, `history`, …).
+    pub config: Value,
+}
+
+impl ResolvedImage {
+    /// The runtime defaults of the image (`config` of the OCI image config).
+    pub fn image_config(&self) -> Result<ImageConfig, String> {
+        match self.config.get("config") {
+            None | Some(Value::Null) => Ok(ImageConfig::default()),
+            Some(config) => ImageConfig::deserialize(config)
+                .map_err(|error| format!("invalid image config {}: {error}", self.config_digest)),
+        }
+    }
+
+    /// As the container endpoints need it.
+    pub fn to_image(&self) -> Result<Image, String> {
+        Ok(Image {
+            id: self.target_digest.clone(),
+            config: self.image_config()?,
+        })
+    }
+
+    /// The chain ID of the image's unpacked root file system in [`SNAPSHOTTER`], which
+    /// containerd records on the config blob when it unpacks the image
+    /// (`containerd.io/gc.ref.snapshot.<snapshotter>`). `None` if it is not unpacked.
+    pub async fn snapshot(&self, containerd: &Containerd) -> Result<Option<String>, Status> {
+        let digest = self.config_digest.clone();
+        let info = containerd
+            .retry(|c| {
+                let digest = digest.clone();
+                async move { c.content().info(InfoRequest { digest }).await }
+            })
+            .await?
+            .into_inner()
+            .info
+            .unwrap_or_default();
+        Ok(info
+            .labels
+            .get(&format!("containerd.io/gc.ref.snapshot.{SNAPSHOTTER}"))
+            .cloned())
+    }
+}
+
+/// Finds a local image as Docker does: by name (normalized), then by a unique ID prefix.
+/// `Ok(None)` if there is none.
+pub async fn resolve(
+    containerd: &Containerd,
+    reference: &str,
+) -> Result<Option<ResolvedImage>, Status> {
+    if let Some(name) = reference::normalize(reference)
+        && let Some(image) = get(containerd, &name).await?
+    {
+        return resolve_target(containerd, name, image).await.map(Some);
+    }
+    let Some(prefix) = reference::id_prefix(reference) else {
+        return Ok(None);
+    };
+    let images = containerd
+        .retry(|c| async move { c.images().list(ListImagesRequest::default()).await })
+        .await?
+        .into_inner()
+        .images;
+    let mut matches = images.into_iter().filter(|image| {
+        image
+            .target
+            .as_ref()
+            .and_then(|target| target.digest.strip_prefix("sha256:"))
+            .is_some_and(|hex| hex.starts_with(prefix))
+    });
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    // Several names may share one target; they are the same image.
+    let digest = first.target.as_ref().map(|t| t.digest.clone());
+    if matches.any(|other| other.target.as_ref().map(|t| t.digest.clone()) != digest) {
+        return Err(Status::invalid_argument(format!(
+            "multiple IDs found with provided prefix: {reference}"
+        )));
+    }
+    resolve_target(containerd, first.name.clone(), first)
+        .await
+        .map(Some)
+}
+
+async fn get(
+    containerd: &Containerd,
+    name: &str,
+) -> Result<Option<hafen_containerd::services::images::v1::Image>, Status> {
+    let result = containerd
+        .retry(|c| {
+            let name = name.to_owned();
+            async move { c.images().get(GetImageRequest { name }).await }
+        })
+        .await;
+    match result {
+        Ok(response) => Ok(response.into_inner().image),
+        Err(status) if status.code() == Code::NotFound => Ok(None),
+        Err(status) => Err(status),
+    }
+}
+
+async fn resolve_target(
+    containerd: &Containerd,
+    name: String,
+    image: hafen_containerd::services::images::v1::Image,
+) -> Result<ResolvedImage, Status> {
+    let target = image
+        .target
+        .ok_or_else(|| Status::failed_precondition(format!("image {name} has no target")))?;
+    let mut descriptor = (target.media_type.clone(), target.digest.clone());
+    // An index may nest one more index (rare); more is not followed.
+    for _ in 0..3 {
+        let blob = read_blob(containerd, &descriptor.1).await?;
+        match parse_manifest(&descriptor.0, &blob).map_err(Status::failed_precondition)? {
+            Manifest::Index(entries) => {
+                descriptor = select_platform(&entries).ok_or_else(|| {
+                    Status::not_found(format!(
+                        "no matching manifest for {OS}/{ARCHITECTURE} in the manifest list entries"
+                    ))
+                })?;
+            }
+            Manifest::Image { config_digest } => {
+                let config = read_blob(containerd, &config_digest).await?;
+                let config = serde_json::from_slice(&config).map_err(|error| {
+                    Status::failed_precondition(format!(
+                        "invalid image config {config_digest}: {error}"
+                    ))
+                })?;
+                return Ok(ResolvedImage {
+                    name,
+                    target_digest: target.digest,
+                    manifest_digest: descriptor.1,
+                    config_digest,
+                    config,
+                });
+            }
+        }
+    }
+    Err(Status::failed_precondition(format!(
+        "image {name}: manifest indexes nest too deep"
+    )))
+}
+
+/// A blob of the content store, whole. Idempotent, so retried on connection errors.
+pub async fn read_blob(containerd: &Containerd, digest: &str) -> Result<Vec<u8>, Status> {
+    containerd
+        .retry(|c| {
+            let digest = digest.to_owned();
+            async move {
+                let mut stream = c
+                    .content()
+                    .read(ReadContentRequest {
+                        digest: digest.clone(),
+                        offset: 0,
+                        size: 0,
+                    })
+                    .await?
+                    .into_inner();
+                let mut blob = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    blob.extend_from_slice(&chunk.data);
+                    if blob.len() > MAX_BLOB_BYTES {
+                        return Err(Status::resource_exhausted(format!(
+                            "blob {digest} is larger than {MAX_BLOB_BYTES} bytes"
+                        )));
+                    }
+                }
+                Ok(blob)
+            }
+        })
+        .await
+}
+
+/// A parsed manifest blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Manifest {
+    /// An index (manifest list): `(media type, digest, platform)` of each entry.
+    Index(Vec<IndexEntry>),
+    /// An image manifest.
+    Image { config_digest: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct IndexEntry {
+    media_type: String,
+    digest: String,
+    platform: Option<Platform>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+struct Platform {
+    architecture: String,
+    os: String,
+    variant: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawManifest {
+    #[serde(default)]
+    media_type: String,
+    manifests: Option<Vec<IndexEntry>>,
+    config: Option<IndexEntry>,
+}
+
+fn is_index(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "application/vnd.oci.image.index.v1+json"
+            | "application/vnd.docker.distribution.manifest.list.v2+json"
+    )
+}
+
+/// Parses an index or image manifest; `media_type` is the descriptor's, the blob's own field
+/// and its shape decide when that is empty.
+fn parse_manifest(media_type: &str, blob: &[u8]) -> Result<Manifest, String> {
+    let raw: RawManifest =
+        serde_json::from_slice(blob).map_err(|error| format!("invalid manifest: {error}"))?;
+    let media_type = if media_type.is_empty() {
+        raw.media_type.as_str()
+    } else {
+        media_type
+    };
+    if let Some(manifests) = raw
+        .manifests
+        .filter(|_| is_index(media_type) || raw.config.is_none())
+    {
+        return Ok(Manifest::Index(manifests));
+    }
+    match raw.config {
+        Some(config) if !config.digest.is_empty() => Ok(Manifest::Image {
+            config_digest: config.digest,
+        }),
+        _ => Err("manifest without a config".to_owned()),
+    }
+}
+
+/// The entry for `linux/arm64` (variant `v8` or none) of an index.
+fn select_platform(entries: &[IndexEntry]) -> Option<(String, String)> {
+    entries
+        .iter()
+        .find(|entry| {
+            entry.platform.as_ref().is_some_and(|p| {
+                p.os == OS
+                    && p.architecture == ARCHITECTURE
+                    && matches!(p.variant.as_str(), "" | "v8")
+            })
+        })
+        .map(|entry| (entry.media_type.clone(), entry.digest.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_an_index_and_picks_arm64() {
+        let index = br#"{
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:amd",
+                 "platform": {"architecture": "amd64", "os": "linux"}},
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:v7",
+                 "platform": {"architecture": "arm", "os": "linux", "variant": "v7"}},
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:arm",
+                 "platform": {"architecture": "arm64", "os": "linux", "variant": "v8"}},
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:att",
+                 "platform": {"architecture": "unknown", "os": "unknown"}}
+            ]
+        }"#;
+        let Ok(Manifest::Index(entries)) = parse_manifest("", index) else {
+            panic!("an index");
+        };
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            select_platform(&entries),
+            Some((
+                "application/vnd.oci.image.manifest.v1+json".to_owned(),
+                "sha256:arm".to_owned()
+            ))
+        );
+        assert_eq!(select_platform(&entries[..2]), None);
+    }
+
+    #[test]
+    fn parses_a_docker_manifest_list_by_descriptor_type() {
+        let list = br#"{"manifests": [{"digest": "sha256:a",
+            "platform": {"architecture": "arm64", "os": "linux"}}]}"#;
+        assert!(matches!(
+            parse_manifest(
+                "application/vnd.docker.distribution.manifest.list.v2+json",
+                list
+            ),
+            Ok(Manifest::Index(_))
+        ));
+    }
+
+    #[test]
+    fn parses_an_image_manifest() {
+        let manifest = br#"{
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+            "config": {"mediaType": "application/vnd.docker.container.image.v1+json",
+                       "digest": "sha256:cfg", "size": 1},
+            "layers": []
+        }"#;
+        assert_eq!(
+            parse_manifest("", manifest),
+            Ok(Manifest::Image {
+                config_digest: "sha256:cfg".to_owned()
+            })
+        );
+        assert!(parse_manifest("", b"{}").is_err());
+        assert!(parse_manifest("", b"not json").is_err());
+    }
+
+    #[test]
+    fn image_config_from_the_oci_config() {
+        let image = ResolvedImage {
+            name: "hafen.test/selftest:1".to_owned(),
+            target_digest: "sha256:t".to_owned(),
+            manifest_digest: "sha256:m".to_owned(),
+            config_digest: "sha256:c".to_owned(),
+            config: serde_json::json!({
+                "architecture": "arm64", "os": "linux",
+                "config": {"Env": ["PATH=/bin"], "Cmd": ["/bin/sh"], "Entrypoint": null,
+                           "Labels": null, "WorkingDir": ""},
+                "rootfs": {"type": "layers", "diff_ids": []}
+            }),
+        };
+        let converted = image.to_image().expect("valid config");
+        assert_eq!(converted.id, "sha256:t");
+        assert_eq!(converted.config.env, ["PATH=/bin"]);
+        assert_eq!(converted.config.cmd, Some(vec!["/bin/sh".to_owned()]));
+        assert_eq!(converted.config.entrypoint, None);
+
+        let bare = ResolvedImage {
+            config: serde_json::json!({"architecture": "arm64"}),
+            ..image
+        };
+        assert_eq!(bare.image_config(), Ok(ImageConfig::default()));
+    }
+}

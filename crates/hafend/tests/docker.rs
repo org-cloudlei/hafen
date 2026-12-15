@@ -163,7 +163,11 @@ async fn serves_ping_version_info_and_negotiates() {
     let warnings = info["Warnings"].to_string();
     assert!(warnings.contains("VM is disabled"), "{warnings}");
 
-    let missing = request(socket, "GET", "/v1.51/containers/json").await;
+    let containers = request(socket, "GET", "/v1.51/containers/json?all=1").await;
+    assert_eq!(containers.status, 200, "{containers:?}");
+    assert_eq!(containers.json(), serde_json::json!([]));
+
+    let missing = request(socket, "GET", "/v1.51/images/json").await;
     assert_eq!(missing.status, 404, "{missing:?}");
     assert_eq!(
         missing.json(),
@@ -256,6 +260,25 @@ async fn docker_cli_works_against_hafend() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    // Container commands reach the container endpoints (no VM here: nothing to list or find).
+    let ps = run(&["ps", "-a", "--format", "{{.ID}}"])
+        .output()
+        .await
+        .expect("run docker ps");
+    assert!(
+        ps.status.success(),
+        "docker ps failed: {}",
+        String::from_utf8_lossy(&ps.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ps.stdout), "");
+    let inspect = run(&["container", "inspect", "nope"])
+        .output()
+        .await
+        .expect("run docker inspect");
+    assert!(!inspect.status.success());
+    let stderr = String::from_utf8_lossy(&inspect.stderr);
+    assert!(stderr.contains("No such container: nope"), "{stderr}");
 
     daemon.stop().await;
     let _ = std::fs::remove_dir_all(config);

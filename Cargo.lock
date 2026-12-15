@@ -358,14 +358,21 @@ dependencies = [
 name = "hafen-api-docker"
 version = "0.0.0"
 dependencies = [
+ "hafen-containerd",
  "hafen-core",
+ "hafen-guest-api",
+ "hafen-vmm",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "prost",
+ "prost-types",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-stream",
+ "tonic",
  "tracing",
 ]
 
