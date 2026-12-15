@@ -758,8 +758,9 @@ async fn lifecycle(api: &TestApi) {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
-/// The Docker CLI uses a missing image response to decide whether to pull it.
-async fn unknown_image(api: &TestApi) {
+/// The Docker CLI uses a missing image response to decide whether to pull it. A pinned
+/// image is already present if its repository and target digest match a local tag.
+async fn image_lookups(api: &TestApi) {
     let (status, body) = call(
         api,
         ApiRequest::new(Method::POST, "/containers/create").json(&json!({"Image": "nope"})),
@@ -767,6 +768,30 @@ async fn unknown_image(api: &TestApi) {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["message"], "No such image: nope:latest");
+
+    let (status, image) = call(
+        api,
+        ApiRequest::new(Method::GET, &format!("/images/{IMAGE}/json")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{image}");
+    let id = image["Id"].as_str().expect("target digest");
+    let pinned = format!("hafen.test/selftest:another-tag@{id}");
+    assert_eq!(
+        run_script(api, "pinned", "exit 7", json!({"Image": pinned})).await,
+        7
+    );
+    for missing in [
+        format!("hafen.test/unrelated@{id}"),
+        format!("{IMAGE}@sha256:{}", "0".repeat(64)),
+    ] {
+        let (status, body) = call(
+            api,
+            ApiRequest::new(Method::POST, "/containers/create").json(&json!({"Image": missing})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{missing}: {body}");
+    }
 }
 
 /// Exit codes and Docker's spec defaults and options as the process sees them.
@@ -1175,7 +1200,7 @@ async fn runs_docker_containers_on_containerd() {
     );
     let server = Served::start(Arc::clone(&api));
 
-    unknown_image(&api).await;
+    image_lookups(&api).await;
     lifecycle(&api).await;
     spec_and_exit_codes(&api).await;
     failed_starts(&api).await;

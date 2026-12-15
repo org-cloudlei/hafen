@@ -48,6 +48,10 @@ For a daemon with a custom socket, `hafen status` shows its Docker endpoint.
 `hafen status --json` returns the absolute path in `docker_socket` without the
 `unix://` prefix. The field is `null` if the daemon is unreachable or does not report it.
 
+To pin a container to a local image, use the repository and digest from
+`docker image inspect`. Both `repository@sha256:…` and `repository:tag@sha256:…`
+select the digest in that repository, even when the local image is stored by tag alone.
+
 It supports API versions **1.44 to 1.51**; clients negotiate the version through `/_ping` and
 then prefix every path with it (`/v1.51/info`). A version outside that range gets
 `400 Bad Request` with a Docker-style JSON error (`{"message": "client version 1.99 is too new.
