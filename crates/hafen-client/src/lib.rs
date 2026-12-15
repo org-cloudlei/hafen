@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use hafen_api::v1::container_service_client::ContainerServiceClient;
 use hafen_api::v1::event_service_client::EventServiceClient;
 use hafen_api::v1::system_service_client::SystemServiceClient;
 use hyper_util::rt::TokioIo;
@@ -59,5 +60,11 @@ impl Client {
     #[must_use]
     pub fn events(&self) -> EventServiceClient<Channel> {
         EventServiceClient::new(self.channel.clone())
+    }
+
+    /// Client for `hafen.v1.ContainerService` (the container list).
+    #[must_use]
+    pub fn containers(&self) -> ContainerServiceClient<Channel> {
+        ContainerServiceClient::new(self.channel.clone())
     }
 }

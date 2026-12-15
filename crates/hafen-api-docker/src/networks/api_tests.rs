@@ -625,3 +625,88 @@ async fn network_endpoints() {
     let (status, _) = h.post("/networks/n1/connect", &json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "no container");
 }
+
+/// The typed list of Hafen's own API shows what `GET /containers/json` shows.
+#[tokio::test]
+async fn typed_container_list_matches_docker_ps() {
+    let h = harness();
+    let web = h
+        .run(
+            "web",
+            sleep(json!({
+                "ExposedPorts": {"443/tcp": {}},
+                "HostConfig": {"PortBindings": {
+                    "80/tcp": [{"HostPort": "8080"}],
+                    "53/udp": [{"HostIp": "127.0.0.1", "HostPort": "5353"}],
+                }},
+            })),
+        )
+        .await;
+    let (status, created) = h.create("idle", sleep(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let idle = created["Id"].as_str().expect("Id").to_owned();
+
+    let running = h.api.container_summaries(false);
+    assert_eq!(running.len(), 1, "{running:?}");
+    let summary = &running[0];
+    assert_eq!(summary.id, web);
+    assert_eq!(summary.name, "web");
+    assert_eq!(summary.image, "alpine");
+    assert_eq!(summary.state, "running");
+    assert!(summary.status.starts_with("Up "), "{}", summary.status);
+    let mut ports = summary.ports.clone();
+    ports.sort();
+    assert_eq!(
+        ports,
+        [
+            "0.0.0.0:8080->80/tcp",
+            "127.0.0.1:5353->53/udp",
+            "443/tcp",
+            "[::]:8080->80/tcp",
+        ]
+    );
+
+    // Same containers, order, states and texts as Docker's list.
+    let (_, list) = h.get("/containers/json?all=1").await;
+    let docker: Vec<(String, String, String, String)> = list
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|c| {
+            let text = |key: &str| c[key].as_str().expect(key).to_owned();
+            (text("Id"), text("Image"), text("State"), text("Status"))
+        })
+        .collect();
+    let all = h.api.container_summaries(true);
+    let typed: Vec<(String, String, String, String)> = all
+        .iter()
+        .map(|s| {
+            (
+                s.id.clone(),
+                s.image.clone(),
+                s.state.clone(),
+                s.status.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(typed, docker);
+    let idle = all.iter().find(|s| s.id == idle).expect("idle listed");
+    assert_eq!(
+        (
+            idle.name.as_str(),
+            idle.state.as_str(),
+            idle.status.as_str()
+        ),
+        ("idle", "created", "Created")
+    );
+    assert_eq!(idle.ports, [] as [String; 0]);
+
+    // Stopped: no ports, Docker's exit text.
+    h.kill("web").await;
+    assert_eq!(h.api.container_summaries(false), []);
+    let all = h.api.container_summaries(true);
+    let web = all.iter().find(|s| s.name == "web").expect("web listed");
+    assert_eq!(web.state, "exited");
+    assert!(web.status.starts_with("Exited ("), "{}", web.status);
+    assert_eq!(web.ports, [] as [String; 0]);
+}

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hafen_client::Client;
-use hafen_client::v1::{GetInfoRequest, SubscribeEventsRequest, VmState};
+use hafen_client::v1::{GetInfoRequest, ListContainersRequest, SubscribeEventsRequest, VmState};
+use hafen_core::state::{ContainerRow, Store};
 use tokio::process::{Child, Command};
 
 fn socket_path(name: &str) -> PathBuf {
@@ -241,4 +242,106 @@ async fn reports_a_missing_rootfs() {
         std::ffi::OsStr::new("/nonexistent/hafen/rootfs.erofs"),
     ];
     expect_vm_failure("norootfs", &args, "disk /nonexistent/hafen/rootfs.erofs").await;
+}
+
+/// A container row as `hafen-api-docker` stores it (`containers::store`).
+fn stored_container(id: char, name: &str, created_secs: i64, status: &str) -> ContainerRow {
+    let started = (status != "created").then_some(1_765_000_000_000_000_000_i64);
+    let finished = (status == "exited").then_some(1_765_000_060_000_000_000_i64);
+    ContainerRow {
+        id: id.to_string().repeat(64),
+        name: format!("/{name}"),
+        created_nanos: created_secs * 1_000_000_000,
+        config: serde_json::json!({
+            "Command": {"path": "nginx", "args": []},
+            "Config": {
+                "Image": "nginx:alpine",
+                "Cmd": ["nginx"],
+                "ExposedPorts": {"80/tcp": {}},
+            },
+            "HostConfig": {
+                "NetworkMode": "bridge",
+                "PortBindings": {"80/tcp": [{"HostPort": "8080"}]},
+            },
+            "ImageId": "sha256:0a1b",
+        })
+        .to_string(),
+        state: serde_json::json!({
+            "Status": status,
+            "Pid": if status == "running" { 42 } else { 0 },
+            "ExitCode": if status == "exited" { 3 } else { 0 },
+            "StartedAt": started,
+            "FinishedAt": finished,
+        })
+        .to_string(),
+    }
+}
+
+/// `ContainerService.List` serves the stored containers without a VM, as `docker ps` does.
+#[tokio::test]
+async fn lists_stored_containers_without_a_vm() {
+    let socket = socket_path("list");
+    let _ = std::fs::remove_dir_all(state_dir(&socket));
+    {
+        let store = Store::open(&state_dir(&socket).join("hafen.db")).expect("state database");
+        for row in [
+            stored_container('a', "web", 1_764_000_000, "running"),
+            stored_container('b', "job", 1_764_000_100, "exited"),
+            stored_container('c', "fresh", 1_764_000_200, "created"),
+        ] {
+            store.put_container(&row).expect("seed");
+        }
+    }
+    let daemon = hafend(&socket)
+        .arg("--no-vm")
+        .spawn()
+        .expect("start hafend");
+    let client = connect(&socket).await;
+
+    let running = client
+        .containers()
+        .list(ListContainersRequest { all: false })
+        .await
+        .expect("List")
+        .into_inner();
+    assert!(running.containers.is_empty(), "{running:?}");
+
+    let all = client
+        .containers()
+        .list(ListContainersRequest { all: true })
+        .await
+        .expect("List all")
+        .into_inner()
+        .containers;
+    let rows: Vec<(&str, &str, &str)> = all
+        .iter()
+        .map(|c| (c.name.as_str(), c.image.as_str(), c.state.as_str()))
+        .collect();
+    // Newest first; the task of `web` was lost with the daemon.
+    assert_eq!(
+        rows,
+        [
+            ("fresh", "nginx:alpine", "created"),
+            ("job", "nginx:alpine", "exited"),
+            ("web", "nginx:alpine", "exited"),
+        ]
+    );
+    assert_eq!(all[0].id, "c".repeat(64));
+    assert_eq!(all[0].status, "Created");
+    assert!(
+        all[1].status.starts_with("Exited (3) "),
+        "{}",
+        all[1].status
+    );
+    assert!(
+        all[2].status.starts_with("Exited (255) "),
+        "{}",
+        all[2].status
+    );
+    assert!(
+        all.iter().all(|c| c.ports.is_empty()),
+        "not running: no ports"
+    );
+
+    terminate(daemon, &socket).await;
 }
