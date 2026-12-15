@@ -9,7 +9,8 @@ Hafen is an open-source container platform written in Rust (engine, CLI, GPUI de
 replaces Docker Desktop and OrbStack. **`PLAN.md` is authoritative** for scope, architecture, SLOs
 and decisions (ADR-001 to ADR-011). If something here contradicts it, `PLAN.md` wins; ask instead of guessing.
 
-Status: **Phase 0 (Foundation).** Most crates are scaffolds.
+Status: **Phase 0 (Foundation) and Phase 1 (Engine MVP) in progress.** The engine, CLI and
+desktop prototype run together on an Apple Silicon Mac with `cargo xtask dev`.
 
 ## Platform: built on the Mac, for the Mac
 

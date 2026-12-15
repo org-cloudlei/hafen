@@ -661,7 +661,7 @@ impl Workspace {
                     .child(
                         label(
                             "start-intro",
-                            "The app talks to hafend over its gRPC socket. From a Hafen checkout:",
+                            "Run this command in Terminal from your Hafen checkout.",
                         )
                         .text_color(c.text_muted),
                     )
@@ -1923,10 +1923,7 @@ mod tests {
         let (_view, cx) = open(disconnected(), cx);
         let n = nodes(cx);
         assert!(has(&n, "Button", "Retry now"), "{n:?}");
-        assert!(
-            has(&n, "Label", "cargo xtask sign && target/debug/hafend"),
-            "{n:?}"
-        );
+        assert!(has(&n, "Label", "cargo xtask dev"), "{n:?}");
         cx.simulate_keystrokes("cmd-2");
         let n = nodes(cx);
         assert!(
