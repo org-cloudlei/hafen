@@ -27,7 +27,8 @@ cargo xtask ci       # check everything CI checks
 | `cargo run -p hafen-cli -- bench compare --base <FILE>… --head <FILE>…` | Compare two runs with the statistical regression gate (ADR-010, [bench/methodology.md](./bench/methodology.md#regression-gate)) |
 | `cargo xtask guest` | Build `hafen-init` as a static Linux binary for the guest VM |
 | `cargo xtask kernel [--verify]` | Build the guest kernel in Docker (OrbStack or Docker Desktop) → `target/kernel/Image`; `--verify` builds twice and compares |
-| `cargo xtask rootfs [--verify]` | Build the guest root file system in Docker → `target/rootfs/rootfs.erofs` (read-only erofs image with `hafen-init`); `--verify` builds twice and compares |
+| `cargo xtask rootfs [--verify]` | Build the guest root file system in Docker → `target/rootfs/rootfs.erofs` (read-only erofs image with `hafen-init`, containerd and youki) plus the container self-test images; `--verify` builds twice and compares |
+| `cargo xtask qemu-test [--kernel <Image>]` | Boot the guest under QEMU and run the container self-test (containerd + youki, no network) without and with a data disk; see [guest/rootfs/README.md](./guest/rootfs/README.md) |
 | `cargo xtask install-vm [--no-build]` | Build kernel and rootfs (as above) and install them atomically into `~/.hafen/vm`, where `hafend` boots them from; `--no-build` installs the existing `target/` files, `--kernel`/`--rootfs <path>` install given files, `--dir <path>` another directory. Restart a running `hafend` afterwards |
 | `bench/idle-memory.sh [--no-vm] [<hafend>]` | Idle memory (`phys_footprint`, RSS) and CPU of a signed `hafend` with a running VM after 60 s (`cargo xtask sign --release` first); results in `bench/memory.md` |
 | `cargo xtask initramfs` | Pack `hafen-init` into a test initramfs (cpio, built on the Mac); `hafend --initramfs <cpio>` boots it instead of the rootfs |

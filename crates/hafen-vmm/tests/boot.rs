@@ -9,19 +9,23 @@
 //!
 //! That builds `hafen-init`, packs it into an initramfs, finds the root file system image
 //! (`cargo xtask rootfs`), and runs this test signed with the entitlement. Every test boots the
-//! production root (the erofs image as `/dev/vda`); one boots the initramfs as well. See
-//! `crates/hafen-vmm/README.md` for where to get a kernel.
+//! production root (the erofs image as `/dev/vda`); one boots the initramfs as well. One runs
+//! the container self-test (containerd + youki) from the self-test disk that `cargo xtask
+//! rootfs` builds next to the rootfs. See `crates/hafen-vmm/README.md` for where to get a
+//! kernel.
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+use std::cell::Cell;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use hafen_guest_api::client::{AttemptError, ControlClient, RetryPolicy};
-use hafen_guest_api::v1::ShutdownAction;
+use hafen_guest_api::v1::{ServiceState, ShutdownAction};
 use hafen_guest_api::{CONTROL_PORT, PROTOCOL_VERSION};
 use hafen_vmm::vz::VzHypervisor;
 use hafen_vmm::{
@@ -32,6 +36,8 @@ use hafen_vmm::{
 /// How long the guest may take from `start` to sending `Hello` on the control connection.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// From `start` until the self-test has powered the VM off (a few seconds under VZ).
+const SELFTEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn env_path(name: &str) -> PathBuf {
     let Some(path) = env::var_os(name) else {
@@ -87,29 +93,32 @@ impl Drop for Scratch {
 /// Opens a control connection, retrying while the guest boots. A backend error means the guest
 /// does not listen yet; anything else (or a VM that is no longer running) ends the retries.
 fn connect(vm: &impl VirtualMachine) -> ControlClient<VsockStream> {
-    connect_counting(vm).0
+    ControlClient::connect(&policy(), attempt(vm, &Cell::new(0)))
+        .unwrap_or_else(|error| panic!("no control connection: {error:?}"))
 }
 
-/// Like [`connect`], also counting the streams the framework handed out: more than one means a
-/// connection was closed or stayed silent before `Hello` and had to be replaced.
-fn connect_counting(vm: &impl VirtualMachine) -> (ControlClient<VsockStream>, u32) {
-    let mut streams = 0;
-    let policy = RetryPolicy {
+fn policy() -> RetryPolicy {
+    RetryPolicy {
         timeout: BOOT_TIMEOUT,
         ..RetryPolicy::default()
-    };
-    let client = ControlClient::connect(&policy, || match vm.connect_vsock(CONTROL_PORT) {
+    }
+}
+
+/// One connection attempt for [`ControlClient::connect`], counting the streams in `streams`.
+fn attempt<'a>(
+    vm: &'a impl VirtualMachine,
+    streams: &'a Cell<u32>,
+) -> impl FnMut() -> Result<VsockStream, AttemptError> + 'a {
+    move || match vm.connect_vsock(CONTROL_PORT) {
         Ok(stream) => {
-            streams += 1;
+            streams.set(streams.get() + 1);
             Ok(stream)
         }
         Err(error @ VmmError::Backend { .. }) if vm.state() == VmState::Running => {
             Err(AttemptError::retry(error))
         }
         Err(error) => Err(AttemptError::fatal(error)),
-    })
-    .unwrap_or_else(|error| panic!("no control connection: {error:?}"));
-    (client, streams)
+    }
 }
 
 fn console_log(path: &Path) -> String {
@@ -119,7 +128,7 @@ fn console_log(path: &Path) -> String {
 #[test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 fn boots_hafen_init_from_the_rootfs_and_shuts_down_over_vsock() {
-    let log = boot_and_shut_down("boot-rootfs", &rootfs());
+    let log = boot_and_shut_down("boot-rootfs", &rootfs(), ServiceState::Running);
     assert!(
         log.contains("VFS: Mounted root (erofs filesystem) readonly"),
         "the kernel mounted the erofs image as /"
@@ -130,17 +139,19 @@ fn boots_hafen_init_from_the_rootfs_and_shuts_down_over_vsock() {
 #[test]
 #[ignore = "boots a real VM: needs a kernel, an initramfs and the entitlement (cargo xtask vm-test)"]
 fn boots_hafen_init_from_the_initramfs_and_shuts_down_over_vsock() {
+    // The initramfs has only hafen-init, no containerd.
     let log = boot_and_shut_down(
         "boot-initramfs",
         &GuestRoot::Initramfs(env_path("HAFEN_TEST_INITRAMFS")),
+        ServiceState::Unavailable,
     );
     assert!(log.contains("Run /init as init process"));
     assert!(!log.contains("VFS: Mounted root"), "no root disk mounted");
 }
 
 /// Boots `root`, exercises the control channel, pause/resume and an orderly power-off, and
-/// returns the console log.
-fn boot_and_shut_down(name: &str, root: &GuestRoot) -> String {
+/// returns the console log. `containerd` is the state `GetInfo` must report for it.
+fn boot_and_shut_down(name: &str, root: &GuestRoot, containerd: ServiceState) -> String {
     let scratch = Scratch::new(name);
     let console = scratch.0.join("console.log");
     // An extra empty disk after the root: hafen-init does not use it yet, but the framework
@@ -187,6 +198,9 @@ fn boot_and_shut_down(name: &str, root: &GuestRoot) -> String {
     );
     assert_ne!(info.kernel_release, "", "kernel release");
     assert!(info.uptime_ms > 0, "uptime");
+    let status = info.containerd.expect("GetInfo reports containerd");
+    eprintln!("containerd: {status:?}");
+    assert_eq!(status.state(), containerd, "containerd state");
 
     // Pause and resume with an open connection; the guest must still answer afterwards.
     vm.pause().expect("pause");
@@ -216,6 +230,94 @@ fn boot_and_shut_down(name: &str, root: &GuestRoot) -> String {
     assert!(log.contains("hafen-init starting"), "console shows init");
     assert!(log.contains("goodbye"), "init powered off orderly");
     log
+}
+
+/// The container self-test (#44): boots the rootfs with a fresh ext4 data disk (`/dev/vdb`)
+/// and the self-test disk (`/dev/vdc`). `hafen-init` starts containerd, runs the self-test
+/// (import an image, run containers through the runc v2 shim and youki, check isolation and
+/// cgroups) and powers off when it ends, stopping a still-running container before containerd.
+/// A second boot from the same data disk must find the image again and a cleanly unmounted
+/// file system. The same test runs under QEMU with `cargo xtask qemu-test`.
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and self-test images and the entitlement (cargo xtask vm-test)"]
+fn runs_containers_with_containerd_and_youki() {
+    let scratch = Scratch::new("selftest");
+    let console = scratch.0.join("console.log");
+    // A fresh copy of the empty data disk; `cp -c` clones it on APFS (instant, stays sparse).
+    let data = scratch.0.join("data.ext4");
+    let copied = Command::new("cp")
+        .arg("-c")
+        .arg(env_path("HAFEN_TEST_DATA_DISK"))
+        .arg(&data)
+        .status()
+        .expect("run cp");
+    assert!(copied.success(), "copy the data disk image");
+
+    let cmdline = debug_cmdline()
+        .with("hafen.data", "/dev/vdb")
+        .and_then(|c| c.with("hafen.selftest", "/dev/vdc"))
+        .expect("valid cmdline");
+    let mut config = config(&rootfs(), cmdline);
+    config.memory_mib = 1024;
+    config.disks.push(DiskConfig {
+        path: data,
+        read_only: false,
+    });
+    config
+        .disks
+        .push(DiskConfig::read_only(env_path("HAFEN_TEST_SELFTEST")));
+    config.console = ConsoleOutput::File(console.clone());
+    let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
+
+    for round in ["fresh data disk", "same data disk again"] {
+        let _ = fs::remove_file(&console);
+        let vm = hypervisor.create_vm(&config).expect("create VM");
+        let started = Instant::now();
+        vm.start().expect("start");
+        let reason = vm
+            .wait_for_stop(Some(SELFTEST_TIMEOUT))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{round}: {e}
+--- console ---
+{}",
+                    console_log(&console)
+                )
+            });
+        let log = console_log(&console);
+        eprintln!("--- {round}: console ---\n{log}");
+        assert_eq!(reason, StopReason::Guest, "{round}: the guest powered off");
+        for line in [
+            "selftest: ok: /var/lib on the data disk",
+            "selftest: ok: youki manages the running container",
+            "selftest: ok: containerd restarted by hafen-init, the container kept running",
+            "selftest: PASS",
+            "selftest passed",
+            "selftest: container stopper got SIGTERM",
+            "containers stopped",
+            "goodbye",
+        ] {
+            assert!(log.contains(line), "{round}: `{line}` missing");
+        }
+        let got_sigterm = log.find("container stopper got SIGTERM");
+        let services = log.find("stopping services");
+        assert!(
+            got_sigterm < services,
+            "{round}: containers stop before containerd"
+        );
+        if round == "same data disk again" {
+            assert!(
+                log.contains("image already present")
+                    && log.contains("removed the container left from the previous boot"),
+                "{round}: the data disk kept the image and the container"
+            );
+            assert!(
+                !log.contains("recovery complete"),
+                "{round}: ext4 was unmounted cleanly"
+            );
+        }
+        eprintln!("{round}: self-test passed in {:?}", started.elapsed());
+    }
 }
 
 /// The rootfs boot with a console, many times: #99 found that PID 1 can start without
@@ -310,8 +412,14 @@ fn saves_and_restores_a_vm() {
         vm.restore_state(&state).expect("restore state");
         assert_eq!(vm.state(), VmState::Paused, "a restored VM starts paused");
         vm.resume().expect("resume");
-        let mut client = connect(&vm);
-        let after = client.get_info().expect("get_info after restore").uptime_ms;
+        let streams = Cell::new(0);
+        let mut client = ControlClient::connect(&policy(), attempt(&vm, &streams))
+            .expect("connect after restore");
+        // The first request after a restore may need a new connection (see below).
+        let after = client
+            .call_or_reconnect(&policy(), attempt(&vm, &streams), ControlClient::get_info)
+            .expect("get_info after restore")
+            .uptime_ms;
         assert!(
             after >= before,
             "the guest kept running from its saved state"
@@ -321,11 +429,14 @@ fn saves_and_restores_a_vm() {
     }
 }
 
-/// Regression test for #98: right after a restore, the guest kernel resets its vsock transport,
-/// and a connection it accepted just before that dies without the host noticing, so `Hello`
-/// never came (in about 1 of 10 restores). `ControlClient` must notice such a connection at once
-/// (probe) or after its short per-attempt timeout and reconnect. Every round boots a fresh VM,
-/// saves it right after closing the control connection, restores it and reconnects.
+/// Regression test for #98 and its late variant: right after a restore, the guest kernel resets
+/// its vsock transport. A connection it accepted just before that dies without the host noticing,
+/// so `Hello` never came (in about 1 of 10 restores); `ControlClient::connect` must notice such a
+/// connection at once (probe) or after its short per-attempt timeout and reconnect. The kernel can
+/// also handle the reset only after it greeted the connection, so the first request finds it
+/// closed (about 1 in 100 restores with containerd in the guest); `call_or_reconnect` repeats the
+/// request on a new connection. Every round boots a fresh VM, saves it right after closing the
+/// control connection, restores it, reconnects and pings.
 #[test]
 #[ignore = "needs the entitlement (cargo xtask vm-test)"]
 fn wakes_from_a_fresh_save_every_time() {
@@ -339,11 +450,12 @@ fn wakes_from_a_fresh_save_every_time() {
         ..config(&rootfs(), debug_cmdline())
     };
     let mut retried = 0;
+    let mut reconnected = 0;
     let mut slowest = Duration::ZERO;
     for round in 1..=ROUNDS {
         let vm = hypervisor.create_vm(&config).expect("create VM");
         vm.start().expect("start");
-        let (mut client, _) = connect_counting(&vm);
+        let mut client = connect(&vm);
         client.ping().expect("ping");
         // Close and save at once, as the benchmark does: the guest may not have seen the close.
         drop(client);
@@ -355,26 +467,46 @@ fn wakes_from_a_fresh_save_every_time() {
         vm.restore_state(&state).expect("restore state");
         vm.resume().expect("resume");
         let woke = Instant::now();
-        let (mut client, streams) = connect_counting(&vm);
+        let streams = Cell::new(0);
+        let mut client = ControlClient::connect(&policy(), attempt(&vm, &streams))
+            .unwrap_or_else(|error| panic!("round {round}: no control connection: {error:?}"));
         let took = woke.elapsed();
-        client.ping().expect("ping after restore");
+        let at_hello = streams.get();
+        client
+            .call_or_reconnect(&policy(), attempt(&vm, &streams), ControlClient::ping)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "round {round}: ping after restore: {error}\n--- console ---\n{}",
+                    console_log(&console)
+                )
+            });
+        let pinged = woke.elapsed();
         drop(client);
         vm.stop().expect("stop after restore");
-        slowest = slowest.max(took);
-        if streams > 1 {
-            retried += 1;
-            // hafen-init's view: the connection it could not greet, then the one that worked.
+        slowest = slowest.max(pinged);
+        if streams.get() > 1 {
+            // hafen-init's view: the connection that was reset, then the one that worked.
             let log = console_log(&console);
             let init: Vec<&str> = log.lines().filter(|l| l.contains("hafen_init")).collect();
+            let what = if at_hello > 1 {
+                retried += 1;
+                format!("Hello after {took:?} on connection {at_hello}")
+            } else {
+                reconnected += 1;
+                format!("first ping reconnected, answered after {pinged:?}")
+            };
             eprintln!(
-                "round {round}: Hello after {took:?} on connection {streams}; hafen-init:\n{}",
+                "round {round}: {what}; hafen-init:\n{}",
                 init[init.len().saturating_sub(4)..].join("\n")
             );
         }
     }
-    eprintln!("{ROUNDS} rounds, {retried} needed another connection, slowest wake {slowest:?}");
+    eprintln!(
+        "{ROUNDS} rounds, {retried} needed another connection before Hello, {reconnected} for \
+         the first ping, slowest wake to ping {slowest:?}"
+    );
     // Before the fix such a round waited the whole 30 s timeout. A reconnect costs about 2 ms
-    // (probe) or the 100 ms per-attempt timeout; allow for a loaded host.
+    // (probe or closed connection) or the 100 ms per-attempt timeout; allow for a loaded host.
     assert!(
         slowest < Duration::from_secs(1),
         "a restored guest answers within 1 s, slowest took {slowest:?}"

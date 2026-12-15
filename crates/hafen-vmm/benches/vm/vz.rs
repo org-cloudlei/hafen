@@ -547,7 +547,8 @@ impl Bench<'_> {
             it.lap("resume");
             let mut client = connect(&vm, &policy)?;
             it.lap("hello");
-            client.ping()?;
+            // The guest may reset the connection after Hello; a reconnect counts as ping time.
+            client.call_or_reconnect(&policy, || attempt(&vm), ControlClient::ping)?;
             it.lap("ping");
             drop(client);
             vm.stop()?;
@@ -607,14 +608,18 @@ fn connect(
     vm: &impl VirtualMachine,
     policy: &RetryPolicy,
 ) -> anyhow::Result<ControlClient<VsockStream>> {
-    ControlClient::connect(policy, || match vm.connect_vsock(CONTROL_PORT) {
+    ControlClient::connect(policy, || attempt(vm)).context("no control connection")
+}
+
+/// One connection attempt: a backend error while the VM runs means the guest does not listen yet.
+fn attempt(vm: &impl VirtualMachine) -> Result<VsockStream, AttemptError> {
+    match vm.connect_vsock(CONTROL_PORT) {
         Ok(stream) => Ok(stream),
         Err(error @ VmmError::Backend { .. }) if vm.state() == VmState::Running => {
             Err(AttemptError::retry(error))
         }
         Err(error) => Err(AttemptError::fatal(error)),
-    })
-    .context("no control connection")
+    }
 }
 
 fn nanos(d: Duration) -> u64 {

@@ -34,7 +34,7 @@ build on any difference. Everything is built in: no modules, no `modprobe` in th
 | `00-base` | SMP, tickless idle, 4K pages, `/proc/config.gz`, printk timestamps, syscalls containers need (SysV IPC, mqueue, io_uring, keyrings, ...), initramfs (gzip/zstd), PL031 RTC |
 | `10-vz` | Virtualization.framework hardware: PCI (generic ECAM, MSI), virtio-pci and -mmio, virtio-blk, -net, -console (`hvc0`), -vsock, -balloon, -rng, virtiofs |
 | `20-init` | What `hafen-init` mounts and uses: proc, sysfs, devtmpfs, devpts, tmpfs, signalfd/epoll/eventfd, cgroup v2 |
-| `30-containers` | Namespaces, cgroup v2 controllers, seccomp, loop, tun |
+| `30-containers` | Namespaces, cgroup v2 controllers (including `io.weight` through iocost), seccomp, `process_vm_readv`, loop, tun |
 | `40-fs` | ext4, overlayfs, erofs (the read-only root file system from `guest/rootfs`) |
 | `50-net` | bridge, veth, macvlan, ipvlan, vxlan; conntrack, NAT, nftables, xtables (iptables-nft and iptables-legacy), IPVS, tc-BPF |
 | `60-bpf` | BPF syscall and JIT, cgroup BPF, XDP sockets, BTF, kprobes/uprobes/tracepoints/fentry |
@@ -42,7 +42,15 @@ build on any difference. Everything is built in: no modules, no `modprobe` in th
 
 Cross-checked with moby's
 [`contrib/check-config.sh`](https://github.com/moby/moby/blob/master/contrib/check-config.sh):
-all "generally necessary" options are set. Deliberately left out for now: LSMs (AppArmor,
+all "generally necessary" options are set. With containerd + youki in the guest (#44) the
+config was checked against what they use: namespaces including cgroup and time namespaces,
+cgroup v2 with the memory, pids, cpu, cpuset, io, hugetlb, perf_event and misc controllers and
+BPF device control, seccomp filters, overlayfs on tmpfs and ext4 (`TMPFS_XATTR`), `memfd_create`
+(youki re-executes itself from a sealed memfd), `pidfd`, keyrings and SysV IPC. Two options
+were missing and were added in #44: `BLK_CGROUP_IOCOST` (without it `io.weight` does not exist
+and `docker run --blkio-weight` fails) and `CROSS_MEMORY_ATTACH` (`process_vm_readv`, which
+Docker's seccomp profile allows and debuggers use). `cargo xtask qemu-test` runs containers on
+this kernel (guest/rootfs/README.md, "Self-test"). Deliberately left out for now: LSMs (AppArmor,
 SELinux), IPsec/XFRM and crypto for encrypted overlay networks, btrfs (v1.x snapshots),
 FTP/TFTP conntrack helpers, ACPI (VZ's Linux boot loader passes a device tree), AArch32 compat.
 
@@ -63,10 +71,11 @@ The same inputs give a bit-for-bit identical `Image`:
 The `Guest kernel` CI workflow does the same on every change under `guest/kernel/` (or when
 started by hand) and uploads the Image as an artifact.
 
-Reference for Linux 6.18.68 with the config in this directory:
+Reference for Linux 6.18.68 with the config in this directory (#44: one build on an x86-64
+host emulating arm64; the `Guest kernel` CI workflow checks reproducibility natively):
 
 ```
-9277fae00df302db33dac4501cc3314f7f9039e87b7f1be45783c4316297b600  Image
+514b44c001e647ef2a82e3caaff8eb46b27b322d160aa65c262800bbaa688f48  Image
 ```
 
 ## Numbers
@@ -76,9 +85,9 @@ size is unchanged at 1000 Hz (#99), the boot times are not (see below):
 
 | Metric | Value |
 |---|---|
-| `Image` size (uncompressed) | 17.0 MiB (17 848 328 bytes) |
+| `Image` size (uncompressed) | 17.1 MiB (17 920 008 bytes; 17 848 328 before #44 added iocost and cross-memory attach) |
 | of that `.text` / `.BTF` | 8.2 MiB / 3.0 MiB |
-| Build time (M-series Mac, 18 jobs) | ~50 s |
+| Build time (M-series Mac, 18 jobs) | ~50 s (x86-64 host emulating arm64, 16 jobs: ~21 min) |
 | Kernel boot to `Run /init as init process` (VZ, kernel clock) | median 62 ms (51–182 ms) |
 | `hafen-init` start to "control channel listening" | 10–24 ms (the cgroup2 mount alone takes ~11 ms) |
 | `Hello` on vsock, measured on the host from VM start | median 265 ms (233–370 ms) |

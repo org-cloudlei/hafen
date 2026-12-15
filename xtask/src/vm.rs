@@ -22,6 +22,12 @@ const NETBENCH_INITRAMFS: &str = "target/aarch64-unknown-linux-musl/dist/initram
 const KERNEL: &str = "target/kernel/Image";
 /// Where `cargo xtask rootfs` puts the root file system image, relative to the workspace root.
 const ROOTFS: &str = "target/rootfs/rootfs.erofs";
+/// The container self-test images `cargo xtask rootfs` writes next to the rootfs, and the
+/// variables the VM test reads them from.
+const SELFTEST_IMAGES: [(&str, &str); 2] = [
+    ("HAFEN_TEST_SELFTEST", "selftest.erofs"),
+    ("HAFEN_TEST_DATA_DISK", "selftest-data.ext4"),
+];
 /// `e_machine` of aarch64 ELF files.
 const EM_AARCH64: u16 = 183;
 
@@ -252,7 +258,8 @@ impl Signed {
         })
     }
 
-    /// `cargo <args>` in this environment.
+    /// `cargo <args>` in this environment. The self-test images (`cargo xtask rootfs` writes
+    /// them next to the rootfs) are passed when they exist.
     fn cargo(&self, args: &[&str]) -> Command {
         let mut command = Command::new(cargo_program());
         command
@@ -262,6 +269,12 @@ impl Signed {
             .env("HAFEN_TEST_INITRAMFS", root().join(INITRAMFS));
         if let Some(rootfs) = &self.rootfs {
             command.env("HAFEN_TEST_ROOTFS", rootfs);
+            for (name, file) in SELFTEST_IMAGES {
+                let path = rootfs.with_file_name(file);
+                if path.is_file() {
+                    command.env(name, path);
+                }
+            }
         }
         command
     }

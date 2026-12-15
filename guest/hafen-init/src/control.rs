@@ -10,7 +10,7 @@ use hafen_guest_api::PROTOCOL_VERSION;
 use hafen_guest_api::v1::{
     self, AddPortMappingsRequest, AddPortMappingsResponse, Error, ErrorCode, GetInfoResponse,
     GuestMessage, Hello, HostMessage, IpFamily, ListPortMappingsResponse, PingResponse,
-    PortProtocol, RemovePortMappingsRequest, RemovePortMappingsResponse, Response,
+    PortProtocol, RemovePortMappingsRequest, RemovePortMappingsResponse, Response, ServiceStatus,
     ShutdownResponse, guest_message, host_message, request, response,
 };
 
@@ -27,6 +27,8 @@ pub struct GuestInfo {
     pub kernel_release: String,
     /// Time since the kernel booted.
     pub uptime: Duration,
+    /// containerd's supervision state.
+    pub containerd: ServiceStatus,
 }
 
 /// Result of handling one message from the host.
@@ -72,6 +74,7 @@ pub fn handle(
                     init_version: INIT_VERSION.to_owned(),
                     kernel_release: info.kernel_release,
                     uptime_ms,
+                    containerd: Some(info.containerd),
                 }),
                 None,
             )
@@ -243,7 +246,7 @@ pub fn parse_proc_uptime(content: &str) -> Option<Duration> {
 mod tests {
     use hafen_guest_api::v1::{
         GetInfoRequest, ListPortMappingsRequest, PingRequest, PortMappingKey, Request,
-        ShutdownAction, ShutdownRequest,
+        ServiceState, ShutdownAction, ShutdownRequest,
     };
 
     use super::*;
@@ -308,6 +311,12 @@ mod tests {
         GuestInfo {
             kernel_release: "6.12.1-hafen".into(),
             uptime: Duration::from_millis(1234),
+            containerd: ServiceStatus {
+                state: ServiceState::Running.into(),
+                pid: 77,
+                restarts: 1,
+                last_exit: "killed by SIGKILL".into(),
+            },
         }
     }
 
@@ -348,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn get_info_reports_kernel_and_uptime() {
+    fn get_info_reports_kernel_uptime_and_containerd() {
         let handled = handle(
             request(1, Some(request::Kind::GetInfo(GetInfoRequest {}))),
             info,
@@ -361,6 +370,12 @@ mod tests {
                 init_version: INIT_VERSION.into(),
                 kernel_release: "6.12.1-hafen".into(),
                 uptime_ms: 1234,
+                containerd: Some(ServiceStatus {
+                    state: ServiceState::Running.into(),
+                    pid: 77,
+                    restarts: 1,
+                    last_exit: "killed by SIGKILL".into(),
+                }),
             })
         );
     }

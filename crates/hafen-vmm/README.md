@@ -57,7 +57,12 @@ powers the VM off by itself. It also covers pause/resume, save/restore (includin
 boot, save, restore and reconnect for #98), a host stop and a restart, and many rootfs boots with a
 console attached (`HAFEN_TEST_BOOT_ROUNDS`, default 20; the console race of #99), and a NAT
 network device end to end: the test-only `guest/hafen-netbench` initramfs gets an address by DHCP
-and the host reaches its TCP server through a port `hafen-init` publishes with DNAT. The tests are `#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
+and the host reaches its TCP server through a port `hafen-init` publishes with DNAT. `GetInfo`
+must report containerd running on the rootfs and unavailable on the initramfs, and
+`runs_containers_with_containerd_and_youki` runs the container self-test (#44) twice with a
+writable ext4 data disk (`HAFEN_TEST_SELFTEST`, `HAFEN_TEST_DATA_DISK`: the `selftest.erofs` and
+`selftest-data.ext4` that `cargo xtask rootfs` writes next to the rootfs; `vm-test` passes them;
+`guest/rootfs/README.md`, "Self-test"). The tests are `#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
 
 ```sh
 cargo xtask kernel    # once: builds Hafen's guest kernel → target/kernel/Image (needs Docker)

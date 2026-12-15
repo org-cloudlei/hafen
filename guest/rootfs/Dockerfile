@@ -17,13 +17,16 @@ ENV RUSTUP_TOOLCHAIN=1.100.1
 
 # Plain HTTP because apt verifies the signed Release files against the Debian archive keys in
 # the base image. The snapshot is older than the Valid-Until date allows, hence
-# check-valid-until=no. Packages: erofs-utils (mkfs.erofs, fsck.erofs).
+# check-valid-until=no. Packages: erofs-utils (mkfs.erofs, fsck.erofs); curl to fetch the
+# containerd and youki releases (scripts/build.sh verifies their pinned SHA-256); for the
+# self-test disk only (never in rootfs.erofs): busybox-static as its shell and e2fsprogs for an
+# empty ext4 data disk image.
 RUN rm -f /etc/apt/sources.list.d/* /etc/apt/sources.list \
  && printf '%s\n' \
     "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${SNAPSHOT} trixie main" \
     "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/${SNAPSHOT} trixie-security main" \
     > /etc/apt/sources.list \
  && apt-get -o Acquire::Retries=5 update \
- && apt-get install -y --no-install-recommends erofs-utils \
+ && apt-get install -y --no-install-recommends busybox-static curl e2fsprogs erofs-utils \
  && rm -rf /var/lib/apt/lists/* \
  && rustup target add aarch64-unknown-linux-musl

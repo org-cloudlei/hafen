@@ -1,8 +1,10 @@
-//! The PID 1 runtime (Linux only): mounts, signals, reaping, control channel and power-off.
+//! The PID 1 runtime (Linux only): mounts, signals, reaping, containerd, control channel and
+//! power-off.
 //!
-//! Single-threaded and event-driven: one `poll(2)` over a signalfd, the vsock listener and the
-//! open control connections. When idle, PID 1 sleeps in `poll` with no timeout, so it costs no
-//! CPU (no timers, no polling loops).
+//! Single-threaded and event-driven: one `poll(2)` over a signalfd, the vsock listener,
+//! containerd's restart timer and the open control connections. When idle, PID 1 sleeps in
+//! `poll` with no timeout, so it costs no CPU (the restart timer is only armed while containerd
+//! is down; no polling loops).
 //!
 //! Signals are blocked and read through the signalfd:
 //!
@@ -13,12 +15,20 @@
 //! | `SIGINT` | orderly reboot (the kernel sends it for Ctrl-Alt-Del) |
 //! | others | ignored |
 //!
-//! An orderly shutdown sends SIGTERM to every process, waits for the grace period while reaping,
-//! sends SIGKILL to whatever is left, syncs, remounts `/` read-only and powers off or reboots.
-//! PID 1 never exits: that would panic the kernel. Fatal errors and panics power the VM off.
+//! Boot: kernel file systems, the data file system on `/var/lib` (`hafen.data=` disk or tmpfs),
+//! the control channel, then containerd (`supervisor`), which is restarted whenever it ends.
+//! With `hafen.selftest=<disk>` the self-test on that disk runs next, and its end powers the VM
+//! off.
 //!
-//! Processes spawned from PID 1 later (containerd) must get an empty signal mask, since the
-//! mask is inherited across `fork` and `exec`.
+//! An orderly shutdown stops the containers first (SIGTERM to every process in a container
+//! cgroup, wait for most of the grace period, `cgroup.kill`), then sends SIGTERM to every other
+//! process (containerd, shims) and waits for the rest of the grace period while reaping, sends
+//! SIGKILL to whatever is left, unmounts container mounts and the data disk, syncs, remounts `/`
+//! read-only and powers off or reboots. PID 1 never exits: that would panic the kernel. Fatal
+//! errors and panics power the VM off.
+//!
+//! Processes spawned from PID 1 get an empty signal mask (the standard library resets the
+//! inherited one), since PID 1 blocks every signal.
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -32,7 +42,7 @@ use hafen_guest_api::v1::{GuestMessage, HostMessage};
 use hafen_guest_api::{CONTROL_PORT, FrameDecoder, encode_frame};
 use nix::errno::Errno;
 use nix::libc::VMADDR_CID_ANY;
-use nix::mount::{MsFlags, mount};
+use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::reboot::{RebootMode, reboot, set_cad_enabled};
 use nix::sys::signal::{SigSet, Signal, kill};
@@ -47,11 +57,17 @@ use tracing::{debug, error, info, trace, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::time::Uptime;
 
+use hafen_guest_api::v1::ServiceStatus;
+
+use crate::boot::BootOptions;
 use crate::control::{self, GuestInfo, INIT_VERSION, parse_proc_uptime};
-use crate::mounts::{DEV_SYMLINKS, MOUNTS, Mount};
+use crate::mounts::{
+    DATA_MOUNT_POINT, DATA_TMPFS, DEV_SYMLINKS, DataMount, MOUNTS, Mount, data_mount, unmount_order,
+};
 use crate::netlink::NftFirewall;
 use crate::ports::PortForwarding;
 use crate::shutdown::{PowerAction, ShutdownPlan};
+use crate::supervisor::{self, Supervised};
 
 /// More concurrent control connections than hafend ever needs; extra ones are closed at once.
 const MAX_CONNECTIONS: usize = 8;
@@ -103,6 +119,9 @@ fn run() -> Result<PowerAction> {
         warn!(%error, "cannot disable Ctrl-Alt-Del reboot");
     }
     mount_all()?;
+    let boot = boot_options();
+    mount_data(boot.data_disk.as_deref());
+    supervisor::prepare_system_cgroup();
     let listener = listen_vsock(CONTROL_PORT)
         .with_context(|| format!("cannot listen on vsock port {CONTROL_PORT}"))?;
     info!(port = CONTROL_PORT, "control channel listening");
@@ -112,10 +131,74 @@ fn run() -> Result<PowerAction> {
         listener: Some(listener),
         connections: Vec::new(),
         ports: PortForwarding::new(NftFirewall::new()),
+        containerd: Supervised::containerd().context("cannot create the restart timer")?,
+        selftest: None,
     };
-    let plan = init.serve()?;
+    init.containerd.start();
+    let plan = match boot
+        .selftest_disk
+        .as_deref()
+        .map(supervisor::start_selftest)
+    {
+        None => init.serve()?,
+        Some(Ok(pid)) => {
+            init.selftest = Some(pid);
+            init.serve()?
+        }
+        Some(Err(error)) => {
+            error!("selftest failed: {error:#}");
+            ShutdownPlan::POWER_OFF
+        }
+    };
     init.stop_processes(plan)?;
     Ok(plan.action)
+}
+
+/// Boot options from `/proc/cmdline`; problems are logged, never fatal.
+fn boot_options() -> BootOptions {
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_else(|error| {
+        warn!(%error, "cannot read /proc/cmdline");
+        String::new()
+    });
+    let (options, invalid) = BootOptions::parse(&cmdline);
+    for problem in invalid {
+        warn!("{problem}");
+    }
+    options
+}
+
+/// Mounts the data file system on `/var/lib`: the data disk, or a tmpfs if there is none or it
+/// cannot be mounted (not formatted, wrong file system), so containers still run.
+fn mount_data(disk: Option<&str>) {
+    let mount_one = |spec: &DataMount<'_>| {
+        fs::create_dir_all(DATA_MOUNT_POINT)
+            .with_context(|| format!("cannot create {DATA_MOUNT_POINT}"))?;
+        mount(
+            Some(spec.source),
+            DATA_MOUNT_POINT,
+            Some(spec.fstype),
+            MsFlags::empty(),
+            spec.data,
+        )
+        .with_context(|| {
+            format!(
+                "cannot mount {} ({}) on {DATA_MOUNT_POINT}",
+                spec.source, spec.fstype
+            )
+        })
+    };
+    let spec = data_mount(disk);
+    match mount_one(&spec) {
+        Ok(()) if disk.is_some() => info!(device = spec.source, "data disk mounted on /var/lib"),
+        Ok(()) => info!("no data disk: container data lives in memory (tmpfs on /var/lib)"),
+        Err(error) if disk.is_some() => {
+            error!("{error:#}; container data lives in memory instead");
+            if let Err(error) = mount_one(&DATA_TMPFS) {
+                error!("{error:#}");
+            }
+        }
+        Err(error) => error!("{error:#}"),
+    }
 }
 
 fn block_signals() -> nix::Result<SignalFd> {
@@ -183,6 +266,10 @@ struct Init {
     connections: Vec<Connection>,
     /// Published ports; applied to `nf_tables` on every change.
     ports: PortForwarding<NftFirewall>,
+    /// containerd, restarted whenever it ends.
+    containerd: Supervised,
+    /// The running self-test (`hafen.selftest=`); its end powers the VM off.
+    selftest: Option<Pid>,
 }
 
 impl Init {
@@ -192,9 +279,10 @@ impl Init {
             let Some(listener) = &self.listener else {
                 unreachable!("the listener is only dropped after serve() returns");
             };
-            let mut fds = Vec::with_capacity(2 + self.connections.len());
+            let mut fds = Vec::with_capacity(3 + self.connections.len());
             fds.push(PollFd::new(self.signals.as_fd(), PollFlags::POLLIN));
             fds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
+            fds.push(PollFd::new(self.containerd.timer(), PollFlags::POLLIN));
             fds.extend(
                 self.connections
                     .iter()
@@ -215,7 +303,10 @@ impl Init {
             {
                 return Ok(plan);
             }
-            if let Some(plan) = self.handle_connections(&ready[2..]) {
+            if ready[2] {
+                self.containerd.on_timer();
+            }
+            if let Some(plan) = self.handle_connections(&ready[3..]) {
                 return Ok(plan);
             }
             if ready[1] {
@@ -244,13 +335,28 @@ impl Init {
                 _ => debug!(signo = info.ssi_signo, "signal ignored"),
             }
         }
-        reap_children();
+        reap_children(|status| {
+            if self.containerd.on_exit(status) {
+                return;
+            }
+            if status.pid().is_some() && status.pid() == self.selftest {
+                let how = supervisor::describe(status);
+                if matches!(status, WaitStatus::Exited(_, 0)) {
+                    info!("selftest passed");
+                } else {
+                    error!(how, "selftest failed");
+                }
+                self.selftest = None;
+                plan.get_or_insert(ShutdownPlan::POWER_OFF);
+            }
+        });
         Ok(plan)
     }
 
     /// Serves the connections that are readable (`ready[i]` belongs to `connections[i]`).
     fn handle_connections(&mut self, ready: &[bool]) -> Option<ShutdownPlan> {
         let mut shutdown = None;
+        let containerd = self.containerd.status();
         let connections = std::mem::take(&mut self.connections);
         for (connection, &ready) in connections.into_iter().zip(ready) {
             if !ready || shutdown.is_some() {
@@ -258,7 +364,7 @@ impl Init {
                 continue;
             }
             let mut connection = connection;
-            match serve_connection(&mut connection, &mut self.ports) {
+            match serve_connection(&mut connection, &mut self.ports, &containerd) {
                 Ok(Flow::Open) => self.connections.push(connection),
                 Ok(Flow::Closed) => debug!("control connection closed by the host"),
                 Ok(Flow::Shutdown(plan)) => {
@@ -307,13 +413,20 @@ impl Init {
         }
     }
 
-    /// Closes the control channel, sends SIGTERM to every process and waits for the grace period.
+    /// Closes the control channel, stops the containers, then sends SIGTERM to every other
+    /// process and waits for the rest of the grace period.
     fn stop_processes(mut self, plan: ShutdownPlan) -> Result<()> {
+        let start = Instant::now();
         self.listener = None;
         self.connections.clear();
+        self.containerd.stop();
         info!(?plan, "stopping all processes");
+        supervisor::stop_containers(&self.signals, start + plan.container_grace_period(), || {
+            reap_children(|_| {});
+        });
+        info!("stopping services");
         signal_all(Signal::SIGTERM);
-        if !self.wait_for_children(Instant::now() + plan.grace_period)? {
+        if !self.wait_for_children(start + plan.grace_period)? {
             warn!(
                 grace_period = ?plan.grace_period,
                 "processes still running after the grace period"
@@ -325,7 +438,9 @@ impl Init {
     /// Reaps until no children are left (`true`) or `deadline` passes (`false`).
     fn wait_for_children(&mut self, deadline: Instant) -> Result<bool> {
         loop {
-            if reap_children() {
+            if reap_children(|status| {
+                self.containerd.on_exit(status);
+            }) {
                 return Ok(true);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -358,10 +473,12 @@ enum Flow {
 fn serve_connection(
     connection: &mut Connection,
     ports: &mut PortForwarding<NftFirewall>,
+    containerd: &ServiceStatus,
 ) -> io::Result<Flow> {
     let received = connection.receive()?;
     for message in received.messages {
-        let Some(handled) = control::handle(message, guest_info, ports) else {
+        let Some(handled) = control::handle(message, || guest_info(containerd.clone()), ports)
+        else {
             trace!("ignoring host message without a request (the host's probe)");
             continue;
         };
@@ -377,7 +494,7 @@ fn serve_connection(
     })
 }
 
-fn guest_info() -> GuestInfo {
+fn guest_info(containerd: ServiceStatus) -> GuestInfo {
     let kernel_release = fs::read_to_string("/proc/sys/kernel/osrelease").map_or_else(
         |error| {
             warn!(%error, "cannot read kernel release");
@@ -392,15 +509,20 @@ fn guest_info() -> GuestInfo {
     GuestInfo {
         kernel_release,
         uptime,
+        containerd,
     }
 }
 
-/// Reaps every exited child without blocking. Returns `true` when no children are left.
-fn reap_children() -> bool {
+/// Reaps every exited child without blocking and passes each status to `on_exit`. Returns
+/// `true` when no children are left.
+fn reap_children(mut on_exit: impl FnMut(WaitStatus)) -> bool {
     loop {
         match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => return false,
-            Ok(status) => debug!(?status, "reaped"),
+            Ok(status) => {
+                debug!(?status, "reaped");
+                on_exit(status);
+            }
             Err(Errno::ECHILD) => return true,
             Err(Errno::EINTR) => {}
             Err(error) => {
@@ -425,9 +547,10 @@ fn power_down(action: PowerAction) -> ! {
     signal_all(Signal::SIGKILL);
     // A short, bounded wait. This polls, but only during the last moments before power-off.
     let deadline = Instant::now() + KILL_TIMEOUT;
-    while !reap_children() && Instant::now() < deadline {
+    while !reap_children(|_| {}) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
+    unmount_all();
     sync();
     if let Err(error) = mount(
         None::<&str>,
@@ -447,6 +570,20 @@ fn power_down(action: PowerAction) -> ! {
     error!(%error, "reboot(2) failed; halting");
     loop {
         std::thread::park();
+    }
+}
+
+/// Unmounts what the containers left behind and the data disk (`mounts::unmount_order`), so
+/// its ext4 is clean. Failures only matter for the data disk, whose journal is then replayed at
+/// the next mount.
+fn unmount_all() {
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    for target in unmount_order(&mountinfo) {
+        match umount2(target.as_str(), MntFlags::empty()) {
+            Ok(()) => debug!(target, "unmounted"),
+            Err(error) if target == DATA_MOUNT_POINT => warn!(%error, "cannot unmount /var/lib"),
+            Err(error) => debug!(%error, target, "cannot unmount"),
+        }
     }
 }
 

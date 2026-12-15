@@ -39,9 +39,10 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Run the regression gate on two checkouts | `bench/gate.sh <base> <head> <out-dir>` (alternating `bench-vm` rounds, then `bench compare`) |
 | Build the guest init | `cargo xtask guest` → `target/aarch64-unknown-linux-musl/dist/hafen-init` |
 | Build the guest kernel | `cargo xtask kernel` → `target/kernel/Image` (needs Docker; `--verify` checks reproducibility) |
-| Build the guest root file system | `cargo xtask rootfs` → `target/rootfs/rootfs.erofs` (needs Docker; builds `hafen-init` inside; `--verify` checks reproducibility) |
+| Build the guest root file system | `cargo xtask rootfs` → `target/rootfs/rootfs.erofs` with `hafen-init`, containerd and youki, plus the test images `selftest.erofs` and `selftest-data.ext4` (needs Docker; builds `hafen-init` inside; `--verify` checks reproducibility) |
+| Run the container self-test under QEMU | `cargo xtask qemu-test` (containerd + youki in the guest, three boots: tmpfs, fresh data disk, same disk again; needs `qemu-system-aarch64`, `target/kernel/Image` or `--kernel`, and the `rootfs` outputs; HVF on the Mac, TCG elsewhere takes minutes) |
 | Build the test initramfs | `cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio` |
-| Boot a real VM (opt-in) | `cargo xtask vm-test` (hafen-vmm boot tests from the rootfs and the initramfs + signed `hafend` lifecycle test from the rootfs; kernel: `target/kernel/Image` from `cargo xtask kernel`, or `--kernel <Image>`; rootfs: `target/rootfs/rootfs.erofs` from `cargo xtask rootfs`, or `--rootfs <image>`) |
+| Boot a real VM (opt-in) | `cargo xtask vm-test` (hafen-vmm boot tests from the rootfs and the initramfs, the container self-test, + signed `hafend` lifecycle test from the rootfs; kernel: `target/kernel/Image` from `cargo xtask kernel`, or `--kernel <Image>`; rootfs: `target/rootfs/rootfs.erofs` from `cargo xtask rootfs`, or `--rootfs <image>`) |
 | Benchmark VM cold start and wake | `cargo xtask bench-vm` (signed, through `hafen-vmm`; boots the rootfs, `--root initramfs` the initramfs; results in `bench/vm.md`) |
 | Benchmark host ↔ guest network throughput | `cargo xtask bench-net` (signed, through `hafen-vmm`; NAT virtio-net with and without DNAT, vsock; boots the `guest/hafen-netbench` initramfs; results in `bench/network.md`) |
 | Lint guest code (and `hafen-vmm` without its macOS backend) | `cargo clippy -p hafen-init -p hafen-netbench -p hafen-vmm --target aarch64-unknown-linux-musl --all-targets -- -D warnings` |
@@ -66,10 +67,10 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | `crates/hafen-net` / `-fs` / `-dns` / `-k8s` / `-mcp` | Networking, file system, domains/CA, Kubernetes, MCP | scaffold |
 | `crates/hafen-helper` | Minimal privileged helper | scaffold |
 | `crates/hafen-ui` / `hafen-app` | GPUI components / desktop app | scaffold, GPUI not added yet |
-| `guest/hafen-init` | PID 1 inside the VM: mounts, reaping, signals, vsock control channel, power-off, published ports (nftables DNAT over netlink) | boots in a VZ VM (`cargo xtask vm-test`) |
+| `guest/hafen-init` | PID 1 inside the VM: mounts (incl. `/var/lib` on the data disk or tmpfs), reaping, signals, starts and restarts containerd, stops containers before containerd at shutdown, vsock control channel, power-off, published ports (nftables DNAT over netlink) | boots in a VZ VM (`cargo xtask vm-test`); runs containers (`cargo xtask qemu-test`) |
 | `guest/hafen-netbench` | Test-only `/init` of the network benchmark initramfs: DHCP on `eth0`, sink/source on vsock and TCP, then `exec`s `hafen-init` as PID 1; never in the rootfs | works (`cargo xtask bench-net`, `vm-test`) |
 | `guest/kernel` | Guest kernel: pinned Linux LTS, config fragments, reproducible Docker build (`README.md` there) | builds reproducibly, boots under VZ (`cargo xtask vm-test`) |
-| `guest/rootfs` | Root file system: read-only erofs image with `hafen-init`, mounted by the kernel as `root=/dev/vda`; reproducible Docker build (`README.md` there) | builds reproducibly; `hafend`, `vm-test` and `bench-vm` boot it |
+| `guest/rootfs` | Root file system: read-only erofs image with `hafen-init`, containerd and youki (ADR-005/006), mounted by the kernel as `root=/dev/vda`; reproducible Docker build; container self-test disk (`README.md` there) | builds reproducibly; `hafend`, `vm-test` and `bench-vm` boot it |
 | `xtask/` | Build automation, deliberately dependency-free | done |
 | `rfcs/` | RFC process and template | done |
 | `bench/` | Benchmark methodology, sources, reference hardware, VM boot results (`vm.md`), idle memory (`memory.md`, `idle-memory.sh`), network throughput results (`network.md`), regression gate script (`gate.sh`) | started |
@@ -139,6 +140,7 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - Running `hafen-init` on the Mac deliberately exits with an error; check guest code only via the Linux target. Its pure logic (`control`, `mounts`, `nftables`, `ports`, `shutdown`) is tested on the Mac; the Linux runtime (`pid1`, `netlink`) and `tests/connection.rs`, `tests/nftables.rs` only run on Linux (CI guest job). `tests/nftables.rs` loads the ruleset into a real kernel inside an unprivileged user + network namespace (`unshare`) and skips itself where user namespaces or `NETLINK_NETFILTER` (qemu-user) are unavailable; with `nft` installed it also compares the loaded ruleset with `nftables::render`.
 - `cargo xtask guest` needs `cargo-zigbuild` and `zig` (`brew bundle`). CI builds natively on an ARM Linux runner instead.
 - `docs/` is a Node project, not part of the Cargo workspace or `cargo xtask ci`; CI builds it in its own job. Its `.npmrc` sets `ignore-scripts` and `save-exact`; add npm dependencies with an exact version and check their license (same allow-list spirit as `deny.toml`). Link between pages with relative links (`../cli/`), since the site may be served under a base path.
+- After a VM restore the guest kernel resets its vsock transport, possibly only after it greeted a new control connection (`bench/vm.md`, "Update (#98)"). Make the first request after `restore_state` + `resume` an idempotent one through `ControlClient::call_or_reconnect` (`ping`, `get_info`); never repeat shutdown or port-mapping calls on a new connection.
 - Unix socket paths on macOS are limited to 104 bytes; `hafend` refuses longer paths.
 - `hafend` binds two sockets: gRPC (`--socket`, `HAFEN_SOCKET`) and the Docker API (`--docker-socket`, `HAFEN_DOCKER_SOCKET`). Tests and scripts that start their own `hafend` must set both, or they collide with a running daemon on `~/.hafen/run/docker.sock`.
 - Raise `hafen_api_docker::version::MAX_VERSION` only together with the JSON changes of that Moby API version; clients send the negotiated version on every request and expect its shapes.
@@ -147,6 +149,10 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - `hafend` waits for VM events on a dedicated thread (`wait_for_stop`) and runs other blocking `hafen-vmm` and control-channel calls via `spawn_blocking`; never call them directly on the `current_thread` runtime.
 - `cargo xtask kernel` runs `docker build`; if your default buildx builder is broken or remote, pick a local one with `BUILDX_BUILDER=<name>` (e.g. `orbstack`, `desktop-linux`). Use `DOCKER=<path>` for a non-default `docker` binary.
 - The rootfs is read-only at run time: every mount point `hafen-init` uses must exist in the image (`guest/rootfs/scripts/build.sh`). Anything added to it needs a reason in `guest/rootfs/README.md`.
+- `hafen-init` boot options (`hafen.data=`, `hafen.selftest=`) are read from `/proc/cmdline`: the kernel passes dotted parameters neither to PID 1's argv nor to its environment. The data disk is only mounted when `hafen.data=` names it, never by probing `/dev/vdb`.
+- youki is the only OCI runtime (ADR-006): `/usr/bin/runc` is a link to it, so the runc v2 shim uses it without per-client options. Do not add runc or another runtime to the rootfs.
+- Processes `hafen-init` starts go into the `/system` cgroup; every other top-level cgroup counts as containers and is stopped first at shutdown. A new guest service must be started through `supervisor::spawn`, or it is stopped together with the containers.
+- macOS-only code (`#![cfg(target_os = "macos")]`, e.g. `hafen-vmm`'s VZ tests) can be type-checked on Linux with `cargo clippy --target aarch64-apple-darwin -p hafen-vmm --tests` (checking needs no Apple linker).
 - Kernel config changes go into `guest/kernel/config/*.config`. Kconfig silently drops options with unmet dependencies; `check-config.sh` turns that into a build error, so add the missing dependency to the fragment instead of ignoring it. Update the reference hash in `guest/kernel/README.md` after a change.
 
 ## What agents must not do

@@ -79,6 +79,33 @@ message GetInfoResponse {
   string kernel_release = 2;
   // Time since the guest kernel booted.
   uint64 uptime_ms = 3;
+  // containerd, which hafen-init starts and restarts (ADR-005). Unset by a guest older than
+  // #44.
+  ServiceStatus containerd = 4;
+}
+
+// A long-running guest service that hafen-init supervises.
+message ServiceStatus {
+  ServiceState state = 1;
+  // Process ID while the service runs, 0 otherwise.
+  uint32 pid = 2;
+  // How often hafen-init has restarted it since boot.
+  uint32 restarts = 3;
+  // How the last run ended (for example "exited with status 1" or "killed by SIGSEGV"), or why
+  // it could not be started. Empty while the first run is still going.
+  string last_exit = 4;
+}
+
+enum ServiceState {
+  SERVICE_STATE_UNSPECIFIED = 0;
+  // The process is running. It may not accept requests yet.
+  SERVICE_STATE_RUNNING = 1;
+  // The process ended or could not be started; hafen-init starts it again after a back-off.
+  SERVICE_STATE_RESTARTING = 2;
+  // Not part of this guest (its binary is missing, for example in the test initramfs).
+  SERVICE_STATE_UNAVAILABLE = 3;
+  // Stopped because the guest is shutting down.
+  SERVICE_STATE_STOPPED = 4;
 }
 
 // Stops every process in the guest and then powers the VM off or reboots it.
