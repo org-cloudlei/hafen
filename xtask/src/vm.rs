@@ -16,6 +16,8 @@ const GUEST_INIT: &str = "target/aarch64-unknown-linux-musl/dist/hafen-init";
 const INITRAMFS: &str = "target/aarch64-unknown-linux-musl/dist/initramfs.cpio";
 /// Where `cargo xtask kernel` puts the guest kernel, relative to the workspace root.
 const KERNEL: &str = "target/kernel/Image";
+/// Where `cargo xtask rootfs` puts the root file system image, relative to the workspace root.
+const ROOTFS: &str = "target/rootfs/rootfs.erofs";
 /// `e_machine` of aarch64 ELF files.
 const EM_AARCH64: u16 = 183;
 
@@ -23,10 +25,11 @@ const EM_AARCH64: u16 = 183;
 pub(crate) fn main(command: &str, args: &[String]) -> Result {
     match command {
         "initramfs" => initramfs(option(args, "--init")?.as_deref()),
-        "vm-test" => vm_test(option(args, "--kernel")?),
+        "vm-test" => vm_test(option(args, "--kernel")?, option(args, "--rootfs")?),
         "bench-vm" => {
             let (kernel, rest) = split_option(args, "--kernel")?;
-            bench_vm(kernel, &rest)
+            let (rootfs, rest) = split_option(&rest, "--rootfs")?;
+            bench_vm(kernel, rootfs, &rest)
         }
         // Cargo runner for `vm-test`: `run-signed <test binary> <args>…`.
         "run-signed" => run_signed(args),
@@ -150,16 +153,39 @@ fn kernel_path(kernel: Option<String>) -> Result<PathBuf> {
     fs::canonicalize(&kernel).map_err(|e| format!("kernel {kernel}: {e}"))
 }
 
+/// The root file system image for `vm-test` and `bench-vm`: `--rootfs`, `$HAFEN_TEST_ROOTFS`, or
+/// the image from `cargo xtask rootfs`. Not rebuilt here (that needs Docker and minutes), so
+/// after changing `hafen-init`, run `cargo xtask rootfs` again; the initramfs is always fresh.
+fn rootfs_path(rootfs: Option<String>) -> Result<PathBuf> {
+    let built = root().join(ROOTFS);
+    let rootfs = rootfs
+        .or_else(|| env::var("HAFEN_TEST_ROOTFS").ok())
+        .or_else(|| built.is_file().then(|| built.display().to_string()))
+        .ok_or(
+            "no root file system: run `cargo xtask rootfs` first (needs Docker), or pass \
+                --rootfs <path> or set HAFEN_TEST_ROOTFS (see guest/rootfs/README.md)",
+        )?;
+    let path = fs::canonicalize(&rootfs).map_err(|e| format!("rootfs {rootfs}: {e}"))?;
+    eprintln!(
+        "rootfs: {} (rebuild it with `cargo xtask rootfs` after changing hafen-init)",
+        path.display()
+    );
+    Ok(path)
+}
+
 /// Environment for cargo commands whose test or bench binaries create VMs: they run signed with
-/// the entitlement (runner `xtask run-signed`), with the kernel and a freshly built initramfs.
+/// the entitlement (runner `xtask run-signed`), with the kernel, the root file system image and a
+/// freshly built initramfs.
 struct Signed {
     runner: String,
     kernel: PathBuf,
+    rootfs: PathBuf,
 }
 
 impl Signed {
-    fn new(kernel: Option<String>) -> Result<Self> {
+    fn new(kernel: Option<String>, rootfs: Option<String>) -> Result<Self> {
         let kernel = kernel_path(kernel)?;
+        let rootfs = rootfs_path(rootfs)?;
         initramfs(None)?;
         let xtask = env::current_exe().map_err(|e| format!("cannot locate xtask: {e}"))?;
         let xtask = xtask.to_str().ok_or("the workspace path must be UTF-8")?;
@@ -170,6 +196,7 @@ impl Signed {
         Ok(Self {
             runner: format!("{xtask} run-signed"),
             kernel,
+            rootfs,
         })
     }
 
@@ -180,6 +207,7 @@ impl Signed {
             .args(args)
             .env("CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER", &self.runner)
             .env("HAFEN_TEST_KERNEL", &self.kernel)
+            .env("HAFEN_TEST_ROOTFS", &self.rootfs)
             .env("HAFEN_TEST_INITRAMFS", root().join(INITRAMFS));
         command
     }
@@ -189,8 +217,8 @@ fn cargo_program() -> String {
     env::var("CARGO").unwrap_or_else(|_| "cargo".into())
 }
 
-fn vm_test(kernel: Option<String>) -> Result {
-    let signed = Signed::new(kernel)?;
+fn vm_test(kernel: Option<String>, rootfs: Option<String>) -> Result {
+    let signed = Signed::new(kernel, rootfs)?;
     // The hafend test drives the `hafen` CLI from the same build.
     run(Command::new(cargo_program()).args(["build", "--package", "hafen-cli", "--locked"]))?;
     // hafen-vmm boots VMs in the test binary itself; hafend's test signs its own copy of hafend.
@@ -212,7 +240,7 @@ fn vm_test(kernel: Option<String>) -> Result {
 
 /// Runs the VM cold start and wake benchmark (`crates/hafen-vmm/benches/vm`) with the bench
 /// profile (optimized); `args` go to the benchmark (`--help` lists them).
-fn bench_vm(kernel: Option<String>, args: &[String]) -> Result {
+fn bench_vm(kernel: Option<String>, rootfs: Option<String>, args: &[String]) -> Result {
     let cwd = env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
     let args = absolute_paths(args, &cwd, &["-o", "--output", "--initramfs"]);
     let mut cargo_args = vec![
@@ -225,7 +253,7 @@ fn bench_vm(kernel: Option<String>, args: &[String]) -> Result {
         "--",
     ];
     cargo_args.extend(args.iter().map(String::as_str));
-    run(&mut Signed::new(kernel)?.cargo(&cargo_args))
+    run(&mut Signed::new(kernel, rootfs)?.cargo(&cargo_args))
 }
 
 /// Makes the values of the path options `names` absolute against `cwd`: `cargo bench` runs the

@@ -32,11 +32,12 @@ Commands:
                 Ad-hoc sign hafend with entitlements (required for Virtualization.framework)
   initramfs [--init <path>]
                 Pack hafen-init as /init into a test initramfs (builds it unless --init)
-  vm-test [--kernel <path>]
-                Boot real VMs: hafen-vmm with hafen-init over vsock, and the signed hafend VM
-                lifecycle with `hafen status` (kernel from --kernel, HAFEN_TEST_KERNEL or
-                target/kernel/Image, see crates/hafen-vmm/README.md)
-  bench-vm [--kernel <path>] [<benchmark options>]
+  vm-test [--kernel <path>] [--rootfs <path>]
+                Boot real VMs: hafen-vmm with hafen-init over vsock (rootfs and initramfs), and
+                the signed hafend VM lifecycle with `hafen status` (kernel from --kernel,
+                HAFEN_TEST_KERNEL or target/kernel/Image; rootfs from --rootfs,
+                HAFEN_TEST_ROOTFS or target/rootfs/rootfs.erofs; see crates/hafen-vmm/README.md)
+  bench-vm [--kernel <path>] [--rootfs <path>] [<benchmark options>]
                 Measure VM cold start and wake through hafen-vmm (signed, optimized build);
                 `cargo xtask bench-vm --help` lists the options, see bench/methodology.md
 ";

@@ -5,7 +5,8 @@ Results of `cargo xtask bench-vm` (#16). What is measured and how: `methodology.
 sleep **≤ 100 ms**.
 
 The sections "Run" to "Wake" are the state of #16. Changes since then: "Update (#98)" (connection
-retry, restore race) and "Update (#99)" (cold start p50 155 → 115 ms, p95 under 150 ms).
+retry, restore race), "Update (#99)" (cold start p50 155 → 115 ms, p95 under 150 ms) and
+"Update (#105)" (boot from the erofs root disk instead of the initramfs: +3 ms).
 
 ## Run
 
@@ -231,6 +232,59 @@ plus hafen-init reattaching `/dev/console` once it runs (all probes are done by 
 kernel-side fix. The same window exists for the rootfs boot (#105): the console is opened before
 `prepare_namespace()` waits for the root device.
 
+## Update (#105): boot from the erofs root disk
+
+`hafend` now boots kernel + root file system image (`rootfs.erofs`, `guest/rootfs/README.md`)
+attached read-only as the first virtio-blk disk, with `root=/dev/vda rootfstype=erofs ro`
+appended to `KernelCmdline::guest_defaults()` (`GuestRoot::Erofs` in `hafen-vmm`); no initrd.
+The benchmark boots the same by default (`--root erofs`); `--root initramfs` gives the boot of
+#16–#99 for comparison.
+
+**Measured** on the same laptop as above: 2026-12-15, **on AC power**, load average 4–7 from
+other sessions, revision `0b6f3c2` plus this change, kernel `9277fae0…` (the #99 reference,
+1000 Hz), `rootfs.erofs` `a348c380…` (900 KiB) vs. the test initramfs (5.4 MiB, `hafen-init`
+not stripped). `cold-start`, n = 100 after 5 warm-up per run, two rounds with the order reversed
+(erofs, initramfs, initramfs, erofs), pooled (n = 200 each):
+
+| Root | p50 | p95 | p99 | min | max | `create` p50 | `hello` p50 |
+|---|---|---|---|---|---|---|---|
+| initramfs (before) | 117.9 ms | 120.0 ms | 121.9 ms | 115.0 ms | 128.9 ms | 0.14 ms | 43.5 ms |
+| **erofs disk** (this change) | **120.8 ms** | **123.1 ms** | 129.1 ms | 117.9 ms | 138.7 ms | 2.23 ms | 44.8 ms |
+
+The root disk costs **≈ 3 ms** and stays well inside the 150 ms SLO:
+
+- **`create` +2.1 ms**: creating the `VZDiskImageStorageDeviceAttachment` (it opens and checks the
+  image) on the host. The caching mode does not change it (automatic, uncached, cached: 2.24 /
+  2.24 / 2.25 ms, n = 30 each), so the default (automatic) stays.
+- **Guest +1–1.5 ms**: one more virtio-pci device to probe (≈ 2 ms reset wait at 1000 Hz, see
+  #99) and the erofs mount, partly offset by not unpacking a 5.4 MiB initramfs. With the console
+  (n = 30 each), kernel clock 0 → `Run … as init process` is 24.7 ms (erofs) vs. 23.5 ms
+  (initramfs); hafen-init start → listening is unchanged (0.36 / 0.34 ms).
+- VZ `start` is unchanged (73.6 vs. 74.1 ms p50).
+
+Full suite with the new default (`cargo xtask bench-vm -n 100`, one run):
+
+| Scenario | p50 | p95 | p99 | min | max | Target |
+|---|---|---|---|---|---|---|
+| `vm-cold-start` | **120.2 ms** | 122.8 ms | 123.9 ms | 116.6 ms | 125.6 ms | ≤ 150 ms: **met** |
+| `vm-resume` | **0.44 ms** | 0.67 ms | 0.72 ms | 0.30 ms | 0.74 ms | ≤ 100 ms: met |
+| `vm-restore` | 187.2 ms | 189.2 ms | 190.0 ms | 173.6 ms | 191.5 ms | none (deep sleep) |
+
+**Save/restore with the disk attached** works (checked on macOS 27.2 only; the framework did not
+reject the virtio-blk disk image attachment): 15.0 MiB of state, saved in 122.5 ms, restore
+unchanged. A restore needs the same configuration, so the image must stay at the same path, and
+it must not change between save and restore: the restored guest's page cache and erofs metadata
+describe the old image. A Hafen update that replaces `rootfs.erofs` must discard saved states
+and cold boot.
+`wakes_from_a_fresh_save_every_time` (40 rounds, rootfs) passes, with 2–3 rounds per run that
+needed the #98 reconnect (slowest wake 2.2 ms).
+
+**Console race (#99).** With the console attached, as `hafend` always boots, the rootfs boot
+started cleanly in **200 of 200** boots (`boots_from_the_rootfs_with_a_console_every_time` with
+`HAFEN_TEST_BOOT_ROUNDS=200`, running in parallel with the other boot tests). Without
+`driver_async_probe`, virtio-pci (console and block device alike) probes synchronously before
+the kernel opens `/dev/console`, so the block device adds no window.
+
 ## Optimization leads
 
 As of #16, none of these was applied (1, 3 and 4 are now, see the updates above). Each needs its own PR with this benchmark before and after
@@ -265,4 +319,6 @@ cargo xtask bench-vm -s cold-start --console -n 30          # breakdown (adds th
 cargo xtask bench-vm -s cold-start --retry-delay-ms 10      # a slower fixed retry
 cargo xtask bench-vm -s cold-start -n 100 --bare-cmdline  # without the #99 command line
 cargo xtask bench-vm -s cold-start -n 20 --append driver_async_probe=virtio-pci  # lead 2
+cargo xtask rootfs                        # the root disk (needs Docker); or --rootfs <image>
+cargo xtask bench-vm -s cold-start -n 100 --root initramfs  # the boot before #105
 ```

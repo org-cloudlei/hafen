@@ -80,14 +80,16 @@ cargo run -p hafen-cli -- doctor
 Run the daemon with its VM (the kernel build needs Docker):
 
 ```sh
-cargo xtask kernel && cargo xtask initramfs     # guest kernel and initramfs with hafen-init
+cargo xtask kernel && cargo xtask rootfs        # guest kernel and root file system with hafen-init
 mkdir -p ~/.hafen/vm
-cp target/kernel/Image target/aarch64-unknown-linux-musl/dist/initramfs.cpio ~/.hafen/vm/
+cp target/kernel/Image target/rootfs/rootfs.erofs ~/.hafen/vm/
 cargo xtask sign && target/debug/hafend         # boots the VM; Ctrl-C shuts it down in order
 cargo run -p hafen-cli -- status                # in a second terminal: daemon and VM state
 ```
 
-`hafend --kernel <Image> --initramfs <cpio>` boots other files, and `--no-vm` serves only the API.
+`hafend --kernel <Image> --rootfs <erofs>` boots other files, `--initramfs <cpio>` boots a test
+initramfs (`cargo xtask initramfs`, no Docker) instead of the root file system, and `--no-vm`
+serves only the API.
 The guest console goes to `~/.hafen/vm/console.log`.
 
 Details in [CONTRIBUTING.md](./CONTRIBUTING.md).

@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use cmdline::{CmdlineError, KernelCmdline};
-pub use config::{BootConfig, ConfigError, ConsoleOutput, DiskConfig, Limits, VmConfig};
+pub use config::{BootConfig, ConfigError, ConsoleOutput, DiskConfig, GuestRoot, Limits, VmConfig};
 pub use vsock::VsockStream;
 
 /// A hypervisor that can create VMs on this host.

@@ -2,6 +2,9 @@
 
 use std::fmt;
 
+/// The guest device of the first virtio block disk, where Hafen's root file system lives.
+pub const ROOT_DISK_DEVICE: &str = "/dev/vda";
+
 /// Longest command line the arm64 kernel accepts (`COMMAND_LINE_SIZE`), without the final NUL.
 pub const MAX_CMDLINE_LEN: usize = 2047;
 
@@ -74,6 +77,28 @@ impl KernelCmdline {
                 })
                 .collect(),
         }
+    }
+
+    /// Appends `root=/dev/vda rootfstype=erofs ro`: the kernel mounts the read-only erofs image
+    /// on the first disk as `/` and runs `/sbin/init` from it (`guest/rootfs/README.md`). Only
+    /// for VMs that boot from that disk ([`GuestRoot::Erofs`](crate::GuestRoot::Erofs) adds it);
+    /// an initramfs boot must not carry it.
+    ///
+    /// Deliberately absent: `rootwait`. The kernel waits for synchronous device probes before it
+    /// mounts the root, and virtio-blk probes synchronously, so the disk is always there; if it
+    /// is missing, a panic (`panic=-1`: the VM stops) is better than waiting forever.
+    pub fn push_erofs_root(&mut self) -> &mut Self {
+        for (name, value) in [
+            ("root", Some(ROOT_DISK_DEVICE)),
+            ("rootfstype", Some("erofs")),
+            ("ro", None),
+        ] {
+            self.params.push(Param {
+                name: name.to_owned(),
+                value: value.map(str::to_owned),
+            });
+        }
+        self
     }
 
     /// Appends `name=value`.
@@ -275,6 +300,22 @@ mod tests {
             "panic=-1 rcupdate.rcu_expedited=1"
         );
         // Every default passes the same checks as a pushed parameter.
+        for param in &cmdline.params {
+            check_name(&param.name).expect("valid name");
+            if let Some(value) = &param.value {
+                check_value(&param.name, value).expect("valid value");
+            }
+        }
+    }
+
+    #[test]
+    fn erofs_root() {
+        let mut cmdline = KernelCmdline::guest_defaults();
+        cmdline.push_erofs_root();
+        assert_eq!(
+            cmdline.render().expect("valid"),
+            "panic=-1 rcupdate.rcu_expedited=1 root=/dev/vda rootfstype=erofs ro"
+        );
         for param in &cmdline.params {
             check_name(&param.name).expect("valid name");
             if let Some(value) = &param.value {

@@ -38,10 +38,11 @@ pub fn kernel_path() -> Option<PathBuf> {
     vm_dir().map(|d| d.join("Image"))
 }
 
-/// Default guest initramfs with `hafen-init` as `/init`: `~/.hafen/vm/initramfs.cpio`.
+/// Default guest root file system (read-only erofs image with `hafen-init`, built by
+/// `cargo xtask rootfs`): `~/.hafen/vm/rootfs.erofs`.
 #[must_use]
-pub fn initramfs_path() -> Option<PathBuf> {
-    vm_dir().map(|d| d.join("initramfs.cpio"))
+pub fn rootfs_path() -> Option<PathBuf> {
+    vm_dir().map(|d| d.join("rootfs.erofs"))
 }
 
 /// Default guest console log: `~/.hafen/vm/console.log`.
@@ -60,7 +61,7 @@ mod tests {
             return; // no home directory
         };
         assert!(dir.ends_with(".hafen/vm"));
-        for path in [kernel_path(), initramfs_path(), console_log_path()] {
+        for path in [kernel_path(), rootfs_path(), console_log_path()] {
             assert_eq!(path.expect("home is known").parent(), Some(dir.as_path()));
         }
     }

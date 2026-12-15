@@ -1,14 +1,16 @@
 //! Boots a real VM with Virtualization.framework and talks to hafen-init over vsock.
 //!
-//! Opt-in: needs a kernel, an initramfs and the virtualization entitlement, so it is `#[ignore]`d
-//! and does not run in CI. Run it with:
+//! Opt-in: needs a kernel, the root file system image, an initramfs and the virtualization
+//! entitlement, so it is `#[ignore]`d and does not run in CI. Run it with:
 //!
 //! ```text
 //! cargo xtask vm-test --kernel /path/to/Image
 //! ```
 //!
-//! That builds `hafen-init`, packs it into an initramfs, and runs this test signed with the
-//! entitlement. See `crates/hafen-vmm/README.md` for where to get a kernel.
+//! That builds `hafen-init`, packs it into an initramfs, finds the root file system image
+//! (`cargo xtask rootfs`), and runs this test signed with the entitlement. Every test boots the
+//! production root (the erofs image as `/dev/vda`); one boots the initramfs as well. See
+//! `crates/hafen-vmm/README.md` for where to get a kernel.
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
@@ -23,8 +25,8 @@ use hafen_guest_api::v1::ShutdownAction;
 use hafen_guest_api::{CONTROL_PORT, PROTOCOL_VERSION};
 use hafen_vmm::vz::VzHypervisor;
 use hafen_vmm::{
-    BootConfig, ConsoleOutput, DiskConfig, Hypervisor, KernelCmdline, StopReason, VirtualMachine,
-    VmConfig, VmState, VmmError, VsockStream,
+    BootConfig, ConsoleOutput, DiskConfig, GuestRoot, Hypervisor, KernelCmdline, StopReason,
+    VirtualMachine, VmConfig, VmState, VmmError, VsockStream,
 };
 
 /// How long the guest may take from `start` to sending `Hello` on the control connection.
@@ -36,6 +38,30 @@ fn env_path(name: &str) -> PathBuf {
         panic!("{name} is not set; run this test via `cargo xtask vm-test --kernel <Image>`")
     };
     PathBuf::from(path)
+}
+
+/// The production root: the erofs image from `cargo xtask rootfs`.
+fn rootfs() -> GuestRoot {
+    GuestRoot::Erofs(env_path("HAFEN_TEST_ROOTFS"))
+}
+
+/// A configuration that boots `root` with `cmdline` (plus the root parameters) and 512 MiB.
+fn config(root: &GuestRoot, cmdline: KernelCmdline) -> VmConfig {
+    let mut boot = BootConfig::new(env_path("HAFEN_TEST_KERNEL"));
+    boot.cmdline = cmdline;
+    let mut config = VmConfig {
+        memory_mib: 512,
+        ..VmConfig::new(boot)
+    };
+    root.apply(&mut config);
+    config
+}
+
+/// The production command line with hafen-init's debug log.
+fn debug_cmdline() -> KernelCmdline {
+    KernelCmdline::guest_defaults()
+        .with("HAFEN_LOG", "debug")
+        .expect("valid cmdline")
 }
 
 /// A scratch directory per test (tests run in parallel in one process), removed when the test
@@ -91,35 +117,45 @@ fn console_log(path: &Path) -> String {
 }
 
 #[test]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
+fn boots_hafen_init_from_the_rootfs_and_shuts_down_over_vsock() {
+    let log = boot_and_shut_down("boot-rootfs", &rootfs());
+    assert!(
+        log.contains("VFS: Mounted root (erofs filesystem) readonly"),
+        "the kernel mounted the erofs image as /"
+    );
+    assert!(log.contains("Run /sbin/init as init process"));
+}
+
+#[test]
 #[ignore = "boots a real VM: needs a kernel, an initramfs and the entitlement (cargo xtask vm-test)"]
-fn boots_hafen_init_and_shuts_down_over_vsock() {
-    let kernel = env_path("HAFEN_TEST_KERNEL");
-    let initramfs = env_path("HAFEN_TEST_INITRAMFS");
-    let scratch = Scratch::new("boot");
+fn boots_hafen_init_from_the_initramfs_and_shuts_down_over_vsock() {
+    let log = boot_and_shut_down(
+        "boot-initramfs",
+        &GuestRoot::Initramfs(env_path("HAFEN_TEST_INITRAMFS")),
+    );
+    assert!(log.contains("Run /init as init process"));
+    assert!(!log.contains("VFS: Mounted root"), "no root disk mounted");
+}
+
+/// Boots `root`, exercises the control channel, pause/resume and an orderly power-off, and
+/// returns the console log.
+fn boot_and_shut_down(name: &str, root: &GuestRoot) -> String {
+    let scratch = Scratch::new(name);
     let console = scratch.0.join("console.log");
-    // An empty disk: hafen-init does not use it yet, but the framework must accept it.
+    // An extra empty disk after the root: hafen-init does not use it yet, but the framework
+    // must accept it.
     let disk = scratch.0.join("disk.img");
     fs::File::create(&disk)
         .and_then(|f| f.set_len(16 * 1024 * 1024))
         .expect("create disk image");
 
     let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
-    let mut boot = BootConfig::new(&kernel);
-    boot.initrd = Some(initramfs);
     // The production defaults (a kernel panic ends the VM instead of hanging until the timeout).
-    boot.cmdline = KernelCmdline::guest_defaults()
-        .with("HAFEN_LOG", "debug")
-        .expect("valid cmdline");
-    let config = VmConfig {
-        cpus: 2,
-        memory_mib: 512,
-        disks: vec![DiskConfig {
-            path: disk,
-            read_only: true,
-        }],
-        console: ConsoleOutput::File(console.clone()),
-        ..VmConfig::new(boot)
-    };
+    let mut config = config(root, debug_cmdline());
+    config.cpus = 2;
+    config.disks.push(DiskConfig::read_only(disk));
+    config.console = ConsoleOutput::File(console.clone());
     let vm = hypervisor.create_vm(&config).expect("create VM");
     assert_eq!(vm.state(), VmState::Stopped);
     assert!(
@@ -179,20 +215,54 @@ fn boots_hafen_init_and_shuts_down_over_vsock() {
     eprintln!("--- console ---\n{log}");
     assert!(log.contains("hafen-init starting"), "console shows init");
     assert!(log.contains("goodbye"), "init powered off orderly");
+    log
+}
+
+/// The rootfs boot with a console, many times: #99 found that PID 1 can start without
+/// `/dev/console` when device probing races with the kernel opening the console. The block
+/// device adds a probe; every boot must reach `Hello`. Rounds: `$HAFEN_TEST_BOOT_ROUNDS`
+/// (default 20).
+#[test]
+#[ignore = "needs the entitlement (cargo xtask vm-test)"]
+fn boots_from_the_rootfs_with_a_console_every_time() {
+    let rounds: u32 = env::var("HAFEN_TEST_BOOT_ROUNDS").ok().map_or(20, |v| {
+        v.parse().expect("HAFEN_TEST_BOOT_ROUNDS is a number")
+    });
+    let scratch = Scratch::new("console-rounds");
+    let console = scratch.0.join("console.log");
+    let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
+    let mut config = config(&rootfs(), KernelCmdline::guest_defaults());
+    config.console = ConsoleOutput::File(console.clone());
+    let mut slowest = Duration::ZERO;
+    for round in 1..=rounds {
+        let _ = fs::remove_file(&console);
+        let vm = hypervisor.create_vm(&config).expect("create VM");
+        let started = Instant::now();
+        vm.start().expect("start");
+        let mut client = connect(&vm);
+        slowest = slowest.max(started.elapsed());
+        client.ping().unwrap_or_else(|e| {
+            panic!(
+                "round {round}: ping: {e}\n--- console ---\n{}",
+                console_log(&console)
+            )
+        });
+        drop(client);
+        vm.stop().expect("stop");
+        let log = console_log(&console);
+        assert!(
+            log.contains("hafen-init starting") && !log.contains("Attempted to kill init"),
+            "round {round}: hafen-init did not start cleanly\n--- console ---\n{log}"
+        );
+    }
+    eprintln!("{rounds} rootfs boots with a console, slowest Hello after {slowest:?}");
 }
 
 #[test]
 #[ignore = "needs the entitlement (cargo xtask vm-test)"]
 fn host_stop_ends_a_running_vm() {
-    let kernel = env_path("HAFEN_TEST_KERNEL");
-    let initramfs = env_path("HAFEN_TEST_INITRAMFS");
     let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
-    let mut boot = BootConfig::new(&kernel);
-    boot.initrd = Some(initramfs);
-    let config = VmConfig {
-        memory_mib: 512,
-        ..VmConfig::new(boot)
-    };
+    let config = config(&rootfs(), KernelCmdline::guest_defaults());
     let vm = hypervisor.create_vm(&config).expect("create VM");
     vm.start().expect("start");
     drop(connect(&vm));
@@ -210,17 +280,11 @@ fn host_stop_ends_a_running_vm() {
 #[test]
 #[ignore = "needs the entitlement (cargo xtask vm-test)"]
 fn saves_and_restores_a_vm() {
-    let kernel = env_path("HAFEN_TEST_KERNEL");
-    let initramfs = env_path("HAFEN_TEST_INITRAMFS");
     let scratch = Scratch::new("restore");
     let state = scratch.0.join("vm.state");
     let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
-    let mut boot = BootConfig::new(&kernel);
-    boot.initrd = Some(initramfs);
-    let config = VmConfig {
-        memory_mib: 512,
-        ..VmConfig::new(boot)
-    };
+    // With the read-only root disk attached, as hafend boots.
+    let config = config(&rootfs(), KernelCmdline::guest_defaults());
     let vm = hypervisor.create_vm(&config).expect("create VM");
     vm.start().expect("start");
     let mut client = connect(&vm);
@@ -266,21 +330,13 @@ fn saves_and_restores_a_vm() {
 #[ignore = "needs the entitlement (cargo xtask vm-test)"]
 fn wakes_from_a_fresh_save_every_time() {
     const ROUNDS: u32 = 40;
-    let kernel = env_path("HAFEN_TEST_KERNEL");
-    let initramfs = env_path("HAFEN_TEST_INITRAMFS");
     let scratch = Scratch::new("rounds");
     let state = scratch.0.join("vm.state");
     let console = scratch.0.join("console.log");
     let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
-    let mut boot = BootConfig::new(&kernel);
-    boot.initrd = Some(initramfs);
-    boot.cmdline = KernelCmdline::guest_defaults()
-        .with("HAFEN_LOG", "debug")
-        .expect("valid cmdline");
     let config = VmConfig {
-        memory_mib: 512,
         console: ConsoleOutput::File(console.clone()),
-        ..VmConfig::new(boot)
+        ..config(&rootfs(), debug_cmdline())
     };
     let mut retried = 0;
     let mut slowest = Duration::ZERO;

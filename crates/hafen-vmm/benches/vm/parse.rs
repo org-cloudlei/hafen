@@ -6,8 +6,8 @@ use std::time::Duration;
 /// Boot milestones read from the guest console.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ConsoleTimes {
-    /// Kernel clock when the kernel starts `/init` (printk timestamp of `Run /init as init
-    /// process`).
+    /// Kernel clock when the kernel starts PID 1 (printk timestamp of `Run /init as init
+    /// process` from an initramfs, `Run /sbin/init as init process` from the root disk).
     pub(crate) run_init: Option<Duration>,
     /// Time from hafen-init's first log line to `control channel listening` (hafen-init logs
     /// the time since its logger started, which is right after `exec`).
@@ -18,7 +18,7 @@ pub(crate) struct ConsoleTimes {
 pub(crate) fn console_times(log: &str) -> ConsoleTimes {
     let mut times = ConsoleTimes::default();
     for line in log.lines() {
-        if times.run_init.is_none() && line.contains("Run /init as init process") {
+        if times.run_init.is_none() && is_run_init(line) {
             times.run_init = printk_time(line);
         }
         if times.init_listening.is_none() && line.contains("control channel listening") {
@@ -26,6 +26,12 @@ pub(crate) fn console_times(log: &str) -> ConsoleTimes {
         }
     }
     times
+}
+
+/// `Run <path> as init process`, for any init path.
+fn is_run_init(line: &str) -> bool {
+    line.split_once("] Run /")
+        .is_some_and(|(_, rest)| rest.trim_end().ends_with(" as init process"))
 }
 
 /// `[    0.062345] text` → 62.345 ms.
