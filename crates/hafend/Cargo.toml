@@ -19,6 +19,9 @@ hafen-containerd.workspace = true
 hafen-core = { workspace = true, features = ["state"] }
 hafen-fs.workspace = true
 hafen-guest-api = { workspace = true, features = ["client"] }
+# The route helper's XPC client (`--route-helper`).
+hafen-helper.workspace = true
+hafen-net.workspace = true
 hafen-vmm.workspace = true
 thiserror.workspace = true
 socket2.workspace = true

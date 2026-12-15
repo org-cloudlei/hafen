@@ -24,6 +24,8 @@ hafen-core = { path = "crates/hafen-core" }
 hafen-fs = { path = "crates/hafen-fs" }
 hafen-fsbench = { path = "guest/hafen-fsbench" }
 hafen-guest-api = { path = "crates/hafen-guest-api" }
+hafen-helper = { path = "crates/hafen-helper" }
+hafen-net = { path = "crates/hafen-net" }
 hafen-netbench = { path = "guest/hafen-netbench" }
 hafen-vmm = { path = "crates/hafen-vmm" }
 
@@ -36,7 +38,11 @@ block2 = "0.6.2"
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+# macOS only (hafen-helper): SMAppService registers the privileged route helper (PLAN.md 11).
+objc2-service-management = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-virtualization = { version = "0.3.2", default-features = false, features = ["std"] }
+# hafen-helper: the routing socket table dump (sysctl), getifaddrs; already in the graph.
+libc = "0.2.191"
 # Guest only (hafen-init): safe syscall wrappers, so PID 1 needs no `unsafe` of its own.
 nix = { version = "0.32.0", default-features = false }
 # `hafen bench`: minimal HTTP/1.1 client for the Docker Engine API over a Unix socket.

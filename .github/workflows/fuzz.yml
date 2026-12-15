@@ -10,6 +10,7 @@ on:
       - crates/hafen-api-docker/**
       - crates/hafen-core/**
       - crates/hafen-guest-api/**
+      - crates/hafen-net/**
       - guest/hafen-init/**
       - fuzz/**
       - xtask/src/fuzz.rs

@@ -55,10 +55,21 @@ A published port is reachable from the Mac in two ways:
 - **The VM's address**, e.g. `192.168.64.5:<port>`: the VM forwards it to the container in its
   kernel (nftables), without any process in between.
 
-Inside the VM the forwarding is always done by the kernel. The forwarding on the Mac is a
-stopgap: forwarding `localhost` without a process in between needs network access that Hafen
-does not have yet. See the published-port measurements in
+Inside the VM the forwarding is always done by the kernel. On the Mac, `localhost` and LAN
+addresses go through `hafend`: only a process listening on the port gives Docker's behavior
+(a port taken on the Mac fails the start, `-p 127.0.0.1:…` binds only loopback). See the
+published-port measurements in
 [`bench/network.md`](https://github.com/org-cloudlei/hafen/blob/main/bench/network.md).
+
+## Container IPs from the Mac (experimental)
+
+On Linux, the Docker host reaches its containers by their IP address. In Hafen this needs a
+route on the Mac to each container network through the VM, which only a privileged helper can
+add. A prototype exists (`hafen-helper`, started with `hafend --route-helper`) but is not
+installed by default and needs your approval in System Settings once it is. Without it, container
+IPs are not reachable from the Mac; published ports work either way. Design, security model and
+status:
+[`crates/hafen-helper/README.md`](https://github.com/org-cloudlei/hafen/blob/main/crates/hafen-helper/README.md).
 
 ## Not supported yet
 

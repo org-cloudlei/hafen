@@ -45,6 +45,7 @@ git. When a run finds an input worth keeping (a new shape, a crash that was fixe
 | `guest_control` | `hafen-init`'s side of the control protocol: frame decoder, `HostMessage` Protobuf, `control::handle` with port mappings (nftables rendering and netlink batch), shares, `ReadRootfsFiles` planning, shutdown | The host's byte stream |
 | `guest_client` | `hafend`'s side: `ControlClient` handshake and every call against a guest that sends arbitrary bytes | The guest's byte stream |
 | `dhcp` | DHCP answers (`dhcp::parse`), the lease, its timing, `resolv.conf` | One UDP payload |
+| `route_helper` | The privileged route helper's inputs (`hafen-net`): XPC request and reply fields (`Request::decode`, `decode_reply`, round trip), the kernel's `NET_RT_DUMP` routing table (`rtmsg::parse_dump`), then `check_gateway`, `plan` and `stale` on the result | `op \0 gateway \0 destinations \0 routing table dump` |
 | `guest_parsers` | Kernel command line, `/proc/self/mountinfo` (unmount order), cgroup files, `/proc/uptime`, interface names, nf_tables netlink replies | A selector byte, then the content |
 
 The seeds are real shapes: request bodies as the `docker` CLI 28 sends them for `docker run`,

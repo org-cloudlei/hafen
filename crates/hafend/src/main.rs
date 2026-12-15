@@ -22,6 +22,11 @@ mod forward;
 mod mac;
 mod network;
 mod registry;
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "the route helper only exists on macOS")
+)]
+mod routes;
 mod socket;
 mod vm;
 
@@ -168,6 +173,12 @@ struct Args {
     /// stops. `--data-disk` and `--data-template` (or their variables) are then ignored.
     #[arg(long)]
     no_data_disk: bool,
+
+    /// Route container networks from the Mac through the privileged route helper
+    /// (`hafen-helper`, installed and approved separately), so container IPs are reachable
+    /// directly. Off by default; without the helper nothing changes.
+    #[arg(long, env = "HAFEN_ROUTE_HELPER", conflicts_with = "no_vm")]
+    route_helper: bool,
 }
 
 /// Files the VM boots from, and the directories it shares.
@@ -565,6 +576,29 @@ fn vm_resources(vm_files: Option<&VmFiles>) -> (u32, u64) {
     })
 }
 
+/// Container networking through the guest, with host routes when `--route-helper` asks for them.
+fn guest_network(
+    args: &Args,
+    link: containerd::GuestLink,
+) -> anyhow::Result<network::GuestNetwork> {
+    let network = network::GuestNetwork::new(link);
+    if !args.route_helper {
+        return Ok(network);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        tracing::info!(
+            service = hafen_helper::SERVICE_NAME,
+            "routing container networks through the route helper"
+        );
+        Ok(network.with_routes(routes::HostRoutes::xpc()?))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        anyhow::bail!("--route-helper needs macOS")
+    }
+}
+
 /// The directories bind mounts may use: the VM's shares, at the same path in the guest.
 fn shared_dirs(vm_files: Option<&VmFiles>) -> Vec<SharedDir> {
     vm_files
@@ -620,7 +654,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
             resources: vm_resources(vm_files.as_ref()),
         },
         ContainerdRuntime::new(containerd.clone(), guest_link.clone()),
-        network::GuestNetwork::new(guest_link.clone()),
+        guest_network(&args, guest_link.clone())?,
         events.clone(),
     )?;
     let docker = Arc::new(
