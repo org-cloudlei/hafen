@@ -14,19 +14,15 @@ use hafen_client::v1::{
 use hafen_core::state::{ContainerRow, Store};
 use tokio::process::{Child, Command};
 
+mod support;
+
 fn socket_path(name: &str) -> PathBuf {
     // Short path: Unix sockets on macOS are limited to 104 bytes.
     PathBuf::from(format!("/tmp/hafend-{name}-{}.sock", std::process::id()))
 }
 
-async fn connect(socket: &Path) -> Client {
-    for _ in 0..100 {
-        if let Ok(c) = Client::connect(socket).await {
-            return c;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("hafend did not open its socket within 2 s");
+async fn connect(daemon: &mut Child, socket: &Path) -> Client {
+    support::connect(daemon, socket, || Client::connect(socket)).await
 }
 
 fn hafend(socket: &Path) -> Command {
@@ -69,13 +65,25 @@ async fn terminate(mut daemon: Child, socket: &Path) {
 }
 
 #[tokio::test]
+#[should_panic(expected = "exited before opening")]
+async fn startup_reports_an_early_exit_instead_of_waiting_for_a_socket() {
+    let socket = socket_path("early-exit");
+    let mut child = hafend(&socket)
+        .arg("--help")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("start hafend");
+    connect(&mut child, &socket).await;
+}
+
+#[tokio::test]
 async fn serves_get_info_and_cleans_up() {
     let socket = socket_path("api");
-    let daemon = hafend(&socket)
+    let mut daemon = hafend(&socket)
         .arg("--no-vm")
         .spawn()
         .expect("start hafend");
-    let client = connect(&socket).await;
+    let client = connect(&mut daemon, &socket).await;
 
     let info = client
         .system()
@@ -124,11 +132,11 @@ async fn refuses_a_regular_file_at_the_docker_socket_and_releases_grpc() {
 #[tokio::test]
 async fn shutdown_with_an_open_event_stream() {
     let socket = socket_path("live-events");
-    let daemon = hafend(&socket)
+    let mut daemon = hafend(&socket)
         .arg("--no-vm")
         .spawn()
         .expect("start hafend");
-    let client = connect(&socket).await;
+    let client = connect(&mut daemon, &socket).await;
     let mut stream = client
         .events()
         .subscribe(SubscribeEventsRequest::default())
@@ -152,11 +160,11 @@ async fn shutdown_with_an_open_event_stream() {
 #[tokio::test]
 async fn streams_events_until_the_window_ends() {
     let socket = socket_path("events");
-    let daemon = hafend(&socket)
+    let mut daemon = hafend(&socket)
         .arg("--no-vm")
         .spawn()
         .expect("start hafend");
-    let client = connect(&socket).await;
+    let client = connect(&mut daemon, &socket).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("after the epoch");
@@ -215,8 +223,8 @@ async fn runs_with_the_space_efficient_allocator() {
         if let Some(value) = preset {
             command.env("MallocSpaceEfficient", value);
         }
-        let daemon = command.spawn().expect("start hafend");
-        let _client = connect(&socket).await;
+        let mut daemon = command.spawn().expect("start hafend");
+        let _client = connect(&mut daemon, &socket).await;
         let environment = environment_of(daemon.id().expect("pid"));
         assert!(
             environment.contains(expected),
@@ -233,7 +241,7 @@ async fn expect_vm_failure(name: &str, vm_args: &[&std::ffi::OsStr], missing: &s
     let console =
         std::env::temp_dir().join(format!("hafend-console-{name}-{}.log", std::process::id()));
     let mac_file = console.with_extension("mac");
-    let daemon = hafend(&socket)
+    let mut daemon = hafend(&socket)
         .args(vm_args)
         .arg("--console-log")
         .arg(&console)
@@ -244,7 +252,7 @@ async fn expect_vm_failure(name: &str, vm_args: &[&std::ffi::OsStr], missing: &s
         .arg("--no-data-disk")
         .spawn()
         .expect("start hafend");
-    let client = connect(&socket).await;
+    let client = connect(&mut daemon, &socket).await;
 
     let mut info = None;
     for _ in 0..100 {
@@ -345,11 +353,11 @@ async fn lists_stored_containers_without_a_vm() {
             store.put_container(&row).expect("seed");
         }
     }
-    let daemon = hafend(&socket)
+    let mut daemon = hafend(&socket)
         .arg("--no-vm")
         .spawn()
         .expect("start hafend");
-    let client = connect(&socket).await;
+    let client = connect(&mut daemon, &socket).await;
 
     let running = client
         .containers()
@@ -461,11 +469,11 @@ async fn controls_and_logs_stored_containers_without_a_vm() {
         .concat(),
     )
     .expect("write the log");
-    let daemon = hafend(&socket)
+    let mut daemon = hafend(&socket)
         .arg("--no-vm")
         .spawn()
         .expect("start hafend");
-    let client = connect(&socket).await;
+    let client = connect(&mut daemon, &socket).await;
 
     // The whole log in order, raw; an exited container is not followed.
     let all = collect_logs(&client, "job", 0, true).await.expect("Logs");
