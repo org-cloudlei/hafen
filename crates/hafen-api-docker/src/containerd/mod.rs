@@ -93,6 +93,30 @@ pub trait Guest: Send + Sync + 'static {
         path: String,
         target: String,
     ) -> impl Future<Output = Result<bool, String>> + Send;
+
+    /// Creates the working directory `path` in the writable root file system that `mounts` make
+    /// up if it is missing (`hafen-init`'s `MakeWorkdir`): every missing directory owned by root
+    /// with mode 0755, symbolic links resolved inside the root file system. Only called while
+    /// the container has no task. The error text is shown to the client.
+    fn make_workdir(
+        &self,
+        mounts: Vec<Mount>,
+        path: String,
+    ) -> impl Future<Output = Result<Workdir, String>> + Send;
+}
+
+/// What [`Guest::make_workdir`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Workdir {
+    /// The directory existed already.
+    Exists,
+    /// Missing directories were created.
+    Created,
+    /// The path or one of its parents exists but is not a directory.
+    NotADirectory,
+    /// The guest is older than `MakeWorkdir` and changed nothing; the runtime then reports a
+    /// missing directory as it did before.
+    Unsupported,
 }
 
 /// Containers on containerd.
@@ -235,8 +259,50 @@ impl<G: Guest> ContainerdRuntime<G> {
             .map_err(|status| convert(&status))
     }
 
-    /// Puts `user` into the container's spec (and `HOME`, unless the environment has it).
-    async fn apply_user(&self, id: &str, user: &ProcessUser) -> Result<(), RuntimeError> {
+    /// Creates the container's working directory `cwd` (the spec's `process.cwd`) in its root
+    /// file system if it is missing, as Moby's `SetupWorkingDirectory` does before every start.
+    /// Without a working directory, or with `/`, the guest is not asked.
+    async fn make_workdir(
+        &self,
+        id: &str,
+        cwd: &str,
+        mounts: &[Mount],
+    ) -> Result<(), RuntimeError> {
+        if is_root_dir(cwd) {
+            return Ok(());
+        }
+        let workdir = self
+            .guest
+            .make_workdir(mounts.to_vec(), cwd.to_owned())
+            .await
+            .map_err(|error| {
+                RuntimeError::Failed(format!(
+                    "cannot create the working directory {cwd}: {error}"
+                ))
+            })?;
+        match workdir {
+            Workdir::Exists => Ok(()),
+            Workdir::Created => {
+                tracing::debug!(container = %id, cwd, "created the working directory");
+                Ok(())
+            }
+            Workdir::NotADirectory => Err(RuntimeError::Failed(format!(
+                "Cannot mkdir: {cwd} is not a directory"
+            ))),
+            Workdir::Unsupported => {
+                tracing::warn!(
+                    container = %id,
+                    cwd,
+                    "the guest cannot create working directories; update it (cargo xtask install-vm)"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Puts `user` into the container's spec (and `HOME`, unless the environment has it) and
+    /// returns the spec's working directory (`process.cwd`).
+    async fn apply_user(&self, id: &str, user: &ProcessUser) -> Result<String, RuntimeError> {
         let container = self
             .containerd
             .retry(|c| async move {
@@ -254,9 +320,13 @@ impl<G: Guest> ContainerdRuntime<G> {
             .ok_or_else(|| RuntimeError::Failed(format!("container {id} has no spec")))?;
         let original: Value = serde_json::from_slice(&any.value)
             .map_err(|error| RuntimeError::Failed(format!("invalid spec of {id}: {error}")))?;
+        let cwd = original["process"]["cwd"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let spec = with_user(original.clone(), user);
         if spec == original {
-            return Ok(());
+            return Ok(cwd);
         }
         let value = serde_json::to_vec(&spec)
             .map_err(|error| RuntimeError::Failed(format!("cannot encode the spec: {error}")))?;
@@ -276,7 +346,7 @@ impl<G: Guest> ContainerdRuntime<G> {
                 }),
             })
             .await
-            .map(drop)
+            .map(|_| cwd)
             .map_err(|status| convert(&status))
     }
 
@@ -348,8 +418,9 @@ impl<G: Guest> ContainerdRuntime<G> {
         user: &ProcessUser,
         stdio: Stdio,
     ) -> Result<Started, RuntimeError> {
-        self.apply_user(id, user).await?;
+        let cwd = self.apply_user(id, user).await?;
         let mounts = self.mounts(id).await?;
+        self.make_workdir(id, &cwd, &mounts).await?;
         // Dropping the relay on an error closes the connection, which removes the FIFOs.
         let (paths, relay) = self.open_stdio(stdio).await?;
         self.containerd
@@ -478,6 +549,11 @@ impl<G: Guest> ContainerdRuntime<G> {
             .map(drop)
             .map_err(|status| convert(&status))
     }
+}
+
+/// Whether `cwd` names the root directory, or nothing: `/`, `//`, `/./..` or empty.
+fn is_root_dir(cwd: &str) -> bool {
+    cwd.split('/').all(|part| matches!(part, "" | "." | ".."))
 }
 
 /// `spec` with `process.user` set to `user` and `HOME` added unless the environment has it.
@@ -840,6 +916,16 @@ mod tests {
             gid: 100,
             additional_gids: additional_gids.to_vec(),
             home: "/home/node".to_owned(),
+        }
+    }
+
+    #[test]
+    fn only_the_root_directory_skips_the_guest() {
+        for cwd in ["", "/", "//", "/.", "/..", "/./../"] {
+            assert!(is_root_dir(cwd), "{cwd:?}");
+        }
+        for cwd in ["/new/subfolder", "/srv", "/../srv", "srv"] {
+            assert!(!is_root_dir(cwd), "{cwd:?}");
         }
     }
 

@@ -115,8 +115,45 @@ pub enum ReadError {
     System(String),
 }
 
+/// The writable view of a root file system mount, to change the container's own layer: an
+/// active overlay snapshot mounted as it is (its upper directory takes the changes), or the
+/// directory of an active snapshot without parents. Read-only mounts (views of committed
+/// snapshots) are refused. The error text is for the host.
+pub(crate) fn writable_view(mount: &RootfsMount) -> Result<View, String> {
+    let absolute = |dir: &str| dir.starts_with('/') && !dir.contains(['\0', ',', ':']);
+    let read_only = mount.options.iter().any(|option| option == "ro");
+    match mount.r#type.as_str() {
+        "bind" | "rbind" if !read_only && absolute(&mount.source) => {
+            Ok(View::Directory(mount.source.clone()))
+        }
+        "overlay" if !read_only => {
+            let option = |key: &str| {
+                mount
+                    .options
+                    .iter()
+                    .find_map(|option| option.strip_prefix(key)?.strip_prefix('='))
+            };
+            let lower = option("lowerdir").ok_or("overlay mount without lowerdir")?;
+            let upper = option("upperdir").ok_or("overlay mount without upperdir")?;
+            let work = option("workdir").ok_or("overlay mount without workdir")?;
+            if !lower.split(':').all(absolute) || !absolute(upper) || !absolute(work) {
+                return Err(format!(
+                    "invalid overlay layers: lowerdir={lower:?}, upperdir={upper:?}, workdir={work:?}"
+                ));
+            }
+            Ok(View::Overlay {
+                options: mount.options.join(","),
+            })
+        }
+        other => Err(format!(
+            "not a writable root file system mount: {other:?} from {:?}",
+            mount.source
+        )),
+    }
+}
+
 #[cfg(target_os = "linux")]
-pub use self::linux::{read, with_view};
+pub use self::linux::{read, with_view, with_writable_view};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -147,6 +184,24 @@ mod linux {
         view: &View,
         f: impl FnOnce(&Path) -> Result<T, ReadError>,
     ) -> Result<T, ReadError> {
+        with_mounted(view, MsFlags::MS_RDONLY, f)
+    }
+
+    /// Runs `f` on the root directory of a [`writable_view`](super::writable_view): the overlay
+    /// mounted writable (without setuid, devices or execution) in a private directory for the
+    /// time of the call, or the snapshot directory itself.
+    pub fn with_writable_view<T>(
+        view: &View,
+        f: impl FnOnce(&Path) -> Result<T, ReadError>,
+    ) -> Result<T, ReadError> {
+        with_mounted(view, MsFlags::empty(), f)
+    }
+
+    fn with_mounted<T>(
+        view: &View,
+        flags: MsFlags,
+        f: impl FnOnce(&Path) -> Result<T, ReadError>,
+    ) -> Result<T, ReadError> {
         match view {
             View::Directory(dir) => f(Path::new(dir)),
             View::Overlay { options } => {
@@ -155,10 +210,7 @@ mod linux {
                     Some("overlay"),
                     &target,
                     Some("overlay"),
-                    MsFlags::MS_RDONLY
-                        | MsFlags::MS_NOSUID
-                        | MsFlags::MS_NODEV
-                        | MsFlags::MS_NOEXEC,
+                    flags | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
                     Some(options.as_str()),
                 )
                 .map_err(system("mounting the root file system"));
@@ -318,6 +370,76 @@ mod tests {
         };
         let plan = plan(&request(vec![bind], &["/etc/passwd"])).expect("plan");
         assert_eq!(plan.view, View::Directory("/s/1/fs".to_owned()));
+    }
+
+    #[test]
+    fn writable_view_mounts_the_active_overlay_as_it_is() {
+        let options = [
+            "index=off",
+            "workdir=/s/9/work",
+            "upperdir=/s/9/fs",
+            "lowerdir=/s/2/fs:/s/1/fs",
+        ];
+        assert_eq!(
+            writable_view(&overlay(&options)),
+            Ok(View::Overlay {
+                options: options.join(","),
+            })
+        );
+        let bind = RootfsMount {
+            r#type: "bind".to_owned(),
+            source: "/s/1/fs".to_owned(),
+            options: vec!["rbind".to_owned(), "rw".to_owned()],
+        };
+        assert_eq!(
+            writable_view(&bind),
+            Ok(View::Directory("/s/1/fs".to_owned()))
+        );
+    }
+
+    #[test]
+    fn writable_view_refuses_read_only_and_incomplete_mounts() {
+        for (mount, expected) in [
+            (
+                overlay(&["ro", "lowerdir=/s/2/fs:/s/1/fs"]),
+                "not a writable",
+            ),
+            (overlay(&["lowerdir=/s/2/fs:/s/1/fs"]), "without upperdir"),
+            (
+                overlay(&["upperdir=/s/9/fs", "lowerdir=/s/1/fs"]),
+                "without workdir",
+            ),
+            (
+                overlay(&["upperdir=/s/9/fs", "workdir=/s/9/work"]),
+                "without lowerdir",
+            ),
+            (
+                overlay(&["upperdir=s/9/fs", "workdir=/s/9/work", "lowerdir=/s/1/fs"]),
+                "invalid overlay layers",
+            ),
+            (
+                overlay(&["upperdir=/s/9/fs:/x", "workdir=/w", "lowerdir=/s/1/fs"]),
+                "invalid overlay layers",
+            ),
+            (
+                RootfsMount {
+                    r#type: "bind".to_owned(),
+                    source: "/s/1/fs".to_owned(),
+                    options: vec!["rbind".to_owned(), "ro".to_owned()],
+                },
+                "not a writable",
+            ),
+            (
+                RootfsMount {
+                    r#type: "tmpfs".to_owned(),
+                    ..RootfsMount::default()
+                },
+                "not a writable",
+            ),
+        ] {
+            let error = writable_view(&mount).expect_err(expected);
+            assert!(error.contains(expected), "{error} (expected {expected})");
+        }
     }
 
     #[test]

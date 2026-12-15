@@ -18,6 +18,11 @@ use hafen_api_docker::{ApiRequest, Upload};
 
 /// The tar's entries by name (ustar, as the self-test image is written).
 fn tar_files(tar: &[u8]) -> Vec<(String, &[u8])> {
+    tar_entries(tar).0
+}
+
+/// The tar's entries by name and the offset of its end-of-archive marker.
+fn tar_entries(tar: &[u8]) -> (Vec<(String, &[u8])>, usize) {
     let mut files = Vec::new();
     let mut at = 0;
     while at + 512 <= tar.len() && tar[at..at + 512].iter().any(|&b| b != 0) {
@@ -33,7 +38,131 @@ fn tar_files(tar: &[u8]) -> Vec<(String, &[u8])> {
         files.push((name, &tar[at + 512..at + 512 + size]));
         at += 512 + size.div_ceil(512) * 512;
     }
-    files
+    (files, at)
+}
+
+/// A ustar header of a symbolic link `name` → `target`, owned by root.
+fn symlink_header(name: &str, target: &str) -> [u8; 512] {
+    let mut header = [0_u8; 512];
+    let mut put = |at: usize, value: &[u8]| header[at..at + value.len()].copy_from_slice(value);
+    put(0, name.as_bytes());
+    put(100, b"0000777\0");
+    put(108, b"0000000\0");
+    put(116, b"0000000\0");
+    put(124, b"00000000000\0");
+    put(136, b"00000000000\0");
+    put(148, b"        ");
+    put(156, b"2");
+    put(157, target.as_bytes());
+    put(257, b"ustar\0");
+    put(263, b"00");
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    header
+}
+
+/// `rootfs` with symbolic links added: `/link` → `/etc`, `/up` → `../../../../..` (climbs out of
+/// the root file system unless resolved inside it), `/dangling` → `/missing/dir`.
+fn rootfs_with_links(rootfs: &[u8]) -> Vec<u8> {
+    let (_, end) = tar_entries(rootfs);
+    let mut tar = rootfs[..end].to_vec();
+    for (name, target) in [
+        ("link", "/etc"),
+        ("up", "../../../../.."),
+        ("dangling", "/missing/dir"),
+    ] {
+        tar.extend_from_slice(&symlink_header(name, target));
+    }
+    tar.extend_from_slice(&[0; 1024]);
+    tar
+}
+
+/// A container of `image` in `working_dir` running `script`: its start status and body, and its
+/// exit code if it started. Removed afterwards.
+async fn run_in(
+    api: &TestApi,
+    image: &str,
+    working_dir: &str,
+    script: &str,
+) -> (StatusCode, Value, Option<i64>) {
+    let config = json!({
+        "Image": image, "WorkingDir": working_dir, "Cmd": ["/bin/sh", "-c", script],
+    });
+    let (status, body) = call(
+        api,
+        ApiRequest::new(Method::POST, "/v1.51/containers/create?name=workdir").json(&config),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create in {working_dir}: {body}"
+    );
+    let (started, body) = call(
+        api,
+        ApiRequest::new(Method::POST, "/containers/workdir/start"),
+    )
+    .await;
+    let code = if started == StatusCode::NO_CONTENT {
+        let (_, waited) = call(
+            api,
+            ApiRequest::new(Method::POST, "/containers/workdir/wait"),
+        )
+        .await;
+        waited["StatusCode"].as_i64()
+    } else {
+        None
+    };
+    let (status, _) = call(
+        api,
+        ApiRequest::new(Method::DELETE, "/containers/workdir?force=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    (started, body, code)
+}
+
+/// A missing working directory below symbolic links of the image: created where the link points
+/// inside the container's root file system, never outside it; a dangling link is refused.
+async fn working_dir_links(api: &TestApi, rootfs: &[u8]) {
+    const IMAGE: &str = "hafen.test/imported:links";
+    let (status, output) = create(
+        api,
+        &[("fromSrc", "-"), ("repo", IMAGE)],
+        rootfs_with_links(rootfs),
+    )
+    .await;
+    imported_id(status, &output);
+    // The shell takes its `$PWD` from `getcwd`, which reports the resolved directory.
+    for (working_dir, script) in [
+        (
+            "/link/made",
+            r#"[ "$(pwd)" = /etc/made ] && [ -d /link/made ]"#,
+        ),
+        // `..` above the root stays at the root: `/up/escaped` is `/escaped`.
+        (
+            "/up/escaped",
+            r#"[ "$(pwd)" = /escaped ] && [ -d /up/escaped ]"#,
+        ),
+    ] {
+        let (status, body, code) = run_in(api, IMAGE, working_dir, script).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{working_dir}: {body}");
+        assert_eq!(code, Some(0), "{working_dir}: {script}");
+    }
+    let (status, body, _) = run_in(api, IMAGE, "/dangling", "true").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("symbolic link to a missing directory")),
+        "{body}"
+    );
+    let (status, body) = call(
+        api,
+        ApiRequest::new(Method::DELETE, &format!("/images/{IMAGE}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rmi {IMAGE}: {body}");
 }
 
 /// The first layer of the OCI image tar `image` and its digest (an uncompressed layer: also its
@@ -201,11 +330,11 @@ async fn serve(body: Vec<u8>) -> String {
 
 const CHANGES: [&str; 5] = [
     "ENV GREETING=hello",
-    r#"CMD ["/bin/sh", "-c", "test \"$GREETING\" = hello && test \"$PWD\" = /tmp && exit 7"]"#,
-    // A relative WORKDIR is resolved against the one before (the rootfs has no /srv: hafen,
-    // unlike Moby, does not create a missing working directory yet).
-    "WORKDIR /",
-    "WORKDIR tmp",
+    r#"CMD ["/bin/sh", "-c", "test \"$GREETING\" = hello && test \"$PWD\" = /srv/app && exit 7"]"#,
+    // A relative WORKDIR is resolved against the one before. The rootfs has no /srv: it is
+    // created when the container starts, as Moby does.
+    "WORKDIR /srv",
+    "WORKDIR app",
     "LABEL org.example.origin=import",
 ];
 
@@ -215,6 +344,7 @@ pub(super) async fn imports(api: &TestApi, image_tar: &[u8]) {
     with_changes(api, &rootfs, &diff_id).await;
     compressed_and_downloaded(api, &rootfs, &diff_id).await;
     refused(api, &rootfs).await;
+    working_dir_links(api, &rootfs).await;
     for name in [
         "hafen.test/imported:plain",
         "hafen.test/imported:gzip",
@@ -259,7 +389,7 @@ async fn with_changes(api: &TestApi, rootfs: &[u8], diff_id: &str) {
     );
     let config = &inspected["Config"];
     assert_eq!(config["Env"], json!(["GREETING=hello"]));
-    assert_eq!(config["WorkingDir"], "/tmp");
+    assert_eq!(config["WorkingDir"], "/srv/app");
     assert_eq!(config["Labels"], json!({"org.example.origin": "import"}));
     // Listed with its unpacked size: the snapshot counts as the image's.
     let (_, list) = call(api, ApiRequest::new(Method::GET, "/images/json")).await;

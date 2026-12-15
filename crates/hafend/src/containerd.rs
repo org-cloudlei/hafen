@@ -18,11 +18,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hafen_api::v1::{GuestService, GuestServiceState};
-use hafen_api_docker::containerd::Guest;
+use hafen_api_docker::containerd::{Guest, Workdir};
 use hafen_containerd::Containerd;
 use hafen_containerd::types::Mount;
-use hafen_guest_api::client::ControlClient;
-use hafen_guest_api::v1::{GetInfoResponse, RootfsMount, ServiceState, ServiceStatus};
+use hafen_guest_api::client::{ClientError, ControlClient, GuestErrorCode};
+use hafen_guest_api::v1::{
+    GetInfoResponse, RootfsMount, ServiceState, ServiceStatus, WorkdirState,
+};
 use hafen_guest_api::{
     CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, REGISTRY_PORT, STDIO_PORT,
 };
@@ -139,6 +141,14 @@ const READ_FILES_TIMEOUT: Duration = Duration::from_secs(10);
 /// `docker create` waits for it.
 const COPY_UP_TIMEOUT: Duration = Duration::from_secs(600);
 
+fn workdir(state: WorkdirState) -> Workdir {
+    match state {
+        WorkdirState::Exists | WorkdirState::Unspecified => Workdir::Exists,
+        WorkdirState::Created => Workdir::Created,
+        WorkdirState::NotADirectory => Workdir::NotADirectory,
+    }
+}
+
 fn rootfs_mounts(mounts: Vec<Mount>) -> Vec<RootfsMount> {
     mounts
         .into_iter()
@@ -202,6 +212,20 @@ impl Guest for GuestLink {
             client
                 .copy_up(mounts, path, target)
                 .map_err(|error| format!("the guest cannot copy the image content: {error}"))
+        })
+        .await
+    }
+
+    async fn make_workdir(&self, mounts: Vec<Mount>, path: String) -> Result<Workdir, String> {
+        let mounts = rootfs_mounts(mounts);
+        self.control(READ_FILES_TIMEOUT, move |client| {
+            match client.make_workdir(mounts, path) {
+                Ok(state) => Ok(workdir(state)),
+                Err(ClientError::Guest(error)) if error.code == GuestErrorCode::Unsupported => {
+                    Ok(Workdir::Unsupported)
+                }
+                Err(error) => Err(format!("the guest cannot create it: {error}")),
+            }
         })
         .await
     }

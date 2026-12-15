@@ -49,3 +49,4 @@ pub mod stdio;
 pub mod supervisor;
 #[cfg(target_os = "linux")]
 pub mod uplink;
+pub mod workdir;

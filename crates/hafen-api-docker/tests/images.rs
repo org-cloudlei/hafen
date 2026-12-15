@@ -94,6 +94,15 @@ impl Guest for NoFiles {
     ) -> impl std::future::Future<Output = Result<bool, String>> + Send {
         std::future::ready(Err("not needed by the image test".to_owned()))
     }
+
+    fn make_workdir(
+        &self,
+        _mounts: Vec<hafen_containerd::types::Mount>,
+        _path: String,
+    ) -> impl std::future::Future<Output = Result<hafen_api_docker::containerd::Workdir, String>> + Send
+    {
+        std::future::ready(Err("not needed by the image test".to_owned()))
+    }
 }
 
 type TestApi = Api<Running, ContainerdRuntime<NoFiles>, ContainerdImages>;

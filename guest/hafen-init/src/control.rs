@@ -10,10 +10,11 @@ use hafen_guest_api::PROTOCOL_VERSION;
 use hafen_guest_api::v1::{
     self, AddPortMappingsRequest, AddPortMappingsResponse, CopyUpRequest, CopyUpResponse,
     DataDiskStatus, Error, ErrorCode, GetInfoResponse, GuestMessage, Hello, HostMessage, IpFamily,
-    ListPortMappingsResponse, MountSharesResponse, NotifyFileChangesResponse, PingResponse,
-    PortProtocol, ReadRootfsFilesRequest, ReadRootfsFilesResponse, RemovePortMappingsRequest,
-    RemovePortMappingsResponse, Response, RootfsFile, ServiceStatus, ShutdownResponse,
-    UplinkStatus, guest_message, host_message, request, response,
+    ListPortMappingsResponse, MakeWorkdirRequest, MakeWorkdirResponse, MountSharesResponse,
+    NotifyFileChangesResponse, PingResponse, PortProtocol, ReadRootfsFilesRequest,
+    ReadRootfsFilesResponse, RemovePortMappingsRequest, RemovePortMappingsResponse, Response,
+    RootfsFile, ServiceStatus, ShutdownResponse, UplinkStatus, WorkdirState, guest_message,
+    host_message, request, response,
 };
 
 use crate::bridge::{NetError, NetSystem, Networking};
@@ -23,6 +24,7 @@ use crate::ports::{self, Family, Firewall, PortError, PortForwarding, Protocol, 
 use crate::rootfs::{self, ReadError};
 use crate::shares::{Mounter, ShareError, Shares};
 use crate::shutdown::ShutdownPlan;
+use crate::workdir;
 
 /// Version of `hafen-init`, reported in `Hello` and `GetInfo`.
 pub const INIT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -135,6 +137,14 @@ pub fn handle(
         ),
         Some(request::Kind::ReadRootfsFiles(read)) => (read_rootfs_files(&read, read_rootfs), None),
         Some(request::Kind::CopyUp(copy)) => (copy_up_kind(&copy, copy_up), None),
+        // The event loop answers it itself (`make_workdir_kind`), before it calls `handle`.
+        Some(request::Kind::MakeWorkdir(_)) => (
+            error(
+                ErrorCode::Internal,
+                "MakeWorkdir reached the generic handler",
+            ),
+            None,
+        ),
         Some(request::Kind::ConfigureNetworks(configure)) => (
             match net.configure_networks(&configure.networks) {
                 Ok(()) => response::Kind::ConfigureNetworks(v1::ConfigureNetworksResponse {}),
@@ -209,6 +219,29 @@ pub(crate) fn copy_up_kind(
     };
     match copy(&plan) {
         Ok(copied) => response::Kind::CopyUp(CopyUpResponse { copied }),
+        Err(failed) => error(ErrorCode::Internal, &failed.to_string()),
+    }
+}
+
+/// Answers a `MakeWorkdir` request: checks it and calls `make` with the plan
+/// (`workdir::make` in the guest).
+pub fn make_workdir_kind(
+    request: &MakeWorkdirRequest,
+    make: impl FnOnce(&workdir::Plan) -> Result<workdir::Outcome, ReadError>,
+) -> response::Kind {
+    let plan = match workdir::plan(request) {
+        Ok(plan) => plan,
+        Err(message) => return error(ErrorCode::Invalid, &message),
+    };
+    match make(&plan) {
+        Ok(outcome) => response::Kind::MakeWorkdir(MakeWorkdirResponse {
+            state: match outcome {
+                workdir::Outcome::Exists => WorkdirState::Exists,
+                workdir::Outcome::Created => WorkdirState::Created,
+                workdir::Outcome::NotADirectory => WorkdirState::NotADirectory,
+            }
+            .into(),
+        }),
         Err(failed) => error(ErrorCode::Internal, &failed.to_string()),
     }
 }
@@ -764,6 +797,53 @@ mod tests {
         )
         .expect("reply");
         assert_eq!(error_code(response_kind(&failed, 3)), ErrorCode::Internal);
+    }
+
+    fn workdir_request(path: &str, options: &[&str]) -> MakeWorkdirRequest {
+        MakeWorkdirRequest {
+            mounts: vec![v1::RootfsMount {
+                r#type: "overlay".into(),
+                source: "overlay".into(),
+                options: options.iter().map(|&option| option.to_owned()).collect(),
+            }],
+            path: path.to_owned(),
+        }
+    }
+
+    const ACTIVE: &[&str] = &["upperdir=/s/9/fs", "workdir=/s/9/work", "lowerdir=/s/1/fs"];
+
+    #[test]
+    fn makes_the_workdir_through_the_maker() {
+        for (outcome, state) in [
+            (workdir::Outcome::Exists, WorkdirState::Exists),
+            (workdir::Outcome::Created, WorkdirState::Created),
+            (workdir::Outcome::NotADirectory, WorkdirState::NotADirectory),
+        ] {
+            let kind = make_workdir_kind(&workdir_request("/new/./sub/", ACTIVE), |plan| {
+                assert_eq!(plan.components, ["new", "sub"]);
+                Ok(outcome)
+            });
+            let response::Kind::MakeWorkdir(response) = kind else {
+                panic!("expected MakeWorkdir, got {kind:?}");
+            };
+            assert_eq!(response.state(), state);
+        }
+    }
+
+    #[test]
+    fn workdir_errors_are_invalid_or_internal() {
+        let never = |_: &workdir::Plan| -> Result<workdir::Outcome, ReadError> {
+            panic!("an invalid request must not reach the maker")
+        };
+        let relative = make_workdir_kind(&workdir_request("srv", ACTIVE), never);
+        assert_eq!(error_code(&relative), ErrorCode::Invalid);
+        let read_only =
+            make_workdir_kind(&workdir_request("/srv", &["ro", "lowerdir=/s/1/fs"]), never);
+        assert_eq!(error_code(&read_only), ErrorCode::Invalid);
+        let failed = make_workdir_kind(&workdir_request("/srv", ACTIVE), |_| {
+            Err(ReadError::System("mount failed: EBUSY".into()))
+        });
+        assert_eq!(error_code(&failed), ErrorCode::Internal);
     }
 
     fn copy_request(path: &str) -> HostMessage {
