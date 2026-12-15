@@ -1546,10 +1546,14 @@ async fn update_changes_the_restart_policy() {
     let (status, response) = h
         .update("temp", json!({"RestartPolicy": {"Name": "always"}}))
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(
         message(&response),
         "Restart policy cannot be updated because AutoRemove is enabled for the container"
+    );
+    assert_eq!(
+        h.inspect("temp").await["HostConfig"]["RestartPolicy"]["Name"],
+        "no"
     );
     assert_eq!(
         h.update("temp", json!({"RestartPolicy": {"Name": "no"}}))

@@ -1697,7 +1697,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             return Ok(Vec::new());
         }
         if container.record.host_config.auto_remove && policy.name != "no" {
-            return Err(Error::InvalidParameter(
+            return Err(Error::Conflict(
                 "Restart policy cannot be updated because AutoRemove is enabled for the container"
                     .to_owned(),
             ));
