@@ -10,7 +10,7 @@ The v1.0 path (PLAN.md, chapter 9) and which parts this benchmark covers:
 
 | Hop | v1.0 design | Today | Measured |
 |---|---|---|---|
-| 1. Client on the Mac → port | `localhost:<port>` or the guest/container IP, no user-space proxy; route helper (#18) | guest IP: no proxy. `localhost`/LAN: `hafend`'s user-space forwarder (#42), a fallback until the vmnet entitlement (#19) and the helper (#18, #20) exist | `bench-net`: no (guest IP); container variant below: yes |
+| 1. Client on the Mac → port | `localhost:<port>` or the guest/container IP, no user-space proxy; route helper (#18) | guest IP: no proxy. Container IPs: routed through the guest by the route helper prototype (#20, opt-in `hafend --route-helper`, `crates/hafen-helper/README.md`). `localhost`/LAN: `hafend`'s user-space forwarder (#42), which stays the fallback: a route cannot carry loopback traffic, and a `pf` redirect breaks Docker's bind semantics (see the helper's README) | `bench-net`: no (guest IP); container variant below: yes |
 | 2. Host ↔ guest link | vmnet (bridged/host mode, #18) | `Network::Nat`: virtio-net behind `VZNATNetworkDeviceAttachment` (vmnet shared mode), new in this change | **yes** |
 | 3. Guest kernel: DNAT | nftables DNAT, `hafen-init` (#21) | exists (`AddPortMappings`) | **yes** (`tcp-dnat` vs `tcp-direct`) |
 | 4. Guest bridge + veth → container network namespace | Docker's bridge network | exists (#42: `hafen-init` bridges, veth pairs, DNAT to the container) | `bench-net`: no; container variant below: yes |
@@ -207,6 +207,11 @@ benchmark that adds:
    proxy means redirecting on the host (e.g. a `pf` rule installed by the privileged helper) or
    routing to the guest/container IP. A `pf` redirect adds per-packet work in the host kernel;
    not measured yet. Connecting to the guest IP, as here, is the "directly routable" case.
+   Update (#20): the route helper prototype routes container networks via the guest; the reply
+   direction (guest → Mac with a container source address) was verified to pass VZ's NAT
+   without the entitlement, the forward direction needs a root route and is still to be
+   validated and measured on a device (`crates/hafen-helper/README.md`). `localhost` stays on the
+   forwarder; the README explains why a `pf` redirect is not used.
 2. **vmnet mode (hop 2).** With the entitlement (#19), the device uses a vmnet attachment in
    bridged or host mode instead of VZ's NAT. Both go through vmnet and VZ's virtio-net; we expect
    the same order of magnitude, but this has to be measured once the entitlement is granted.

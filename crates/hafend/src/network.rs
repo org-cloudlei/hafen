@@ -1,6 +1,7 @@
 //! Container networking for the Docker API ([`NetworkDriver`]): `hafen-init` builds bridges,
 //! network namespaces and the embedded DNS server, and forwards published ports from the guest's
-//! address with nftables DNAT; [`crate::forward`] adds the listeners on the Mac.
+//! address with nftables DNAT; [`crate::forward`] adds the listeners on the Mac. With
+//! `--route-helper`, [`crate::routes`] also routes the container networks from the Mac.
 //!
 //! Every guest request goes over its own control connection, like reading root file system
 //! files ([`GuestLink::control`]).
@@ -22,6 +23,7 @@ use hafen_guest_api::{container_file_path, netns_path};
 
 use crate::containerd::GuestLink;
 use crate::forward::{self, Forwarder};
+use crate::routes::{self, HostRoutes};
 
 /// How long one network request may take, handshake included.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,6 +42,7 @@ const ADDRESS_POLL: Duration = Duration::from_millis(100);
 pub(crate) struct GuestNetwork {
     link: GuestLink,
     forwarder: Arc<Forwarder>,
+    routes: Option<HostRoutes>,
 }
 
 impl GuestNetwork {
@@ -47,7 +50,18 @@ impl GuestNetwork {
         Self {
             link,
             forwarder: Arc::new(Forwarder::default()),
+            routes: None,
         }
+    }
+
+    /// Also keeps host routes to the container networks through the route helper.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "the route helper only exists on macOS")
+    )]
+    pub(crate) fn with_routes(mut self, routes: HostRoutes) -> Self {
+        self.routes = Some(routes);
+        self
     }
 
     async fn uplink_status(&self) -> Result<Option<UplinkStatus>, NetworkError> {
@@ -173,6 +187,7 @@ impl NetworkDriver for GuestNetwork {
     }
 
     async fn configure_networks(&self, networks: Vec<BridgeSpec>) -> Result<(), NetworkError> {
+        let destinations = routes::destinations(&networks);
         let networks: Vec<BridgeNetwork> = networks.into_iter().map(bridge).collect();
         self.link
             .control(TIMEOUT, move |client| {
@@ -181,7 +196,16 @@ impl NetworkDriver for GuestNetwork {
                     .map_err(|error| error.to_string())
             })
             .await
-            .map_err(NetworkError)
+            .map_err(NetworkError)?;
+        // Best effort: the networks work without host routes.
+        if let Some(routes) = &self.routes {
+            // The uplink may come up after containerd (bounded wait, as for published ports).
+            match self.wait_for_uplink().await {
+                Ok(gateway) => routes.sync(gateway, destinations).await,
+                Err(error) => tracing::warn!(%error, "no host routes to container networks"),
+            }
+        }
+        Ok(())
     }
 
     async fn configure_sandbox(&self, spec: SandboxSpec) -> Result<(), NetworkError> {
