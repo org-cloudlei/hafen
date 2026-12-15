@@ -1491,6 +1491,30 @@ async fn rename_keeps_the_running_container() {
     assert_eq!(h.inspect(&id).await["State"]["ExitCode"], 137);
 }
 
+/// A client can disconnect after the new name is reserved but before DNS is updated.
+#[tokio::test]
+async fn dropping_a_rename_request_does_not_leave_both_names_reserved() {
+    let h = harness();
+    let id = h.create("before", json!({"Image": "alpine"})).await;
+    let containers = &h.api.containers;
+    let container = containers.get(&id).unwrap();
+    let network = containers.net_ops.lock().await;
+    tokio::select! {
+        _ = h.post("/containers/before/rename?name=after") => panic!("network is locked"),
+        () = async {
+            while containers.get("after").is_err() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+        () = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("name not reserved"),
+    }
+    // The request is gone. Let the operation finish before inspecting the index.
+    drop(network);
+    let _operation = container.ops.lock().await;
+    assert!(containers.get("before").is_err());
+    assert_eq!(containers.get("after").unwrap().id(), id);
+}
+
 /// Moby's checks and messages; a failed rename changes nothing.
 #[tokio::test]
 async fn rename_errors_keep_the_old_name() {
