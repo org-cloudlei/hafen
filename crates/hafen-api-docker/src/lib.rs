@@ -2,12 +2,15 @@
 //!
 //! `hafend` serves it next to its gRPC API, so the unchanged `docker` CLI and every Docker SDK
 //! can talk to Hafen (`DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock`). It answers the system
-//! endpoints (`/_ping`, `/version`, `/info`, with API version negotiation, [`version`]) and the
+//! endpoints (`/_ping`, `/version`, `/info`, with API version negotiation, [`version`]), the
 //! container lifecycle ([`containers`]: create, start, stop, kill, restart, wait, inspect, list,
 //! remove, update of the restart policy, which it applies: [`containers::restart`]), the standard
 //! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]), images
-//! ([`images`]) and volumes ([`volumes`]: named, anonymous, bind mounts of shared Mac paths,
-//! tmpfs). Everything else is a Docker-style `404`.
+//! ([`images`]), volumes ([`volumes`]: named, anonymous, bind mounts of shared Mac paths,
+//! tmpfs) and the event stream (`/events`, [`events`]). Everything else is a Docker-style `404`.
+//!
+//! Containers are kept in a [`ContainerStore`] (in `hafend` the SQLite database of
+//! [`hafen_core::state`]) and every change is published on an [`EventBus`].
 //!
 //! [`Api`] maps a request to a response; only the container operations reach out, through the
 //! [`ContainerRuntime`] trait, so routing and JSON shapes are tested with a fake runtime.
@@ -20,6 +23,7 @@
 pub mod body;
 pub mod containerd;
 pub mod containers;
+pub mod events;
 pub mod hijack;
 pub mod images;
 pub mod networks;
@@ -43,6 +47,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use hafen_core::events::EventBus;
 use hafen_core::host::Host;
 use hyper::body::Bytes;
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -53,7 +58,8 @@ use serde_json::json;
 pub use crate::body::ApiBody;
 use crate::containers::config::CreateBody;
 pub use crate::containers::runtime::ContainerRuntime;
-use crate::containers::{Containers, WaitCondition};
+pub use crate::containers::store::{ContainerStore, MemoryStore, Stores};
+use crate::containers::{Containers, Reconciled, WaitCondition};
 pub use crate::images::{ImageStore, NoImageStore, Upload};
 pub use crate::networks::driver::{NetworkDriver, NoNetwork};
 use crate::query::Query;
@@ -171,6 +177,7 @@ enum Endpoint<'a> {
     Ping,
     Version,
     Info,
+    Events,
     ContainerCreate,
     ContainerList,
     Container(&'a str),
@@ -194,6 +201,7 @@ impl<'a> Endpoint<'a> {
             ["_ping"] => Self::Ping,
             ["version"] => Self::Version,
             ["info"] => Self::Info,
+            ["events"] => Self::Events,
             ["containers", "create"] => Self::ContainerCreate,
             ["containers", "json"] => Self::ContainerList,
             ["containers", id] if !id.is_empty() => Self::Container(id),
@@ -227,6 +235,7 @@ impl<'a> Endpoint<'a> {
             Self::Ping => &[Method::GET, Method::HEAD],
             Self::Version
             | Self::Info
+            | Self::Events
             | Self::ContainerList
             | Self::ContainerInspect(_)
             | Self::NetworkList
@@ -248,7 +257,8 @@ impl<'a> Endpoint<'a> {
 impl<E: Engine, R: ContainerRuntime> Api<E, R> {
     /// The API without an image store: the image endpoints fail (see [`Api::with_images`]).
     /// Container logs go to a directory of this process under the system's temporary directory
-    /// until [`Api::with_containers_dir`] names another one.
+    /// until [`Api::with_containers_dir`] names another one. Containers are kept in memory only,
+    /// and events go to a bus of their own.
     #[must_use]
     pub fn new(host: Host, engine: E, runtime: R) -> Self {
         Self::with_network(host, engine, runtime, NoNetwork)
@@ -267,6 +277,26 @@ impl<E: Engine, R: ContainerRuntime, N: NetworkDriver> Api<E, R, NoImageStore, N
             containers: Containers::with_network(runtime, driver, dir),
             images: NoImageStore,
         }
+    }
+
+    /// The API with the containers and networks of `stores` (loaded now, see
+    /// [`Containers::load`]), kept there, networking through `driver`, container directories
+    /// (logs) in `dir`, and its events published on `events`.
+    pub fn with_state(
+        host: Host,
+        engine: E,
+        runtime: R,
+        driver: N,
+        dir: PathBuf,
+        stores: Stores,
+        events: EventBus,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            host,
+            engine,
+            containers: Containers::load(runtime, driver, dir, stores, events)?,
+            images: NoImageStore,
+        })
     }
 }
 
@@ -303,6 +333,24 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         self
     }
 
+    /// The bus the API publishes its events on.
+    #[must_use]
+    pub fn events(&self) -> &EventBus {
+        self.containers.events()
+    }
+
+    /// Reconciles the containers with the runtime, e.g. once the VM is up after a start of the
+    /// daemon (see [`Containers::reconcile`]).
+    pub async fn reconcile(&self) -> Result<Reconciled, containers::Error> {
+        self.containers.reconcile().await
+    }
+
+    /// Starts the containers whose restart policy brings them back after a daemon or VM start
+    /// (see [`Containers::start_at_boot`]); call it after [`Self::reconcile`]. Returns their IDs.
+    pub async fn start_at_boot(&self) -> Vec<String> {
+        self.containers.start_at_boot().await
+    }
+
     /// Answers a request.
     pub async fn handle(&self, request: ApiRequest) -> ApiResponse {
         let mut response = self.route(&request).await;
@@ -325,7 +373,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             return error_response(StatusCode::BAD_REQUEST, error.to_string());
         }
         if let Some(route) = images::Route::parse(&request.method, path) {
-            return images::api::handle(&self.images, route, request).await;
+            return images::api::handle(&self.images, route, request, self.events()).await;
         }
         if let Some(route) = volumes::api::Route::parse(&request.method, path) {
             return volumes::api::handle(self.containers.volumes(), route, request).await;
@@ -351,6 +399,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             Endpoint::Ping => return ping(method),
             Endpoint::Version => return json_response(StatusCode::OK, &self.version()),
             Endpoint::Info => return json_response(StatusCode::OK, &self.info(SystemTime::now())),
+            Endpoint::Events => return events::handle(self.events(), &query),
             Endpoint::ContainerCreate => self.create_container(request, &query).await,
             Endpoint::ContainerList => self
                 .containers
@@ -619,7 +668,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             logging_driver: String::new(),
             cgroup_driver: String::new(),
             cgroup_version: String::new(),
-            n_events_listener: 0,
+            n_events_listener: u64::try_from(self.events().subscribers()).unwrap_or(u64::MAX),
             kernel_version: state.kernel_version.clone().unwrap_or_default(),
             operating_system: "Hafen".to_owned(),
             os_version: hafen_core::VERSION.to_owned(),

@@ -15,7 +15,8 @@ clap.workspace = true
 hafen-api.workspace = true
 hafen-api-docker.workspace = true
 hafen-containerd.workspace = true
-hafen-core.workspace = true
+# `state`: the state database.
+hafen-core = { workspace = true, features = ["state"] }
 hafen-fs.workspace = true
 hafen-guest-api = { workspace = true, features = ["client"] }
 hafen-vmm.workspace = true

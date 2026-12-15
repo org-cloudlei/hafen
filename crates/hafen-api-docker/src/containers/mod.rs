@@ -2,10 +2,12 @@
 //! conflicts and their error messages. The processes themselves run in a
 //! [`ContainerRuntime`](runtime::ContainerRuntime).
 //!
-//! State is kept in memory (persistence: #45). Every lifecycle operation on one container holds
-//! its operation lock, so `start`, `stop`, `restart` and `rm` never interleave; `kill` and the
-//! exit monitor do not take it, so a stop waiting for an exit can be cut short and still sees the
-//! exit.
+//! The index is kept in memory and every change is written through to a [`ContainerStore`]
+//! (`hafend`: SQLite), from which the next daemon start loads it again ([`Containers::load`]).
+//! Every lifecycle change is also published as a Docker event on the [`EventBus`]. Every
+//! lifecycle operation on one container holds its operation lock, so `start`, `stop`, `restart`
+//! and `rm` never interleave; `kill` and the exit monitor do not take it, so a stop waiting for
+//! an exit can be cut short and still sees the exit.
 //!
 //! Standard streams ([`stdio`]): every run's output goes to the container's log ([`logs`],
 //! Docker's `json-file` on the host) and to attached clients; `docker exec` instances ([`exec`])
@@ -30,15 +32,17 @@ pub mod security;
 pub mod signal;
 pub mod spec;
 pub mod stdio;
+pub mod store;
 pub mod user;
 mod views;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
+use hafen_core::events::{Event, EventBus, EventType};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
@@ -48,9 +52,10 @@ use self::logs::{Driver, LogConfig};
 use self::network::NetState;
 use self::restart::{ExitInfo, Pending, Policy, RestartManager};
 use self::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Output, ProcessIo, RuntimeError, Stdio,
+    ContainerRuntime, CreateRequest, ExecProcess, Output, ProcessIo, RuntimeError, Stdio, TaskState,
 };
 use self::stdio::{LogState, Streams};
+use self::store::{ContainerStore, MemoryStore, Stores};
 use crate::networks::Networks;
 use crate::networks::driver::{NetworkDriver, NoNetwork};
 use crate::query::{Filters, Query};
@@ -160,7 +165,25 @@ impl Status {
             Self::Dead => "dead",
         }
     }
+
+    /// The status [`as_str`](Self::as_str) names.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        [
+            Self::Created,
+            Self::Running,
+            Self::Restarting,
+            Self::Removing,
+            Self::Exited,
+            Self::Dead,
+        ]
+        .into_iter()
+        .find(|status| status.as_str() == s)
+    }
 }
+
+/// Exit code of a container whose task was lost without an exit status (Moby's).
+const LOST_EXIT_CODE: i64 = 255;
 
 /// The changing part of a container, published to waiters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,8 +382,21 @@ struct Index {
     names: HashMap<String, String>,
 }
 
+/// What [`Containers::reconcile`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    /// Exited tasks of stopped containers that were deleted, so they can start again.
+    pub tasks_deleted: Vec<String>,
+    /// Containers the runtime does not have (its state was reset, e.g. a VM without a data
+    /// disk); they are created again on their next start.
+    pub missing: Vec<String>,
+    /// Containers the runtime has but the daemon does not know (left alone).
+    pub unknown: Vec<String>,
+    /// Containers whose task is alive although the daemon has them stopped (left alone).
+    pub stray_tasks: Vec<String>,
+}
+
 /// All containers of the daemon, and the networks they use.
-#[derive(Debug)]
 pub struct Containers<R, N = NoNetwork> {
     runtime: Arc<R>,
     driver: Arc<N>,
@@ -368,6 +404,8 @@ pub struct Containers<R, N = NoNetwork> {
     /// Serializes the driver's network and sandbox calls, so the guest sees them in order.
     net_ops: tokio::sync::Mutex<()>,
     index: Mutex<Index>,
+    store: Arc<dyn ContainerStore>,
+    events: EventBus,
     /// Exec instances by ID.
     execs: Mutex<HashMap<String, Arc<Exec>>>,
     /// Per-container directories (logs) live in here.
@@ -375,6 +413,16 @@ pub struct Containers<R, N = NoNetwork> {
     volumes: Volumes<R>,
     /// The Mac directories bind mounts may use.
     shares: Mutex<Arc<Shares>>,
+}
+
+impl<R: std::fmt::Debug, N> std::fmt::Debug for Containers<R, N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Containers")
+            .field("runtime", &self.runtime)
+            .field("index", &self.index)
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What [`Containers::attach`] connects.
@@ -408,8 +456,8 @@ pub struct ExecStarted {
 }
 
 impl<R: ContainerRuntime> Containers<R> {
-    /// Containers without networking (an empty network namespace each), whose directories
-    /// (logs) live in `dir`.
+    /// Containers without networking (an empty network namespace each), kept only in memory,
+    /// with their own event bus, whose directories (logs) live in `dir`.
     #[must_use]
     pub fn new(runtime: R, dir: PathBuf) -> Arc<Self> {
         Containers::with_network(runtime, NoNetwork, dir)
@@ -417,21 +465,222 @@ impl<R: ContainerRuntime> Containers<R> {
 }
 
 impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
-    /// Containers on networks that `driver` builds, whose directories (logs) live in `dir`.
+    /// Containers on networks that `driver` builds, kept only in memory, with their own event
+    /// bus, whose directories (logs) live in `dir`.
     #[must_use]
     pub fn with_network(runtime: R, driver: N, dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self::with_index(
+            runtime,
+            driver,
+            dir,
+            (Index::default(), Networks::new()),
+            Arc::new(MemoryStore::default()),
+            EventBus::new(),
+        ))
+    }
+
+    fn with_index(
+        runtime: R,
+        driver: N,
+        dir: PathBuf,
+        (index, networks): (Index, Networks),
+        store: Arc<dyn ContainerStore>,
+        events: EventBus,
+    ) -> Self {
         let runtime = Arc::new(runtime);
-        Arc::new(Self {
-            volumes: Volumes::new(Arc::clone(&runtime)),
+        let volumes = Volumes::new(Arc::clone(&runtime));
+        for container in index.by_id.values() {
+            volumes.adopt(container.id(), &container.record.mounts);
+        }
+        Self {
+            volumes,
             runtime,
             driver: Arc::new(driver),
-            networks: Networks::new(),
+            networks,
             net_ops: tokio::sync::Mutex::new(()),
-            index: Mutex::new(Index::default()),
+            index: Mutex::new(index),
+            store,
+            events,
             execs: Mutex::new(HashMap::new()),
             dir,
             shares: Mutex::new(Arc::new(Shares::default())),
-        })
+        }
+    }
+
+    /// The containers and networks in `stores`, kept there, with events published on `events`;
+    /// new containers' directories (logs) go to `dir`, their networks are built by `driver`.
+    ///
+    /// The runtime cannot have kept a task across a restart of the daemon (the VM stops with
+    /// it), so containers stored as running (or waiting to restart) are loaded as exited (`255`,
+    /// as Moby reports a lost task), and those stored while being removed as dead. Rows that
+    /// cannot be read are logged and skipped. [`Self::start_at_boot`] starts the ones whose
+    /// restart policy asks for it once the runtime is up.
+    pub fn load(
+        runtime: R,
+        driver: N,
+        dir: PathBuf,
+        stores: Stores,
+        events: EventBus,
+    ) -> Result<Arc<Self>, String> {
+        let networks = Networks::load(stores.networks)?;
+        let store = stores.containers;
+        let mut index = Index::default();
+        let now = SystemTime::now();
+        for row in store.load()? {
+            let (record, mut state, net) = match store::from_row(&row) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    tracing::error!(container = %row.id, %error, "skipping a stored container");
+                    continue;
+                }
+            };
+            let lost = match state.status {
+                Status::Running | Status::Restarting => {
+                    state.status = Status::Exited;
+                    state.exit_code = LOST_EXIT_CODE;
+                    state.finished_at = Some(now);
+                    true
+                }
+                Status::Removing => {
+                    state.status = Status::Dead;
+                    "the daemon stopped while removing the container".clone_into(&mut state.error);
+                    true
+                }
+                Status::Created | Status::Exited | Status::Dead => false,
+            };
+            state.pid = 0;
+            if lost {
+                tracing::info!(container = %record.id, status = state.status.as_str(), "the container's task was lost with the daemon");
+                if let Err(error) = store::state_document(&state, &net)
+                    .and_then(|document| store.put_state(&record.id, &document))
+                {
+                    tracing::warn!(container = %record.id, %error, "could not store the state");
+                }
+            }
+            let streams = Streams::new(
+                record
+                    .log_path
+                    .clone()
+                    .map(|path| (path, record.log_config)),
+            );
+            index.names.insert(record.name.clone(), record.id.clone());
+            index.by_id.insert(
+                record.id.clone(),
+                Arc::new(Container {
+                    record,
+                    state: watch::Sender::new(state),
+                    ops: tokio::sync::Mutex::new(()),
+                    streams,
+                    net: Mutex::new(net),
+                }),
+            );
+        }
+        tracing::info!(
+            containers = index.by_id.len(),
+            "loaded the stored containers"
+        );
+        Ok(Arc::new(Self::with_index(
+            runtime,
+            driver,
+            dir,
+            (index, networks),
+            store,
+            events,
+        )))
+    }
+
+    /// The event bus the containers publish on.
+    #[must_use]
+    pub fn events(&self) -> &EventBus {
+        &self.events
+    }
+
+    /// Writes a container's current state to the store.
+    fn persist(&self, container: &Container) {
+        let state = container.state();
+        if state.removed {
+            return;
+        }
+        if let Err(error) = store::state_document(&state, &container.net_state())
+            .and_then(|document| self.store.put_state(container.id(), &document))
+        {
+            tracing::warn!(container = %container.id(), %error, "could not store the state");
+        }
+    }
+
+    /// Changes a container's state, tells waiters and stores it.
+    fn update_state(&self, container: &Container, change: impl FnOnce(&mut State)) {
+        container.state.send_modify(change);
+        self.persist(container);
+    }
+
+    /// Publishes a container event: `name`, `image` and the container's labels as attributes
+    /// (as Moby does), plus `extra`.
+    fn emit(&self, record: &Record, action: &str, extra: &[(&str, String)]) {
+        let mut attributes: BTreeMap<String, String> = record.config.labels.clone();
+        attributes.insert("image".to_owned(), record.config.image.clone());
+        attributes.insert(
+            "name".to_owned(),
+            record.name.trim_start_matches('/').to_owned(),
+        );
+        for (key, value) in extra {
+            attributes.insert((*key).to_owned(), value.clone());
+        }
+        self.events.publish(Event::now(
+            EventType::Container,
+            action,
+            record.id.clone(),
+            attributes,
+        ));
+    }
+
+    /// Brings the runtime in line with the containers after it (re)started, e.g. once the VM
+    /// is up: deletes exited tasks of stopped containers (so they can start again) and reports
+    /// what does not match. Deletes no container: unknown ones in the runtime are only logged.
+    pub async fn reconcile(&self) -> Result<Reconciled, Error> {
+        let listed = self.runtime.list().await?;
+        let mut report = Reconciled::default();
+        let in_runtime: HashSet<&str> = listed.iter().map(|c| c.id.as_str()).collect();
+        for container in self.all() {
+            if !in_runtime.contains(container.id()) {
+                report.missing.push(container.id().to_owned());
+            }
+        }
+        for listed in &listed {
+            let Ok(container) = self.get_by_id(&listed.id) else {
+                tracing::warn!(container = %listed.id, "the runtime has a container the daemon does not know; leaving it");
+                report.unknown.push(listed.id.clone());
+                continue;
+            };
+            let _ops = container.ops.lock().await;
+            if container.state().running() {
+                // Its monitor owns the task.
+                continue;
+            }
+            match listed.task {
+                None => {}
+                Some(TaskState::Alive) => {
+                    tracing::warn!(container = %listed.id, "a stopped container has a live task; leaving it");
+                    report.stray_tasks.push(listed.id.clone());
+                }
+                Some(TaskState::Exited { .. }) => {
+                    match self.runtime.delete_task(&listed.id).await {
+                        Ok(()) | Err(RuntimeError::NotFound(_)) => {
+                            report.tasks_deleted.push(listed.id.clone());
+                        }
+                        Err(error) => {
+                            tracing::warn!(container = %listed.id, %error, "could not delete an exited task");
+                        }
+                    }
+                }
+            }
+        }
+        for id in &report.missing {
+            tracing::info!(container = %id, "not in the runtime; it is created again on its next start");
+        }
+        report.missing.sort();
+        report.unknown.sort();
+        Ok(report)
     }
 
     /// Puts the per-container directories into `dir` from now on.
@@ -535,6 +784,14 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         self.index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get_by_id(&self, id: &str) -> Result<Arc<Container>, Error> {
+        self.index()
+            .by_id
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::NoSuchContainer(id.to_owned()))
     }
 
     /// Finds a container as Moby does: full ID, then name (with or without `/`), then a unique
@@ -718,19 +975,32 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let streams = Streams::new(log_path.clone().map(|path| (path, log_config)));
 
         let state = State::new(host_config.restart_policy.clone());
+        let record = Record {
+            id: id.clone(),
+            name,
+            created: SystemTime::now(),
+            command,
+            config,
+            host_config,
+            image_id: image.id,
+            log_config,
+            log_path,
+            mounts,
+        };
+        self.register(record, state, net, streams);
+        Ok((id, warnings))
+    }
+
+    /// Adds a new container: stores it, publishes `create` and indexes it (its name is
+    /// reserved already).
+    fn register(&self, record: Record, state: State, net: NetState, streams: Arc<Streams>) {
+        let id = record.id.clone();
+        if let Err(error) = store::row(&record, &state, &net).and_then(|row| self.store.put(&row)) {
+            tracing::warn!(container = %id, %error, "could not store the container");
+        }
+        self.emit(&record, "create", &[]);
         let container = Arc::new(Container {
-            record: Record {
-                id: id.clone(),
-                name,
-                created: SystemTime::now(),
-                command,
-                config,
-                host_config,
-                image_id: image.id,
-                log_config,
-                log_path,
-                mounts,
-            },
+            record,
             state: watch::Sender::new(state),
             ops: tokio::sync::Mutex::new(()),
             streams,
@@ -738,7 +1008,38 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         });
         self.index().by_id.insert(id.clone(), container);
         tracing::info!(container = %id, "created");
-        Ok((id, warnings))
+    }
+
+    /// Creates the container in the runtime again from its record, after the runtime lost it
+    /// (e.g. the VM's containerd state was reset). Needs its image. Seccomp rules are checked
+    /// against the pinned guest kernel.
+    async fn recreate(&self, container: &Container) -> Result<(), Error> {
+        let record = &container.record;
+        let image = self
+            .runtime
+            .image(&record.image_id)
+            .await?
+            .ok_or_else(|| Error::NoSuchImage(familiar_reference(&record.config.image)))?;
+        tracing::info!(container = %record.id, "creating the container in the runtime again");
+        let mut spec = self.spec(
+            &record.id,
+            &record.config,
+            &record.host_config,
+            &record.command,
+            None,
+            &container.net_state(),
+        )?;
+        mounts::apply(&mut spec, &record.mounts);
+        self.runtime
+            .create(CreateRequest {
+                id: record.id.clone(),
+                image_reference: record.config.image.clone(),
+                image,
+                spec,
+                labels: record.config.labels.clone(),
+            })
+            .await?;
+        Ok(())
     }
 
     /// `POST /containers/{id}/start`.
@@ -803,11 +1104,18 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         container: &Container,
         user: Option<&str>,
     ) -> Result<user::ProcessUser, String> {
-        let files = self
-            .runtime
-            .read_files(container.id(), &["/etc/passwd", "/etc/group"])
-            .await
-            .map_err(|error| format!("cannot read the container's users: {error}"))?;
+        const USER_FILES: &[&str] = &["/etc/passwd", "/etc/group"];
+        let files = match self.runtime.read_files(container.id(), USER_FILES).await {
+            // The runtime lost the container: create it again from the record.
+            Err(RuntimeError::NotFound(_)) => {
+                self.recreate(container)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                self.runtime.read_files(container.id(), USER_FILES).await
+            }
+            other => other,
+        }
+        .map_err(|error| format!("cannot read the container's users: {error}"))?;
         let text = |index: usize| {
             files
                 .get(index)
@@ -857,7 +1165,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         match started {
             Ok(runtime::Started { pid, io }) => {
                 let drained = container.streams.begin(io);
-                container.state.send_modify(|state| {
+                self.update_state(container, |state| {
                     state.status = Status::Running;
                     state.pid = pid;
                     state.exit_code = 0;
@@ -867,6 +1175,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     state.started = Some(tokio::time::Instant::now());
                 });
                 tracing::info!(container = %container.id(), pid, "started");
+                self.emit(&container.record, "start", &[]);
                 tokio::spawn(Arc::clone(self).monitor(Arc::clone(container), drained));
                 if config.tty
                     && let Some([height, width]) = spec::console_size(&container.record.host_config)
@@ -882,7 +1191,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             Err(message) => {
                 // Moby's exit codes for a process that could not be started.
                 let code = start_failure_code(&message, 128);
-                container.state.send_modify(|state| {
+                self.update_state(container, |state| {
                     state.exit_code = code;
                     state.error.clone_from(&message);
                 });
@@ -915,7 +1224,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         }
         self.teardown_network(&container).await;
         let mut pending = None;
-        container.state.send_modify(|state| {
+        self.update_state(&container, |state| {
             state.pid = 0;
             state.exits += 1;
             match &exit {
@@ -931,7 +1240,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 Err(error) => {
                     // The task is gone without an exit status (e.g. the VM stopped). No restart
                     // now: the runtime is likely gone too; `start_at_boot` brings it back.
-                    state.exit_code = 255;
+                    state.exit_code = LOST_EXIT_CODE;
                     state.error = error.to_string();
                     state.finished_at = Some(SystemTime::now());
                 }
@@ -943,8 +1252,31 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 state.status = Status::Exited;
             }
         });
-        let code = container.state.borrow().exit_code;
+        let (code, oom_killed, started_at, finished_at) = {
+            let state = container.state.borrow();
+            (
+                state.exit_code,
+                state.oom_killed,
+                state.started_at,
+                state.finished_at,
+            )
+        };
         tracing::info!(container = %id, code, "exited");
+        if oom_killed {
+            self.emit(&container.record, "oom", &[]);
+        }
+        let ran = finished_at
+            .zip(started_at)
+            .and_then(|(finished, started)| finished.duration_since(started).ok())
+            .unwrap_or_default();
+        self.emit(
+            &container.record,
+            "die",
+            &[
+                ("exitCode", code.to_string()),
+                ("execDuration", ran.as_secs().to_string()),
+            ],
+        );
         if let Some(pending) = pending {
             Arc::clone(&self).restart_after(container, pending).await;
             return;
@@ -1004,7 +1336,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         if let Err(error) = self.start_locked(container).await {
             // As in Moby, a failed restart ends the restarts.
             tracing::warn!(container = %id, %error, "restart failed");
-            container.state.send_modify(|state| {
+            self.update_state(container, |state| {
                 if state.status == Status::Restarting {
                     state.status = Status::Exited;
                 }
@@ -1053,19 +1385,23 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
 
         // No restart after this stop; a pending one is cancelled, which ends the stop already.
         container.stopped_by_hand(true);
+        self.persist(container);
         if exited(&container.state()) {
+            self.emit(&container.record, "stop", &[]);
             return Ok(());
         }
 
         if signal != signal::SIGKILL {
             self.signal(container, signal).await?;
             if container.wait_until(grace, exited).await {
+                self.emit(&container.record, "stop", &[]);
                 return Ok(());
             }
             tracing::info!(container = %container.id(), timeout, "did not stop in time; killing");
         }
         self.signal(container, signal::SIGKILL).await?;
         if container.wait_until(Some(KILL_TIMEOUT), exited).await {
+            self.emit(&container.record, "stop", &[]);
             Ok(())
         } else {
             Err(Error::Internal(format!(
@@ -1079,9 +1415,17 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     /// Sends `signal`; a task that is gone already is no error (its exit is on the way).
     async fn signal(&self, container: &Container, signal: i32) -> Result<(), Error> {
         match self.runtime.kill(container.id(), signal).await {
-            Ok(()) | Err(RuntimeError::NotFound(_)) => Ok(()),
+            Ok(()) => {
+                self.emit_kill(&container.record, signal);
+                Ok(())
+            }
+            Err(RuntimeError::NotFound(_)) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn emit_kill(&self, record: &Record, signal: i32) {
+        self.emit(record, "kill", &[("signal", signal.to_string())]);
     }
 
     /// `POST /containers/{id}/kill`. For `SIGKILL`, returns once the container has exited.
@@ -1112,12 +1456,13 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         container.stopped_by_hand(
             signal == signal::SIGKILL || stop_signal.is_none_or(|stop| stop == signal),
         );
+        self.persist(&container);
         if state.status == Status::Restarting {
             // No process to signal.
             return Ok(());
         }
         match self.runtime.kill(container.id(), signal).await {
-            Ok(()) => {}
+            Ok(()) => self.emit_kill(&container.record, signal),
             Err(RuntimeError::NotFound(_)) => return Err(not_running()),
             Err(error) => return Err(error.into()),
         }
@@ -1152,7 +1497,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             self.stop_locked(&container, timeout, signal).await?;
         }
         container.reset_restarts();
-        self.start_locked(&container).await
+        self.start_locked(&container).await?;
+        self.emit(&container.record, "restart", &[]);
+        Ok(())
     }
 
     /// `DELETE /containers/{id}`; `force` kills a running container first, `remove_volumes`
@@ -1183,6 +1530,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 )));
             }
             container.stopped_by_hand(true);
+            self.persist(&container);
             if container.state().running() {
                 self.signal(&container, signal::SIGKILL).await?;
             }
@@ -1204,13 +1552,11 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         container: &Container,
         remove_volumes: bool,
     ) -> Result<(), Error> {
-        container
-            .state
-            .send_modify(|state| state.status = Status::Removing);
+        self.update_state(container, |state| state.status = Status::Removing);
         match self.runtime.remove(container.id()).await {
             Ok(()) | Err(RuntimeError::NotFound(_)) => {}
             Err(error) => {
-                container.state.send_modify(|state| {
+                self.update_state(container, |state| {
                     state.status = Status::Dead;
                     state.error = error.to_string();
                 });
@@ -1231,7 +1577,11 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         self.volumes
             .detach(container.id(), &container.record.mounts, remove_volumes)
             .await;
+        if let Err(error) = self.store.remove(container.id()) {
+            tracing::warn!(container = %container.id(), %error, "could not delete the stored container");
+        }
         container.state.send_modify(|state| state.removed = true);
+        self.emit(&container.record, "destroy", &[]);
         tracing::info!(container = %container.id(), "removed");
         Ok(())
     }
@@ -1265,9 +1615,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             ));
         }
         tracing::info!(container = %container.id(), policy = %policy.name, "restart policy updated");
-        container
-            .state
-            .send_modify(|state| state.restart_policy = policy);
+        self.update_state(&container, |state| state.restart_policy = policy);
+        self.emit(&container.record, "update", &[]);
         Ok(Vec::new())
     }
 
@@ -1499,6 +1848,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             detach_keys,
             state: watch::Sender::new(ExecState::default()),
         });
+        self.emit_exec(&exec, "exec_create", &[]);
         self.execs().insert(id.clone(), exec);
         Ok(id)
     }
@@ -1533,6 +1883,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     state.pid = started.pid;
                 });
                 tracing::info!(container = %exec.container_id, exec = %exec.id, pid = started.pid, "exec started");
+                self.emit_exec(exec, "exec_start", &[]);
                 tokio::spawn(Arc::clone(self).exec_monitor(Arc::clone(exec)));
                 if exec.config.tty
                     && let Some([height, width]) = console_size
@@ -1605,6 +1956,24 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             state.exit_code = Some(code);
         });
         tracing::info!(exec = %exec.id, code, "exec exited");
+        self.emit_exec(&exec, "exec_die", &[("exitCode", code.to_string())]);
+    }
+
+    /// Publishes an exec event of the container as Moby does: `exec_create` and `exec_start`
+    /// carry the command in the action (`exec_start: sh -c date`), all carry `execID`.
+    fn emit_exec(&self, exec: &Exec, action: &str, extra: &[(&str, String)]) {
+        let Ok(container) = self.get_by_id(&exec.container_id) else {
+            return;
+        };
+        let action = if action == "exec_die" {
+            action.to_owned()
+        } else {
+            let command = exec.config.cmd.as_deref().unwrap_or_default().join(" ");
+            format!("{action}: {command}")
+        };
+        let mut attributes = vec![("execID", exec.id.clone())];
+        attributes.extend(extra.iter().cloned());
+        self.emit(&container.record, &action, &attributes);
     }
 
     /// `POST /exec/{id}/resize`.
@@ -1667,5 +2036,7 @@ fn familiar_reference(reference: &str) -> String {
     }
 }
 
+#[cfg(test)]
+mod state_tests;
 #[cfg(test)]
 mod tests;

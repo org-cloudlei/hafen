@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use hafen_api::v1::event_service_client::EventServiceClient;
 use hafen_api::v1::system_service_client::SystemServiceClient;
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
@@ -52,5 +53,11 @@ impl Client {
     #[must_use]
     pub fn system(&self) -> SystemServiceClient<Channel> {
         SystemServiceClient::new(self.channel.clone())
+    }
+
+    /// Client for `hafen.v1.EventService` (the event stream).
+    #[must_use]
+    pub fn events(&self) -> EventServiceClient<Channel> {
+        EventServiceClient::new(self.channel.clone())
     }
 }

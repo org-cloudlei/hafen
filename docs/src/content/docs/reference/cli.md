@@ -25,6 +25,7 @@ Until there is a release, run the CLI from a source checkout with
 | `HAFEN_DOCKER_SOCKET` | Path of the daemon's Docker Engine API socket (read by `hafend`). Default: `~/.hafen/run/docker.sock`. |
 | `HAFEN_DATA_DISK` | The data disk file (read by `hafend` and `hafen doctor`). Default: `~/.hafen/vm/data.img`, see [Storage](../storage/). |
 | `HAFEN_DATA_SIZE` | Size of the data disk (read by `hafend`). Default: `64G`. |
+| `HAFEN_STATE` | Path of the daemon's state database (read by `hafend`; SQLite, with `-wal` and `-shm` files next to it). Default: `~/.hafen/state/hafen.db`. |
 | `HAFEN_LOG` | Log filter, for example `HAFEN_LOG=debug`. |
 
 ## Docker Engine API
@@ -54,6 +55,8 @@ Maximum supported API version is 1.51"}`).
 | `GET /images/get`, `GET /images/{name}/get` | `docker save`: an OCI image layout with Docker's `manifest.json`, as Docker's containerd image store writes it, so both Docker and Hafen load it. Images are saved for `linux/arm64`; an image saved by ID has no name in the archive. |
 | `GET /images/json`, `GET /images/{name}/json` | `docker images`, `docker image inspect`; the image ID is the digest of the image's index or manifest, as with Docker's containerd image store. Sizes follow that store too: `docker images` shows the content (compressed layers) plus the unpacked layers, `docker image inspect` the content. |
 | `POST /images/{name}/tag`, `DELETE /images/{name}` | `docker tag`, `docker rmi`, with Docker's conflicts (an image with several names, or one a container uses). |
+| `/containers/…` | `docker create`, `start`, `stop`, `kill`, `restart`, `wait`, `inspect`, `ps`, `rm`. Containers are kept in `hafend`'s state database and survive a restart of the daemon; a container that was running when the daemon stopped is listed as exited (`255`, or the exit code of its orderly stop). |
+| `GET /events` | `docker events`: container events (`create`, `start`, `kill`, `die`, `oom`, `stop`, `restart`, `destroy`) and image events (`pull`, `load`, `tag`, `untag`, `delete`), with `--since`, `--until` and the filters `type`, `event`, `container`, `image`, `label` and `scope`. The daemon keeps the last 256 events for `--since`; events are not kept across restarts. |
 | Everything else | Not yet: `404` with `{"message": "page not found"}`. |
 
 `hafend` reaches registries over HTTPS. For a registry that only speaks HTTP, start it with

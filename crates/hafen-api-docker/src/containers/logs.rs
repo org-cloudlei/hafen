@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hyper::body::Bytes;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::runtime::{Output, OutputStream};
@@ -41,7 +41,7 @@ const MAX_MESSAGE: usize = 16 << 10;
 const READ_LEN: usize = 64 << 10;
 
 /// Which logging driver a container uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Driver {
     /// `json-file` (also used for `local` and drivers Hafen does not have).
     JsonFile,
@@ -50,7 +50,7 @@ pub enum Driver {
 }
 
 /// A container's `HostConfig.LogConfig`, as far as Hafen acts on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogConfig {
     pub driver: Driver,
     /// `max-size`: rotate once the file reached this many bytes. `None`: never.

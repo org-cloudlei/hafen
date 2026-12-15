@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::runtime::{
     ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, ImageConfig, Output, OutputStream,
-    ProcessIo, RuntimeError, Started, Stdio,
+    ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
 };
 use super::signal::SIGKILL;
 use super::user::ProcessUser;
@@ -151,6 +151,21 @@ impl FakeRuntime {
     /// The copy-ups that copied: `(container, path, target)`.
     pub(crate) fn copied(&self) -> Vec<(String, String, String)> {
         self.inner().copied.clone()
+    }
+
+    /// Adds a container the daemon did not create, with an exited task if `exit` is given.
+    pub(crate) fn adopt(&self, request: CreateRequest, exit: Option<i64>) {
+        let mut inner = self.inner();
+        if let Some(code) = exit {
+            let mut task = Task {
+                exit: Arc::new(watch::Sender::new(None)),
+                ignores_term: false,
+                output: None,
+            };
+            finish(&mut task, code);
+            inner.tasks.insert(request.id.clone(), task);
+        }
+        inner.created.insert(request.id.clone(), request);
     }
 
     /// Ends the process of `id` with `code`, as if it exited on its own.
@@ -519,6 +534,26 @@ impl ContainerRuntime for FakeRuntime {
 
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(self.remove_now(id))
+    }
+
+    fn list(&self) -> impl Future<Output = Result<Vec<RuntimeContainer>, RuntimeError>> + Send {
+        let inner = self.inner();
+        let mut listed: Vec<RuntimeContainer> = inner
+            .created
+            .keys()
+            .map(|id| RuntimeContainer {
+                id: id.clone(),
+                task: inner.tasks.get(id).map(|task| match *task.exit.borrow() {
+                    None => TaskState::Alive,
+                    Some(exit) => TaskState::Exited {
+                        code: exit.code,
+                        at: exit.at,
+                    },
+                }),
+            })
+            .collect();
+        listed.sort_by(|a, b| a.id.cmp(&b.id));
+        std::future::ready(Ok(listed))
     }
 }
 

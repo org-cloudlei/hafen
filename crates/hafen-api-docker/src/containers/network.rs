@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::config::{Config, HostConfig};
@@ -29,7 +30,7 @@ const FALLBACK_NAMESERVERS: [&str; 2] = ["8.8.8.8", "8.8.4.4"];
 pub(crate) const EMBEDDED_DNS: &str = "127.0.0.11";
 
 /// How a container is networked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Mode {
     /// Its own network namespace on bridge networks (`bridge`, user networks; `none` has
     /// none).
@@ -43,7 +44,7 @@ pub(crate) enum Mode {
 }
 
 /// A network the container is connected to, with the client's endpoint settings.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Attachment {
     pub network_id: String,
     pub network_name: String,
@@ -676,6 +677,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             next.active = Some(active);
         }
         *container.net_mut() = next;
+        self.persist(&container);
         tracing::info!(container = %container.id(), network = %network.name, "connected");
         Ok(())
     }
@@ -719,6 +721,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             next.active = Some(active);
         }
         *container.net_mut() = next;
+        self.persist(&container);
         tracing::info!(container = %container.id(), network = %network.name, "disconnected");
         Ok(())
     }

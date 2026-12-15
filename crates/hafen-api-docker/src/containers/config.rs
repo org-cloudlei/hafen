@@ -251,7 +251,7 @@ impl HostConfig {
 }
 
 /// The process a container runs: `Path` and `Args` in inspect.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
     pub path: String,
     pub args: Vec<String>,

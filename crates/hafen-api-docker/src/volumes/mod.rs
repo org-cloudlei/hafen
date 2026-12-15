@@ -4,7 +4,7 @@
 //! ([`host`]), volumes and tmpfs.
 //!
 //! The volumes themselves live in the guest ([`VolumeRuntime`]); which container uses which
-//! volume is kept in memory, like the containers (persistence: #45).
+//! volume is kept in memory and rebuilt from the stored containers' mounts at every start.
 
 pub mod api;
 pub mod host;
@@ -543,6 +543,16 @@ impl<R: VolumeRuntime> Volumes<R> {
             }
         }
         Ok(())
+    }
+
+    /// Container `id`, loaded from the state database, uses the volumes of its `points` again.
+    pub(crate) fn adopt(&self, id: &str, points: &[MountPoint]) {
+        let mut refs = self.refs();
+        for point in points.iter().filter(|p| p.kind == MountType::Volume) {
+            refs.entry(point.name.clone())
+                .or_default()
+                .insert(id.to_owned());
+        }
     }
 
     /// Container `id` no longer uses its volumes (it was removed). With `remove_anonymous`

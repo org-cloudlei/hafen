@@ -1,0 +1,45 @@
+// Hafen gRPC API, version 1: the daemon's event stream.
+// Rules: additive changes only within v1, field numbers are never reused,
+// breaking changes only in a new package (v2).
+syntax = "proto3";
+
+package hafen.v1;
+
+service EventService {
+  // Streams the daemon's events, the same ones Docker's `GET /events` reports: first the recent
+  // events within the window (only if `since_unix_nano` or `until_unix_nano` is set; the daemon
+  // keeps the last 256), then new events as they happen. The stream ends at `until_unix_nano`, or
+  // when the client cancels it. A client that reads too slowly misses events.
+  rpc Subscribe(SubscribeEventsRequest) returns (stream Event);
+}
+
+message SubscribeEventsRequest {
+  // Replay recent events from this time on (nanoseconds since the Unix epoch); 0: no replay.
+  int64 since_unix_nano = 1;
+  // End the stream at this time (nanoseconds since the Unix epoch); 0: never.
+  int64 until_unix_nano = 2;
+  // Docker's event filters (`type`, `event`, `container`, `image`, `label`, ...): filters with the
+  // same key are alternatives, different keys must all match (`label`: all must match).
+  repeated EventFilter filters = 3;
+}
+
+message EventFilter {
+  string key = 1;
+  string value = 2;
+}
+
+// One event (Docker's `events.Message`).
+message Event {
+  // What it is about: "container", "image", "network", "volume" or "daemon".
+  string type = 1;
+  // What happened: "create", "start", "die", "destroy", "pull", "tag", ...
+  string action = 2;
+  // The object: a container or image ID, or an image reference for "pull".
+  string actor_id = 3;
+  // "name", "image", labels, "exitCode", "signal", ...
+  map<string, string> attributes = 4;
+  // "local".
+  string scope = 5;
+  // When it happened, in nanoseconds since the Unix epoch.
+  int64 time_unix_nano = 6;
+}
