@@ -112,6 +112,9 @@ log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
 mkdir -p "$HOME/.hafen/bench"
 root=$(mktemp -d "$HOME/.hafen/bench/npm.XXXXXX")
 run=$(mktemp -d /tmp/hafen-npm.XXXXXX) # sockets: 104-byte limit
+# DOCKER_CONTEXT takes precedence over DOCKER_HOST, even during cleanup.
+unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_API_VERSION
+export DOCKER_CONFIG=$run/docker-config
 export DOCKER_HOST=unix://$run/docker.sock
 volume=hafen-bench-npm-cache
 container=hafen-bench-npm
@@ -129,6 +132,7 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+mkdir -p "$DOCKER_CONFIG"
 
 # 1. Input trees.
 for side in native share share/vol; do

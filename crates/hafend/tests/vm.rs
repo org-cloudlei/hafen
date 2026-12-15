@@ -741,13 +741,16 @@ fn a_share_below_users_is_mounted_and_bind_mountable() {
     const IMAGE: &str = "hafen.test/selftest:1";
     let cli = hafen_cli();
     let pid = std::process::id();
-    let scratch = Scratch(env::temp_dir().join(format!("hafend-subshare-{pid}")));
-    fs::create_dir_all(&scratch.0).expect("create scratch dir");
+    let path = env::temp_dir().join(format!("hafend-subshare-{pid}"));
+    fs::create_dir(&path).expect("create a fresh scratch directory");
+    let scratch = Scratch(path);
     let hafend = signed_hafend(&scratch.0);
     // Below $HOME, so below /Users on macOS (the temporary directory is in /var/folders).
     let home = PathBuf::from(env::var_os("HOME").expect("HOME"));
-    let share = Scratch(home.join(format!(".hafen/test/share-{pid}")));
-    fs::create_dir_all(share.0.join("app")).expect("create the shared directory");
+    let path = home.join(format!(".hafen-test-share-{pid}"));
+    fs::create_dir(&path).expect("create a fresh share below the home directory");
+    let share = Scratch(path);
+    fs::create_dir(share.0.join("app")).expect("create the shared directory");
     let share_path = fs::canonicalize(&share.0).expect("canonical share path");
     fs::write(share_path.join("app/hello"), "from the Mac\n").expect("write host file");
     let share_arg = share_path.to_str().expect("UTF-8 share path");

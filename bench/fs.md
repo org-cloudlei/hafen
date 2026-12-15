@@ -136,7 +136,7 @@ The ratio moves with the Mac's load, because the container side waits on Apple's
 much more than native npm waits on APFS: in the earlier runs of the same day it was 3.29×
 (load ≈ 17, interleaved A/B below), 4.6–5.7× (load 20–35) and 3.2–5.5× (load 8–15, the vCPU
 runs). The bind mount side spread from 5.5 to 11.2 s in this run, native from 1.2 to 2.8 s. A
-measurement on a quiet Mac is still to do; it will be lower than 5×, but no run came near 1.5×.
+measurement on a quiet Mac remains open. None of these runs achieved 1.5×.
 
 **The workaround** (`-v "$PWD:/app" -v modules:/app/node_modules`) puts `node_modules` on the
 VM's disk instead of the Mac: 1.41× native here (2.0–2.7 s), with the project files still on the
