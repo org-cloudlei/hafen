@@ -75,6 +75,13 @@ impl Streams {
         self.stdin.send_replace(None);
     }
 
+    /// Ends every attachment waiting for a run that failed to start, as Moby resets a
+    /// container's streams then. Only while no run is connected.
+    pub fn abort(&self) {
+        self.stdin.send_replace(None);
+        lock(&self.attached).clear();
+    }
+
     /// For `--follow`: changes whenever something was logged or the run ended.
     pub fn log_state(&self) -> watch::Receiver<LogState> {
         self.log_state.subscribe()

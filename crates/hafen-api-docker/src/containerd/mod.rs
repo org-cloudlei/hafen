@@ -364,7 +364,7 @@ impl<G: Guest> ContainerdRuntime<G> {
                 ..CreateTaskRequest::default()
             })
             .await
-            .map_err(|status| convert(&status))?;
+            .map_err(|status| process_error(&status))?;
         match self
             .containerd
             .tasks()
@@ -381,7 +381,7 @@ impl<G: Guest> ContainerdRuntime<G> {
             Err(status) => {
                 // Leave no task behind, so the container can be started again.
                 let _ = self.delete_task_inner(id).await;
-                Err(convert(&status))
+                Err(process_error(&status))
             }
         }
     }
@@ -435,7 +435,7 @@ impl<G: Guest> ContainerdRuntime<G> {
                 exec_id: exec_id.to_owned(),
             })
             .await
-            .map_err(|status| convert(&status))?;
+            .map_err(|status| process_error(&status))?;
         match self
             .containerd
             .tasks()
@@ -451,7 +451,7 @@ impl<G: Guest> ContainerdRuntime<G> {
             }),
             Err(status) => {
                 let _ = self.delete_process(id, exec_id).await;
-                Err(convert(&status))
+                Err(process_error(&status))
             }
         }
     }
@@ -566,6 +566,48 @@ fn convert(status: &Status) -> RuntimeError {
     } else {
         RuntimeError::Failed(message)
     }
+}
+
+/// [`convert`] for creating or starting a process: youki's texts for an executable it cannot
+/// run are replaced with runc's, which clients match to pick the exit code (the Docker CLI's
+/// `docker run` exits with 127 for "executable file not found" or "no such file or directory",
+/// 126 for "permission denied").
+fn process_error(status: &Status) -> RuntimeError {
+    match convert(status) {
+        RuntimeError::NotFound(message) => RuntimeError::NotFound(runc_wording(&message)),
+        RuntimeError::Failed(message) => RuntimeError::Failed(runc_wording(&message)),
+    }
+}
+
+/// Replaces youki's validation error for the process's executable (`executable 'x' not found
+/// in $PATH`, `executable 'x' at path '"/p"' does not have correct permissions`) with runc's.
+fn runc_wording(message: &str) -> String {
+    const START: &str = "executable '";
+    const NOT_FOUND: &str = "' not found in $PATH";
+    const AT_PATH: &str = "' at path '";
+    const NO_PERMISSION: &str = "' does not have correct permissions";
+    let Some(start) = message.find(START) else {
+        return message.to_owned();
+    };
+    let rest = &message[start + START.len()..];
+    let (end, runc) = if let Some(at) = rest.find(NOT_FOUND) {
+        let name = &rest[..at];
+        let runc = if name.contains('/') {
+            format!("exec: \"{name}\": stat {name}: no such file or directory")
+        } else {
+            format!("exec: \"{name}\": executable file not found in $PATH")
+        };
+        (at + NOT_FOUND.len(), runc)
+    } else if let Some(at) = rest.find(AT_PATH)
+        && let Some(end) = rest[at..].find(NO_PERMISSION)
+    {
+        let name = &rest[..at];
+        let runc = format!("exec: \"{name}\": permission denied");
+        (at + end + NO_PERMISSION.len(), runc)
+    } else {
+        return message.to_owned();
+    };
+    format!("{}{runc}{}", &message[..start], &rest[end..])
 }
 
 fn failed(status: &Status) -> RuntimeError {
@@ -823,6 +865,39 @@ mod tests {
         let spec = with_user(spec, &user(&[]));
         assert_eq!(spec["process"]["user"], json!({"uid": 1000, "gid": 100}));
         assert_eq!(spec["process"]["env"], json!(["HOME=/data"]));
+    }
+
+    #[test]
+    fn youki_executable_errors_read_like_runc() {
+        let prefix = "failed to create shim task: OCI runtime create failed: error in executing \
+                      command: failed to create container: exec process failed with error ";
+        let cases = [
+            (
+                "executable 'commandNotFound' not found in $PATH",
+                "exec: \"commandNotFound\": executable file not found in $PATH",
+            ),
+            (
+                "executable '/bin/foo' not found in $PATH",
+                "exec: \"/bin/foo\": stat /bin/foo: no such file or directory",
+            ),
+            (
+                "executable '/etc' at path '\"/etc\"' does not have correct permissions",
+                "exec: \"/etc\": permission denied",
+            ),
+        ];
+        for (youki, runc) in cases {
+            assert_eq!(
+                runc_wording(&format!("{prefix}{youki}: unknown")),
+                format!("{prefix}{runc}: unknown")
+            );
+        }
+        for other in [
+            "failed to check permissions for executable 'x' at path '\"/x\"' : I/O error",
+            "PATH environment variable is not set",
+            "exec: \"x\": executable file not found in $PATH",
+        ] {
+            assert_eq!(runc_wording(other), other);
+        }
     }
 
     #[test]

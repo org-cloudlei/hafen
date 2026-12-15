@@ -705,6 +705,155 @@ async fn auto_remove() {
     );
 }
 
+/// Bound on waits that a broken cleanup would leave hanging.
+const HANG: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `POST /containers/{reference}/wait`, registered now and collected later.
+async fn spawn_wait(
+    h: &Harness,
+    reference: &str,
+    condition: &str,
+) -> tokio::task::JoinHandle<Value> {
+    let response = h
+        .api
+        .handle(ApiRequest::new(
+            Method::POST,
+            &format!("/containers/{reference}/wait?condition={condition}"),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    tokio::spawn(async move {
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("infallible")
+            .to_bytes();
+        serde_json::from_slice(&bytes).expect("JSON body")
+    })
+}
+
+#[tokio::test]
+async fn failed_start_with_auto_remove_removes_the_container() {
+    // `docker run --rm busybox commandNotFound` (Moby's
+    // `TestRunContainerWithRmFlagCannotStartContainer`): the CLI waits for the removal.
+    let h = harness();
+    let id = h
+        .create(
+            "sparkles",
+            json!({"Image": "alpine", "Cmd": ["missing"], "HostConfig": {"AutoRemove": true}}),
+        )
+        .await;
+    let removed = spawn_wait(&h, "sparkles", "removed").await;
+    let (status, body) = h.post("/containers/sparkles/start").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        message(&body).contains("executable file not found"),
+        "{body}"
+    );
+    let waited = tokio::time::timeout(HANG, removed)
+        .await
+        .expect("the removal ends the wait")
+        .expect("task");
+    assert_eq!(waited["StatusCode"], 127);
+    assert_eq!(waited["Error"]["Message"], message(&body));
+    assert_eq!(h.runtime.removed(), [id]);
+    assert_eq!(
+        h.get("/containers/sparkles/json").await.0,
+        StatusCode::NOT_FOUND
+    );
+    // The name is free again.
+    h.create("sparkles", json!({"Image": "alpine"})).await;
+}
+
+#[tokio::test]
+async fn failed_starts_get_mobys_exit_codes() {
+    let h = harness();
+    for (cmd, status, code) in [
+        ("missing", StatusCode::BAD_REQUEST, 127),
+        ("noexec", StatusCode::BAD_REQUEST, 126),
+    ] {
+        h.create(cmd, json!({"Image": "alpine", "Cmd": [cmd]}))
+            .await;
+        let (got, body) = h.post(&format!("/containers/{cmd}/start")).await;
+        assert_eq!(got, status, "{body}");
+        let state = &h.inspect(cmd).await["State"];
+        assert_eq!(state["ExitCode"], code, "{cmd}");
+        assert_eq!(state["Status"], "created");
+        assert_eq!(state["Error"].as_str(), Some(message(&body)));
+    }
+    let id = h
+        .create("other", json!({"Image": "alpine", "Cmd": ["true"]}))
+        .await;
+    h.runtime
+        .fail_next_start(&id, "failed to mount the root file system");
+    let (status, _) = h.post("/containers/other/start").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(h.inspect("other").await["State"]["ExitCode"], 128);
+}
+
+#[tokio::test]
+async fn failed_start_keeps_the_last_run_and_can_be_retried() {
+    let h = harness();
+    let id = h.run("job", &["exit", "3"]).await;
+    assert_eq!(h.wait("job", "not-running").await.1["StatusCode"], 3);
+    // A `next-exit` waiter is not woken by a failed start (as in Moby).
+    let mut next = spawn_wait(&h, "job", "next-exit").await;
+    h.runtime
+        .fail_next_start(&id, "failed to mount the root file system");
+    let (status, body) = h.post("/containers/job/start").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let state = &h.inspect("job").await["State"];
+    assert_eq!(state["Status"], "exited");
+    // Moby keeps an earlier nonzero exit code.
+    assert_eq!(state["ExitCode"], 3);
+    assert_eq!(state["Error"].as_str(), Some(message(&body)));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut next)
+            .await
+            .is_err()
+    );
+
+    // The next start works and clears the error.
+    let (status, _) = h.post("/containers/job/start").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let waited = tokio::time::timeout(HANG, next)
+        .await
+        .expect("the exit ends the wait")
+        .expect("task");
+    assert_eq!(waited, json!({"StatusCode": 3}));
+    assert_eq!(h.inspect("job").await["State"]["Error"], "");
+}
+
+#[tokio::test]
+async fn early_start_failure_removes_an_auto_remove_container() {
+    // The user is resolved before the runtime starts anything.
+    let h = harness();
+    h.runtime
+        .set_file("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\n");
+    let id = h
+        .create(
+            "nobody",
+            json!({"Image": "alpine", "Cmd": ["true"], "User": "nobody2",
+                   "HostConfig": {"AutoRemove": true}}),
+        )
+        .await;
+    let removed = spawn_wait(&h, "nobody", "removed").await;
+    let (status, body) = h.post("/containers/nobody/start").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        message(&body).contains("unable to find user nobody2"),
+        "{body}"
+    );
+    let waited = tokio::time::timeout(HANG, removed)
+        .await
+        .expect("the removal ends the wait")
+        .expect("task");
+    assert_eq!(waited["StatusCode"], 128);
+    assert_eq!(h.runtime.starts(&id), 0);
+    assert_eq!(h.runtime.removed(), [id]);
+}
+
 #[tokio::test]
 async fn list_and_filters() {
     let h = harness();
