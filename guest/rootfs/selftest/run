@@ -85,10 +85,12 @@ PROFILE=/run/selftest/seccomp-default.json
 expect "Docker's default seccomp profile is applied" 2 \
     "$(ctr run --rm --seccomp --seccomp-profile "$PROFILE" "$IMAGE" docker-seccomp \
         sh -c 'grep ^Seccomp: /proc/self/status | cut -f2')"
+# Drain both lines so ctr cannot get SIGPIPE before --rm removes the snapshot.
+# The next boot reuses the data disk and the same container name.
 expect "default profile blocks unshare with EPERM" \
     "unshare: unshare(0x10000000): Operation not permitted" \
     "$(ctr run --rm --seccomp --seccomp-profile "$PROFILE" "$IMAGE" docker-unshare \
-        sh -c 'unshare -U true 2>&1; echo "exit $?"' | head -1)"
+        sh -c 'unshare -U true 2>&1; echo "exit $?"' | sed -n '1p')"
 expect "unconfined allows unshare" "exit 0" \
     "$(ctr run --rm "$IMAGE" unconfined-unshare sh -c 'unshare -U true 2>&1; echo "exit $?"')"
 

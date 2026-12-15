@@ -4,9 +4,8 @@
 //! Event-driven: one `poll(2)` over a signalfd, the vsock listeners, containerd's restart timer
 //! and the open control connections. When idle, PID 1 sleeps in `poll` with no timeout, so it
 //! costs no CPU (the restart timer is only armed while containerd is down; no polling loops).
-//! The only other threads are the relays to containerd's socket ([`crate::relay`]), which block
-//! in `read(2)`, and the uplink's DHCP client ([`crate::uplink`]), which sleeps until its lease
-//! needs renewing.
+//! During volume copy-up the worker's completion pipe takes the place of its control socket
+//! in the poll set. Other connections continue to serve requests.
 //!
 //! Signals are blocked and read through the signalfd:
 //!
@@ -40,10 +39,11 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::panic;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use hafen_guest_api::v1::{GuestMessage, HostMessage};
+use hafen_guest_api::v1::{GuestMessage, HostMessage, Request, host_message, request};
 use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT, FrameDecoder, STDIO_PORT, encode_frame};
 use nix::errno::Errno;
 use nix::libc::VMADDR_CID_ANY;
@@ -157,23 +157,16 @@ fn run() -> Result<PowerAction> {
         .inspect_err(|error| error!(%error, port = STDIO_PORT, "cannot listen on vsock"))
         .ok();
 
-    let mut init = Init {
+    let docker = docker::DockerSocket::bind()
+        .inspect_err(|error| error!(%error, "cannot listen for Docker API clients"))
+        .ok();
+    let mut init = Init::new(
         signals,
-        listener: Some(listener),
+        listener,
         containerd_listener,
-        relays: Relays::new("containerd", MAX_CONTAINERD_RELAYS),
-        docker: docker::DockerSocket::bind()
-            .inspect_err(|error| error!(%error, "cannot listen for Docker API clients"))
-            .ok(),
         stdio_listener,
-        stdio: Sessions::new(MAX_STDIO_SESSIONS),
-        connections: Vec::new(),
-        ports: PortForwarding::new(NftFirewall::new()),
-        shares: Shares::new(Virtiofs),
-        net: Networking::new(LinuxNet::new()),
-        containerd: Supervised::containerd().context("cannot create the restart timer")?,
-        selftest: None,
-    };
+        docker,
+    )?;
     init.containerd.start();
     let plan = match boot
         .selftest_disk
@@ -293,6 +286,30 @@ struct Init {
 }
 
 impl Init {
+    fn new(
+        signals: SignalFd,
+        listener: OwnedFd,
+        containerd_listener: Option<OwnedFd>,
+        stdio_listener: Option<OwnedFd>,
+        docker: Option<docker::DockerSocket>,
+    ) -> Result<Self> {
+        Ok(Self {
+            signals,
+            listener: Some(listener),
+            containerd_listener,
+            relays: Relays::new("containerd", MAX_CONTAINERD_RELAYS),
+            stdio_listener,
+            docker,
+            stdio: Sessions::new(MAX_STDIO_SESSIONS),
+            connections: Vec::new(),
+            ports: PortForwarding::new(NftFirewall::new()),
+            shares: Shares::new(Virtiofs),
+            net: Networking::new(LinuxNet::new()),
+            containerd: Supervised::containerd().context("cannot create the restart timer")?,
+            selftest: None,
+        })
+    }
+
     /// Runs the event loop until a shutdown is requested.
     fn serve(&mut self) -> Result<ShutdownPlan> {
         loop {
@@ -307,7 +324,7 @@ impl Init {
             fds.extend(
                 self.connections
                     .iter()
-                    .map(|c| PollFd::new(c.as_fd(), PollFlags::POLLIN)),
+                    .map(|c| PollFd::new(c.ready_fd(), PollFlags::POLLIN)),
             );
             // Last, so the connections keep their indices whether it exists or not.
             let forward = self.containerd_listener.as_ref().map(|forward| {
@@ -522,7 +539,12 @@ impl Init {
         self.containerd_listener = None;
         self.stdio_listener = None;
         self.docker = None;
-        self.connections.clear();
+        // Finish writes before stopping containerd and unmounting the data disk.
+        for connection in self.connections.drain(..) {
+            if let Some(copy) = connection.pending {
+                let _ = copy.worker.join();
+            }
+        }
         self.containerd.stop();
         info!(?plan, "stopping all processes");
         supervisor::stop_containers(&self.signals, start + plan.container_grace_period(), || {
@@ -581,8 +603,40 @@ fn serve_connection(
     net: &mut Networking<LinuxNet>,
     containerd: &ServiceStatus,
 ) -> io::Result<Flow> {
-    let received = connection.receive()?;
-    for message in received.messages {
+    let (mut messages, closed) = if let Some(pending) = connection.pending.take() {
+        let reply = pending
+            .worker
+            .join()
+            .map_err(|_| io::Error::other("copy-up worker panicked"))?;
+        connection.send(&reply)?;
+        (pending.remaining, pending.closed)
+    } else {
+        let received = connection.receive()?;
+        (received.messages.into_iter(), received.closed)
+    };
+    while let Some(message) = messages.next() {
+        if let Some(host_message::Message::Request(Request {
+            id,
+            kind: Some(request::Kind::CopyUp(request)),
+        })) = message.message
+        {
+            // One worker per busy connection, bounded by MAX_CONNECTIONS. Keep any
+            // pipelined frames in order, even if the host already half-closed.
+            let (done, signal) = io::pipe()?;
+            let worker = thread::Builder::new()
+                .name("copy-up".into())
+                .spawn(move || {
+                    let _signal = signal; // POLLHUP on return, including during unwinding.
+                    control::reply(id, control::copy_up_kind(&request, copyup::copy))
+                })?;
+            connection.pending = Some(PendingCopy {
+                done,
+                worker,
+                remaining: messages,
+                closed,
+            });
+            return Ok(Flow::Open);
+        }
         let Some(handled) = control::handle(
             message,
             || guest_info(containerd.clone()),
@@ -590,7 +644,7 @@ fn serve_connection(
             shares,
             net,
             rootfs::read,
-            copyup::copy,
+            |_| unreachable!("CopyUp dispatched above"),
         ) else {
             trace!("ignoring host message without a request (the host's probe)");
             continue;
@@ -600,11 +654,7 @@ fn serve_connection(
             return Ok(Flow::Shutdown(plan));
         }
     }
-    Ok(if received.closed {
-        Flow::Closed
-    } else {
-        Flow::Open
-    })
+    Ok(if closed { Flow::Closed } else { Flow::Open })
 }
 
 /// Mounts virtiofs devices with `mount(2)`.
@@ -736,6 +786,15 @@ fn unmount_all() {
 pub struct Connection {
     stream: File,
     decoder: FrameDecoder,
+    pending: Option<PendingCopy>,
+}
+
+#[derive(Debug)]
+struct PendingCopy {
+    done: io::PipeReader,
+    worker: thread::JoinHandle<GuestMessage>,
+    remaining: std::vec::IntoIter<HostMessage>,
+    closed: bool,
 }
 
 /// What [`Connection::receive`] read.
@@ -754,7 +813,14 @@ impl Connection {
         Self {
             stream: File::from(socket),
             decoder: FrameDecoder::new(),
+            pending: None,
         }
+    }
+
+    fn ready_fd(&self) -> BorrowedFd<'_> {
+        self.pending
+            .as_ref()
+            .map_or_else(|| self.as_fd(), |copy| copy.done.as_fd())
     }
 
     /// Sends one message. Never blocks: a host that does not read its replies gets
@@ -797,5 +863,103 @@ impl Connection {
 impl AsFd for Connection {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.stream.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use hafen_guest_api::v1::{
+        CopyUpRequest, CopyUpResponse, PingRequest, PingResponse, RootfsMount, ShutdownRequest,
+        ShutdownResponse, response,
+    };
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn pair() -> (Connection, UnixStream) {
+        let (guest, host) = UnixStream::pair().unwrap();
+        guest.set_nonblocking(true).unwrap();
+        host.set_read_timeout(Some(TIMEOUT)).unwrap();
+        (Connection::new(guest.into()), host)
+    }
+
+    fn send(host: &mut UnixStream, id: u64, kind: request::Kind) {
+        let request = Request {
+            id,
+            kind: Some(kind),
+        };
+        let message = HostMessage {
+            message: Some(host_message::Message::Request(request)),
+        };
+        host.write_all(&encode_frame(&message).unwrap()).unwrap();
+    }
+
+    fn expect_reply(host: &mut UnixStream, id: u64, kind: response::Kind) {
+        let expected = encode_frame(&control::reply(id, kind)).unwrap();
+        let mut actual = vec![0; expected.len()];
+        host.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn ping_on_another_connection_completes_during_copy_up() {
+        let dir = std::env::temp_dir().join(format!("hafen-ping-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("volume");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(dir.join("data")).unwrap();
+        File::create(dir.join("data/content"))
+            .unwrap()
+            .set_len(8 << 20)
+            .unwrap();
+
+        // Hold the volume lock so even a fast machine cannot finish before Ping.
+        let lock = File::open(&target).unwrap();
+        lock.lock().unwrap();
+        let (busy, mut host) = pair();
+        let (other, mut probe) = pair();
+        let copy = CopyUpRequest {
+            mounts: vec![RootfsMount {
+                r#type: "bind".into(),
+                source: dir.to_str().unwrap().into(),
+                options: vec![],
+            }],
+            path: "/data".into(),
+            target: target.to_str().unwrap().into(),
+        };
+        send(&mut host, 1, request::Kind::CopyUp(copy));
+        send(&mut host, 2, request::Kind::Ping(PingRequest {}));
+        send(&mut probe, 3, request::Kind::Ping(PingRequest {}));
+
+        // Both sockets are readable on the first poll. PID 1 serves the copy
+        // connection first and must still answer the other in the same round.
+        let listener = UnixListener::bind(dir.join("control")).unwrap();
+        let signals = SignalFd::with_flags(&SigSet::empty(), SfdFlags::SFD_NONBLOCK).unwrap();
+        let mut init = Init::new(signals, listener.into(), None, None, None).unwrap();
+        init.connections = vec![busy, other];
+        let server = thread::spawn(move || init.serve().unwrap());
+        expect_reply(&mut probe, 3, response::Kind::Ping(PingResponse {}));
+
+        // No more input on the busy socket. Completion must wake poll and
+        // preserve the order of the already decoded requests.
+        drop(lock);
+        expect_reply(
+            &mut host,
+            1,
+            response::Kind::CopyUp(CopyUpResponse { copied: true }),
+        );
+        expect_reply(&mut host, 2, response::Kind::Ping(PingResponse {}));
+        assert_eq!(fs::metadata(target.join("content")).unwrap().len(), 8 << 20);
+        send(
+            &mut probe,
+            4,
+            request::Kind::Shutdown(ShutdownRequest::default()),
+        );
+        expect_reply(&mut probe, 4, response::Kind::Shutdown(ShutdownResponse {}));
+        server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 }

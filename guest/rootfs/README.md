@@ -281,15 +281,16 @@ compares the images (`rootfs.erofs` and both test images). The `Guest rootfs` CI
 The image hash changes with every change to `hafen-init`, so the reference below documents one
 point in time; CI is what enforces reproducibility.
 
-Reference (2026-12-15, #136 on top of #42, #41, #113, #39, #40, #43, #44 and #38: `hafen-init` with
-containerd supervision, the Docker socket, containerd and stdio relays, virtiofs shares, root file system
-reads, volume copy-up, DHCP and the data disk's online growth and discard, bridge networks with
-the embedded DNS server, the `/Users` mount point, containerd 2.4.3, youki 0.8.0, the CA bundle
-and `/etc/hosts`, Rust 1.100.1, erofs-utils 1.8.6; built on an Apple Silicon Mac, OrbStack;
-`--verify` reproducible):
+Reference build for #135 (2026-12-15) on top of #136, #42, #41, #113, #39, #40, #43, #44 and #38.
+`hafen-init` supervises containerd and relays the Docker socket, containerd and stdio. It supports
+virtiofs shares, root file system reads, volume copy-up on worker threads, DHCP, online growth
+and discard for the data disk, and bridge networks with the embedded DNS server. The image
+includes the `/Users` mount point, containerd 2.4.3, youki 0.8.0, the CA bundle and `/etc/hosts`.
+Built with Rust 1.100.1 and erofs-utils 1.8.6 on an Apple Silicon Mac with OrbStack.
+`--verify` confirmed reproducibility.
 
 ```
-c3ec75269305a3fd488beac59e4754046d861f9ed4be6bcea5c07b529de836db  rootfs.erofs
+a02c77ac25eb46c28aceaf1581b1cac6e4ba6525614c32abbe4520057f2efc98  rootfs.erofs
 73214bfbf76e43aefaddd5e44baa15181b987de68dd8ffc9e5a7b193cbe2497e  data.ext4
 ```
 
@@ -297,13 +298,13 @@ c3ec75269305a3fd488beac59e4754046d861f9ed4be6bcea5c07b529de836db  rootfs.erofs
 
 | Metric | Value |
 |---|---|
-| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 28.2 MiB (29 536 256 bytes); 28.0 MiB (29 351 936 bytes) before #42, 28.0 MiB (29 335 552 bytes) before #41, 28.0 MiB (29 323 264 bytes) before #113, 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
-| `hafen-init` in it, uncompressed | 2.18 MiB (2 287 680 bytes); 1.88 MiB (1 967 816 bytes) before #42 |
+| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 28.2 MiB (29 548 544 bytes); 28.0 MiB (29 351 936 bytes) before #42, 28.0 MiB (29 335 552 bytes) before #41, 28.0 MiB (29 323 264 bytes) before #113, 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
+| `hafen-init` in it, uncompressed | 2.19 MiB (2 294 704 bytes); 1.88 MiB (1 967 816 bytes) before #42 |
 | `/etc/ssl/certs/ca-certificates.crt`, uncompressed | 218 KiB (222 849 bytes) |
 | `containerd`, uncompressed | 35.6 MiB (37 365 800 bytes) |
 | `containerd-shim-runc-v2`, uncompressed | 7.7 MiB (8 061 088 bytes) |
 | `youki`, uncompressed | 7.0 MiB (7 291 448 bytes) |
-| `selftest.erofs` (tests only) | 13.6 MiB (14 311 424 bytes) |
+| `selftest.erofs` (tests only) | 13.7 MiB (14 315 520 bytes) |
 | `selftest.tar` (tests only) | 2.1 MiB |
 | `data.ext4` (data disk template) | 1 GiB apparent, 868 KiB allocated (sparse) |
 | Build time (`--verify`, x86-64 host emulating arm64, 16 jobs) | ~9 min per build, almost all of it compiling `hafen-init` (fat LTO) |
