@@ -5,7 +5,8 @@
 //! resolved from the image's `/etc/passwd` and `/etc/group` (read by `hafen-init`), OOM kills and
 //! restart policies. The standard streams go through the API served on a socket, as the docker
 //! CLI uses them: attach (multiplexed and with a terminal, upgraded), logs after the exit, exec
-//! with stdin and exit code, terminal size and detach keys.
+//! with stdin and exit code, terminal size and detach keys. Then volumes, bind mounts of a virtiofs share (`/Users`, as
+//! `hafend` shares it) and tmpfs mounts.
 //!
 //! Opt-in: needs a kernel, the rootfs with its self-test image and the virtualization
 //! entitlement, so it is `#[ignore]`d. Run it with `cargo xtask vm-test` (after
@@ -22,6 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hafen_api_docker::containerd::{ContainerdRuntime, Guest};
+use hafen_api_docker::volumes::host::SharedDir;
 use hafen_api_docker::{Api, ApiRequest, Engine, SystemState};
 use hafen_containerd::Containerd;
 use hafen_containerd::services::streaming::v1::StreamInit;
@@ -32,12 +34,12 @@ use hafen_containerd::types::transfer::{
 use hafen_containerd::types::{Mount, Platform};
 use hafen_guest_api::CONTAINERD_PORT;
 use hafen_guest_api::client::{AttemptError, ControlClient, RetryPolicy};
-use hafen_guest_api::v1::{RootfsMount, ShutdownAction};
+use hafen_guest_api::v1::{RootfsMount, Share, ShutdownAction};
 use hafen_guest_api::{CONTROL_PORT, STDIO_PORT};
 use hafen_vmm::vz::{VzHypervisor, VzVm};
 use hafen_vmm::{
-    BootConfig, ConsoleOutput, GuestRoot, Hypervisor, KernelCmdline, StopReason, VirtualMachine,
-    VmConfig, VmState, VmmError,
+    BootConfig, ConsoleOutput, GuestRoot, Hypervisor, KernelCmdline, SharedDirectory, StopReason,
+    VirtualMachine, VmConfig, VmState, VmmError, VsockStream,
 };
 use http_body_util::BodyExt as _;
 use hyper::{Method, StatusCode};
@@ -51,6 +53,9 @@ use tokio_stream::wrappers::ReceiverStream;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTAINERD_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// The share for bind mounts, and its virtiofs tag.
+const USERS: &str = "/Users";
+const SHARE_TAG: &str = "hafen0";
 /// Name of the image in the self-test tar (`io.containerd.image.name`).
 const IMAGE: &str = "hafen.test/selftest:1";
 
@@ -72,16 +77,16 @@ impl Engine for Running {
     }
 }
 
-/// Reads root file system files through a control connection per request, as `hafend` does.
+/// Reads root file system files and copies up through a control connection per request, as
+/// `hafend` does.
 #[derive(Clone)]
 struct TestGuest(Arc<VzVm>);
 
-impl Guest for TestGuest {
-    async fn read_rootfs_files(
+impl TestGuest {
+    async fn control<T: Send + 'static>(
         &self,
-        mounts: Vec<Mount>,
-        paths: Vec<String>,
-    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        call: impl FnOnce(&mut ControlClient<VsockStream>) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
         let vm = Arc::clone(&self.0);
         tokio::task::spawn_blocking(move || {
             let stream = vm
@@ -89,20 +94,55 @@ impl Guest for TestGuest {
                 .map_err(|error| error.to_string())?;
             let mut client = ControlClient::handshake(stream, Duration::from_secs(5))
                 .map_err(|error| error.to_string())?;
-            let mounts = mounts
-                .into_iter()
-                .map(|mount| RootfsMount {
-                    r#type: mount.r#type,
-                    source: mount.source,
-                    options: mount.options,
-                })
-                .collect();
+            client
+                .set_request_timeout(Duration::from_secs(60))
+                .map_err(|error| error.to_string())?;
+            call(&mut client)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+fn rootfs_mounts(mounts: Vec<Mount>) -> Vec<RootfsMount> {
+    mounts
+        .into_iter()
+        .map(|mount| RootfsMount {
+            r#type: mount.r#type,
+            source: mount.source,
+            options: mount.options,
+        })
+        .collect()
+}
+
+impl Guest for TestGuest {
+    async fn read_rootfs_files(
+        &self,
+        mounts: Vec<Mount>,
+        paths: Vec<String>,
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        let mounts = rootfs_mounts(mounts);
+        self.control(move |client| {
             client
                 .read_rootfs_files(mounts, paths)
                 .map_err(|error| error.to_string())
         })
         .await
-        .map_err(|error| error.to_string())?
+    }
+
+    async fn copy_up(
+        &self,
+        mounts: Vec<Mount>,
+        path: String,
+        target: String,
+    ) -> Result<bool, String> {
+        let mounts = rootfs_mounts(mounts);
+        self.control(move |client| {
+            client
+                .copy_up(mounts, path, target)
+                .map_err(|error| error.to_string())
+        })
+        .await
     }
 
     async fn connect_stdio(&self) -> Result<tokio::net::UnixStream, String> {
@@ -312,6 +352,158 @@ async fn inspect(api: &TestApi, name: &str) -> Value {
     body
 }
 
+/// Bind mounts of Mac paths; `dir` is a fresh directory below the `/Users` share.
+async fn bind_mounts(api: &TestApi) {
+    // A directory below the share; not under the temporary directory, which is not shared.
+    let binds = PathBuf::from(env::var_os("HOME").expect("HOME"))
+        .join(".hafen")
+        .join(format!("vm-test-binds-{}", std::process::id()));
+    std::fs::create_dir_all(&binds).expect("create the bind directory");
+    bind_mounts_in(api, &binds).await;
+    std::fs::remove_dir_all(&binds).expect("remove the bind directory");
+}
+
+async fn bind_mounts_in(api: &TestApi, dir: &std::path::Path) {
+    // A bind mount of a Mac directory: written in the container, visible on the Mac; `-v`
+    // creates the missing directory.
+    let out = dir.join("out");
+    let code = run_script(
+        api,
+        "binder",
+        "echo hello > /out/hello.txt && ! touch /ro/denied",
+        json!({"HostConfig": {"Binds": [
+            format!("{}:/out", out.display()),
+            format!("{}:/ro:ro", dir.display()),
+        ]}}),
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        std::fs::read_to_string(out.join("hello.txt")).expect("written in the container"),
+        "hello\n"
+    );
+    assert!(!dir.join("denied").exists());
+    // And the other way round: a file from the Mac, read in the container.
+    std::fs::write(dir.join("from-mac.txt"), "mac\n").expect("write");
+    let code = run_script(
+        api,
+        "reader",
+        "test \"$(cat /in/from-mac.txt)\" = mac",
+        json!({"HostConfig": {"Mounts": [{"Type": "bind", "Source": dir.display().to_string(),
+                                          "Target": "/in", "ReadOnly": true}]}}),
+    )
+    .await;
+    assert_eq!(code, 0);
+}
+
+/// Named and anonymous volumes, copy-up and tmpfs mounts.
+async fn volumes(api: &TestApi) {
+    let get = |target: String| call(api, ApiRequest::new(Method::GET, &target));
+    let delete = |target: String| call(api, ApiRequest::new(Method::DELETE, &target));
+
+    // A named volume outlives its container and keeps its content.
+    let code = run_script(
+        api,
+        "writer",
+        "echo 42 > /data/answer",
+        json!({"HostConfig": {"Binds": ["vmtest-data:/data"]}}),
+    )
+    .await;
+    assert_eq!(code, 0);
+    let (status, volume) = get("/volumes/vmtest-data".to_owned()).await;
+    assert_eq!(status, StatusCode::OK, "{volume}");
+    assert_eq!(volume["Driver"], "local");
+    let mountpoint = volume["Mountpoint"].as_str().expect("Mountpoint");
+    assert!(
+        mountpoint.starts_with("/var/lib/containerd/"),
+        "{mountpoint}"
+    );
+    let code = run_script(
+        api,
+        "reader2",
+        "test \"$(cat /data/answer)\" = 42",
+        json!({"HostConfig": {"Binds": ["vmtest-data:/data:ro"]}}),
+    )
+    .await;
+    assert_eq!(code, 0, "the volume kept its content");
+
+    // In use: 409; unused: removed.
+    create(
+        api,
+        "holder",
+        json!({"Cmd": ["true"], "HostConfig": {"Binds": ["vmtest-data:/data"]}}),
+    )
+    .await;
+    let (status, body) = delete("/volumes/vmtest-data".to_owned()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        delete("/containers/holder".to_owned()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        delete("/volumes/vmtest-data".to_owned()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get("/volumes/vmtest-data".to_owned()).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Copy-up: an empty volume over the image's /bin gets its content (busybox and its
+    // symbolic links), so the shell still runs from it.
+    let code = run_script(
+        api,
+        "copier",
+        "test -L /bin/ls && test -x /bin/busybox && ls /bin >/dev/null",
+        json!({"HostConfig": {"Binds": ["vmtest-bin:/bin"]}}),
+    )
+    .await;
+    assert_eq!(code, 0, "image content copied into the volume");
+    assert_eq!(
+        delete("/volumes/vmtest-bin".to_owned()).await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    // An anonymous volume (`VOLUME`, `-v /path`) goes with `docker rm -v`.
+    create(
+        api,
+        "anon",
+        json!({"Cmd": ["true"], "Volumes": {"/scratch": {}}}),
+    )
+    .await;
+    let name = inspect(api, "anon").await["Mounts"][0]["Name"]
+        .as_str()
+        .expect("anonymous volume")
+        .to_owned();
+    assert_eq!(get(format!("/volumes/{name}")).await.0, StatusCode::OK);
+    assert_eq!(
+        delete("/containers/anon?v=1".to_owned()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get(format!("/volumes/{name}")).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // tmpfs mounts live in memory with their size and mode.
+    let code = run_script(
+        api,
+        "tmpfs",
+        "grep ' /t tmpfs ' /proc/mounts | grep -q size=1024k \
+         && ! dd if=/dev/zero of=/t/big bs=1024 count=2048 2>/dev/null \
+         && grep ' /m tmpfs ' /proc/mounts | grep -q mode=700",
+        json!({"HostConfig": {
+            "Tmpfs": {"/t": "size=1m"},
+            "Mounts": [{"Type": "tmpfs", "Target": "/m", "TmpfsOptions": {"Mode": 0o700}}],
+        }}),
+    )
+    .await;
+    assert_eq!(code, 0, "tmpfs with size and mode");
+
+    let (_, list) = get("/volumes".to_owned()).await;
+    assert_eq!(list["Volumes"], json!([]), "no volumes left");
+}
+
 /// The production boot from the rootfs, with 1 GiB and the console in `console`.
 fn vm_config(console: &std::path::Path) -> VmConfig {
     let mut boot = BootConfig::new(env_path("HAFEN_TEST_KERNEL"));
@@ -322,6 +514,12 @@ fn vm_config(console: &std::path::Path) -> VmConfig {
         ..VmConfig::new(boot)
     };
     GuestRoot::Erofs(env_path("HAFEN_TEST_ROOTFS")).apply(&mut config);
+    // `/Users`, as `hafend` shares it by default.
+    config.shares = vec![SharedDirectory {
+        tag: SHARE_TAG.to_owned(),
+        path: PathBuf::from(USERS),
+        read_only: false,
+    }];
     config
 }
 
@@ -754,6 +952,8 @@ async fn runs_docker_containers_on_containerd() {
     .expect("join")
     .unwrap_or_else(|error| panic!("no control connection: {error:?}\n{}", console_log()));
 
+    let control = mount_users(control).await;
+
     let containerd = containerd(Arc::clone(&vm));
     wait_for_containerd(&containerd, booted, &console_log).await;
 
@@ -769,7 +969,11 @@ async fn runs_docker_containers_on_containerd() {
             Running,
             ContainerdRuntime::new(containerd.clone(), TestGuest(Arc::clone(&vm))),
         )
-        .with_containers_dir(containers_dir.clone()),
+        .with_containers_dir(containers_dir.clone())
+        .with_shares([SharedDir {
+            path: PathBuf::from(USERS),
+            read_only: false,
+        }]),
     );
     let server = Served::start(Arc::clone(&api));
 
@@ -788,6 +992,8 @@ async fn runs_docker_containers_on_containerd() {
     users_and_oom(&api).await;
     standard_streams(&api, &server.socket).await;
     restart_policies(&api).await;
+    bind_mounts(&api).await;
+    volumes(&api).await;
 
     // Nothing left behind in containerd.
     let (_, list) = call(&api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;
@@ -1134,6 +1340,22 @@ async fn terminals(api: &TestApi, socket: &std::path::Path) {
     read_to_end(&mut terminal).await;
     assert_eq!(inspect(api, "detach").await["State"]["Running"], true);
     remove(api, "detach").await;
+}
+
+/// Mounts the `/Users` share in the guest, as `hafend` does after boot.
+async fn mount_users(mut control: ControlClient<VsockStream>) -> ControlClient<VsockStream> {
+    tokio::task::spawn_blocking(move || {
+        control
+            .mount_shares(vec![Share {
+                tag: SHARE_TAG.to_owned(),
+                mount_point: USERS.to_owned(),
+                read_only: false,
+            }])
+            .expect("mount /Users");
+        control
+    })
+    .await
+    .expect("join")
 }
 
 /// Waits until containerd in the guest answers, at most `CONTAINERD_TIMEOUT` after boot.

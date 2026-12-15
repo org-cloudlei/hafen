@@ -9,6 +9,7 @@ use hafen_api_docker::containers::runtime::{
     ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, RuntimeError, Started, Stdio,
 };
 use hafen_api_docker::containers::user::ProcessUser;
+use hafen_api_docker::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
 use hafen_api_docker::{Api, Engine, SystemState, server};
 use hafen_core::host::Host;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -89,6 +90,35 @@ impl ContainerRuntime for NoImages {
         std::future::ready(Err(unsupported()))
     }
     fn remove(&self, _: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+}
+
+impl VolumeRuntime for NoImages {
+    fn create_volume(
+        &self,
+        _: NewVolume,
+    ) -> impl Future<Output = Result<VolumeInfo, RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+    fn volume(
+        &self,
+        _: &str,
+    ) -> impl Future<Output = Result<Option<VolumeInfo>, RuntimeError>> + Send {
+        std::future::ready(Ok(None))
+    }
+    fn volumes(&self) -> impl Future<Output = Result<Vec<VolumeInfo>, RuntimeError>> + Send {
+        std::future::ready(Ok(Vec::new()))
+    }
+    fn remove_volume(&self, _: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+    fn copy_up(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> impl Future<Output = Result<bool, RuntimeError>> + Send {
         std::future::ready(Err(unsupported()))
     }
 }

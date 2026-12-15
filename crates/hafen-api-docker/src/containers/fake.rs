@@ -15,8 +15,11 @@
 //!
 //! Exec'd processes understand the same commands. Every container sees the same root file system
 //! files ([`FakeRuntime::set_file`]).
+//!
+//! Volumes live in memory, each with a directory `/volumes/NAME`; a copy-up copies from a path
+//! with files ([`FakeRuntime::set_file`]) into an empty volume and fills it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -32,6 +35,7 @@ use super::runtime::{
 };
 use super::signal::SIGKILL;
 use super::user::ProcessUser;
+use crate::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
 
 /// Image ID of every image the fake knows.
 pub(crate) const IMAGE_ID: &str =
@@ -87,6 +91,11 @@ struct Inner {
     resizes: Vec<(String, Option<String>, u32, u32)>,
     /// Successful starts per container.
     starts: HashMap<String, usize>,
+    volumes: BTreeMap<String, VolumeInfo>,
+    /// Volume directories with content.
+    filled: BTreeSet<String>,
+    /// `(container, path, target)` of every copy-up that copied.
+    copied: Vec<(String, String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -132,6 +141,16 @@ impl FakeRuntime {
     /// How many times container `id` was started.
     pub(crate) fn starts(&self, id: &str) -> usize {
         self.inner().starts.get(id).copied().unwrap_or(0)
+    }
+
+    /// Whether volume `name` exists.
+    pub(crate) fn has_volume(&self, name: &str) -> bool {
+        self.inner().volumes.contains_key(name)
+    }
+
+    /// The copy-ups that copied: `(container, path, target)`.
+    pub(crate) fn copied(&self) -> Vec<(String, String, String)> {
+        self.inner().copied.clone()
     }
 
     /// Ends the process of `id` with `code`, as if it exited on its own.
@@ -500,5 +519,69 @@ impl ContainerRuntime for FakeRuntime {
 
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(self.remove_now(id))
+    }
+}
+
+impl VolumeRuntime for FakeRuntime {
+    fn create_volume(
+        &self,
+        volume: NewVolume,
+    ) -> impl Future<Output = Result<VolumeInfo, RuntimeError>> + Send {
+        let mut inner = self.inner();
+        let info = inner
+            .volumes
+            .entry(volume.name.clone())
+            .or_insert_with(|| VolumeInfo {
+                mountpoint: format!("/volumes/{}", volume.name),
+                name: volume.name,
+                driver: volume.driver,
+                options: volume.options,
+                labels: volume.labels,
+                created: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_765_000_000),
+            })
+            .clone();
+        std::future::ready(Ok(info))
+    }
+
+    fn volume(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<VolumeInfo>, RuntimeError>> + Send {
+        std::future::ready(Ok(self.inner().volumes.get(name).cloned()))
+    }
+
+    fn volumes(&self) -> impl Future<Output = Result<Vec<VolumeInfo>, RuntimeError>> + Send {
+        std::future::ready(Ok(self.inner().volumes.values().cloned().collect()))
+    }
+
+    fn remove_volume(&self, name: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        let mut inner = self.inner();
+        let result = match inner.volumes.remove(name) {
+            Some(volume) => {
+                inner.filled.remove(&volume.mountpoint);
+                Ok(())
+            }
+            None => Err(RuntimeError::NotFound(format!("volume {name} not found"))),
+        };
+        std::future::ready(result)
+    }
+
+    fn copy_up(
+        &self,
+        id: &str,
+        path: &str,
+        target: &str,
+    ) -> impl Future<Output = Result<bool, RuntimeError>> + Send {
+        let mut inner = self.inner();
+        let prefix = format!("{path}/");
+        let has_content = inner.files.keys().any(|file| file.starts_with(&prefix));
+        let copied = has_content && !inner.filled.contains(target);
+        if copied {
+            inner.filled.insert(target.to_owned());
+            inner
+                .copied
+                .push((id.to_owned(), path.to_owned(), target.to_owned()));
+        }
+        std::future::ready(Ok(copied))
     }
 }

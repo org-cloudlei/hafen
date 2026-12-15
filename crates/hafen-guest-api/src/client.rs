@@ -45,11 +45,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::v1::{
-    AddPortMappingsRequest, ErrorCode, GetInfoRequest, GetInfoResponse, GuestMessage, Hello,
-    HostMessage, ListPortMappingsRequest, MountSharesRequest, NotifyFileChangesRequest,
-    NotifyFileChangesResponse, PingRequest, PortMapping, PortMappingKey, ReadRootfsFilesRequest,
-    RemovePortMappingsRequest, Request, Response, RootfsMount, Share, ShutdownAction,
-    ShutdownRequest, guest_message, host_message, request, response,
+    AddPortMappingsRequest, CopyUpRequest, ErrorCode, GetInfoRequest, GetInfoResponse,
+    GuestMessage, Hello, HostMessage, ListPortMappingsRequest, MountSharesRequest,
+    NotifyFileChangesRequest, NotifyFileChangesResponse, PingRequest, PortMapping, PortMappingKey,
+    ReadRootfsFilesRequest, RemovePortMappingsRequest, Request, Response, RootfsMount, Share,
+    ShutdownAction, ShutdownRequest, guest_message, host_message, request, response,
 };
 use crate::{FrameDecoder, FrameError, PROTOCOL_VERSION, encode_frame};
 
@@ -552,6 +552,25 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
         }
     }
 
+    /// Copies the content of directory `path` in a container's root file system (`mounts`) into
+    /// the guest directory `target` (a volume) if `target` is empty, as Docker does when it mounts
+    /// an empty volume. Returns whether anything was copied.
+    pub fn copy_up(
+        &mut self,
+        mounts: Vec<RootfsMount>,
+        path: String,
+        target: String,
+    ) -> Result<bool, ClientError> {
+        match self.call(request::Kind::CopyUp(CopyUpRequest {
+            mounts,
+            path,
+            target,
+        }))? {
+            response::Kind::CopyUp(response) => Ok(response.copied),
+            other => Err(self.unexpected("CopyUp", &other)),
+        }
+    }
+
     /// Sends one request and returns the matching response; `Error` becomes [`GuestError`].
     fn call(&mut self, kind: request::Kind) -> Result<response::Kind, ClientError> {
         if self.broken {
@@ -682,9 +701,9 @@ mod tests {
 
     use super::*;
     use crate::v1::{
-        AddPortMappingsResponse, Error as WireError, ListPortMappingsResponse, MountSharesResponse,
-        PingResponse, PortProtocol, ReadRootfsFilesResponse, RemovePortMappingsResponse,
-        RootfsFile, ShutdownResponse,
+        AddPortMappingsResponse, CopyUpResponse, Error as WireError, ListPortMappingsResponse,
+        MountSharesResponse, PingResponse, PortProtocol, ReadRootfsFilesResponse,
+        RemovePortMappingsResponse, RootfsFile, ShutdownResponse,
     };
 
     const SHORT: Duration = Duration::from_millis(100);
@@ -808,6 +827,10 @@ mod tests {
                                 .collect(),
                         })
                     }
+                    // Copies only into `/empty`.
+                    Some(request::Kind::CopyUp(copy)) => response::Kind::CopyUp(CopyUpResponse {
+                        copied: copy.target == "/empty",
+                    }),
                     None => error_kind(ErrorCode::Unsupported, "unknown"),
                 };
                 self.respond(request.id, kind);
@@ -944,6 +967,15 @@ mod tests {
             )
             .expect("read_rootfs_files");
         assert_eq!(files, vec![Some(b"/etc/passwd".to_vec()), None]);
+        let copy = |client: &mut ControlClient<UnixStream>, target: &str| {
+            client.copy_up(
+                vec![RootfsMount::default()],
+                "/data".to_owned(),
+                target.to_owned(),
+            )
+        };
+        assert!(copy(&mut client, "/empty").expect("copy_up"));
+        assert!(!copy(&mut client, "/full").expect("copy_up"));
         client
             .shutdown(ShutdownAction::PowerOff, Duration::from_millis(500))
             .expect("shutdown");

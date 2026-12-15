@@ -6,7 +6,7 @@
 //! ([`relay`]), relays the standard streams of container processes over a third (`stdio`) and
 //! configures the guest's uplink by DHCP on its own thread (`uplink`).
 //!
-//! The platform-independent logic ([`boot`], [`cgroups`], [`control`], [`dhcp`], [`mounts`],
+//! The platform-independent logic ([`boot`], [`cgroups`], [`control`], [`copyup`] (its planning), [`dhcp`], [`mounts`],
 //! [`network`], [`nftables`], [`ports`], [`relay`], [`rootfs`] (its planning), [`service`],
 //! [`shares`], [`shutdown`], [`datadisk`]) is tested on the host; the Linux runtime (`pid1`,
 //! `data`, `netlink`, `stdio`, `supervisor`, `uplink`) only builds for the guest
@@ -15,6 +15,7 @@
 pub mod boot;
 pub mod cgroups;
 pub mod control;
+pub mod copyup;
 #[cfg(target_os = "linux")]
 pub mod data;
 pub mod datadisk;

@@ -55,6 +55,7 @@ message Request {
     MountSharesRequest mount_shares = 8;
     NotifyFileChangesRequest notify_file_changes = 9;
     ReadRootfsFilesRequest read_rootfs_files = 10;
+    CopyUpRequest copy_up = 11;
   }
 }
 
@@ -70,6 +71,7 @@ message Response {
     MountSharesResponse mount_shares = 8;
     NotifyFileChangesResponse notify_file_changes = 9;
     ReadRootfsFilesResponse read_rootfs_files = 10;
+    CopyUpResponse copy_up = 11;
     Error error = 15;
   }
 }
@@ -322,6 +324,28 @@ message RootfsFile {
   // The file's content; a file larger than `MAX_ROOTFS_FILE_LEN` fails the whole request with
   // `ERROR_CODE_INVALID`.
   bytes content = 2;
+}
+
+// --- Volume copy-up -------------------------------------------------------------------------------
+//
+// When a container mounts an empty volume at a path that has content in its image, Docker first
+// copies that content into the volume (`copyExistingContents` in Moby): files, directories,
+// symbolic links, ownership, modes and times, and the ownership and mode of the directory itself.
+// Volumes live in the guest, so the guest copies.
+
+message CopyUpRequest {
+  // The container's root file system, as in `ReadRootfsFilesRequest`: exactly one overlay or bind
+  // mount. It is mounted read-only while copying.
+  repeated RootfsMount mounts = 1;
+  // Absolute directory inside the root file system. Symbolic links are resolved inside it.
+  string path = 2;
+  // Absolute guest directory to copy into (the volume). Must exist.
+  string target = 3;
+}
+
+message CopyUpResponse {
+  // False if nothing was copied: `path` is missing or not a directory, or `target` is not empty.
+  bool copied = 1;
 }
 
 message Error {

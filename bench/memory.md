@@ -190,3 +190,20 @@ run grows a fresh 1 GiB file system to 64 GiB (42 ms; later starts of the same d
 With the default `/Users` share, both configurations spread widely because other sessions
 building under `/Users` drove the file change bridge during the runs (see the previous
 section); the spread overlaps between them.
+
+## Volumes, bind mounts and tmpfs (#41)
+
+Volumes add no idle work: the registry is a map behind a mutex, the shares a list, and copy-up
+runs only during `docker create`. Release build of the branch and of `main` (`5abbfa7`), both with
+the branch's rootfs (`56d56dc4…`) and kernel (`514b44c0…`) via `HAFEN_ROOTFS`/`HAFEN_KERNEL`,
+default configuration (`/Users` shared, bridge on), 60 s idle, runs alternating between the two
+(plus three runs of the branch before). KiB:
+
+| Build | Runs | phys_footprint | RSS | CPU in 60 s | Wakeups | Threads |
+|---|---|---|---|---|---|---|
+| `main` | 3 | 3936–6432 | 21216–24288 | 60–210 ms | 0 | 5 |
+| #41 | 6 | 3712–4752 | 20752–22432 | 40–170 ms | 0 | 5 |
+
+Other sessions were building under `/Users` during these runs, and the footprint follows the
+file change bridge's CPU time (changes forwarded into the guest) in both builds, not the build:
+the quietest runs of the branch (3712 and 3728 KiB at 40–50 ms) match the #39 measurement.

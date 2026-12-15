@@ -64,6 +64,7 @@ use hafen_guest_api::v1::ServiceStatus;
 
 use crate::boot::BootOptions;
 use crate::control::{self, GuestInfo, INIT_VERSION, parse_proc_uptime};
+use crate::copyup;
 use crate::mounts::{DATA_MOUNT_POINT, DEV_SYMLINKS, MOUNTS, Mount, unmount_order};
 use crate::netlink::NftFirewall;
 use crate::ports::PortForwarding;
@@ -564,6 +565,7 @@ fn serve_connection(
             ports,
             shares,
             rootfs::read,
+            copyup::copy,
         ) else {
             trace!("ignoring host message without a request (the host's probe)");
             continue;

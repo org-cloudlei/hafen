@@ -5,8 +5,7 @@ description: How Hafen shares Mac directories with its VM, and how file watchers
 
 Containers run in a Linux VM. For bind mounts such as `-v ~/code/app:/app` to work, the daemon
 `hafend` shares Mac directories with the VM over **virtiofs**, and the VM mounts them at the
-same path. Container support itself is still in progress; this page describes the sharing that
-already exists.
+same path. This page describes the sharing, bind mounts and volumes.
 
 ## What is shared
 
@@ -19,6 +18,36 @@ under your home directory can be bind-mounted. Change it with:
 | `--share PATH:ro` | Share `PATH` read-only. |
 | `--no-share` | Share nothing. |
 | `--no-file-events` | Do not forward file changes into the VM (see below). |
+
+## Volumes, bind mounts and tmpfs
+
+The `docker` CLI's mount options work as with Docker:
+
+- **Bind mounts** (`-v /path:/in/container[:ro]`, `--mount type=bind,…`) of a Mac path work if
+  the path is inside a shared directory (by default anything under `/Users`). The path is
+  resolved on the Mac first, so symbolic links work as long as they point into a share; the
+  container sees the files live, and writes land on the Mac. `-v` creates a missing directory,
+  `--mount type=bind` refuses a missing source as Docker does. A path outside every share (for
+  example `/opt/data`, or `/var/run/docker.sock`) fails with `Mounts denied: the path … is not
+  shared from the host`; share it by starting `hafend` with `--share PATH` (shares are fixed
+  while the VM runs). Relative paths (`-v ./src:/src`) are resolved by the `docker` CLI.
+- **Named volumes** (`-v data:/data`, `docker volume create`) live inside the VM, not on the
+  Mac, and are created on first use. They are stored on the VM's data disk, so they keep their
+  content when containers are removed and when `hafend` or the VM restarts (not with
+  `hafend --no-data-disk`, which keeps them in memory). An empty volume gets the image's files
+  at its mount path on first use (`nocopy` turns that off). `docker volume rm` refuses a volume
+  a container still uses.
+- **Anonymous volumes** come from `VOLUME` in the image and `-v /path`. `docker rm -v` and
+  `docker run --rm` remove them with the container; `docker volume prune` removes unused ones
+  (`--all` also unused named volumes).
+- **tmpfs mounts** (`--tmpfs /run:size=64m`, `--mount type=tmpfs,tmpfs-size=…,tmpfs-mode=…`) are
+  memory-backed and gone when the container stops.
+- `--volumes-from` copies another container's binds and volumes, optionally read-only.
+
+Only the `local` volume driver exists. Its options work for `type=tmpfs` and for bind mounts of
+shared Mac paths (`--opt type=none --opt o=bind --opt device=/Users/…`); the file system is
+mounted for each container that uses the volume, so a `tmpfs` volume is not shared between
+containers. Volumes are not shown in Finder yet.
 
 ## File watchers
 
