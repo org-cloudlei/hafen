@@ -23,14 +23,35 @@ cmdline: root=/dev/vda rootfstype=erofs ro
 ```
 
 The kernel runs `/sbin/init` (→ `/sbin/hafen-init`) as PID 1, which mounts the kernel file
-systems and tmpfs over the read-only root (`guest/hafen-init/src/mounts.rs`). `hafend` does not
-boot this configuration yet; `cargo xtask vm-test` still uses the test initramfs
-(`cargo xtask initramfs`), which stays the quickest way to try a new `hafen-init`.
+systems and tmpfs over the read-only root (`guest/hafen-init/src/mounts.rs`).
 
-Checked so far under QEMU (`-M virt`, TCG emulation, virtio-blk-pci + virtconsole) with the
-kernel from `cargo xtask kernel`: `erofs (device vda): mounted`, `VFS: Mounted root (erofs
-filesystem) readonly`, `Run /sbin/init`, then every `hafen-init` mount succeeds and the control
-channel listens on vsock port 1024. The VZ boot on a Mac is still to be done.
+This is how `hafend` boots by default (#105): `~/.hafen/vm/Image` plus `~/.hafen/vm/rootfs.erofs`
+(`--kernel`, `--rootfs`). In `hafen-vmm`, `GuestRoot::Erofs` adds the image as disk 0
+(read-only) and the root parameters to the command line (`KernelCmdline::push_erofs_root`, on
+top of `guest_defaults()`); `GuestRoot::Initramfs` boots the test initramfs instead, without
+them. Install a fresh build for `hafend`:
+
+```sh
+cargo xtask kernel && cargo xtask rootfs     # both need Docker
+mkdir -p ~/.hafen/vm && cp target/kernel/Image target/rootfs/rootfs.erofs ~/.hafen/vm/
+```
+
+The test initramfs (`cargo xtask initramfs`, no Docker) stays the quickest way to try a new
+`hafen-init`: `hafend --initramfs <cpio>` boots it instead of the root disk. `cargo xtask vm-test`
+and `cargo xtask bench-vm` use the image in `target/rootfs/` (or `--rootfs <image>`) and do not
+rebuild it: run `cargo xtask rootfs` again after changing `hafen-init`.
+
+Checked under Virtualization.framework (`cargo xtask vm-test`, macOS 27.2): `VFS: Mounted root
+(erofs filesystem) readonly`, `Run /sbin/init as init process`, every `hafen-init` mount
+succeeds, the control channel answers, pause/resume and save/restore work with the disk
+attached, and 200 of 200 boots with a console attached started cleanly (no repeat of the console
+race from #99). Cold start: ≈ 3 ms slower than the initramfs (120.8 vs. 117.9 ms p50), see
+`bench/vm.md`, "Update (#105)". Earlier, under QEMU (`-M virt`, TCG, virtio-blk-pci +
+virtconsole), the same boot worked as well.
+
+The image must not change while a saved VM state refers to it (`hafen-vmm` save/restore): the
+restored guest's page cache describes the old image. Replace it only with the VM stopped and
+without restoring an older state.
 
 ## Format: why erofs, and not an initramfs or ext4
 
@@ -111,18 +132,19 @@ compares the images. The `Guest rootfs` CI workflow does the same on every chang
 The image hash changes with every change to `hafen-init`, so the reference below documents one
 point in time; CI is what enforces reproducibility.
 
-Reference (2026-12-14: `hafen-init` as of commit 8544446, Rust 1.100.1, erofs-utils 1.8.6):
+Reference (2026-12-15: `hafen-init` as of commit 0b6f3c2, Rust 1.100.1, erofs-utils 1.8.6;
+`--verify` on an Apple Silicon Mac, OrbStack):
 
 ```
-4dc4306b71569589926367e9d0baaccf15c98a89dc64d9e260f1e259e9721fe4  rootfs.erofs
+a348c38037e5e3835e664fd1d89abc14cefc8993f720ee410b611fa4edc98a99  rootfs.erofs
 ```
 
 ## Numbers
 
 | Metric | Value |
 |---|---|
-| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 856 KiB (876 544 bytes) |
-| `hafen-init` in it, uncompressed | 1.45 MiB (1 516 424 bytes) |
+| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 900 KiB (921 600 bytes) |
+| `hafen-init` in it, uncompressed | 1.52 MiB (1 598 240 bytes) |
 | Build time (`--verify`, x86-64 host emulating arm64, 16 jobs) | ~9 min per build, almost all of it compiling `hafen-init` (fat LTO) |
 
 ## Updating

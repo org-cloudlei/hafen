@@ -73,14 +73,14 @@ async fn serves_get_info_and_cleans_up() {
     assert!(!socket.exists(), "socket was not removed");
 }
 
-/// A VM that cannot boot does not stop the daemon: the API reports why.
-#[tokio::test]
-async fn reports_a_vm_that_cannot_boot() {
-    let socket = socket_path("novm");
-    let console = std::env::temp_dir().join(format!("hafend-console-{}.log", std::process::id()));
+/// Starts `hafend` with `vm_args`, waits until the API reports the VM as failed and checks that
+/// the error names `missing` (or missing virtualization).
+async fn expect_vm_failure(name: &str, vm_args: &[&std::ffi::OsStr], missing: &str) {
+    let socket = socket_path(name);
+    let console =
+        std::env::temp_dir().join(format!("hafend-console-{name}-{}.log", std::process::id()));
     let daemon = hafend(&socket)
-        .args(["--kernel", "/nonexistent/hafen/Image"])
-        .args(["--initramfs", "/nonexistent/hafen/initramfs.cpio"])
+        .args(vm_args)
         .arg("--console-log")
         .arg(&console)
         .spawn()
@@ -104,14 +104,35 @@ async fn reports_a_vm_that_cannot_boot() {
     let info = info.expect("VM state did not become failed within 2 s");
     assert!(!info.vm_running);
     // Hosts without nested virtualization (e.g. GitHub's macOS runners, which are VMs themselves)
-    // fail before the kernel path is checked; both errors are a VM that cannot boot.
+    // fail before the paths are checked; both errors are a VM that cannot boot.
     assert!(
-        info.vm_error.contains("/nonexistent/hafen/Image")
+        info.vm_error.contains(missing)
             || info.vm_error.contains("virtualization is not available"),
-        "error names the kernel or missing virtualization: {}",
+        "error names {missing} or missing virtualization: {}",
         info.vm_error
     );
 
     terminate(daemon).await;
     let _ = std::fs::remove_file(console);
+}
+
+/// A VM that cannot boot does not stop the daemon: the API reports why.
+#[tokio::test]
+async fn reports_a_vm_that_cannot_boot() {
+    let args = ["--kernel", "/nonexistent/hafen/Image"].map(std::ffi::OsStr::new);
+    expect_vm_failure("novm", &args, "/nonexistent/hafen/Image").await;
+}
+
+/// The default boot needs the root file system image; a missing one is reported, too.
+#[tokio::test]
+async fn reports_a_missing_rootfs() {
+    // Any existing file passes the kernel check, which comes first.
+    let kernel = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_hafend"));
+    let args = [
+        std::ffi::OsStr::new("--kernel"),
+        kernel,
+        std::ffi::OsStr::new("--rootfs"),
+        std::ffi::OsStr::new("/nonexistent/hafen/rootfs.erofs"),
+    ];
+    expect_vm_failure("norootfs", &args, "disk /nonexistent/hafen/rootfs.erofs").await;
 }

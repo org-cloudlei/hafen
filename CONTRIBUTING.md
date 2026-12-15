@@ -27,9 +27,9 @@ cargo xtask ci       # check everything CI checks
 | `cargo xtask guest` | Build `hafen-init` as a static Linux binary for the guest VM |
 | `cargo xtask kernel [--verify]` | Build the guest kernel in Docker (OrbStack or Docker Desktop) → `target/kernel/Image`; `--verify` builds twice and compares |
 | `cargo xtask rootfs [--verify]` | Build the guest root file system in Docker → `target/rootfs/rootfs.erofs` (read-only erofs image with `hafen-init`); `--verify` builds twice and compares |
-| `cargo xtask initramfs` | Pack `hafen-init` into a test initramfs (cpio, built on the Mac) |
-| `cargo xtask vm-test [--kernel <Image>]` | Boot a real VM and talk to `hafen-init` over vsock, then run the signed `hafend` lifecycle test with `hafen status` (opt-in; default kernel `target/kernel/Image` from `cargo xtask kernel`) |
-| `cargo xtask bench-vm` | Measure VM cold start and wake through `hafen-vmm` (opt-in, signed; [bench/methodology.md](./bench/methodology.md), results in [bench/vm.md](./bench/vm.md)) |
+| `cargo xtask initramfs` | Pack `hafen-init` into a test initramfs (cpio, built on the Mac); `hafend --initramfs <cpio>` boots it instead of the rootfs |
+| `cargo xtask vm-test [--kernel <Image>] [--rootfs <image>]` | Boot real VMs from the rootfs (and once from the initramfs) and talk to `hafen-init` over vsock, then run the signed `hafend` lifecycle test with `hafen status` (opt-in; default kernel `target/kernel/Image` from `cargo xtask kernel`, default rootfs `target/rootfs/rootfs.erofs` from `cargo xtask rootfs`, which is not rebuilt automatically) |
+| `cargo xtask bench-vm` | Measure VM cold start and wake through `hafen-vmm` (opt-in, signed; boots the rootfs, `--root initramfs` the initramfs; [bench/methodology.md](./bench/methodology.md), results in [bench/vm.md](./bench/vm.md)) |
 | `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny (not the VM boot test) |
 | `cargo xtask fmt` | Format |
 | `cd docs && npm ci && npm run dev` | Preview the documentation site (Node version in `docs/.nvmrc`, details in [docs/README.md](./docs/README.md)) |

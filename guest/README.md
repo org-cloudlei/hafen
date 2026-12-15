@@ -8,6 +8,6 @@ Everything that runs in the Linux VM. Target architecture: `aarch64-unknown-linu
   - Serves the control channel on vsock port 1024 (`hafen-guest-api`, `proto/hafen/guest/v1/control.proto`): `Ping`, `GetInfo`, `Shutdown`, `AddPortMappings`/`RemovePortMappings`/`ListPortMappings`.
   - Published ports (`-p`/`-P`, TCP and UDP): nftables DNAT in table `inet hafen`, applied atomically over nfnetlink without the `nft` binary (`src/ports.rs`, `src/nftables.rs`, `src/netlink.rs`). Port 0 allocates a free port from 32768–60999.
   - Log level via the kernel command line, e.g. `HAFEN_LOG=debug`.
-  - Test in a real VM: `cargo xtask vm-test` (uses `target/kernel/Image` by default; packs it as `/init` into an initramfs, see `crates/hafen-vmm/README.md`).
+  - Test in a real VM: `cargo xtask vm-test` (uses `target/kernel/Image` and `target/rootfs/rootfs.erofs` by default; also packs `hafen-init` as `/init` into an initramfs, see `crates/hafen-vmm/README.md`). Rebuild the rootfs (`cargo xtask rootfs`) after changing `hafen-init`.
 - `kernel/`: guest kernel (pinned Linux LTS, minimal config fragments, reproducible Docker build). Build: `cargo xtask kernel` → `target/kernel/Image`. Details in `kernel/README.md`.
-- `rootfs/`: minimal root file system: a read-only erofs image with `hafen-init` as `/sbin/init`, which the kernel mounts from the first disk (`root=/dev/vda rootfstype=erofs ro`). Build: `cargo xtask rootfs` → `target/rootfs/rootfs.erofs`. Details in `rootfs/README.md`.
+- `rootfs/`: minimal root file system: a read-only erofs image with `hafen-init` as `/sbin/init`, which the kernel mounts from the first disk (`root=/dev/vda rootfstype=erofs ro`); `hafend` boots it. Build: `cargo xtask rootfs` → `target/rootfs/rootfs.erofs`. Details in `rootfs/README.md`.

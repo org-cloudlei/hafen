@@ -17,8 +17,8 @@ use hafen_guest_api::CONTROL_PORT;
 use hafen_guest_api::client::{AttemptError, ControlClient, RetryPolicy};
 use hafen_vmm::vz::VzHypervisor;
 use hafen_vmm::{
-    BootConfig, ConsoleOutput, Hypervisor, KernelCmdline, VirtualMachine, VmConfig, VmState,
-    VmmError, VsockStream,
+    BootConfig, ConsoleOutput, GuestRoot, Hypervisor, KernelCmdline, VirtualMachine, VmConfig,
+    VmState, VmmError, VsockStream,
 };
 use serde_json::{Value, json};
 
@@ -60,6 +60,33 @@ impl Scenario {
     }
 }
 
+/// The guest root of the benchmark VMs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Root {
+    /// The read-only erofs image on the first disk (production).
+    Erofs,
+    /// The test initramfs (the boot before #105).
+    Initramfs,
+}
+
+impl Args {
+    /// The guest root from `--root` and the matching path.
+    fn guest_root(&self) -> anyhow::Result<GuestRoot> {
+        Ok(match self.root {
+            Root::Erofs => GuestRoot::Erofs(
+                self.rootfs
+                    .clone()
+                    .context("--root erofs needs --rootfs or HAFEN_TEST_ROOTFS")?,
+            ),
+            Root::Initramfs => GuestRoot::Initramfs(
+                self.initramfs
+                    .clone()
+                    .context("--root initramfs needs --initramfs or HAFEN_TEST_INITRAMFS")?,
+            ),
+        })
+    }
+}
+
 /// VM cold start and wake benchmark. Run it with `cargo xtask bench-vm`.
 #[derive(Debug, Parser)]
 #[command(name = "vm-bench")]
@@ -72,9 +99,18 @@ struct Args {
     #[arg(long, env = "HAFEN_TEST_KERNEL")]
     kernel: PathBuf,
 
-    /// Initramfs with hafen-init as /init.
+    /// What the guest boots from: the erofs root file system image as `/dev/vda`, as `hafend`
+    /// boots, or the test initramfs.
+    #[arg(long, value_enum, default_value_t = Root::Erofs)]
+    root: Root,
+
+    /// Root file system image (`cargo xtask rootfs`), for `--root erofs`.
+    #[arg(long, env = "HAFEN_TEST_ROOTFS")]
+    rootfs: Option<PathBuf>,
+
+    /// Initramfs with hafen-init as /init, for `--root initramfs`.
     #[arg(long, env = "HAFEN_TEST_INITRAMFS")]
-    initramfs: PathBuf,
+    initramfs: Option<PathBuf>,
 
     /// Scenarios to run (comma-separated). Default: all.
     #[arg(long = "scenario", short = 's', value_enum, value_delimiter = ',')]
@@ -208,6 +244,7 @@ fn run(args: &Args) -> anyhow::Result<ExitCode> {
     let bench = Bench {
         hypervisor: VzHypervisor::new()?,
         args,
+        root: args.guest_root()?,
         scratch: &scratch.0,
     };
 
@@ -234,7 +271,7 @@ fn run(args: &Args) -> anyhow::Result<ExitCode> {
         results.push(result);
     }
 
-    let document = document(args, &scenarios, started, &guest, &results)?;
+    let document = document(args, &bench.root, &scenarios, started, &guest, &results)?;
     let output = match &args.output {
         Some(path) => path.clone(),
         None => std::env::home_dir()
@@ -267,6 +304,7 @@ fn run(args: &Args) -> anyhow::Result<ExitCode> {
 /// suite's additions).
 fn document(
     args: &Args,
+    root: &GuestRoot,
     scenarios: &[Scenario],
     started: SystemTime,
     guest: &Guest,
@@ -293,9 +331,10 @@ fn document(
                 "memory_mib": args.memory_mib,
                 "kernel": args.kernel,
                 "kernel_bytes": file_size(&args.kernel),
-                "initramfs": args.initramfs,
-                "initramfs_bytes": file_size(&args.initramfs),
-                "cmdline": cmdline(args)?.render()?,
+                "root": root.kind(),
+                "root_path": root.path(),
+                "root_bytes": file_size(root.path()),
+                "cmdline": bench_config(args, root, None)?.boot.cmdline.render()?,
                 "console": args.console,
                 "entropy": !args.no_entropy,
                 "memory_balloon": !args.no_balloon,
@@ -330,6 +369,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 struct Bench<'a> {
     hypervisor: VzHypervisor,
     args: &'a Args,
+    root: GuestRoot,
     scratch: &'a Path,
 }
 
@@ -340,17 +380,7 @@ struct Guest {
 
 impl Bench<'_> {
     fn config(&self, console: Option<PathBuf>) -> anyhow::Result<VmConfig> {
-        let mut boot = BootConfig::new(&self.args.kernel);
-        boot.initrd = Some(self.args.initramfs.clone());
-        boot.cmdline = cmdline(self.args)?;
-        Ok(VmConfig {
-            cpus: self.args.cpus,
-            memory_mib: self.args.memory_mib,
-            console: console.map_or(ConsoleOutput::None, ConsoleOutput::File),
-            entropy: !self.args.no_entropy,
-            memory_balloon: !self.args.no_balloon,
-            ..VmConfig::new(boot)
-        })
+        bench_config(self.args, &self.root, console)
     }
 
     /// Console log path for a VM of the given name, if `--console` is on.
@@ -532,7 +562,27 @@ impl Bench<'_> {
     }
 }
 
-/// Kernel command line of every benchmark VM: the production defaults, as `hafend` boots. With a
+/// The configuration of every benchmark VM.
+fn bench_config(
+    args: &Args,
+    root: &GuestRoot,
+    console: Option<PathBuf>,
+) -> anyhow::Result<VmConfig> {
+    let mut boot = BootConfig::new(&args.kernel);
+    boot.cmdline = cmdline(args)?;
+    let mut config = VmConfig {
+        cpus: args.cpus,
+        memory_mib: args.memory_mib,
+        console: console.map_or(ConsoleOutput::None, ConsoleOutput::File),
+        entropy: !args.no_entropy,
+        memory_balloon: !args.no_balloon,
+        ..VmConfig::new(boot)
+    };
+    root.apply(&mut config);
+    Ok(config)
+}
+
+/// Kernel command line of every benchmark VM (before the root parameters): the production defaults, as `hafend` boots. With a
 /// console, hafen-init logs every mount (for the breakdown).
 fn cmdline(args: &Args) -> anyhow::Result<KernelCmdline> {
     let mut cmdline = if args.bare_cmdline {
@@ -658,9 +708,10 @@ fn render_table(host: &Host, guest: &Guest, args: &Args, document: &Value) -> St
     );
     let _ = writeln!(
         out,
-        "Guest:    Linux {}, hafen-init {}, {} CPUs, {} MiB{}",
+        "Guest:    Linux {}, hafen-init {}, root {}, {} CPUs, {} MiB{}",
         guest.kernel_release,
         guest.init_version,
+        args.guest_root().map_or("?", |r| r.kind()),
         args.cpus,
         args.memory_mib,
         if args.console { ", console on" } else { "" }

@@ -3,7 +3,8 @@
 Hypervisor abstraction for Hafen (`PLAN.md` chapters 6 and 7.2, ADR-004).
 
 - `Hypervisor` / `VirtualMachine` traits: platform-independent, no macOS types. Configure CPUs,
-  memory, kernel, initrd, kernel command line, disks, console, vsock, entropy and memory balloon;
+  memory, kernel, initrd, kernel command line, disks (read-only or writable virtio-blk), console,
+  vsock, entropy and memory balloon;
   start, stop, pause, resume, save and restore the state (optional for backends: the default
   implementation returns `VmmError::NotSupported`), query the state, wait for the stop and open
   vsock streams to guest ports. Errors are `VmmError`.
@@ -11,20 +12,26 @@ Hypervisor abstraction for Hafen (`PLAN.md` chapters 6 and 7.2, ADR-004).
   key bound to this Mac); after `stop`, `restore_state` brings the same `VzVm` back, paused.
   Restore into the VM object that saved the state: the framework checks that the configuration
   matches. vsock streams do not survive; connect again after `resume`.
+- `GuestRoot`: what the guest boots from. `Erofs(image)` attaches Hafen's root file system image
+  (`cargo xtask rootfs`) read-only as disk 0 (`/dev/vda`) and appends
+  `root=/dev/vda rootfstype=erofs ro` (`KernelCmdline::push_erofs_root`); `Initramfs(cpio)` sets
+  the initrd and adds nothing to the command line. `hafend` boots `Erofs` by default.
 - `vz` (macOS only): the Virtualization.framework backend via `objc2-virtualization`. Every VM
   lives on its own serial dispatch queue; all framework calls run there.
 
 The API is blocking; async code calls it via `tokio::task::spawn_blocking`.
 
 ```rust,ignore
-use hafen_vmm::{BootConfig, Hypervisor, KernelCmdline, VirtualMachine, VmConfig};
+use hafen_vmm::{BootConfig, GuestRoot, Hypervisor, KernelCmdline, VirtualMachine, VmConfig};
 use hafen_vmm::vz::VzHypervisor;
 
 let mut boot = BootConfig::new("/path/to/Image");
-boot.initrd = Some("/path/to/initramfs.cpio".into());
 // `panic=-1` and the boot-time tuning from #99; append your own parameters.
 boot.cmdline = KernelCmdline::guest_defaults().with("HAFEN_LOG", "debug")?;
-let vm = VzHypervisor::new()?.create_vm(&VmConfig::new(boot))?;
+let mut config = VmConfig::new(boot);
+// rootfs.erofs as /dev/vda plus `root=/dev/vda rootfstype=erofs ro`.
+GuestRoot::Erofs("/path/to/rootfs.erofs".into()).apply(&mut config);
+let vm = VzHypervisor::new()?.create_vm(&config)?;
 vm.start()?;
 let stream = vm.connect_vsock(hafen_guest_api::CONTROL_PORT)?;
 ```
@@ -40,11 +47,13 @@ The process needs the `com.apple.security.virtualization` entitlement
 
 ## Boot test (real VM, opt-in)
 
-`tests/boot.rs` boots a VM with a kernel and an initramfs that contains `hafen-init` as `/init`,
+`tests/boot.rs` boots VMs with a kernel and the erofs root file system (`hafen-init` as
+`/sbin/init`; one test boots the initramfs with `hafen-init` as `/init` instead),
 connects with `hafen_guest_api::client::ControlClient` (retry, `Hello` check), sends `Ping`,
 `GetInfo` and `Shutdown`, and checks that the guest
 powers the VM off by itself. It also covers pause/resume, save/restore (including 40 rounds of
-boot, save, restore and reconnect for #98), a host stop and a restart. The tests are `#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
+boot, save, restore and reconnect for #98), a host stop and a restart, and many rootfs boots with a
+console attached (`HAFEN_TEST_BOOT_ROUNDS`, default 20; the console race of #99). The tests are `#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
 
 ```sh
 cargo xtask kernel    # once: builds Hafen's guest kernel → target/kernel/Image (needs Docker)
@@ -52,11 +61,14 @@ cargo xtask vm-test   # or: cargo xtask vm-test --kernel /path/to/Image, or HAFE
 ```
 
 `vm-test` builds `hafen-init` (`cargo xtask guest`), packs the initramfs
-(`cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio`), and runs
+(`cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio`), takes the
+root file system image (`--rootfs`, `HAFEN_TEST_ROOTFS`, or `target/rootfs/rootfs.erofs` from
+`cargo xtask rootfs`; not rebuilt, so rebuild it after changing `hafen-init`), and runs
 `cargo test -p hafen-vmm --test boot -- --ignored` with `xtask run-signed` as the cargo runner,
 which signs the test binary with the entitlement before it starts. It then runs the `hafend`
 lifecycle test (`crates/hafend/tests/vm.rs`): a signed copy of `hafend` boots the VM, `hafen status`
-must report it running, and SIGTERM must end in an orderly guest power-off.
+must report it running, and SIGTERM must end in an orderly guest power-off. `hafend` boots the
+root file system there, as it does by default.
 
 ### Kernel
 
@@ -67,16 +79,19 @@ other arm64 kernel passed with `--kernel` must
   "Linux kernel ARM64 boot executable Image"),
 - have `CONFIG_VIRTIO_PCI`, `CONFIG_VIRTIO_CONSOLE`, `CONFIG_VSOCKETS` and
   `CONFIG_VIRTIO_VSOCKETS` **built in** (`=y`): the initramfs contains no modules,
-- have `CONFIG_DEVTMPFS`, `CONFIG_TMPFS` and `CONFIG_BLK_DEV_INITRD`.
+- have `CONFIG_DEVTMPFS`, `CONFIG_TMPFS` and `CONFIG_BLK_DEV_INITRD`,
+- for the root file system also `CONFIG_VIRTIO_BLK`, `CONFIG_EROFS_FS` and `CONFIG_EROFS_FS_ZIP`
+  (LZ4) built in.
 
 Distribution kernels such as Debian or LinuxKit build vsock as a module and do not work.
 
-Do not commit kernels or initramfs images.
+Do not commit kernels, root file system or initramfs images.
 
 ## Benchmark (real VM, opt-in)
 
 `benches/vm/` measures VM cold start and wake (pause/resume, save/restore) through this crate,
-with per-phase timings. Run it with `cargo xtask bench-vm` (same kernel lookup and signing as
+with per-phase timings, booting the rootfs (`--root initramfs`: the initramfs). Run it with
+`cargo xtask bench-vm` (same kernel and rootfs lookup and signing as
 `vm-test`, optimized build); options: `cargo xtask bench-vm --help`. Definitions:
 `bench/methodology.md`; results and where the time goes: `bench/vm.md`. The console-log parser
 of the benchmark is unit-tested by `tests/bench_vm_parse.rs`.

@@ -1,9 +1,10 @@
 //! End-to-end VM lifecycle: the signed `hafend` boots the guest, `hafen status` reports it, and
 //! SIGTERM shuts the guest down in order before the daemon exits.
 //!
-//! Opt-in: needs a kernel, an initramfs, the `hafen` CLI and the virtualization entitlement, so
-//! it is `#[ignore]`d and does not run in CI. Run it with `cargo xtask vm-test`, which builds all
-//! of them and sets `HAFEN_TEST_KERNEL` and `HAFEN_TEST_INITRAMFS`. The test signs a copy of
+//! Opt-in: needs a kernel, the root file system image, the `hafen` CLI and the virtualization
+//! entitlement, so it is `#[ignore]`d and does not run in CI. Run it with `cargo xtask vm-test`,
+//! which finds or builds all of them and sets `HAFEN_TEST_KERNEL` and `HAFEN_TEST_ROOTFS`.
+//! `hafend` boots the root file system, as it does by default. The test signs a copy of
 //! `hafend` with `crates/hafend/entitlements.plist` itself, like `cargo xtask sign` does.
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -117,10 +118,10 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<std::proces
 }
 
 #[test]
-#[ignore = "boots a real VM: needs a kernel, an initramfs and the entitlement (cargo xtask vm-test)"]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
     let kernel = env_path("HAFEN_TEST_KERNEL");
-    let initramfs = env_path("HAFEN_TEST_INITRAMFS");
+    let rootfs = env_path("HAFEN_TEST_ROOTFS");
     let cli = hafen_cli();
     let scratch = Scratch(env::temp_dir().join(format!("hafend-vm-{}", std::process::id())));
     fs::create_dir_all(&scratch.0).expect("create scratch dir");
@@ -137,8 +138,8 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
         .arg(&socket)
         .arg("--kernel")
         .arg(&kernel)
-        .arg("--initramfs")
-        .arg(&initramfs)
+        .arg("--rootfs")
+        .arg(&rootfs)
         .arg("--console-log")
         .arg(&console)
         .env("HAFEN_LOG", "info")
@@ -202,6 +203,10 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
     assert!(
         read(&console).contains("goodbye"),
         "init powered off\n{all}"
+    );
+    assert!(
+        read(&console).contains("VFS: Mounted root (erofs filesystem) readonly"),
+        "booted from the root file system image\n{all}"
     );
     assert!(!socket.exists(), "socket was removed");
     let after = status_json(&cli, &socket);

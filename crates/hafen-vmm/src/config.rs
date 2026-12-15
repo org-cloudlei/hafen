@@ -1,7 +1,7 @@
 //! Platform-independent VM configuration and its validation.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cmdline::{CmdlineError, KernelCmdline};
 
@@ -129,6 +129,60 @@ pub struct DiskConfig {
     pub path: PathBuf,
     /// Attach the disk read-only.
     pub read_only: bool,
+}
+
+impl DiskConfig {
+    /// `path`, attached read-only.
+    #[must_use]
+    pub fn read_only(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            read_only: true,
+        }
+    }
+}
+
+/// Where the guest's root file system comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestRoot {
+    /// Hafen's read-only erofs image (`cargo xtask rootfs`), attached read-only as the first
+    /// disk (`/dev/vda`) and mounted by the kernel as `/`. The production boot.
+    Erofs(PathBuf),
+    /// An initramfs with `hafen-init` as `/init` (`cargo xtask initramfs`): the quickest way to
+    /// try a new `hafen-init`, without Docker.
+    Initramfs(PathBuf),
+}
+
+impl GuestRoot {
+    /// Adds the root to `config`: the erofs image as disk 0 plus
+    /// [`KernelCmdline::push_erofs_root`], or the initramfs as the initrd. Call it after the
+    /// command line is set; other disks move up one place for an erofs root.
+    pub fn apply(&self, config: &mut VmConfig) {
+        match self {
+            Self::Erofs(image) => {
+                config.disks.insert(0, DiskConfig::read_only(image));
+                config.boot.cmdline.push_erofs_root();
+            }
+            Self::Initramfs(initramfs) => config.boot.initrd = Some(initramfs.clone()),
+        }
+    }
+
+    /// The image or initramfs path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Erofs(path) | Self::Initramfs(path) => path,
+        }
+    }
+
+    /// `erofs` or `initramfs`, for logs and benchmark results.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Erofs(_) => "erofs",
+            Self::Initramfs(_) => "initramfs",
+        }
+    }
 }
 
 /// Where the guest console output goes. The host never writes to the guest console.
@@ -291,6 +345,45 @@ mod tests {
             config.validate(&LIMITS),
             Err(ConfigError::DuplicateDisk("/var/disk.img".into()))
         );
+    }
+
+    #[test]
+    fn erofs_root_is_the_first_read_only_disk() {
+        let mut config = config();
+        config.boot.cmdline = KernelCmdline::guest_defaults();
+        config.disks.push(DiskConfig {
+            path: "/var/data.img".into(),
+            read_only: false,
+        });
+        GuestRoot::Erofs("/vm/rootfs.erofs".into()).apply(&mut config);
+        assert_eq!(
+            config.disks,
+            [
+                DiskConfig::read_only("/vm/rootfs.erofs"),
+                DiskConfig {
+                    path: "/var/data.img".into(),
+                    read_only: false,
+                },
+            ]
+        );
+        assert_eq!(config.boot.initrd, None);
+        assert_eq!(config.boot.cmdline.get("root"), Some(Some("/dev/vda")));
+        assert_eq!(config.boot.cmdline.get("rootfstype"), Some(Some("erofs")));
+        assert_eq!(config.boot.cmdline.get("ro"), Some(None));
+        assert_eq!(config.validate(&LIMITS), Ok(()));
+    }
+
+    #[test]
+    fn initramfs_root_adds_no_disk_and_no_root_parameters() {
+        let mut config = config();
+        config.boot.cmdline = KernelCmdline::guest_defaults();
+        let root = GuestRoot::Initramfs("/vm/initramfs.cpio".into());
+        root.apply(&mut config);
+        assert_eq!(config.boot.initrd, Some("/vm/initramfs.cpio".into()));
+        assert_eq!(config.disks, []);
+        assert_eq!(config.boot.cmdline, KernelCmdline::guest_defaults());
+        assert_eq!(root.kind(), "initramfs");
+        assert_eq!(root.path(), Path::new("/vm/initramfs.cpio"));
     }
 
     #[test]

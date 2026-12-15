@@ -16,6 +16,7 @@ use hafen_api::v1::system_service_server::{SystemService, SystemServiceServer};
 use hafen_api::v1::{GetInfoRequest, GetInfoResponse, VmState};
 use hafen_core::host::Host;
 use hafen_core::paths;
+use hafen_vmm::GuestRoot;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -47,8 +48,14 @@ struct Args {
     #[arg(long, env = "HAFEN_KERNEL", conflicts_with = "no_vm")]
     kernel: Option<PathBuf>,
 
-    /// Guest initramfs with `hafen-init` as `/init` [default: ~/.hafen/vm/initramfs.cpio].
-    #[arg(long, env = "HAFEN_INITRAMFS", conflicts_with = "no_vm")]
+    /// Guest root file system, the read-only erofs image from `cargo xtask rootfs`
+    /// [default: ~/.hafen/vm/rootfs.erofs].
+    #[arg(long, env = "HAFEN_ROOTFS", conflicts_with = "no_vm")]
+    rootfs: Option<PathBuf>,
+
+    /// Boot this initramfs with `hafen-init` as `/init` instead of the root file system (for
+    /// development: `cargo xtask initramfs`).
+    #[arg(long, env = "HAFEN_INITRAMFS", conflicts_with_all = ["no_vm", "rootfs"])]
     initramfs: Option<PathBuf>,
 
     /// File the guest console is written to; truncated on every start
@@ -65,7 +72,7 @@ struct Args {
 #[derive(Debug, Clone)]
 struct VmFiles {
     kernel: PathBuf,
-    initramfs: PathBuf,
+    root: GuestRoot,
     console_log: PathBuf,
 }
 
@@ -77,9 +84,13 @@ impl VmFiles {
                 .or_else(default)
                 .context("could not determine the home directory")
         };
+        let root = match &args.initramfs {
+            Some(initramfs) => GuestRoot::Initramfs(initramfs.clone()),
+            None => GuestRoot::Erofs(or_default(&args.rootfs, paths::rootfs_path)?),
+        };
         Ok(Self {
             kernel: or_default(&args.kernel, paths::kernel_path)?,
-            initramfs: or_default(&args.initramfs, paths::initramfs_path)?,
+            root,
             console_log: or_default(&args.console_log, paths::console_log_path)?,
         })
     }
@@ -201,16 +212,18 @@ fn create_vm(files: &VmFiles) -> anyhow::Result<hafen_vmm::vz::VzVm> {
         .with_context(|| format!("could not create {}", files.console_log.display()))?;
 
     let mut boot = BootConfig::new(&files.kernel);
-    boot.initrd = Some(files.initramfs.clone());
     // Among others, a kernel panic ends the VM at once (reported as an unexpected stop).
     boot.cmdline = KernelCmdline::guest_defaults();
-    let config = VmConfig {
+    let mut config = VmConfig {
         console: ConsoleOutput::File(files.console_log.clone()),
         ..VmConfig::new(boot)
     };
+    // The erofs image as `/dev/vda` (plus `root=`), or the initramfs.
+    files.root.apply(&mut config);
     tracing::info!(
         kernel = %files.kernel.display(),
-        initramfs = %files.initramfs.display(),
+        root = files.root.kind(),
+        root_path = %files.root.path().display(),
         console = %files.console_log.display(),
         cpus = config.cpus,
         memory_mib = config.memory_mib,
@@ -292,5 +305,43 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {},
         _ = term.recv() => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files(args: &[&str]) -> anyhow::Result<VmFiles> {
+        let args = Args::try_parse_from(std::iter::once("hafend").chain(args.iter().copied()))?;
+        VmFiles::from_args(&args)
+    }
+
+    #[test]
+    fn boots_the_rootfs_by_default() {
+        let Some(default) = paths::rootfs_path() else {
+            return; // no home directory
+        };
+        let defaults = files(&[]).expect("valid arguments");
+        assert_eq!(defaults.root, GuestRoot::Erofs(default));
+        let explicit = files(&["--rootfs", "/vm/root.erofs"]).expect("valid arguments");
+        assert_eq!(explicit.root, GuestRoot::Erofs("/vm/root.erofs".into()));
+    }
+
+    #[test]
+    fn initramfs_replaces_the_rootfs() {
+        let files = files(&["--kernel", "/vm/Image", "--initramfs", "/vm/initramfs.cpio"])
+            .expect("valid arguments");
+        assert_eq!(
+            files.root,
+            GuestRoot::Initramfs("/vm/initramfs.cpio".into())
+        );
+        assert_eq!(files.kernel, PathBuf::from("/vm/Image"));
+    }
+
+    #[test]
+    fn rootfs_and_initramfs_conflict() {
+        assert!(files(&["--rootfs", "/a.erofs", "--initramfs", "/b.cpio"]).is_err());
+        assert!(files(&["--no-vm", "--rootfs", "/a.erofs"]).is_err());
     }
 }

@@ -108,7 +108,8 @@ VM cold start and wake from sleep are measured by `cargo xtask bench-vm`, see th
 ## VM cold start and wake (`cargo xtask bench-vm`)
 
 These SLOs are measured below the daemon, through `hafen-vmm` directly: a VM booting
-`hafen-init`, talked to over vsock with the host `ControlClient` of `hafen-guest-api`. Results and
+`hafen-init` from the erofs root disk as `hafend` does (`--root initramfs`: from the test
+initramfs), talked to over vsock with the host `ControlClient` of `hafen-guest-api`. Results and
 analysis: `vm.md`.
 
 ```sh
@@ -124,7 +125,8 @@ entitlement, so the measuring binary must be signed, and the CLI must not link t
 `harness = false` bench target of `hafen-vmm` (`crates/hafen-vmm/benches/vm/`), built with the
 optimized bench profile and run by `cargo xtask bench-vm` the same way `cargo xtask vm-test` runs
 the boot test: it builds `hafen-init` and the initramfs, picks the kernel (`--kernel`,
-`$HAFEN_TEST_KERNEL`, then `target/kernel/Image`), and signs the binary through the cargo runner
+`$HAFEN_TEST_KERNEL`, then `target/kernel/Image`) and the root file system image (`--rootfs`,
+`$HAFEN_TEST_ROOTFS`, then `target/rootfs/rootfs.erofs`), and signs the binary through the cargo runner
 `xtask run-signed`. It shares statistics, environment detection and the document format with
 `hafen bench` (`hafen_core::bench`). `hafen bench --list` points to it. Once `hafend` manages
 the VM (#89), an end-to-end variant through the daemon belongs in `hafen bench`.
@@ -184,7 +186,9 @@ default. `--memory-mib` and `--cpus` change the VM size.
 Schema v1 (see below), written to `~/.hafen/bench/vm-<timestamp>.json` unless `-o` is given, with
 these differences: there is one engine, `hafen-vmm`, whose `version` names the hafen-init version
 and the guest kernel. `config` has `suite: "vm"` and a `vm` object (CPUs, memory, kernel and
-initramfs path and size, command line, devices, retry delay, idle time) instead of `image`.
+guest root (`root`: `erofs` or `initramfs`, `root_path`, `root_bytes`; before #105
+`initramfs` and `initramfs_bytes`), command line, devices, retry delay, idle time) instead of
+`image`.
 `order` is always `sequential`. Results have `phases`, and `vm-restore` also has `state_bytes`
 and `save_ns`. An iteration fails if any step fails or a connection does not deliver `Hello`
 within 30 s. As with `hafen bench`, the first failure ends that scenario, the other scenarios
