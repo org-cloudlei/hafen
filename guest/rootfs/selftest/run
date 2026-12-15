@@ -150,11 +150,15 @@ sigterm_trapped() {
 wait_for "filtered-stopper to trap SIGTERM" sigterm_trapped filtered-stopper
 say "ok: filtered container trapped SIGTERM"
 
-# Left running for the shutdown: it reports SIGTERM on the console.
-ctr run -d --log-uri file:///dev/console "$IMAGE" stopper sh -c \
-    'trap "echo selftest: container stopper got SIGTERM; exit 0" TERM
+# This test container writes its shutdown marker to the guest console before it exits.
+# The shim can flush --log-uri output after PID 1 already reported "containers stopped".
+ctr run -d --mount type=bind,src=/dev/console,dst=/dev/hafen-console,options=bind \
+    "$IMAGE" stopper sh -ec \
+    'exec > /dev/hafen-console
+     trap "echo selftest: container stopper got SIGTERM; exit 0" TERM
      echo selftest: container stopper running
      while :; do sleep 0.2; done'
 wait_for "stopper to run" task_is stopper RUNNING
+wait_for "stopper to trap SIGTERM" sigterm_trapped stopper
 
 say PASS
