@@ -7,7 +7,7 @@
 #![no_main]
 
 use hafen_api_docker::containers::{WaitCondition, names, signal};
-use hafen_api_docker::images::{Platform, PullRequest, Route, tag_target};
+use hafen_api_docker::images::{Platform, PullRequest, Reference, Route, tag_target};
 use hafen_api_docker::query::Query;
 use hafen_api_docker::version::{self, ApiVersion};
 use hyper::Method;
@@ -55,9 +55,17 @@ fuzz_target!(|data: &[u8]| {
         let _ = Platform::parse(platform);
     }
     if let Ok(pull) = PullRequest::from_query(query.pairs(), "") {
-        assert!(
-            pull.reference.tag().is_some() || pull.reference.digest().is_some(),
-            "a pull names a tag or digest"
+        let source = Reference::parse(query.get("fromImage").expect("a pull has an image"))
+            .expect("a pull has a valid source");
+        assert_eq!(pull.reference.name(), source.name());
+        // The CLI supplies latest itself for a single pull. A bare repository without
+        // a separate nonempty tag asks the engine for every tag.
+        assert_eq!(
+            pull.all_tags(),
+            source.tag().is_none()
+                && source.digest().is_none()
+                && query.get("tag").is_none_or(str::is_empty),
+            "only a bare repository selects all tags"
         );
     }
     if let Ok(target) = tag_target(query.pairs()) {

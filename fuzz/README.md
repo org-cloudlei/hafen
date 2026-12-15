@@ -38,11 +38,11 @@ git. When a run finds an input worth keeping (a new shape, a crash that was fixe
 |---|---|---|
 | `docker_api` | The Docker Engine API end to end (`Api::handle`): routing, version prefixes, query strings and filters, `POST /containers/create` bodies (validation, image merge, mounts, OCI spec), the container lifecycle with user resolution, exec, logs and resize, volumes with copy-up, image endpoints with `X-Registry-Auth`, pull, tag, load, save and `/auth`; in-memory runtime, volumes and image store on a paused clock, container logs in a fresh temporary directory removed after every input | Up to 8 requests, `METHOD /target`, header lines, a blank line, the body; separated by `\n=====\n` |
 | `container_config` | A create body together with an image's config, `/etc/passwd` and `/etc/group`: `validate_and_default`, `merge_image`, `spec::build`, `user::resolve` | `body JSON \0 image config JSON \0 passwd \0 group` |
-| `docker_query` | `version::split_path`, `Query` (decoding, `bool`, `int`, `filters`), signals, wait conditions, container names, platforms, pull and tag queries, image routes | `path?query` |
+| `docker_query` | `version::split_path`, `Query` (decoding, `bool`, `int`, `filters`), signals, wait conditions, container names, platforms, single and all-tags pull queries, tag queries, image routes | `path?query` |
 | `image_reference` | Docker's reference grammar (round trip through every rendering), `containerd::reference::normalize`/`id_prefix`, pull progress messages | A reference, then `event\|media type\|digest\|progress\|total` lines |
 | `registry_auth` | `X-Registry-Auth`: lenient base64 of `AuthConfig` JSON, credential choice | The header value |
 | `image_manifest` | Registry documents as read back from containerd: index/manifest parsing, platform selection, image config, manifest sizes, RFC 3339 `created` (through `hafen_api_docker::fuzzing`, `cfg(fuzzing)`) | `media type \n blob` |
-| `guest_control` | `hafen-init`'s side of the control protocol: frame decoder, `HostMessage` Protobuf, `control::handle` with port mappings (nftables rendering and netlink batch), shares, `ReadRootfsFiles` and `CopyUp` planning, bridge networks and sandboxes (rtnetlink messages and the `hafen_net` rule set rendered, nothing applied), shutdown | The host's byte stream |
+| `guest_control` | `hafen-init`'s side of the control protocol: frame decoder, `HostMessage` Protobuf, `control::handle` with port mappings (nftables rendering and netlink batch), shares, `ReadRootfsFiles`, `CopyUp` and `MakeWorkdir` planning, bridge networks and sandboxes (rtnetlink messages and the `hafen_net` rule set rendered, nothing applied), shutdown | The host's byte stream |
 | `guest_client` | `hafend`'s side: `ControlClient` handshake and every call against a guest that sends arbitrary bytes | The guest's byte stream |
 | `dhcp` | DHCP answers (`dhcp::parse`), the lease, its timing, `resolv.conf` | One UDP payload |
 | `route_helper` | The privileged route helper's inputs (`hafen-net`): XPC request and reply fields (`Request::decode`, `decode_reply`, round trip), the kernel's `NET_RT_DUMP` routing table (`rtmsg::parse_dump`), then `check_gateway`, `plan` and `stale` on the result | `op \0 gateway \0 destinations \0 routing table dump` |
@@ -73,6 +73,8 @@ The fuzz workspace is not built by `cargo xtask ci`, so engine changes can break
 - When a trait the fakes implement grows (`ContainerRuntime`, `VolumeRuntime`, `ImageStore`,
   `NetSystem`, …), extend the fake in `src/lib.rs` with deterministic, bounded behavior and add
   a seed that reaches the new path.
+- When a typed guest call is added, exercise both sides and update the ordered reply IDs in
+  `seeds/guest_client/session` so later calls still receive a matching reply.
 - When a fuzzed crate gains a dependency, update `fuzz/Cargo.lock` (`cargo +nightly fuzz build`
   once without `--locked`, from the repository root) to the versions of the root `Cargo.lock`.
 - Check with `cargo xtask fuzz --build` and a short `cargo xtask fuzz --time 30`.
