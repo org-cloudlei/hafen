@@ -36,13 +36,13 @@ git. When a run finds an input worth keeping (a new shape, a crash that was fixe
 
 | Target | Parses | Input |
 |---|---|---|
-| `docker_api` | The Docker Engine API end to end (`Api::handle`): routing, version prefixes, query strings and filters, `POST /containers/create` bodies (validation, image merge, OCI spec), the container lifecycle with user resolution, image endpoints with `X-Registry-Auth`, pull, tag and load; in-memory runtime and image store on a paused clock | Up to 8 requests, `METHOD /target`, header lines, a blank line, the body; separated by `\n=====\n` |
+| `docker_api` | The Docker Engine API end to end (`Api::handle`): routing, version prefixes, query strings and filters, `POST /containers/create` bodies (validation, image merge, mounts, OCI spec), the container lifecycle with user resolution, exec, logs and resize, volumes with copy-up, image endpoints with `X-Registry-Auth`, pull, tag, load, save and `/auth`; in-memory runtime, volumes and image store on a paused clock, container logs in a fresh temporary directory removed after every input | Up to 8 requests, `METHOD /target`, header lines, a blank line, the body; separated by `\n=====\n` |
 | `container_config` | A create body together with an image's config, `/etc/passwd` and `/etc/group`: `validate_and_default`, `merge_image`, `spec::build`, `user::resolve` | `body JSON \0 image config JSON \0 passwd \0 group` |
 | `docker_query` | `version::split_path`, `Query` (decoding, `bool`, `int`, `filters`), signals, wait conditions, container names, platforms, pull and tag queries, image routes | `path?query` |
 | `image_reference` | Docker's reference grammar (round trip through every rendering), `containerd::reference::normalize`/`id_prefix`, pull progress messages | A reference, then `event\|media type\|digest\|progress\|total` lines |
 | `registry_auth` | `X-Registry-Auth`: lenient base64 of `AuthConfig` JSON, credential choice | The header value |
 | `image_manifest` | Registry documents as read back from containerd: index/manifest parsing, platform selection, image config, manifest sizes, RFC 3339 `created` (through `hafen_api_docker::fuzzing`, `cfg(fuzzing)`) | `media type \n blob` |
-| `guest_control` | `hafen-init`'s side of the control protocol: frame decoder, `HostMessage` Protobuf, `control::handle` with port mappings (nftables rendering and netlink batch), shares, `ReadRootfsFiles` planning, shutdown | The host's byte stream |
+| `guest_control` | `hafen-init`'s side of the control protocol: frame decoder, `HostMessage` Protobuf, `control::handle` with port mappings (nftables rendering and netlink batch), shares, `ReadRootfsFiles` and `CopyUp` planning, bridge networks and sandboxes (rtnetlink messages and the `hafen_net` rule set rendered, nothing applied), shutdown | The host's byte stream |
 | `guest_client` | `hafend`'s side: `ControlClient` handshake and every call against a guest that sends arbitrary bytes | The guest's byte stream |
 | `dhcp` | DHCP answers (`dhcp::parse`), the lease, its timing, `resolv.conf` | One UDP payload |
 | `route_helper` | The privileged route helper's inputs (`hafen-net`): XPC request and reply fields (`Request::decode`, `decode_reply`, round trip), the kernel's `NET_RT_DUMP` routing table (`rtmsg::parse_dump`), then `check_gateway`, `plan` and `stale` on the result | `op \0 gateway \0 destinations \0 routing table dump` |
@@ -57,12 +57,25 @@ the control frames `hafend` and `hafen-init` exchange, DHCP offers and ACKs as V
 
 1. Add `fuzz_targets/<name>.rs` and a `[[bin]]` entry in `Cargo.toml`; shared fakes go into
    `src/lib.rs`. A target must not do I/O beyond what the code under test does (no files, no
-   network), so every crash is the parser's.
+   network), so every crash is the parser's. Where the code under test writes files itself
+   (container logs), point it at a directory the harness empties after every input
+   (`ContainersDir`), so long runs do not fill the disk.
 2. Add seeds in `seeds/<name>/` and the target to the matrix in `.github/workflows/fuzz.yml`.
 3. A parser private to its crate gets a small hook behind `#[cfg(fuzzing)]` there (see
    `crates/hafen-api-docker/src/fuzzing.rs`), not a public API.
 4. Run it for a few minutes. Fix every crash in the parser itself, with a regression unit test
    next to it.
+
+## Keeping the harness current
+
+The fuzz workspace is not built by `cargo xtask ci`, so engine changes can break it unnoticed:
+
+- When a trait the fakes implement grows (`ContainerRuntime`, `VolumeRuntime`, `ImageStore`,
+  `NetSystem`, …), extend the fake in `src/lib.rs` with deterministic, bounded behavior and add
+  a seed that reaches the new path.
+- When a fuzzed crate gains a dependency, update `fuzz/Cargo.lock` (`cargo +nightly fuzz build`
+  once without `--locked`, from the repository root) to the versions of the root `Cargo.lock`.
+- Check with `cargo xtask fuzz --build` and a short `cargo xtask fuzz --time 30`.
 
 ## Crashes found so far
 
