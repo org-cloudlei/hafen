@@ -61,12 +61,12 @@ jobs:
             exit 1
           fi
           echo "sha=$sha" >>"$GITHUB_OUTPUT"
-      - name: Checkout the base revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.base.outputs.sha }}
-          path: base
-          persist-credentials: false
+      # The base is an older commit of main from the clone above (full history), so a second
+      # checkout is not needed: a worktree of the same repository is enough.
+      - name: Check out the base revision
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: git -C head worktree add --detach "$PWD/base" "$BASE_SHA"
       - name: Benchmark both revisions alternately
         env:
           HAFEN_GATE_ROUNDS: "5" # 50 samples per side
