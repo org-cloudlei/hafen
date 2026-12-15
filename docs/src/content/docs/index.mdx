@@ -10,14 +10,14 @@ written in Rust. It aims to replace Docker Desktop and OrbStack on the Mac witho
 Docker semantics: the Docker CLI, Compose, buildx and kubectl should work unchanged.
 
 :::caution[Early development]
-Hafen is in **Phase 0 (Foundation)**. There is no installer and no container engine yet. What
-exists today is a daemon skeleton, a CLI with a few diagnostic commands, and a benchmark harness.
-See [Project status](start/status/) for details.
+You can build Hafen from source, open the desktop prototype and run containers with your
+Docker CLI on an Apple Silicon Mac. There is no packaged release yet.
+See [Project status](start/status/) for supported commands and current limitations.
 :::
 
 <CardGrid>
   <LinkCard title="Getting started" href="start/getting-started/" description="Build Hafen from source and try the commands that work today." />
   <LinkCard title="Project status" href="start/status/" description="What works, what is planned, and where the plan lives." />
-  <LinkCard title="CLI reference" href="reference/cli/" description="The hafen commands available in Phase 0." />
+  <LinkCard title="CLI reference" href="reference/cli/" description="Commands, environment variables and the Docker API socket." />
   <LinkCard title="Benchmark methodology" href="benchmarks/methodology/" description="How hafen bench measures container engines." />
 </CardGrid>

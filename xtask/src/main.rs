@@ -3,6 +3,8 @@
 //! Everything CI does can be run locally with the same commands.
 
 mod cpio;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod dev;
 mod fuzz;
 mod install;
 mod moby;
@@ -26,6 +28,9 @@ Commands:
   ci            Run all CI checks locally: fmt, clippy (host + guest), tests, cargo-deny
                 (the fuzz targets need nightly: `fuzz`)
   fmt           Format the code
+  dev [--release]
+                Open the macOS prototype with a local hafend. Builds missing guest files in
+                target/ using Docker. Ctrl-C stops a daemon started by this command.
   guest         Build hafen-init for the guest VM (static, aarch64-linux-musl)
   kernel [--verify] [--jobs N]
                 Build the guest kernel in Docker → target/kernel/Image (uncompressed arm64);
@@ -84,6 +89,10 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("setup") => setup(),
         Some("ci") => ci(),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        Some("dev") => dev::start(&args[1..]),
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        Some("dev") => Err("the desktop prototype requires an Apple Silicon Mac".into()),
         Some("fmt") => cargo(&["fmt", "--all"])
             .and_then(|()| cargo(&["fmt", "--all", "--manifest-path", "fuzz/Cargo.toml"])),
         Some("fuzz") => fuzz::fuzz(&args[1..]),

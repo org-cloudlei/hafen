@@ -203,7 +203,7 @@ fn same_contents(a: &Path, b: &Path) -> Result<bool> {
 
 /// Copies `source` to a temporary file next to `target`, syncs it and renames it over `target`.
 /// Readers see either the old or the new file, never a partial one.
-fn install_atomically(source: &Path, target: &Path) -> Result {
+pub(crate) fn install_atomically(source: &Path, target: &Path) -> Result {
     let name = target
         .file_name()
         .ok_or_else(|| format!("{} has no file name", target.display()))?;

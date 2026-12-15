@@ -39,7 +39,29 @@ Docker Desktop will be measured in Phase 0 and published only after that.*
 
 ## Status
 
-🧭 Phase 0: Foundation. Workspace, CI and tooling are in place; work on the engine and app is starting. The full plan with tech stack, architecture, scope and roadmap is in **[PLAN.md](./PLAN.md)**.
+Hafen runs Linux containers on Apple Silicon Macs. The engine and the desktop prototype
+are in development. See [project status](./docs/src/content/docs/start/status.md) for supported
+commands and [PLAN.md](./PLAN.md) for the roadmap.
+
+## Try it locally
+
+On macOS 14 or later with Apple Silicon, install the [development tools](./CONTRIBUTING.md).
+The first build uses a running Docker engine such as OrbStack to build the guest. From the
+repository root, run:
+
+```sh
+cargo xtask dev
+```
+
+This opens `target/Hafen.app` and starts a signed `hafend` if needed. In a second terminal,
+run a container on Hafen without changing your Docker context:
+
+```sh
+DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker run --rm alpine echo "Hello from Hafen"
+```
+
+Closing the app leaves containers running. Press Ctrl-C in the terminal that started the
+daemon to shut it down. The next launch reuses the guest files and persistent data disk.
 
 ## Planned usage
 
