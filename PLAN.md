@@ -102,7 +102,9 @@ performance) or OrbStack (proprietary, paid), and their companies.
 
 ## 4. Measurable goals (SLOs)
 
-Reference hardware in CI: Mac mini with Apple Silicon (current generation, current macOS; exact model and version are listed in `bench/hardware.md`). Post-v1.0, additionally a 16-core Ryzen with Ubuntu LTS and Windows 11 x64.
+The development Mac is the local baseline for Phases 0 and 1. Its configuration and the
+conditions for repeatable comparisons are recorded in [bench/hardware.md](bench/hardware.md).
+Measure both revisions on this same machine. Post-v1.0, add Linux and Windows measurements.
 
 There are two tiers: the **v1.0 target** is a release criterion. The **stretch target** is the
 direction after v1.0 and is only pursued if compatibility does not suffer.
@@ -126,7 +128,7 @@ direction after v1.0 and is only pursued if compatibility does not suffer.
 
 - **k3s** and other optional components are downloaded on first use and do not count toward install size.
 - **Linux throughput** is not a headline metric: natively on Linux, port forwarding is kernel DNAT anyway. It is still measured to prevent regressions.
-- Every metric is a CI benchmark with a statistical regression gate (see chapter 12).
+- Every metric needs a reproducible benchmark and the statistical regression gate from chapter 12.
 
 ---
 
@@ -348,7 +350,7 @@ this only works for HTTP/HTTPS, though).
 ### 7.5 Infrastructure
 
 - **Monorepo** with a single Cargo workspace (there are no more Xcode, .NET or Meson projects).
-- **CI:** GitHub Actions, plus self-hosted benchmark runners on fixed hardware.
+- **CI:** GitHub Actions for builds and tests. Run virtualization benchmarks locally on the development Mac.
 - **Releases:** cargo-dist plus our own packaging (.dmg, signed and notarized, Homebrew Cask).
 - **Docs:** Astro Starlight at docs.hafen.dev.
 - **Telemetry:** opt-in only, anonymous, self-hosted (Plausible or PostHog). Policy defined in Phase 0.
@@ -485,18 +487,20 @@ conformance suite. Without both, it is not merged.
 **Benchmarks**
 
 - `hafen bench` ships with the product and runs the same suite against Docker Desktop, OrbStack, Kiri, Colima and Podman, if installed.
-- Nightly runs on fixed hardware, results published with history at `bench.hafen.dev`.
+- Record the host configuration with local runs. Automated runs and publication at `bench.hafen.dev`
+  require a separate, isolated runner. Never register the development Mac as a public CI runner.
 - The methodology (iterations, warm-up, p50/p99, hardware, competitor versions) is openly documented.
 
 **Regression gate (statistical instead of a fixed threshold)**
 
 For measurements in the millisecond range, a fixed 5% threshold is too noisy. Instead:
 
-- Every benchmark runs at least 30 times on the PR revision and on `main` (same runner, interleaved).
+- Every benchmark runs at least 30 times on the PR revision and on `main` (same Mac, interleaved).
 - Comparison via Mann-Whitney U test plus effect size.
 - **Merge is blocked** if the regression is significant (p < 0.01) **and** exceeds 5%.
 - **Warning** if only one of the two criteria applies. A maintainer decides.
-- Weekly trend report so that many small regressions do not silently add up.
+- Compare against the previous week to catch small cumulative regressions. The automated gate and
+  trend workflows remain opt-in. Use the same comparison locally with `bench/gate.sh`.
 
 ---
 
@@ -591,8 +595,9 @@ external security audit with no open critical findings.
 Compared with v0.1 (10 FTE), the separate macOS, Windows and Linux UI positions are dropped. Linux and
 Windows will later need about 1–1.5 additional FTE each (backend and packaging, hardly any UI work).
 
-**Hardware:** benchmark rack with 2× Mac mini (Apple Silicon) until v1.0; Linux and Windows runners
-only with the respective platforms. Plus Apple Developer Program, code signing and domains.
+**Hardware:** one Apple Silicon development Mac for the local engine, app and benchmarks.
+Linux and Windows runners follow with the respective platforms. Distribution also requires
+the Apple Developer Program, code signing and domains.
 
 ---
 
