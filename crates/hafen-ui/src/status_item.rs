@@ -5,96 +5,27 @@
 //! event loop is needed. Menu clicks arrive through a channel that the app awaits on GPUI's
 //! foreground executor (no polling).
 //!
-//! The icon is a template image drawn in code ([`glyph`]): macOS tints it for light and dark menu
-//! bars. A dimmed glyph means the engine is not running, as with system status items.
+//! The app embeds the two original menu bar PNGs from the brand kit as one 18 pt template.
+//! `AppKit` chooses the resolution and tints the original mask for the current appearance.
 
-/// Hafen's status glyph, drawn in code as RGBA so no image asset is needed.
+/// The mark stays the same as the engine changes state. The tooltip and menu give the details.
 pub mod glyph {
-    /// Engine state shown by the glyph.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Glyph {
-        /// The engine runs: full glyph with the water line.
         Running,
-        /// Starting or stopping: full glyph, no water line.
         Busy,
-        /// Not running or not reachable: dimmed outline.
         Off,
     }
 
-    /// Edge length of the bitmap in pixels (18 pt at 2x).
-    pub const SIZE: u32 = 36;
-
-    fn distance_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
-        let (abx, aby) = (b.0 - a.0, b.1 - a.1);
-        let (apx, apy) = (p.0 - a.0, p.1 - a.1);
-        let len2 = abx * abx + aby * aby;
-        let t = if len2 == 0.0 {
-            0.0
-        } else {
-            ((apx * abx + apy * aby) / len2).clamp(0.0, 1.0)
-        };
-        let (dx, dy) = (apx - t * abx, apy - t * aby);
-        (dx * dx + dy * dy).sqrt()
-    }
-
-    /// The glyph as straight RGBA (black, coverage in alpha), `SIZE` × `SIZE`.
-    #[must_use]
-    #[allow(clippy::cast_precision_loss, reason = "pixel coordinates below 64")]
-    pub fn render(glyph: Glyph) -> Vec<u8> {
-        // Basin: a U with rounded bottom corners, plus a mooring post in the middle.
-        let mut segments: Vec<((f32, f32), (f32, f32))> = vec![
-            ((6.0, 9.0), (6.0, 22.0)),
-            ((30.0, 9.0), (30.0, 22.0)),
-            ((12.0, 29.0), (24.0, 29.0)),
-            ((18.0, 5.0), (18.0, 15.0)),
-        ];
-        // Rounded corners of the basin, approximated by short segments.
-        for (cx, from, to) in [(12.0_f32, 180.0_f32, 90.0_f32), (24.0, 90.0, 0.0)] {
-            let steps = 6;
-            for i in 0..steps {
-                let angle = |k: i32| {
-                    let deg = from + (to - from) * (k as f32) / (steps as f32);
-                    deg.to_radians()
-                };
-                let (a0, a1) = (angle(i), angle(i + 1));
-                segments.push((
-                    (cx + 6.0 * a0.cos(), 22.0 + 7.0 * a0.sin()),
-                    (cx + 6.0 * a1.cos(), 22.0 + 7.0 * a1.sin()),
-                ));
+    impl Glyph {
+        #[must_use]
+        pub const fn opacity(self) -> f64 {
+            match self {
+                Self::Running => 1.,
+                Self::Busy => 0.75,
+                Self::Off => 0.5,
             }
         }
-        if glyph == Glyph::Running {
-            // The water line: two shallow waves.
-            for i in 0..8 {
-                let x0 = 11.0 + (i as f32) * 1.75;
-                let x1 = x0 + 1.75;
-                let wave = |x: f32| 21.0 + 1.4 * ((x - 11.0) / 14.0 * std::f32::consts::TAU).sin();
-                segments.push(((x0, wave(x0)), (x1, wave(x1))));
-            }
-        }
-        let half_width = 1.6;
-        let alpha_scale = if glyph == Glyph::Off { 0.45 } else { 1.0 };
-        let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let p = (x as f32 + 0.5, y as f32 + 0.5);
-                let d = segments
-                    .iter()
-                    .map(|&(a, b)| distance_to_segment(p, a, b))
-                    .fold(f32::INFINITY, f32::min);
-                // One pixel of anti-aliasing around the stroke.
-                let coverage = (half_width + 0.5 - d).clamp(0.0, 1.0) * alpha_scale;
-                let i = ((y * SIZE + x) * 4) as usize;
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "coverage is clamped to 0..=1"
-                )]
-                let alpha = (coverage * 255.0).round() as u8;
-                rgba[i + 3] = alpha;
-            }
-        }
-        rgba
     }
 }
 
@@ -117,17 +48,23 @@ pub use platform::*;
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use objc2::rc::Retained;
+    use objc2::{AnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSBitmapImageRep, NSCellImagePosition, NSImage, NSStatusBarButton};
+    use objc2_foundation::{NSData, NSSize};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+    use tray_icon::{TrayIcon, TrayIconBuilder};
 
     use super::Entry;
-    use super::glyph::{self, Glyph};
+    use super::glyph::Glyph;
 
     /// Error creating the status item.
     #[derive(Debug, thiserror::Error)]
     pub enum Error {
-        #[error("status item icon: {0}")]
-        Icon(#[from] tray_icon::BadIcon),
+        #[error("cannot decode the Hafen menu bar template at {0}x")]
+        Template(usize),
+        #[error("status button unavailable on the AppKit main thread")]
+        NoButton,
         #[error("status item: {0}")]
         Tray(#[from] tray_icon::Error),
         #[error("status menu: {0}")]
@@ -150,13 +87,29 @@ mod platform {
         }
     }
 
-    fn icon(g: Glyph) -> Result<Icon, Error> {
-        Ok(Icon::from_rgba_with_scale(
-            glyph::render(g),
-            glyph::SIZE,
-            glyph::SIZE,
-            2.0,
-        )?)
+    const TEMPLATES: [&[u8]; 2] = [
+        include_bytes!("../../../design/app/HafenTemplate.png"),
+        include_bytes!("../../../design/app/HafenTemplate@2x.png"),
+    ];
+
+    fn template_image() -> Result<Retained<NSImage>, Error> {
+        let size = NSSize::new(18., 18.);
+        let image = NSImage::initWithSize(NSImage::alloc(), size);
+        for (i, png) in TEMPLATES.iter().enumerate() {
+            let bitmap = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(png))
+                .ok_or(Error::Template(i + 1))?;
+            bitmap.setSize(size);
+            image.addRepresentation(&bitmap);
+        }
+        image.setTemplate(true);
+        Ok(image)
+    }
+
+    fn button(tray: &TrayIcon) -> Result<Retained<NSStatusBarButton>, Error> {
+        let main = MainThreadMarker::new().ok_or(Error::NoButton)?;
+        tray.ns_status_item()
+            .and_then(|item| item.button(main))
+            .ok_or(Error::NoButton)
     }
 
     fn menu(entries: &[Entry]) -> Result<Menu, Error> {
@@ -181,6 +134,16 @@ mod platform {
             g: Glyph,
             entries: Vec<Entry>,
         ) -> Result<(Self, async_channel::Receiver<String>), Error> {
+            let menu = menu(&entries)?;
+            Self::install(tooltip, g, entries, menu)
+        }
+
+        fn install(
+            tooltip: &str,
+            g: Glyph,
+            entries: Vec<Entry>,
+            menu: Menu,
+        ) -> Result<(Self, async_channel::Receiver<String>), Error> {
             let (tx, rx) = async_channel::unbounded();
             MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
                 // The receiver lives as long as the app; a closed channel only means shutdown.
@@ -189,9 +152,13 @@ mod platform {
             let tray = TrayIconBuilder::new()
                 .with_id("hafen")
                 .with_tooltip(tooltip)
-                .with_icon_templated(icon(g)?)
-                .with_menu(Box::new(menu(&entries)?))
+                .with_menu(Box::new(menu))
                 .build()?;
+            let button = button(&tray)?;
+            let image = template_image()?;
+            button.setImage(Some(&image));
+            button.setImagePosition(NSCellImagePosition::ImageOnly);
+            button.setAlphaValue(g.opacity());
             Ok((
                 Self {
                     tray,
@@ -210,7 +177,7 @@ mod platform {
             entries: Vec<Entry>,
         ) -> Result<(), Error> {
             if g != self.glyph {
-                self.tray.set_icon_templated(Some(icon(g)?))?;
+                button(&self.tray)?.setAlphaValue(g.opacity());
                 self.glyph = g;
             }
             if entries != self.entries {
@@ -221,53 +188,85 @@ mod platform {
             Ok(())
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::glyph::{Glyph, SIZE, render};
+    /// Exercise the template, tooltip and menu callback in the standalone `AppKit` example.
+    /// The test uses only its own application, without screen access or synthetic input.
+    #[cfg(all(feature = "render-snapshots", target_arch = "aarch64"))]
+    pub fn check_native_menu() -> Result<(), Error> {
+        use objc2_app_kit::NSApplication;
 
-    fn coverage(g: Glyph) -> (usize, u8) {
-        let rgba = render(g);
-        assert_eq!(rgba.len(), (SIZE * SIZE * 4) as usize);
-        let alphas: Vec<u8> = rgba.chunks(4).map(|px| px[3]).collect();
-        let lit = alphas.iter().filter(|&&a| a > 0).count();
-        (lit, alphas.into_iter().max().unwrap_or(0))
-    }
-
-    #[test]
-    fn glyph_is_a_visible_template_image() {
-        let (lit, max) = coverage(Glyph::Running);
-        // A stroke glyph: clearly visible but far from a filled square.
-        assert!(lit > 150 && lit < 700, "{lit} lit pixels");
-        assert_eq!(max, 255);
-        // Template images use only alpha: RGB stays black.
-        assert!(
-            render(Glyph::Running)
-                .chunks(4)
-                .all(|px| px[..3] == [0, 0, 0])
+        let main = MainThreadMarker::new().ok_or(Error::NoButton)?;
+        let app = NSApplication::sharedApplication(main);
+        let entries = vec![
+            Entry::Info("Engine running".into()),
+            Entry::Separator,
+            Entry::Action {
+                id: "refresh".into(),
+                label: "Refresh".into(),
+                enabled: true,
+            },
+        ];
+        let menu = menu(&entries)?;
+        let (mut item, events) =
+            StatusItem::install("Starting", Glyph::Busy, entries.clone(), menu.clone())?;
+        assert!(item.tray.ns_status_item().expect("status item").isVisible());
+        let button = button(&item.tray)?;
+        let busy = button.alphaValue();
+        item.update("Engine running", Glyph::Running, entries)?;
+        assert!(button.alphaValue() > busy);
+        assert_eq!(
+            button.toolTip().expect("tooltip").to_string(),
+            "Engine running"
         );
+        let image = button.image().expect("installed status image");
+        assert!(image.isTemplate());
+        assert_eq!(image.representations().count(), 2);
+        assert_eq!(image.size(), NSSize::new(18., 18.));
+
+        // tray-icon attaches this NSMenu only while it is open. Get the same native object
+        // through this process's main menu to invoke its action without a click.
+        let previous = app.mainMenu();
+        menu.init_for_nsapp();
+        let native = app.mainMenu().expect("native menu");
+        app.setMainMenu(previous.as_deref());
+        assert_eq!(native.numberOfItems(), 3);
+        assert!(!native.itemAtIndex(0).expect("status").isEnabled());
+        assert!(native.itemAtIndex(1).expect("separator").isSeparatorItem());
+        let action = native.itemAtIndex(2).expect("action");
+        assert_eq!(action.title().to_string(), "Refresh");
+        assert!(action.isEnabled());
+        native.performActionForItemAtIndex(2);
+        assert_eq!(events.try_recv().expect("menu callback"), "refresh");
+        Ok(())
     }
 
-    #[test]
-    fn off_glyph_is_dimmed_and_running_has_the_water_line() {
-        let (running, _) = coverage(Glyph::Running);
-        let (busy, busy_max) = coverage(Glyph::Busy);
-        let (_, off_max) = coverage(Glyph::Off);
-        assert!(running > busy, "water line adds pixels");
-        assert_eq!(busy_max, 255);
-        assert!(off_max < 128, "off is dimmed: {off_max}");
-    }
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    mod tests {
+        use super::*;
 
-    #[test]
-    fn glyph_is_horizontally_symmetric_without_the_wave() {
-        let rgba = render(Glyph::Busy);
-        let alpha = |x: u32, y: u32| i16::from(rgba[((y * SIZE + x) * 4 + 3) as usize]);
-        for y in 0..SIZE {
-            for x in 0..SIZE / 2 {
-                let diff = (alpha(x, y) - alpha(SIZE - 1 - x, y)).abs();
-                assert!(diff <= 40, "asymmetric at ({x}, {y}): {diff}");
+        #[test]
+        fn the_status_image_uses_both_original_resolutions_at_eighteen_points() {
+            let image = template_image().expect("Hafen template");
+            assert!(image.isTemplate());
+            assert_eq!(image.size(), NSSize::new(18., 18.));
+            let reps = image.representations();
+            assert_eq!(reps.count(), 2);
+            let mut dimensions = Vec::new();
+            for index in 0..reps.count() {
+                let rep = reps.objectAtIndex(index);
+                assert_eq!(rep.size(), image.size());
+                dimensions.push((rep.pixelsWide(), rep.pixelsHigh()));
             }
+            dimensions.sort_unstable();
+            assert_eq!(dimensions, [(18, 18), (36, 36)]);
+        }
+
+        #[test]
+        fn the_template_remains_visible_in_every_state() {
+            assert!(Glyph::Off.opacity() > 0.);
+            assert!(Glyph::Off.opacity() < Glyph::Busy.opacity());
+            assert!(Glyph::Busy.opacity() < Glyph::Running.opacity());
+            assert!(Glyph::Running.opacity() <= 1.);
         }
     }
 }
