@@ -48,6 +48,8 @@ use tracing_subscriber::fmt::time::Uptime;
 
 use crate::control::{self, GuestInfo, INIT_VERSION, parse_proc_uptime};
 use crate::mounts::{DEV_SYMLINKS, MOUNTS, Mount};
+use crate::netlink::NftFirewall;
+use crate::ports::PortForwarding;
 use crate::shutdown::{PowerAction, ShutdownPlan};
 
 /// More concurrent control connections than hafend ever needs; extra ones are closed at once.
@@ -108,6 +110,7 @@ fn run() -> Result<PowerAction> {
         signals,
         listener: Some(listener),
         connections: Vec::new(),
+        ports: PortForwarding::new(NftFirewall::new()),
     };
     let plan = init.serve()?;
     init.stop_processes(plan)?;
@@ -180,6 +183,8 @@ struct Init {
     /// `None` once a shutdown has started.
     listener: Option<OwnedFd>,
     connections: Vec<Connection>,
+    /// Published ports; applied to `nf_tables` on every change.
+    ports: PortForwarding<NftFirewall>,
 }
 
 impl Init {
@@ -255,7 +260,7 @@ impl Init {
                 continue;
             }
             let mut connection = connection;
-            match serve_connection(&mut connection) {
+            match serve_connection(&mut connection, &mut self.ports) {
                 Ok(Flow::Open) => self.connections.push(connection),
                 Ok(Flow::Closed) => debug!("control connection closed by the host"),
                 Ok(Flow::Shutdown(plan)) => {
@@ -349,10 +354,13 @@ enum Flow {
     Shutdown(ShutdownPlan),
 }
 
-fn serve_connection(connection: &mut Connection) -> io::Result<Flow> {
+fn serve_connection(
+    connection: &mut Connection,
+    ports: &mut PortForwarding<NftFirewall>,
+) -> io::Result<Flow> {
     let received = connection.receive()?;
     for message in received.messages {
-        let Some(handled) = control::handle(message, guest_info) else {
+        let Some(handled) = control::handle(message, guest_info, ports) else {
             debug!("ignoring host message without a request");
             continue;
         };

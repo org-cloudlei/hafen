@@ -43,9 +43,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::v1::{
-    ErrorCode, GetInfoRequest, GetInfoResponse, GuestMessage, Hello, HostMessage, PingRequest,
-    Request, Response, ShutdownAction, ShutdownRequest, guest_message, host_message, request,
-    response,
+    AddPortMappingsRequest, ErrorCode, GetInfoRequest, GetInfoResponse, GuestMessage, Hello,
+    HostMessage, ListPortMappingsRequest, PingRequest, PortMapping, PortMappingKey,
+    RemovePortMappingsRequest, Request, Response, ShutdownAction, ShutdownRequest, guest_message,
+    host_message, request, response,
 };
 use crate::{FrameDecoder, FrameError, PROTOCOL_VERSION, encode_frame};
 
@@ -137,6 +138,10 @@ pub enum GuestErrorCode {
     Invalid,
     /// The guest is already shutting down.
     ShuttingDown,
+    /// The request collides with the guest's state (e.g. the port is already published).
+    Conflict,
+    /// The guest could not carry out a valid request.
+    Internal,
     /// A code this host does not know (`ERROR_CODE_UNSPECIFIED` or one from a newer guest).
     Other(i32),
 }
@@ -147,6 +152,8 @@ impl From<i32> for GuestErrorCode {
             Ok(ErrorCode::Unsupported) => Self::Unsupported,
             Ok(ErrorCode::Invalid) => Self::Invalid,
             Ok(ErrorCode::ShuttingDown) => Self::ShuttingDown,
+            Ok(ErrorCode::Conflict) => Self::Conflict,
+            Ok(ErrorCode::Internal) => Self::Internal,
             Ok(ErrorCode::Unspecified) | Err(_) => Self::Other(code),
         }
     }
@@ -362,6 +369,43 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
         }
     }
 
+    /// Publishes ports in the guest (all or nothing) and returns the mappings as applied, with
+    /// ports allocated for every `published_port` of 0.
+    pub fn add_port_mappings(
+        &mut self,
+        mappings: Vec<PortMapping>,
+    ) -> Result<Vec<PortMapping>, ClientError> {
+        match self.call(request::Kind::AddPortMappings(AddPortMappingsRequest {
+            mappings,
+        }))? {
+            response::Kind::AddPortMappings(response) => Ok(response.mappings),
+            other => Err(self.unexpected("AddPortMappings", &other)),
+        }
+    }
+
+    /// Unpublishes every port that matches one of `keys` or belongs to `owner` (if non-empty)
+    /// and returns the removed mappings.
+    pub fn remove_port_mappings(
+        &mut self,
+        keys: Vec<PortMappingKey>,
+        owner: String,
+    ) -> Result<Vec<PortMapping>, ClientError> {
+        match self.call(request::Kind::RemovePortMappings(
+            RemovePortMappingsRequest { keys, owner },
+        ))? {
+            response::Kind::RemovePortMappings(response) => Ok(response.removed),
+            other => Err(self.unexpected("RemovePortMappings", &other)),
+        }
+    }
+
+    /// Lists every published port.
+    pub fn list_port_mappings(&mut self) -> Result<Vec<PortMapping>, ClientError> {
+        match self.call(request::Kind::ListPortMappings(ListPortMappingsRequest {}))? {
+            response::Kind::ListPortMappings(response) => Ok(response.mappings),
+            other => Err(self.unexpected("ListPortMappings", &other)),
+        }
+    }
+
     /// Sends one request and returns the matching response; `Error` becomes [`GuestError`].
     fn call(&mut self, kind: request::Kind) -> Result<response::Kind, ClientError> {
         if self.broken {
@@ -491,7 +535,10 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::v1::{Error as WireError, PingResponse, ShutdownResponse};
+    use crate::v1::{
+        AddPortMappingsResponse, Error as WireError, ListPortMappingsResponse, PingResponse,
+        PortProtocol, RemovePortMappingsResponse, ShutdownResponse,
+    };
 
     const SHORT: Duration = Duration::from_millis(100);
 
@@ -556,6 +603,25 @@ mod tests {
                     Some(request::Kind::Shutdown(_)) => {
                         self.respond(request.id, response::Kind::Shutdown(ShutdownResponse {}));
                         return;
+                    }
+                    // Echoes, enough to check the typed calls.
+                    Some(request::Kind::AddPortMappings(add)) => {
+                        response::Kind::AddPortMappings(AddPortMappingsResponse {
+                            mappings: add.mappings,
+                        })
+                    }
+                    Some(request::Kind::RemovePortMappings(remove)) => {
+                        response::Kind::RemovePortMappings(RemovePortMappingsResponse {
+                            removed: vec![PortMapping {
+                                owner: remove.owner,
+                                ..PortMapping::default()
+                            }],
+                        })
+                    }
+                    Some(request::Kind::ListPortMappings(_)) => {
+                        response::Kind::ListPortMappings(ListPortMappingsResponse {
+                            mappings: Vec::new(),
+                        })
                     }
                     None => error_kind(ErrorCode::Unsupported, "unknown"),
                 };
@@ -931,7 +997,36 @@ mod tests {
         assert_eq!(GuestErrorCode::from(1), GuestErrorCode::Unsupported);
         assert_eq!(GuestErrorCode::from(2), GuestErrorCode::Invalid);
         assert_eq!(GuestErrorCode::from(3), GuestErrorCode::ShuttingDown);
+        assert_eq!(GuestErrorCode::from(4), GuestErrorCode::Conflict);
+        assert_eq!(GuestErrorCode::from(5), GuestErrorCode::Internal);
         assert_eq!(GuestErrorCode::from(0), GuestErrorCode::Other(0));
         assert_eq!(GuestErrorCode::from(-4), GuestErrorCode::Other(-4));
+    }
+
+    #[test]
+    fn port_mapping_calls_send_their_requests_and_unwrap_the_responses() {
+        let (host, _guest) = spawn_guest(|guest| {
+            guest.hello(PROTOCOL_VERSION);
+            guest.serve();
+        });
+        let mut client = handshake(host).expect("handshake");
+        let mapping = PortMapping {
+            protocol: PortProtocol::Tcp.into(),
+            published_port: 8080,
+            target_address: "10.88.0.2".to_owned(),
+            target_port: 80,
+            owner: "web".to_owned(),
+        };
+        assert_eq!(
+            client
+                .add_port_mappings(vec![mapping.clone()])
+                .expect("add"),
+            vec![mapping]
+        );
+        let removed = client
+            .remove_port_mappings(Vec::new(), "web".to_owned())
+            .expect("remove");
+        assert_eq!(removed[0].owner, "web");
+        assert_eq!(client.list_port_mappings().expect("list"), Vec::new());
     }
 }

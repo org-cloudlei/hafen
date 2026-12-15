@@ -44,6 +44,9 @@ message Request {
     PingRequest ping = 2;
     GetInfoRequest get_info = 3;
     ShutdownRequest shutdown = 4;
+    AddPortMappingsRequest add_port_mappings = 5;
+    RemovePortMappingsRequest remove_port_mappings = 6;
+    ListPortMappingsRequest list_port_mappings = 7;
   }
 }
 
@@ -53,6 +56,9 @@ message Response {
     PingResponse ping = 2;
     GetInfoResponse get_info = 3;
     ShutdownResponse shutdown = 4;
+    AddPortMappingsResponse add_port_mappings = 5;
+    RemovePortMappingsResponse remove_port_mappings = 6;
+    ListPortMappingsResponse list_port_mappings = 7;
     Error error = 15;
   }
 }
@@ -88,6 +94,82 @@ enum ShutdownAction {
 
 message ShutdownResponse {}
 
+// --- Published ports (`docker run -p`/`-P`) ---------------------------------------------------
+//
+// The guest forwards traffic that arrives on one of its own addresses to a container address with
+// nftables DNAT in the kernel: no user-space proxy (PLAN.md chapter 9). Each mapping is identified
+// by its protocol, its address family and its published port. Changes are all-or-nothing: either
+// every mapping of a request is applied or none is.
+
+// Transport protocol of a published port.
+enum PortProtocol {
+  // Rejected with `ERROR_CODE_INVALID`.
+  PORT_PROTOCOL_UNSPECIFIED = 0;
+  PORT_PROTOCOL_TCP = 1;
+  PORT_PROTOCOL_UDP = 2;
+}
+
+// Address family of a published port.
+enum IpFamily {
+  // In `PortMappingKey`: matches both families.
+  IP_FAMILY_UNSPECIFIED = 0;
+  IP_FAMILY_IPV4 = 1;
+  IP_FAMILY_IPV6 = 2;
+}
+
+// One published port.
+message PortMapping {
+  PortProtocol protocol = 1;
+  // Destination port on the guest's own addresses. In `AddPortMappingsRequest`, 0 lets the guest
+  // pick a free port from its ephemeral range (`-P`); responses always carry the actual port.
+  uint32 published_port = 2;
+  // Address the traffic is forwarded to (IPv4 or IPv6 literal, e.g. a container address). Its
+  // family is the family of the mapping. Loopback, unspecified and multicast addresses are invalid.
+  string target_address = 3;
+  uint32 target_port = 4;
+  // Opaque label chosen by the host, e.g. a container ID, so that all mappings of one owner can
+  // be removed at once. At most 128 bytes.
+  string owner = 5;
+}
+
+// Identifies a published port.
+message PortMappingKey {
+  PortProtocol protocol = 1;
+  // `IP_FAMILY_UNSPECIFIED` matches both families.
+  IpFamily family = 2;
+  uint32 published_port = 3;
+}
+
+// Publishes ports. Adding a mapping that already exists unchanged succeeds (retries are safe);
+// a different mapping on a taken port fails with `ERROR_CODE_CONFLICT`.
+message AddPortMappingsRequest {
+  repeated PortMapping mappings = 1;
+}
+
+message AddPortMappingsResponse {
+  // The requested mappings, in request order, with allocated ports filled in.
+  repeated PortMapping mappings = 1;
+}
+
+// Unpublishes ports: every mapping that matches one of `keys` or has the given non-empty `owner`.
+// Unknown keys are not an error, so removal is idempotent.
+message RemovePortMappingsRequest {
+  repeated PortMappingKey keys = 1;
+  string owner = 2;
+}
+
+message RemovePortMappingsResponse {
+  // The mappings that were removed.
+  repeated PortMapping removed = 1;
+}
+
+message ListPortMappingsRequest {}
+
+message ListPortMappingsResponse {
+  // Every published port, ordered by protocol, family and port.
+  repeated PortMapping mappings = 1;
+}
+
 message Error {
   ErrorCode code = 1;
   string message = 2;
@@ -101,4 +183,8 @@ enum ErrorCode {
   ERROR_CODE_INVALID = 2;
   // The guest is already shutting down.
   ERROR_CODE_SHUTTING_DOWN = 3;
+  // The request collides with the guest's state (e.g. the port is already published).
+  ERROR_CODE_CONFLICT = 4;
+  // The guest could not carry out a valid request (e.g. the kernel rejected the ruleset).
+  ERROR_CODE_INTERNAL = 5;
 }
