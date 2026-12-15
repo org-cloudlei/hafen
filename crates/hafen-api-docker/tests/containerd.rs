@@ -1208,7 +1208,9 @@ async fn run_and_logs(api: &TestApi, socket: &std::path::Path) {
     // `docker logs` after the exit: the same, from the json-file log on the host.
     let logs = raw_body(api, "/containers/output/logs?stdout=1&stderr=1").await;
     assert_eq!(streams_of(&logs), ("out\n".to_owned(), "err\n".to_owned()));
-    let only_err = raw_body(api, "/containers/output/logs?stderr=1&tail=1").await;
+    // Moby takes the tail before filtering by stream, and the two streams reach the log in
+    // either order, so the tail has to cover both lines for `stderr=1` to be deterministic.
+    let only_err = raw_body(api, "/containers/output/logs?stderr=1&tail=2").await;
     assert_eq!(streams_of(&only_err), (String::new(), "err\n".to_owned()));
     remove(api, "output").await;
 }
