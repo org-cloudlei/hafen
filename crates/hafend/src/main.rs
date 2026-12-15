@@ -21,6 +21,7 @@ mod forward;
 )]
 mod mac;
 mod network;
+mod registry;
 mod socket;
 mod vm;
 
@@ -624,9 +625,9 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     )?;
     let docker = Arc::new(
         docker
-            .with_images(ContainerdImages::new(
-                containerd.clone(),
-                args.insecure_registries.clone(),
+            .with_images(registry::RegistryGate::new(
+                ContainerdImages::new(containerd.clone(), args.insecure_registries.clone()),
+                network::GuestNetwork::new(guest_link.clone()),
             ))
             .with_shares(shared_dirs(vm_files.as_ref())),
     );

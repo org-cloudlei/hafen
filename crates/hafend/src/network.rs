@@ -26,6 +26,15 @@ use crate::forward::{self, Forwarder};
 /// How long one network request may take, handshake included.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long publishing ports and registry requests ([`crate::registry`]) wait for the guest's
+/// uplink address. The guest gets it by DHCP on its own thread, possibly only after containerd
+/// answers, so a container with published ports started right after boot (a restart policy, or
+/// `docker run -p` just after `hafend` started) would otherwise fail.
+const ADDRESS_WAIT: Duration = Duration::from_secs(10);
+
+/// How often the uplink is asked again while waiting for its address (only during a start).
+const ADDRESS_POLL: Duration = Duration::from_millis(100);
+
 /// Container networking through the guest.
 #[derive(Debug, Clone)]
 pub(crate) struct GuestNetwork {
@@ -48,6 +57,48 @@ impl GuestNetwork {
             .map(|info| info.uplink.map(|uplink| *uplink))
             .map_err(NetworkError)
     }
+
+    /// The guest's uplink address, waiting (bounded) until DHCP gave it one. Fails at once if
+    /// the guest does not answer.
+    pub(crate) async fn wait_for_uplink(&self) -> Result<Ipv4Addr, NetworkError> {
+        wait_for_address(|| self.uplink_status(), ADDRESS_WAIT, ADDRESS_POLL).await
+    }
+}
+
+/// The guest's address on its uplink, once DHCP gave it one.
+fn guest_address(status: Option<&UplinkStatus>) -> Option<Ipv4Addr> {
+    status
+        .and_then(|s| parse_cidr(&s.address).ok())
+        .map(|(address, _)| address)
+}
+
+/// Asks `fetch` for the uplink until it has an address, for at most `wait`. An error of `fetch`
+/// (the VM is gone or stopping) ends the wait at once.
+async fn wait_for_address<F, Fut>(
+    mut fetch: F,
+    wait: Duration,
+    poll: Duration,
+) -> Result<Ipv4Addr, NetworkError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<UplinkStatus>, NetworkError>>,
+{
+    let started = tokio::time::Instant::now();
+    // Include the control calls themselves in the deadline. The final one may stall.
+    tokio::time::timeout(wait, async {
+        loop {
+            if let Some(address) = guest_address(fetch().await?.as_ref()) {
+                let waited = started.elapsed();
+                if waited >= poll {
+                    tracing::debug!(%address, waited_ms = waited.as_millis(), "the guest network is up");
+                }
+                return Ok(address);
+            }
+            tokio::time::sleep(poll).await;
+        }
+    })
+    .await
+    .map_err(|_| NetworkError(format!("the VM has no network address after {} s", wait.as_secs())))?
 }
 
 /// The uplink as the Docker API needs it.
@@ -162,12 +213,8 @@ impl NetworkDriver for GuestNetwork {
         target: Ipv4Addr,
         ports: Vec<PortRequest>,
     ) -> Result<Vec<PortBinding>, NetworkError> {
-        let status = self.uplink_status().await?;
-        let guest_address: Ipv4Addr = status
-            .as_ref()
-            .and_then(|s| parse_cidr(&s.address).ok())
-            .map(|(address, _)| address)
-            .ok_or_else(|| NetworkError("the VM has no network address yet".to_owned()))?;
+        // Before any host socket is bound: nothing to clean up if the address never comes.
+        let guest_address = self.wait_for_uplink().await?;
 
         // Host sockets first: a port taken on the Mac fails the start, as in Docker.
         let mut bound = Vec::new();
@@ -271,6 +318,79 @@ mod tests {
         );
         assert_eq!(uplink.gateway, Some(Ipv4Addr::new(192, 168, 64, 1)));
         assert_eq!(uplink.nameservers, ["192.168.64.1"]);
+    }
+
+    fn status(address: &str) -> UplinkStatus {
+        UplinkStatus {
+            address: address.to_owned(),
+            gateway: String::new(),
+            nameservers: Vec::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn publishing_waits_for_the_uplink_address() {
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        let address = wait_for_address(
+            || {
+                calls += 1;
+                // No uplink, then one without an address, then the DHCP lease.
+                let answer = match calls {
+                    1 => None,
+                    2 => Some(status("")),
+                    _ => Some(status("192.168.64.5/24")),
+                };
+                async move { Ok(answer) }
+            },
+            ADDRESS_WAIT,
+            ADDRESS_POLL,
+        )
+        .await
+        .expect("address");
+        assert_eq!(address, Ipv4Addr::new(192, 168, 64, 5));
+        assert_eq!(calls, 3);
+        assert_eq!(started.elapsed(), ADDRESS_POLL * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_the_address_is_bounded() {
+        let started = tokio::time::Instant::now();
+        let error = wait_for_address(|| async { Ok(None) }, ADDRESS_WAIT, ADDRESS_POLL)
+            .await
+            .expect_err("no address");
+        assert!(error.0.contains("no network address"), "{error:?}");
+        assert!(started.elapsed() <= ADDRESS_WAIT, "{:?}", started.elapsed());
+        assert!(started.elapsed() >= ADDRESS_WAIT.saturating_sub(ADDRESS_POLL));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_control_call_cannot_extend_the_deadline() {
+        let started = tokio::time::Instant::now();
+        let error = wait_for_address(std::future::pending, ADDRESS_WAIT, ADDRESS_POLL)
+            .await
+            .expect_err("no answer");
+        assert!(error.0.contains("no network address"), "{error:?}");
+        assert_eq!(started.elapsed(), ADDRESS_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_guest_ends_the_wait_at_once() {
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        let error = wait_for_address(
+            || {
+                calls += 1;
+                async { Err(NetworkError("the VM is not running".to_owned())) }
+            },
+            ADDRESS_WAIT,
+            ADDRESS_POLL,
+        )
+        .await
+        .expect_err("VM gone");
+        assert_eq!(error.0, "the VM is not running");
+        assert_eq!(calls, 1);
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]
