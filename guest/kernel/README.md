@@ -66,12 +66,13 @@ started by hand) and uploads the Image as an artifact.
 Reference for Linux 6.18.68 with the config in this directory:
 
 ```
-58eff5005570dab91cb989be5e123d9905f8d5494fbc1228ec2e0c16cc4cee82  Image
+9277fae00df302db33dac4501cc3314f7f9039e87b7f1be45783c4316297b600  Image
 ```
 
 ## Numbers
 
-Input for the cold start goal (#16, ≤ 150 ms):
+Input for the cold start goal (#16, ≤ 150 ms). The table is from #16, at `CONFIG_HZ=250`; the
+size is unchanged at 1000 Hz (#99), the boot times are not (see below):
 
 | Metric | Value |
 |---|---|
@@ -93,8 +94,10 @@ Since #16, `cargo xtask bench-vm` measures this properly; results and the breakd
 `bench/vm.md` (cold start p50 155 ms without console and with a 1 ms connection retry). The
 `Hello` figure above is higher mainly because `vm-test` used `RetryPolicy`'s old default
 backoff (10 ms, doubling; 1 ms since #98) and a console. Of the kernel's time to `/init`, about
-37 ms is virtio-pci probing: each device waits two jiffies (`msleep(1)` at `CONFIG_HZ=250`) in
-`vp_reset()`. That is the main kernel-side optimization lead.
+37 ms was virtio-pci probing: each device waits two jiffies (`msleep(1)`) in `vp_reset()`, 8 ms
+at `CONFIG_HZ=250`. Since #99 the kernel runs at 1000 Hz (2 ms per device): kernel clock 0 to
+`Run /init` with console is 22 ms p50, and the cold start 115 ms p50 (`bench/vm.md`, "Update
+(#99)"). Idle cost is unchanged (`NO_HZ_IDLE`).
 
 ## Updating
 

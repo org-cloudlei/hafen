@@ -106,10 +106,9 @@ fn boots_hafen_init_and_shuts_down_over_vsock() {
     let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
     let mut boot = BootConfig::new(&kernel);
     boot.initrd = Some(initramfs);
-    // A kernel panic reboots at once, which ends the VM, instead of hanging until the timeout.
-    boot.cmdline = KernelCmdline::new()
-        .with("panic", "-1")
-        .and_then(|c| c.with("HAFEN_LOG", "debug"))
+    // The production defaults (a kernel panic ends the VM instead of hanging until the timeout).
+    boot.cmdline = KernelCmdline::guest_defaults()
+        .with("HAFEN_LOG", "debug")
         .expect("valid cmdline");
     let config = VmConfig {
         cpus: 2,
@@ -275,9 +274,8 @@ fn wakes_from_a_fresh_save_every_time() {
     let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
     let mut boot = BootConfig::new(&kernel);
     boot.initrd = Some(initramfs);
-    boot.cmdline = KernelCmdline::new()
-        .with("panic", "-1")
-        .and_then(|c| c.with("HAFEN_LOG", "debug"))
+    boot.cmdline = KernelCmdline::guest_defaults()
+        .with("HAFEN_LOG", "debug")
         .expect("valid cmdline");
     let config = VmConfig {
         memory_mib: 512,
