@@ -174,6 +174,12 @@ export function parseResults(raw: unknown, file: string): Results {
     tests,
   };
   const recount = tally(tests);
+  const identities = new Set(tests.map((t) => JSON.stringify([t.package, t.name])));
+  if (identities.size !== tests.length) fail(file, 'a test appears more than once');
+  const groups = new Set(results.areas.map((a) => a.area));
+  if (groups.size !== results.areas.length || tests.some((t) => !groups.has(t.area))) {
+    fail(file, 'missing or duplicate area totals');
+  }
   for (const s of STATUSES) {
     if (recount[s] !== results.totals[s]) fail(file, `totals.${s} does not match the tests`);
   }
@@ -218,10 +224,22 @@ export function tally(tests: { status: Status }[]): Counts {
   return c;
 }
 
-/** Passed share of the tests that apply (skips excluded), in percent; null without any. */
+/** A partial run stays in the archive but cannot establish a trend for the full selection. */
+export function comparableRun(entry: HistoryEntry, latest: Results): boolean {
+  return entry.moby === latest.moby.tag &&
+    entry.engine.os === latest.engine.os && entry.engine.arch === latest.engine.arch &&
+    entry.totals.total === latest.totals.total &&
+    AREAS.every((a) => entry.areas[a]?.total === latest.areas.find((c) => c.area === a)?.total);
+}
+
+export function applicable(c: Counts): number {
+  return c.pass + c.fail + c.blocked;
+}
+
+/** Passed share of the tests that apply, in percent. Null when all were skipped. */
 export function passRate(c: Counts): number | null {
-  const applicable = c.pass + c.fail + c.blocked;
-  return applicable === 0 ? null : (c.pass * 100) / applicable;
+  const count = applicable(c);
+  return count === 0 ? null : (c.pass * 100) / count;
 }
 
 export function formatRate(rate: number | null): string {

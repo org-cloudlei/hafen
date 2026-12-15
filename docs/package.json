@@ -5,7 +5,8 @@
   "license": "Apache-2.0",
   "scripts": {
     "dev": "astro dev",
-    "build": "astro build",
+    "test": "node --test tests/*.test.mjs",
+    "build": "npm test && astro build",
     "preview": "astro preview"
   },
   "engines": {

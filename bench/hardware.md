@@ -13,7 +13,7 @@ stay idle without a dedicated runner.
 | CPU cores | 18 (6 Super and 12 Performance) |
 | Memory | 64 GB |
 | Storage | internal SSD, APFS |
-| macOS | 27.2.1 (26B131) on 2026-12-15 |
+| macOS | 27.3 (26C62) after the update on 2026-12-15. Earlier runs that day used 27.2.1 (26B131). |
 
 See the individual results for the macOS version at measurement time. The `host` and
 `environment` fields of the benchmark JSON record hardware, OS, power source, Low Power

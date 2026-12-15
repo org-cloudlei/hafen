@@ -11,7 +11,8 @@ Requires Node.js (version in `.nvmrc`; with nvm or fnm: `nvm use` / `fnm use`) a
 cd docs
 npm ci            # install the exact versions from package-lock.json
 npm run dev       # local preview on http://localhost:4321
-npm run build     # static site in docs/dist/
+npm test          # check the compatibility dashboard's counts and trend selection
+npm run build     # run the tests and build the static site in docs/dist/
 ```
 
 Pages are Markdown or MDX files in `src/content/docs/`. Add a new page to the `sidebar` in

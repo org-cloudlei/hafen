@@ -8,25 +8,29 @@ import MobyDashboard from '../../../components/MobyDashboard.astro';
 Hafen serves the Docker Engine API, so Docker's own integration tests are the yardstick for
 compatibility. This page shows the latest run of a curated part of
 [Moby](https://github.com/moby/moby)'s `integration/` and `integration-cli/` suites against
-Hafen, per API area, and how the pass rate develops. PLAN.md sets the targets: over 90 % for
+Hafen, per API area, and how the pass rate develops. PLAN.md targets over 90 % for
 Phase 2 and over 98 % for v1.0.
 
 <MobyDashboard />
 
 ## How the numbers come about
 
-- **Suite:** a pinned Moby release, built with the Go version of that release. The curated list
+- **Suite.** The harness pins a Moby release and builds it with its required Go version. The curated list
   ([`tests/moby/suite.txt`](https://github.com/org-cloudlei/hafen/blob/main/tests/moby/suite.txt))
-  names the packages and suites, and every exclusion with its reason; nothing else is filtered.
-- **Setup:** the tests talk to Hafen as a remote engine (`DOCKER_REMOTE_DAEMON=1`), so Moby skips
+  names the packages, suites and exclusions with their reasons.
+- **Setup.** The tests talk to Hafen as a remote engine (`DOCKER_REMOTE_DAEMON=1`), so Moby skips
   the tests that need a daemon on the test machine. The images the suite expects (`busybox`,
   `debian:bookworm-slim`, `hello-world`) are loaded with `docker load` before the run.
-- **Where:** Hafen's VM needs an Apple Silicon Mac, which hosted CI runners cannot provide. A
-  maintainer runs the suite on a Mac with `hafend` running and commits the results; the nightly
-  CI job checks the harness and this page against the committed results.
-- **Statuses:** *pass* and *fail* are Go test results; *skipped* tests were skipped by Moby
-  itself; *blocked* tests could not start because an endpoint the suite's setup needs is
-  missing.
+- **Where.** Hafen needs a Mac that can boot the guest VM. A maintainer runs the suite with
+  `hafend` on that Mac and commits the results. The nightly CI job checks the harness against
+  Docker and builds this page from the committed results.
+- **Statuses.** Moby reports passes, failures and skips. If a binary exits during a test,
+  that test fails. The harness starts a fresh process for the remaining tests. A test is
+  blocked if setup fails or the harness exhausts its restart limit before reaching it.
+  Failures and blocked tests count against the pass rate. Skipped tests are excluded.
+- **History.** The first [archived run](https://github.com/org-cloudlei/hafen/pull/148)
+  recorded 852 of 978 selected tests. The table retains it for reference. The chart uses
+  complete runs of the current selection so a missing result cannot inflate the comparison.
 
 To run it yourself, see
 [`tests/moby/README.md`](https://github.com/org-cloudlei/hafen/blob/main/tests/moby/README.md):
