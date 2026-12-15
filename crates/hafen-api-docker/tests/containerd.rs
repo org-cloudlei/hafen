@@ -836,15 +836,39 @@ async fn spec_and_exit_codes(api: &TestApi) {
         );
     }
 
-    // A command that does not exist: 400 and exit code 127, like Docker.
-    create(api, "missing", json!({"Cmd": ["/no/such/binary"]})).await;
-    let (status, body) = post(api, "/containers/missing/start").await;
+    // Commands that cannot be run: 400, Moby's exit code and runc's wording, which the Docker
+    // CLI turns into its own exit code.
+    for (cmd, code, wording) in [
+        ("/no/such/binary", 127, "no such file or directory"),
+        ("commandNotFound", 127, "executable file not found"),
+        ("/etc", 126, "permission denied"),
+    ] {
+        create(api, "missing", json!({"Cmd": [cmd]})).await;
+        let (status, body) = post(api, "/containers/missing/start").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.to_string().contains(wording), "{cmd}: {body}");
+        let state = inspect(api, "missing").await["State"].clone();
+        assert_eq!(state["ExitCode"], code, "{state}");
+        assert_eq!(state["Status"], "created", "{state}");
+        let (status, _) = call(api, ApiRequest::new(Method::DELETE, "/containers/missing")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    // `docker run --rm` of a command that does not exist: removed after the failed start.
+    create(
+        api,
+        "sparkles",
+        json!({"Cmd": ["commandNotFound"], "HostConfig": {"AutoRemove": true}}),
+    )
+    .await;
+    let (status, body) = post(api, "/containers/sparkles/start").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    let state = inspect(api, "missing").await["State"].clone();
-    assert_eq!(state["ExitCode"], 127, "{state}");
-    assert_eq!(state["Status"], "created", "{state}");
-    let (status, _) = call(api, ApiRequest::new(Method::DELETE, "/containers/missing")).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        api,
+        ApiRequest::new(Method::GET, "/containers/sparkles/json"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // AutoRemove: gone after it exits.
     create(

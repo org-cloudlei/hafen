@@ -185,6 +185,10 @@ impl Status {
 /// Exit code of a container whose task was lost without an exit status (Moby's).
 const LOST_EXIT_CODE: i64 = 255;
 
+/// Exit code of a container whose start failed for another reason than its executable (Moby's
+/// `exitUnknown`).
+const EXIT_UNKNOWN: i64 = 128;
+
 /// The changing part of a container, published to waiters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct State {
@@ -1144,24 +1148,27 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     }
 
     /// Starts the task and the exit monitor. The caller holds the operation lock.
+    ///
+    /// A failed start is handled as Moby's `containerStart` does: the error and an exit code are
+    /// recorded, the network is torn down, clients attached for this run are let go, and an
+    /// `AutoRemove` container is removed, so `docker run --rm` ends.
     async fn start_locked(self: &Arc<Self>, container: &Arc<Container>) -> Result<(), Error> {
         let config = &container.record.config;
         let stdio = Stdio {
             stdin: config.open_stdin,
             terminal: config.tty,
         };
-        self.setup_network(container).await?;
-        let started = match self.process_user(container, None).await {
-            Ok(user) => self
-                .runtime
-                .start(container.id(), &user, stdio)
-                .await
-                .map_err(|error| error.to_string()),
-            Err(message) => Err(message),
+        let started = match self.setup_network(container).await {
+            Ok(()) => match self.process_user(container, None).await {
+                Ok(user) => self
+                    .runtime
+                    .start(container.id(), &user, stdio)
+                    .await
+                    .map_err(|error| Self::process_failed(container, &error.to_string())),
+                Err(message) => Err(Self::process_failed(container, &message)),
+            },
+            Err(error) => Err(error),
         };
-        if started.is_err() {
-            self.teardown_network(container).await;
-        }
         match started {
             Ok(runtime::Started { pid, io }) => {
                 let drained = container.streams.begin(io);
@@ -1188,20 +1195,43 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 }
                 Ok(())
             }
-            Err(message) => {
-                // Moby's exit codes for a process that could not be started.
-                let code = start_failure_code(&message, 128);
-                self.update_state(container, |state| {
-                    state.exit_code = code;
-                    state.error.clone_from(&message);
-                });
-                tracing::warn!(container = %container.id(), %message, "start failed");
-                Err(if code == 128 {
-                    Error::Internal(message)
-                } else {
-                    Error::InvalidParameter(message)
-                })
+            Err(error) => {
+                self.start_failed(container, &error).await;
+                Err(error)
             }
+        }
+    }
+
+    /// The error for a process that could not be started, with Moby's exit code for it (`127`:
+    /// not found, `126`: not executable) set on the container, which then is a client error.
+    fn process_failed(container: &Container, message: &str) -> Error {
+        match start_failure_code(message) {
+            Some(code) => {
+                container.state.send_modify(|state| state.exit_code = code);
+                Error::InvalidParameter(message.to_owned())
+            }
+            None => Error::Internal(message.to_owned()),
+        }
+    }
+
+    /// Cleans up after a failed start (Moby's deferred cleanup in `containerStart`). The caller
+    /// holds the operation lock.
+    async fn start_failed(&self, container: &Container, error: &Error) {
+        let message = error.to_string();
+        tracing::warn!(container = %container.id(), %message, "start failed");
+        self.teardown_network(container).await;
+        self.update_state(container, |state| {
+            // Moby keeps an earlier nonzero exit code; a container never leaves it at zero.
+            if state.exit_code == 0 {
+                state.exit_code = EXIT_UNKNOWN;
+            }
+            state.error = message;
+        });
+        container.streams.abort();
+        if container.record.host_config.auto_remove
+            && let Err(error) = self.remove_locked(container, true).await
+        {
+            tracing::warn!(container = %container.id(), %error, "auto-remove failed");
         }
     }
 
@@ -1897,7 +1927,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 Ok(ExecStarted { io: started.io })
             }
             Err(message) => {
-                let code = start_failure_code(&message, 126);
+                let code = start_failure_code(&message).unwrap_or(126);
                 exec.state.send_modify(|state| state.exit_code = Some(code));
                 tracing::info!(exec = %exec.id, %message, "exec failed to start");
                 Err(message)
@@ -1997,15 +2027,16 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     }
 }
 
-/// Moby's exit code for a process that could not be started.
-fn start_failure_code(message: &str, default: i64) -> i64 {
+/// Moby's exit code for a process that could not be started (`setExitCodeFromError`): `127` if
+/// it was not found, `126` if it cannot be run; `None` for other failures.
+fn start_failure_code(message: &str) -> Option<i64> {
     let lower = message.to_ascii_lowercase();
     if lower.contains("not found") || lower.contains("no such file") {
-        127
+        Some(127)
     } else if lower.contains("permission denied") {
-        126
+        Some(126)
     } else {
-        default
+        None
     }
 }
 

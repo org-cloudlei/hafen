@@ -667,6 +667,51 @@ async fn attach_upgrades_and_relays_stdin() {
 }
 
 #[tokio::test]
+async fn a_failed_start_ends_the_attachments_waiting_for_it() {
+    // `docker run -i busybox commandNotFound`: the client attached before the start; the
+    // container stays for inspection and can be attached to again.
+    let served = served();
+    let h = &served.harness;
+    let id = h
+        .create(json!({
+            "Image": "alpine", "Cmd": ["missing"],
+            "OpenStdin": true, "StdinOnce": true, "AttachStdin": true,
+        }))
+        .await;
+    let (mut hijacked, head) = hijack(
+        &served.socket,
+        &format!("/v1.47/containers/{id}/attach?stream=1&stdin=1&stdout=1&stderr=1"),
+        "",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 101 UPGRADED\r\n"), "{head}");
+    let plain = h
+        .call(ApiRequest::new(
+            Method::POST,
+            &format!("/containers/{id}/attach?stream=1&stdout=1&stderr=1"),
+        ))
+        .await;
+    let (status, body) = h
+        .json(ApiRequest::new(
+            Method::POST,
+            &format!("/containers/{id}/start"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(read_to_end(&mut hijacked).await, b"");
+    assert!(body_bytes(plain).await.is_empty());
+    let (status, inspect) = h
+        .json(ApiRequest::new(
+            Method::GET,
+            &format!("/containers/{id}/json"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(inspect["State"]["ExitCode"], 127);
+    assert_eq!(inspect["State"]["Status"], "created");
+}
+
+#[tokio::test]
 async fn stdin_in_the_same_write_as_the_request_reaches_the_container() {
     let served = served();
     let h = &served.harness;

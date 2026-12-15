@@ -96,6 +96,8 @@ struct Inner {
     filled: BTreeSet<String>,
     /// `(container, path, target)` of every copy-up that copied.
     copied: Vec<(String, String, String)>,
+    /// The error the next start of a container fails with, once.
+    fail_start: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -136,6 +138,13 @@ impl FakeRuntime {
     /// Drops the task of `id` without an exit status, as when the VM stops.
     pub(crate) fn lose(&self, id: &str) {
         self.inner().tasks.remove(id);
+    }
+
+    /// Makes the next start of container `id` fail with `message`, once.
+    pub(crate) fn fail_next_start(&self, id: &str, message: &str) {
+        self.inner()
+            .fail_start
+            .insert(id.to_owned(), message.to_owned());
     }
 
     /// How many times container `id` was started.
@@ -221,6 +230,11 @@ fn spawn(args: &[String], stdio: Stdio) -> Result<(Task, ProcessIo), RuntimeErro
             return Err(RuntimeError::Failed(
                 "failed to create task: exec: \"missing\": executable file not found in $PATH"
                     .to_owned(),
+            ));
+        }
+        "noexec" => {
+            return Err(RuntimeError::Failed(
+                "failed to create task: exec: \"noexec\": permission denied".to_owned(),
             ));
         }
         "true" | "oom" | "echo" | "warn" => Some(0),
@@ -361,6 +375,9 @@ impl FakeRuntime {
             .collect();
         if inner.tasks.contains_key(id) {
             return Err(RuntimeError::Failed(format!("task {id} already exists")));
+        }
+        if let Some(message) = inner.fail_start.remove(id) {
+            return Err(RuntimeError::Failed(message));
         }
         let (task, io) = spawn(&args, stdio)?;
         inner.users.insert(id.to_owned(), user.clone());
