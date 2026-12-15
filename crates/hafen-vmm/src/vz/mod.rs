@@ -26,8 +26,9 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::{
     VZDiskImageStorageDeviceAttachment, VZFileHandleSerialPortAttachment, VZLinuxBootLoader,
-    VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
-    VZVirtioEntropyDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
+    VZNATNetworkDeviceAttachment, VZVirtioBlockDeviceConfiguration,
+    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
+    VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
     VZVirtioSocketDeviceConfiguration, VZVirtioTraditionalMemoryBalloonDeviceConfiguration,
     VZVirtualMachine, VZVirtualMachineConfiguration, VZVirtualMachineState,
 };
@@ -35,8 +36,8 @@ use objc2_virtualization::{
 use self::delegate::{Delegate, StopSignal};
 use crate::config::MIB;
 use crate::{
-    ConsoleOutput, Hypervisor, Limits, StopReason, VirtualMachine, VmConfig, VmState, VmmError,
-    VsockStream,
+    ConsoleOutput, Hypervisor, Limits, Network, StopReason, VirtualMachine, VmConfig, VmState,
+    VmmError, VsockStream,
 };
 
 /// Console device of this backend inside a Linux guest (virtio-console).
@@ -288,6 +289,15 @@ fn build_machine(
         if config.vsock {
             let vsock = VZVirtioSocketDeviceConfiguration::new();
             vz.setSocketDevices(&NSArray::from_slice(&[&**vsock]));
+        }
+        match config.network {
+            Network::None => {}
+            Network::Nat => {
+                let attachment = VZNATNetworkDeviceAttachment::new();
+                let network = VZVirtioNetworkDeviceConfiguration::new();
+                network.setAttachment(Some(&**attachment));
+                vz.setNetworkDevices(&NSArray::from_slice(&[&**network]));
+            }
         }
         if config.entropy {
             let entropy = VZVirtioEntropyDeviceConfiguration::new();

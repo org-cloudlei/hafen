@@ -42,7 +42,8 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Build the test initramfs | `cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio` |
 | Boot a real VM (opt-in) | `cargo xtask vm-test` (hafen-vmm boot tests from the rootfs and the initramfs + signed `hafend` lifecycle test from the rootfs; kernel: `target/kernel/Image` from `cargo xtask kernel`, or `--kernel <Image>`; rootfs: `target/rootfs/rootfs.erofs` from `cargo xtask rootfs`, or `--rootfs <image>`) |
 | Benchmark VM cold start and wake | `cargo xtask bench-vm` (signed, through `hafen-vmm`; boots the rootfs, `--root initramfs` the initramfs; results in `bench/vm.md`) |
-| Lint guest code (and `hafen-vmm` without its macOS backend) | `cargo clippy -p hafen-init -p hafen-vmm --target aarch64-unknown-linux-musl --all-targets -- -D warnings` |
+| Benchmark host ↔ guest network throughput | `cargo xtask bench-net` (signed, through `hafen-vmm`; NAT virtio-net with and without DNAT, vsock; boots the `guest/hafen-netbench` initramfs; results in `bench/network.md`) |
+| Lint guest code (and `hafen-vmm` without its macOS backend) | `cargo clippy -p hafen-init -p hafen-netbench -p hafen-vmm --target aarch64-unknown-linux-musl --all-targets -- -D warnings` |
 | Build the docs site | `cd docs && npm ci && npm run build` (Node version in `docs/.nvmrc`; preview: `npm run dev`) |
 | Guest Linux-only tests | `cargo test -p hafen-init --target aarch64-unknown-linux-musl` (Linux only; CI runs them on the ARM runner) |
 
@@ -60,16 +61,17 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | `crates/hafen-client` | gRPC client over the Unix socket, used by app, CLI, TUI, MCP | works |
 | `crates/hafen-guest-api` | Control protocol hafend ↔ hafen-init: `proto/hafen/guest/v1/control.proto`, length-prefixed frames over vsock; host-side `ControlClient` (connect with retry, typed calls) behind feature `client` | `Ping`, `GetInfo`, `Shutdown`, port mappings; client works |
 | `crates/hafen-api-docker` | Docker Engine API (Moby-compatible) | scaffold |
-| `crates/hafen-vmm` | `Hypervisor`/`VirtualMachine` traits (platform-independent), Virtualization.framework backend (`vz`, objc2); `GuestRoot` (erofs root disk or initramfs); VM cold start/wake benchmark in `benches/vm/` | boots `hafen-init` from the erofs disk, vsock, pause/resume and save/restore work |
+| `crates/hafen-vmm` | `Hypervisor`/`VirtualMachine` traits (platform-independent), Virtualization.framework backend (`vz`, objc2); `GuestRoot` (erofs root disk or initramfs); `Network::Nat` (virtio-net behind VZ's NAT); VM cold start/wake benchmark in `benches/vm/`, network throughput benchmark in `benches/net/` | boots `hafen-init` from the erofs disk, vsock, NAT network, pause/resume and save/restore work |
 | `crates/hafen-net` / `-fs` / `-dns` / `-k8s` / `-mcp` | Networking, file system, domains/CA, Kubernetes, MCP | scaffold |
 | `crates/hafen-helper` | Minimal privileged helper | scaffold |
 | `crates/hafen-ui` / `hafen-app` | GPUI components / desktop app | scaffold, GPUI not added yet |
 | `guest/hafen-init` | PID 1 inside the VM: mounts, reaping, signals, vsock control channel, power-off, published ports (nftables DNAT over netlink) | boots in a VZ VM (`cargo xtask vm-test`) |
+| `guest/hafen-netbench` | Test-only `/init` of the network benchmark initramfs: DHCP on `eth0`, sink/source on vsock and TCP, then `exec`s `hafen-init` as PID 1; never in the rootfs | works (`cargo xtask bench-net`, `vm-test`) |
 | `guest/kernel` | Guest kernel: pinned Linux LTS, config fragments, reproducible Docker build (`README.md` there) | builds reproducibly, boots under VZ (`cargo xtask vm-test`) |
 | `guest/rootfs` | Root file system: read-only erofs image with `hafen-init`, mounted by the kernel as `root=/dev/vda`; reproducible Docker build (`README.md` there) | builds reproducibly; `hafend`, `vm-test` and `bench-vm` boot it |
 | `xtask/` | Build automation, deliberately dependency-free | done |
 | `rfcs/` | RFC process and template | done |
-| `bench/` | Benchmark methodology, sources, reference hardware, VM boot results (`vm.md`), idle memory (`memory.md`, `idle-memory.sh`), regression gate script (`gate.sh`) | started |
+| `bench/` | Benchmark methodology, sources, reference hardware, VM boot results (`vm.md`), idle memory (`memory.md`, `idle-memory.sh`), network throughput results (`network.md`), regression gate script (`gate.sh`) | started |
 | `docs/` | User docs: Astro Starlight site (npm, lockfile committed); built by the `Docs · build` CI job, deployed to GitHub Pages by `.github/workflows/docs.yml` | started |
 | `tests/`, `design/` | E2E, design | empty |
 
@@ -91,7 +93,7 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - **Language:** code, comments, docs, logs, error messages and commit messages are in **English**.
 - **Rust 2024**, toolchain pinned in `rust-toolchain.toml`. Do not change it on your own.
 - **Lints:** Clippy `all` + `pedantic`, CI runs with `-D warnings`. Do not disable lints wholesale; a local `#[allow(clippy::…)]` needs a `reason = "…"`.
-- **`unsafe`** is `deny` workspace-wide. Only FFI crates (`hafen-vmm`, `hafen-helper`, `hafen-init`, possibly `hafen-fs`) opt in with `#![allow(unsafe_code)]`; every block gets a `// SAFETY:` comment.
+- **`unsafe`** is `deny` workspace-wide. Only FFI crates (`hafen-vmm`, `hafen-helper`, `hafen-init`, possibly `hafen-fs`; the test-only `hafen-netbench` for `fork` and interface ioctls) opt in with `#![allow(unsafe_code)]`; every block gets a `// SAFETY:` comment.
 - **Errors:** libraries use `thiserror` with their own error types, binaries use `anyhow` with `.context(…)`. No `unwrap()` outside tests; `expect` only with a meaningful message.
 - **Logging:** `tracing` with structured fields (`tracing::info!(container = %id, "started")`), no `println!` except for CLI output. Log filter via `HAFEN_LOG`.
 - **CLI:** every output is also available as JSON (`--json`); exit codes are meaningful.
@@ -132,6 +134,7 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - Do not replace `rootfs.erofs` while a saved VM state refers to it; a restored guest still describes the old image. `cargo xtask install-vm` replaces the files atomically, but a running `hafend` keeps the old ones until it restarts.
 - `hafend` re-executes itself once at start with `MallocSpaceEfficient=1` (macOS allocator): without it, memory Virtualization.framework frees while creating the VM stays dirty and the idle footprint triples (`bench/memory.md`). Measure memory as `phys_footprint` (`footprint`, Activity Monitor), not RSS, which counts shared framework pages.
 - `com.apple.vm.networking` (vmnet bridging) must be requested from Apple and needs a Developer ID certificate. Do not add it to the entitlements until it is granted.
+- `guest/hafen-netbench` is test-only: it lives in its own initramfs (`cargo xtask bench-net`, `vm-test`), never in the rootfs. It needs `Network::Nat` on the VM and picks the first `eth*` interface (the kernel also creates `dummy0`).
 - Running `hafen-init` on the Mac deliberately exits with an error; check guest code only via the Linux target. Its pure logic (`control`, `mounts`, `nftables`, `ports`, `shutdown`) is tested on the Mac; the Linux runtime (`pid1`, `netlink`) and `tests/connection.rs`, `tests/nftables.rs` only run on Linux (CI guest job). `tests/nftables.rs` loads the ruleset into a real kernel inside an unprivileged user + network namespace (`unshare`) and skips itself where user namespaces or `NETLINK_NETFILTER` (qemu-user) are unavailable; with `nft` installed it also compares the loaded ruleset with `nftables::render`.
 - `cargo xtask guest` needs `cargo-zigbuild` and `zig` (`brew bundle`). CI builds natively on an ARM Linux runner instead.
 - `docs/` is a Node project, not part of the Cargo workspace or `cargo xtask ci`; CI builds it in its own job. Its `.npmrc` sets `ignore-scripts` and `save-exact`; add npm dependencies with an exact version and check their license (same allow-list spirit as `deny.toml`). Link between pages with relative links (`../cli/`), since the site may be served under a base path.

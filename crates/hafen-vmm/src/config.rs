@@ -27,11 +27,13 @@ pub struct VmConfig {
     pub entropy: bool,
     /// virtio-balloon device, so the host can reclaim guest memory later.
     pub memory_balloon: bool,
+    /// virtio-net device and how it is attached on the host.
+    pub network: Network,
 }
 
 impl VmConfig {
     /// A configuration with sensible defaults: 2 CPUs, 1 GiB, vsock, entropy and balloon on,
-    /// no disks and no console.
+    /// no disks, no console and no network device.
     #[must_use]
     pub fn new(boot: BootConfig) -> Self {
         Self {
@@ -43,6 +45,7 @@ impl VmConfig {
             vsock: true,
             entropy: true,
             memory_balloon: true,
+            network: Network::None,
         }
     }
 
@@ -185,6 +188,20 @@ impl GuestRoot {
     }
 }
 
+/// The VM's network device (virtio-net, `eth0` in a Linux guest).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Network {
+    /// No network device.
+    #[default]
+    None,
+    /// virtio-net behind the hypervisor's own NAT (Virtualization.framework:
+    /// `VZNATNetworkDeviceAttachment`, no entitlement needed). The guest gets an address by DHCP
+    /// from the host, the host reaches the guest at that address, and outgoing traffic is
+    /// translated to the host's address. The MAC address is random per VM.
+    Nat,
+}
+
 /// Where the guest console output goes. The host never writes to the guest console.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ConsoleOutput {
@@ -265,6 +282,7 @@ mod tests {
         assert_eq!(config.validate(&LIMITS), Ok(()));
         assert!(config.vsock && config.entropy && config.memory_balloon);
         assert_eq!(config.console, ConsoleOutput::None);
+        assert_eq!(config.network, Network::None);
         assert_eq!(config.memory_bytes(), 1024 * MIB);
     }
 

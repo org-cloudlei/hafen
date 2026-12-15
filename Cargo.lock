@@ -446,6 +446,13 @@ name = "hafen-net"
 version = "0.0.0"
 
 [[package]]
+name = "hafen-netbench"
+version = "0.0.0"
+dependencies = [
+ "nix",
+]
+
+[[package]]
 name = "hafen-ui"
 version = "0.0.0"
 
@@ -459,6 +466,7 @@ dependencies = [
  "dispatch2",
  "hafen-core",
  "hafen-guest-api",
+ "hafen-netbench",
  "objc2",
  "objc2-foundation",
  "objc2-virtualization",

@@ -92,7 +92,6 @@ These SLOs from PLAN.md, chapter 4 get their scenarios with the work that makes 
 
 | Metric | v1.0 target | Issue |
 |---|---|---|
-| Published-port throughput | ≥ 40 Gbit/s | #22 |
 | Daemon RAM while the VM sleeps | ≤ 15 MB | #79 |
 | Idle CPU | 0.0 % | #79 |
 | Bind mount read, 1 GB (virtiofs) | ≥ 2 GB/s | #43 |
@@ -104,6 +103,8 @@ These SLOs from PLAN.md, chapter 4 get their scenarios with the work that makes 
 | Install size (without k3s) | ≤ 150 MB | #70 |
 
 VM cold start and wake from sleep are measured by `cargo xtask bench-vm`, see the next section.
+Published-port throughput is measured as far as the path exists today by
+`cargo xtask bench-net`, see "Network throughput".
 
 ## VM cold start and wake (`cargo xtask bench-vm`)
 
@@ -193,6 +194,71 @@ guest root (`root`: `erofs` or `initramfs`, `root_path`, `root_bytes`; before #1
 and `save_ns`. An iteration fails if any step fails or a connection does not deliver `Hello`
 within 30 s. As with `hafen bench`, the first failure ends that scenario, the other scenarios
 still run, and the exit code is 1.
+
+## Network throughput (`cargo xtask bench-net`)
+
+The published-port SLO (≥ 40 Gbit/s) is measured below the daemon, through `hafen-vmm` directly,
+on the part of the path that exists today: host → guest over virtio-net behind
+Virtualization.framework's NAT (`Network::Nat`), through the nftables DNAT rule `hafen-init`
+installs for a published port (`AddPortMappings`, #21). The host side without a user-space
+proxy (#18) and containers (#44) do not exist yet; `network.md` lists what they will add.
+Results and analysis: `network.md`.
+
+```sh
+cargo xtask kernel                                  # once; or pass --kernel <Image>
+cargo xtask bench-net                               # 12 scenarios, 30 samples of 1 GiB each
+cargo xtask bench-net -p dnat -d h2g --streams 1 -n 100 -o bench/results/net.json
+cargo xtask bench-net --help                        # all options
+```
+
+**Guest side.** The test-only binary `guest/hafen-netbench` is `/init` of a separate initramfs
+(`target/aarch64-unknown-linux-musl/dist/initramfs-netbench.cpio`, built by `bench-net` and
+`vm-test`) that also contains `hafen-init`. It forks: the parent `exec`s `hafen-init`, which runs
+as PID 1 exactly as in production; the child configures the first `eth*` interface by DHCP
+(Virtualization.framework's NAT runs the server) and serves a minimal protocol on vsock port 5201
+and TCP port 5201 (all addresses): report the address, sink `n` bytes and confirm the count, or
+send `n` bytes (`hafen_netbench::protocol`). Nothing is added to the production rootfs, and no
+third-party tool (iperf) is needed: the guest side is ≈ 500 lines of Rust plus tests, with no
+dependency but `nix`.
+
+**Setup (untimed).** One VM per run: boot, control connection to `hafen-init`, the guest's
+address over vsock, then `AddPortMappings` publishes TCP port 8080 (`--published-port`) → the
+guest's address, port 5201.
+
+### Definitions
+
+| Path | Host connects to | What it adds over the previous row |
+|---|---|---|
+| `vsock` | vsock port 5201 (VZ's socket device, a Unix socket on the host) | transport baseline |
+| `tcp-direct` | `<guest address>:5201` over the NAT network | virtio-net, vmnet, both TCP/IP stacks |
+| `tcp-dnat` | `<guest address>:8080`, the published port | the DNAT rule (the published-port path as far as it exists) |
+
+| Direction | Timed from | Timed to |
+|---|---|---|
+| `h2g` (upload) | all streams released (after connecting) | the guest confirmed it received every byte (8-byte count) |
+| `g2h` (download) | all streams released | the host has read every byte |
+
+- A **sample** moves `--mib` (default 1024 MiB) over `--streams` parallel connections (default
+  `1,4`; the bytes are split evenly). Connecting is not timed; sending the 9-byte command header
+  is. Scenario ids: `<path>-<direction>-<streams>x`, e.g. `tcp-dnat-h2g-1x`.
+- **Order:** interleaved: each round runs every scenario once, starting one scenario further
+  each round; 3 warm-up rounds (`--warmup`), then 30 measured (`-n`). All scenarios share one
+  VM. The first failure ends that scenario; the others keep running (exit code 1).
+- The VM: 2 vCPUs, 1024 MiB (`--cpus`, `--memory-mib`), vsock, virtio-rng, balloon, NAT network,
+  the production kernel command line (`KernelCmdline::guest_defaults()`), no console unless
+  `--console <file>`.
+- The host reads and writes in 1 MiB chunks with default socket options; the guest in 256 KiB.
+
+### Result document
+
+Schema v1 like `bench-vm`, engine `hafen-vmm`, `config.suite: "net"`, `config.order:
+"interleaved"`, `config.net` (bytes per sample, guest address, ports, time from VM start to the
+guest's address) and `config.vm`. **`samples` are the nanoseconds one sample took**, so smaller is
+better as in every other suite, and `hafen bench compare` and the regression gate work unchanged.
+Each result adds `bytes` (per sample), `streams` and `gbit_per_s` (`median`, `p5`, `p95`, `min`,
+`max` over the samples; Gbit/s = 10⁹ bit/s = bytes · 8 / seconds / 10⁹). Since throughput is
+the inverse of time, the median throughput is the throughput of the median time, and the
+throughput `p5` (95 % of samples were faster) is that of the time's p95.
 
 ## Iterations, warm-up and order
 
@@ -296,7 +362,9 @@ builds and signs everything. The guest kernel comes from `$HAFEN_TEST_KERNEL` fo
 if set; otherwise each checkout builds its own (`cargo xtask kernel`, needs Docker), so kernel
 changes are measured too (a leftover `target/kernel/Image` in a checkout is reused). The
 comparison uses the head's `hafen` CLI. Today the gate covers the VM scenarios; the Docker API
-scenarios join once Hafen has its own Docker API (#37).
+scenarios join once Hafen has its own Docker API (#37). `cargo xtask bench-net` results can be
+compared the same way, but `gate.sh` does not run them yet: their single-stream upload flips
+between two modes per VM (`network.md`), which needs several VMs per side first.
 
 ### In CI
 

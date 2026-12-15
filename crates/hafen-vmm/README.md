@@ -4,7 +4,9 @@ Hypervisor abstraction for Hafen (`PLAN.md` chapters 6 and 7.2, ADR-004).
 
 - `Hypervisor` / `VirtualMachine` traits: platform-independent, no macOS types. Configure CPUs,
   memory, kernel, initrd, kernel command line, disks (read-only or writable virtio-blk), console,
-  vsock, entropy and memory balloon;
+  vsock, entropy, memory balloon and a network device (`Network::Nat`: virtio-net behind the
+  hypervisor's NAT, `VZNATNetworkDeviceAttachment`, no entitlement; the guest gets its address by
+  DHCP; off by default);
   start, stop, pause, resume, save and restore the state (optional for backends: the default
   implementation returns `VmmError::NotSupported`), query the state, wait for the stop and open
   vsock streams to guest ports. Errors are `VmmError`.
@@ -53,7 +55,9 @@ connects with `hafen_guest_api::client::ControlClient` (retry, `Hello` check), s
 `GetInfo` and `Shutdown`, and checks that the guest
 powers the VM off by itself. It also covers pause/resume, save/restore (including 40 rounds of
 boot, save, restore and reconnect for #98), a host stop and a restart, and many rootfs boots with a
-console attached (`HAFEN_TEST_BOOT_ROUNDS`, default 20; the console race of #99). The tests are `#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
+console attached (`HAFEN_TEST_BOOT_ROUNDS`, default 20; the console race of #99), and a NAT
+network device end to end: the test-only `guest/hafen-netbench` initramfs gets an address by DHCP
+and the host reaches its TCP server through a port `hafen-init` publishes with DNAT. The tests are `#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
 
 ```sh
 cargo xtask kernel    # once: builds Hafen's guest kernel → target/kernel/Image (needs Docker)
@@ -61,7 +65,9 @@ cargo xtask vm-test   # or: cargo xtask vm-test --kernel /path/to/Image, or HAFE
 ```
 
 `vm-test` builds `hafen-init` (`cargo xtask guest`), packs the initramfs
-(`cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio`), takes the
+(`cargo xtask initramfs` → `target/aarch64-unknown-linux-musl/dist/initramfs.cpio`) and the
+network benchmark initramfs (`hafen-netbench` as `/init` plus `hafen-init`,
+`HAFEN_NETBENCH_INITRAMFS`), takes the
 root file system image (`--rootfs`, `HAFEN_TEST_ROOTFS`, or `target/rootfs/rootfs.erofs` from
 `cargo xtask rootfs`; not rebuilt, so rebuild it after changing `hafen-init`), and runs
 `cargo test -p hafen-vmm --test boot -- --ignored` with `xtask run-signed` as the cargo runner,
@@ -95,3 +101,10 @@ with per-phase timings, booting the rootfs (`--root initramfs`: the initramfs). 
 `vm-test`, optimized build); options: `cargo xtask bench-vm --help`. Definitions:
 `bench/methodology.md`; results and where the time goes: `bench/vm.md`. The console-log parser
 of the benchmark is unit-tested by `tests/bench_vm_parse.rs`.
+
+`benches/net/` measures host ↔ guest network throughput (#22): TCP over a `Network::Nat` device
+through `hafen-init`'s DNAT rule and without it, and vsock, against the test-only
+`guest/hafen-netbench` server. Run it with `cargo xtask bench-net` (same kernel lookup and
+signing; it boots the network benchmark initramfs, not the rootfs); options:
+`cargo xtask bench-net --help`. Results and analysis: `bench/network.md`. Its scenario logic is
+unit-tested by `tests/bench_net_scenario.rs`.
