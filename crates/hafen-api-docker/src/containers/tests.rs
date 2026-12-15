@@ -1728,29 +1728,30 @@ async fn rename_errors_keep_the_old_name() {
     assert_eq!(h.inspect("web").await["Id"], web);
 
     // A leading `/` is accepted; renaming twice works (moby#47186); a stopped container too.
-    for (from, to) in [("web", "/c1"), ("c1", "c2")] {
+    // After removal a hex-only name could still resolve to an unrelated ID prefix.
+    for (from, to) in [("web", "/ctr1"), ("ctr1", "ctr2")] {
         let (status, body) = h
             .post(&format!("/containers/{from}/rename?name={to}"))
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     }
-    assert_eq!(h.inspect("c2").await["Id"], web);
+    assert_eq!(h.inspect("ctr2").await["Id"], web);
     let mut names = h.names("?all=1").await;
     names.sort();
-    assert_eq!(names, ["/c2", "/db"]);
-    for free in ["web", "c1"] {
+    assert_eq!(names, ["/ctr2", "/db"]);
+    for free in ["web", "ctr1"] {
         h.create(free, json!({"Image": "alpine"})).await;
     }
     assert_eq!(
-        h.post("/containers/c2/start").await.0,
+        h.post("/containers/ctr2/start").await.0,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        h.delete("/containers/c2?force=1").await.0,
+        h.delete("/containers/ctr2?force=1").await.0,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        h.post("/containers/c2/rename?name=c3").await.0,
+        h.post("/containers/ctr2/rename?name=ctr3").await.0,
         StatusCode::NOT_FOUND
     );
 }

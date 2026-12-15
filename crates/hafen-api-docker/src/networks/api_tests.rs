@@ -756,8 +756,9 @@ async fn rename_updates_dns_names() {
     };
     assert_eq!(typed("api"), "running");
 
+    // A free name must not also match a random container ID prefix.
     h.net.inner().fail_sandbox = true;
-    let (status, body) = h.call(rename("db")).await;
+    let (status, body) = h.call(rename("database")).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(h.inspect(&web).await["Name"], "/api");
     assert_eq!(
@@ -766,18 +767,18 @@ async fn rename_updates_dns_names() {
     );
     let (_, network) = h.get("/networks/app").await;
     assert_eq!(network["Containers"][&web]["Name"], "api");
-    let (status, _) = h.get("/containers/db/json").await;
+    let (status, _) = h.get("/containers/database/json").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "the new name is free again");
 
     // A stopped container gets the new names when it starts again.
     h.kill(&web).await;
-    let (status, body) = h.call(rename("db")).await;
+    let (status, body) = h.call(rename("database")).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    assert_eq!(typed("db"), "exited");
-    let (status, body) = h.start("db").await;
+    assert_eq!(typed("database"), "exited");
+    let (status, body) = h.start("database").await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert_eq!(
         h.net.sandbox(&web).expect("sandbox").endpoints[0].dns_names,
-        ["db", "www", short]
+        ["database", "www", short]
     );
 }
