@@ -19,19 +19,22 @@ ENV CC_aarch64_unknown_linux_musl=musl-gcc
 # Plain HTTP because apt verifies the signed Release files against the Debian archive keys in
 # the base image. The snapshot is older than the Valid-Until date allows, hence
 # check-valid-until=no. Packages: erofs-utils (mkfs.erofs, fsck.erofs); curl to fetch the
-# containerd and youki releases (scripts/build.sh verifies their pinned SHA-256);
+# containerd release and the youki sources (scripts/build.sh verifies their pinned SHA-256);
 # ca-certificates for the CA bundle the rootfs ships (/etc/ssl/certs/ca-certificates.crt, built
 # by the package's update-ca-certificates; listed explicitly, not only as curl's dependency, so
 # it stays when curl goes); for the self-test disk only (never in rootfs.erofs): busybox-static
 # as its shell and e2fsprogs for an empty ext4 data disk image; musl-tools (`musl-gcc`) for the C
-# part of hafen-init's TLS (ring), which cc-rs would otherwise look for as `aarch64-linux-musl-gcc`.
+# part of hafen-init's TLS (ring), which cc-rs would otherwise look for as `aarch64-linux-musl-gcc`,
+# and to build youki and the C libraries it links statically (scripts/youki.sh), with make,
+# patch, gperf (libseccomp), pkg-config (libbpf-sys checks for it) and bzip2 (the elfutils
+# tarball).
 RUN rm -f /etc/apt/sources.list.d/* /etc/apt/sources.list \
  && printf '%s\n' \
     "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${SNAPSHOT} trixie main" \
     "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/${SNAPSHOT} trixie-security main" \
     > /etc/apt/sources.list \
  && apt-get -o Acquire::Retries=5 update \
- && apt-get install -y --no-install-recommends busybox-static ca-certificates curl e2fsprogs \
-    erofs-utils musl-tools \
+ && apt-get install -y --no-install-recommends busybox-static bzip2 ca-certificates curl \
+    e2fsprogs erofs-utils gperf make musl-tools patch pkg-config \
  && rm -rf /var/lib/apt/lists/* \
  && rustup target add aarch64-unknown-linux-musl

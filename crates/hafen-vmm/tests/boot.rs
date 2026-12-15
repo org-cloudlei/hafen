@@ -291,6 +291,8 @@ fn runs_containers_with_containerd_and_youki() {
             "selftest: ok: /var/lib on the data disk",
             "selftest: ok: youki manages the running container",
             "selftest: ok: container blocks no signal",
+            "selftest: ok: container pipe writer dies of SIGPIPE",
+            "selftest: ok: exec pipe writer dies of SIGPIPE",
             "selftest: ok: containerd restarted by hafen-init, the container kept running",
             "selftest: PASS",
             "selftest passed",

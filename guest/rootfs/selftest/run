@@ -98,6 +98,15 @@ expect "unconfined allows unshare" "exit 0" \
 # signalfd), and its services must not pass that mask on through containerd, the shim and youki.
 expect "container blocks no signal" 0000000000000000 \
     "$(ctr run --rm "$IMAGE" sigmask awk '/^SigBlk:/ { print $2 }' /proc/self/status)"
+# Nor ignores one: youki restores SIGPIPE's default action (youki/sigpipe.patch, #36), so the
+# writer of a pipe whose reader is gone dies of SIGPIPE (128 + 13) instead of seeing EPIPE.
+# `timeout` bounds a regression; the container ends with its PID 1.
+SIGNALS='/^Sig(Blk|Ign):/ { printf "%s ", $2 }'
+PIPE='( ( yes X; echo $? >&3 ) | head -c 150000 >/dev/null ) 3>&1'
+expect "container ignores no signal" "0000000000000000 0000000000000000 " \
+    "$(ctr run --rm "$IMAGE" sigign awk "$SIGNALS" /proc/self/status)"
+expect "container pipe writer dies of SIGPIPE" 141 \
+    "$(ctr run --rm "$IMAGE" sigpipe timeout 30 sh -c "$PIPE")"
 
 status=0
 ctr run --rm "$IMAGE" exit3 sh -c 'exit 3' || status=$?
@@ -113,6 +122,11 @@ youki --root "$YOUKI_ROOT" list | grep -q '^sleeper .*running' ||
 youki --root "$YOUKI_ROOT" state sleeper | grep -q '"status": *"running"' ||
     fail "youki state: $(youki --root "$YOUKI_ROOT" state sleeper 2>&1)"
 say "ok: youki manages the running container"
+# The same for an exec process, which youki starts on its own path.
+expect "exec process ignores no signal" "0000000000000000 0000000000000000 " \
+    "$(ctr task exec --exec-id sigign sleeper awk "$SIGNALS" /proc/self/status)"
+expect "exec pipe writer dies of SIGPIPE" 141 \
+    "$(ctr task exec --exec-id sigpipe sleeper timeout 30 sh -c "$PIPE")"
 expect "memory limit" 67108864 "$(cat /sys/fs/cgroup/$NS/sleeper/memory.max)"
 # io.weight comes from the kernel's iocost controller; without it `--blkio-weight` fails.
 [ -f /sys/fs/cgroup/$NS/sleeper/io.weight ] || fail "no io.weight in the container's cgroup"
