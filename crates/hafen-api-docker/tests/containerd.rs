@@ -1481,31 +1481,7 @@ async fn execs(api: &TestApi, socket: &std::path::Path) {
     assert_eq!(inspected["ExitCode"], 5, "{inspected}");
     assert_eq!(inspected["Running"], false);
 
-    // No signal blocked in a container or an exec process, as with Docker (#36): the mask PID 1
-    // reads its signals with used to reach both (`SIGPIPE`, `SIGALRM`, `SIGWINCH`, `SIGUSR1`, …
-    // were never delivered).
-    let script = r#"[ "$(awk '/^SigBlk:/ { print $2 }' /proc/self/status)" = 0000000000000000 ]"#;
-    assert_eq!(
-        run_script(api, "sigmask", script, json!({})).await,
-        0,
-        "signal mask"
-    );
-    let (_, created) = call(
-        api,
-        ApiRequest::new(Method::POST, "/containers/execs/exec").json(&json!({
-            "Cmd": ["awk", "/^SigBlk:/ { print $2 }", "/proc/self/status"],
-            "AttachStdout": true, "AttachStderr": true,
-        })),
-    )
-    .await;
-    let exec_id = created["Id"].as_str().expect("Id");
-    let mut exec = hijack(socket, &format!("POST /v1.51/exec/{exec_id}/start"), "{}").await;
-    let output = read_to_end(&mut exec).await;
-    assert_eq!(
-        streams_of(&output),
-        ("0000000000000000\n".to_owned(), String::new()),
-        "signal mask of an exec process"
-    );
+    signals(api, socket).await;
 
     // A command that does not exist: 127, as Docker reports it.
     let (_, created) = call(
@@ -1525,6 +1501,47 @@ async fn execs(api: &TestApi, socket: &std::path::Path) {
     .await;
     assert_eq!(inspected["ExitCode"], 127, "{inspected}");
     remove(api, "execs").await;
+}
+
+/// Signals in a container and in an exec process of the running container `execs` (#36): none
+/// blocked or ignored, as with Docker. hafen-init's mask used to reach both, and youki left
+/// `SIGPIPE` ignored, so `yes | head` spun forever. Here the writer must die of `SIGPIPE`
+/// (128 + 13); `timeout` bounds a regression.
+async fn signals(api: &TestApi, socket: &std::path::Path) {
+    const SIGNALS: &str = r#"/^Sig(Blk|Ign):/ { printf "%s ", $2 }"#;
+    const PIPE: &str = "( ( yes X; echo $? >&3 ) | head -c 150000 >/dev/null ) 3>&1";
+    let script = format!(
+        r#"[ "$(awk '{SIGNALS}' /proc/self/status)" = "0000000000000000 0000000000000000 " ] &&
+        [ "$(timeout 30 sh -c '{PIPE}')" = 141 ]"#
+    );
+    assert_eq!(
+        run_script(api, "signals", &script, json!({})).await,
+        0,
+        "signals of a container"
+    );
+    for (cmd, expected) in [
+        (
+            json!(["awk", SIGNALS, "/proc/self/status"]),
+            "0000000000000000 0000000000000000 ",
+        ),
+        (json!(["timeout", "30", "sh", "-c", PIPE]), "141\n"),
+    ] {
+        let (_, created) = call(
+            api,
+            ApiRequest::new(Method::POST, "/containers/execs/exec").json(&json!({
+                "Cmd": cmd, "AttachStdout": true, "AttachStderr": true,
+            })),
+        )
+        .await;
+        let exec_id = created["Id"].as_str().expect("Id");
+        let mut exec = hijack(socket, &format!("POST /v1.51/exec/{exec_id}/start"), "{}").await;
+        let output = read_to_end(&mut exec).await;
+        assert_eq!(
+            streams_of(&output),
+            (expected.to_owned(), String::new()),
+            "exec {cmd}"
+        );
+    }
 }
 
 /// `docker run -it`, `docker attach` and the detach keys.

@@ -1,0 +1,38 @@
+Restore SIGPIPE's default action before the container process is executed.
+
+youki is a Rust program, and the Rust runtime ignores SIGPIPE when it starts. An ignored
+signal stays ignored across execve(2), so youki 0.8.0 starts every container process (the
+initial one and those of `exec`, which take the same path) with SIGPIPE ignored, where runc
+leaves it at its default action. `yes | head` then never ends in BusyBox: `yes` gets EPIPE
+instead of being killed and writes forever (Hafen #36, Moby's
+TestLogsFollowSlowStdoutConsumer).
+
+The reset sits right before the payload's exec, where upstream's open pull request
+youki-dev/youki#3760 resets every signal; this patch only restores SIGPIPE, the one signal
+youki itself changes. Applied by guest/rootfs/scripts/youki.sh to the v0.8.0 source (commit
+696ed8cebac84902ef1bdc2ff1d3a559914971ee); Apache-2.0 like youki. Drop it and go back to the
+official release binary once a youki release restores SIGPIPE.
+
+--- a/crates/libcontainer/src/process/init/process.rs
++++ b/crates/libcontainer/src/process/init/process.rs
+@@ -497,6 +497,20 @@
+         Err(MissingSpecError::Args)?;
+     }
+ 
++    // The Rust runtime ignores SIGPIPE when youki starts, and an ignored signal
++    // stays ignored across execve: give the payload SIGPIPE's default action, as
++    // runc does. Right before the exec, after seccomp: a profile that denies
++    // rt_sigaction only gets a warning, and the payload still starts.
++    // SAFETY: SIG_DFL installs no handler.
++    if let Err(err) = unsafe {
++        nix::sys::signal::signal(
++            nix::sys::signal::Signal::SIGPIPE,
++            nix::sys::signal::SigHandler::SigDfl,
++        )
++    } {
++        tracing::warn!(?err, "failed to restore the default action of SIGPIPE");
++    }
++
+     args.executor.exec(ctx.spec).map_err(|err| {
+         tracing::error!(?err, "failed to execute payload");
+         err

@@ -67,13 +67,15 @@ echo "==> building hafen-init with $JOBS jobs"
 )
 init="$BUILD/target/$TARGET/dist/hafen-init"
 
-# 2. containerd and youki: official static arm64 releases, pinned by version and SHA-256.
+# 2. containerd: the official static arm64 release, pinned by version and SHA-256. youki: the
+# official source, pinned the same way, built with one patch (scripts/youki.sh, #36).
 releases="$BUILD/releases"
-mkdir -p "$releases/containerd" "$releases/youki"
+mkdir -p "$releases/containerd"
 tar -xzf "$(fetch "https://github.com/containerd/containerd/releases/download/v$CONTAINERD_VERSION/containerd-static-$CONTAINERD_VERSION-linux-arm64.tar.gz" "$CONTAINERD_SHA256")" \
     -C "$releases/containerd"
-tar -xzf "$(fetch "https://github.com/youki-dev/youki/releases/download/v$YOUKI_VERSION/youki-$YOUKI_VERSION-aarch64-musl.tar.gz" "$YOUKI_SHA256")" \
-    -C "$releases/youki"
+# shellcheck source=youki.sh
+. "$ROOTFS/scripts/youki.sh"
+youki=$(build_youki)
 
 # 3. The tree. Read-only at run time: every mount point hafen-init uses must already exist
 # (guest/hafen-init/src/mounts.rs; /dev/pts, /dev/shm and /sys/fs/cgroup live inside other
@@ -96,7 +98,7 @@ ln -s hafen-init sbin/init
 install -m 0755 "$releases/containerd/bin/containerd" usr/bin/containerd
 install -m 0755 "$releases/containerd/bin/containerd-shim-runc-v2" \
     usr/bin/containerd-shim-runc-v2
-install -m 0755 "$releases/youki/youki" usr/bin/youki
+install -m 0755 "$youki" usr/bin/youki
 ln -s youki usr/bin/runc
 install -m 0644 "$ROOTFS/files/etc/containerd/config.toml" etc/containerd/config.toml
 # Networking (hafen-init configures the uplink by DHCP): the resolver configuration is written

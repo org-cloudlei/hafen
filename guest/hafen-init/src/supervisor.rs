@@ -85,11 +85,12 @@ fn service_command(program: &str, args: &[&str]) -> Command {
         .env("PATH", service::PATH)
         .stdin(Stdio::null())
         .process_group(0);
+    let empty = SigSet::empty();
     // SAFETY: the hook runs in the child between fork and exec, where only async-signal-safe
-    // calls are allowed: it calls `pthread_sigmask` (async-signal-safe) on a set built before
-    // the fork, and allocates nothing.
+    // calls are allowed: it calls `pthread_sigmask` (async-signal-safe) on a set built here,
+    // before the fork, and allocates nothing.
     unsafe {
-        command.pre_exec(|| SigSet::empty().thread_set_mask().map_err(io::Error::from));
+        command.pre_exec(move || empty.thread_set_mask().map_err(io::Error::from));
     }
     command
 }
