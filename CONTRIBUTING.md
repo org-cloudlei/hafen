@@ -23,6 +23,7 @@ cargo xtask ci       # check everything CI checks
 | `cargo run -p hafen-cli -- doctor` | Run the CLI |
 | `cargo xtask sign && target/debug/hafend` then `cargo run -p hafen-cli -- status` | Start the daemon (boots the VM from `~/.hafen/vm`, see README) and query it over gRPC |
 | `cargo run -p hafen-cli -- bench` | Benchmark the installed engines ([bench/methodology.md](./bench/methodology.md)) |
+| `cargo run -p hafen-cli -- bench compare --base <FILE>… --head <FILE>…` | Compare two runs with the statistical regression gate (ADR-010, [bench/methodology.md](./bench/methodology.md#regression-gate)) |
 | `cargo xtask guest` | Build `hafen-init` as a static Linux binary for the guest VM |
 | `cargo xtask kernel [--verify]` | Build the guest kernel in Docker (OrbStack or Docker Desktop) → `target/kernel/Image`; `--verify` builds twice and compares |
 | `cargo xtask rootfs [--verify]` | Build the guest root file system in Docker → `target/rootfs/rootfs.erofs` (read-only erofs image with `hafen-init`); `--verify` builds twice and compares |

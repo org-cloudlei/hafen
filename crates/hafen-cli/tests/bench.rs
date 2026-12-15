@@ -163,6 +163,108 @@ fn unknown_engine_is_a_usage_error() {
     assert!(String::from_utf8_lossy(&run.stderr).contains("unknown engine `nonsense`"));
 }
 
+/// A minimal result document with one scenario of 30 samples around `center` (spread ±3 %).
+fn result_document(commit: &str, center: u64) -> String {
+    let samples: Vec<u64> = (0..30)
+        .map(|i| center + (i * 7 % 30) * center / 500)
+        .collect();
+    serde_json::json!({
+        "format": "hafen-bench",
+        "schema_version": 1,
+        "revision": { "commit": commit, "dirty": false },
+        "results": [{
+            "engine": "hafen-vmm", "scenario": "vm-cold-start", "status": "ok", "reason": null,
+            "unit": "ns", "warmup": [], "samples": samples, "summary": null
+        }]
+    })
+    .to_string()
+}
+
+#[test]
+fn compare_blocks_a_regression() {
+    let base = temp_path("compare-base.json");
+    let slower = temp_path("compare-slower.json");
+    let same = temp_path("compare-same.json");
+    std::fs::write(&base, result_document("aaa", 150_000_000)).expect("write base");
+    std::fs::write(&slower, result_document("bbb", 165_000_000)).expect("write head");
+    std::fs::write(&same, result_document("ccc", 150_000_000)).expect("write head");
+
+    let out = hafen()
+        .args(["bench", "compare", "--base"])
+        .arg(&base)
+        .arg("--head")
+        .arg(&slower)
+        .output()
+        .expect("run hafen");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let markdown = String::from_utf8(out.stdout).expect("utf-8");
+    assert!(markdown.contains("❌ regression"), "{markdown}");
+    assert!(
+        markdown.contains("| hafen-vmm | vm-cold-start | 30 / 30 |"),
+        "{markdown}"
+    );
+
+    let out = hafen()
+        .args(["--json", "bench", "compare", "--base"])
+        .arg(&base)
+        .arg("--head")
+        .arg(&same)
+        .output()
+        .expect("run hafen");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).expect("JSON output");
+    assert_eq!(report["outcome"], "pass");
+    assert_eq!(report["scenarios"][0]["verdict"], "pass");
+
+    // A larger threshold turns the regression into a warning (significant only).
+    let out = hafen()
+        .args([
+            "--json",
+            "bench",
+            "compare",
+            "--max-regression",
+            "20",
+            "--base",
+        ])
+        .arg(&base)
+        .arg("--head")
+        .arg(&slower)
+        .output()
+        .expect("run hafen");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).expect("JSON output");
+    assert_eq!(report["outcome"], "warn");
+
+    for p in [base, slower, same] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn compare_rejects_invalid_input() {
+    let foreign = temp_path("compare-foreign.json");
+    std::fs::write(
+        &foreign,
+        r#"{"format":"other","schema_version":1,"results":[]}"#,
+    )
+    .expect("write");
+    let out = hafen()
+        .args(["bench", "compare", "--base"])
+        .arg(&foreign)
+        .arg("--head")
+        .arg(temp_path("compare-missing.json"))
+        .output()
+        .expect("run hafen");
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let _ = std::fs::remove_file(foreign);
+
+    let out = hafen()
+        .args(["bench", "compare", "--base", "a.json"])
+        .output()
+        .expect("run hafen");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
 /// Opt-in: needs an installed, running engine (e.g. `HAFEN_BENCH_ENGINE=orbstack`).
 #[test]
 #[ignore = "needs a running Docker engine; run with --run-ignored only"]

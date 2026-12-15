@@ -216,8 +216,116 @@ All raw values are nanoseconds from the monotonic clock (`std::time::Instant`, i
   of R and NumPy). For the ascending sample `x[0..n]`: `h = (n − 1) · p`, then
   `x[⌊h⌋] + (h − ⌊h⌋) · (x[⌊h⌋ + 1] − x[⌊h⌋])`.
 - **Mean**, **min**, **max**, and the **sample standard deviation** (divisor `n − 1`).
-- The regression gate (#9) does not use the summary: it compares the raw `samples` of two runs
-  with the Mann-Whitney U test plus effect size.
+- The regression gate does not use the summary: it compares the raw `samples` of two runs
+  with the Mann-Whitney U test plus effect size (next section).
+
+## Regression gate
+
+ADR-010 (PLAN.md, chapter 12): for latencies in the millisecond range a fixed threshold is too
+noisy, so the gate tests statistically whether a revision is slower, and by how much.
+
+```sh
+hafen bench compare --base main-*.json --head pr-*.json           # Markdown summary
+hafen --json bench compare --base main.json --head pr.json        # the same as JSON
+bench/gate.sh <base-checkout> <head-checkout> <out-dir>           # measure both alternately, then compare
+```
+
+`hafen bench compare` reads `hafen-bench` v1 documents of either harness (`hafen bench` or
+`cargo xtask bench-vm`). Each side may be several files, e.g. the rounds of an alternating run;
+their samples are pooled per engine and scenario.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--base <FILE>…` | required | result files of the base revision (e.g. `main`) |
+| `--head <FILE>…` | required | result files of the revision under test (e.g. the pull request) |
+| `--alpha` | 0.01 | significance level of the one-sided test "head is slower" |
+| `--max-regression` | 5 | slowdown in percent above which a significant change blocks |
+| `--min-samples` | 30 | samples per side below which a regression only warns |
+| `--json` | off | print the result as JSON instead of Markdown |
+
+Exit codes: `0` no regression (warnings included), `1` regression, `2` usage error, `3` a file
+is unreadable or not a `hafen-bench` v1 document.
+
+### Statistics
+
+Per engine and scenario, with the head sample `x` (n₁ values) and the base sample `y` (n₂):
+
+- **Mann-Whitney U test**, one-sided, alternative "head values tend to be larger" (slower). `U`
+  counts the pairs with `x > y`, ties as ½. Values are ranked in the pooled sample, ties get the
+  average rank. The p-value is **exact** (null distribution of `U` from the Gaussian binomial
+  coefficients, in integer arithmetic) when there are no ties and min(n₁, n₂) ≤ 8; otherwise it
+  uses the **normal approximation** with tie correction, `σ² = n₁n₂/12 · ((n + 1) − Σ(t³ − t) /
+  (n(n − 1)))`, and continuity correction, `z = (U − n₁n₂/2 − ½) / σ`. This is SciPy's
+  `mannwhitneyu(x, y, method="auto")`; the unit tests check against SciPy reference values.
+  If all values are equal, every p-value is 1.
+- **Change**: the Hodges–Lehmann shift (median of all n₁·n₂ differences `x − y`) relative to the
+  base median. It is robust against outliers and consistent with the U test.
+- **Cliff's delta** `P(x > y) − P(x < y)` (= rank-biserial correlation `2U/(n₁n₂) − 1`), with the
+  usual magnitudes: negligible < 0.147 ≤ small < 0.33 ≤ medium < 0.474 ≤ large.
+
+### Verdict
+
+| Significant (p < 0.01) | Change > +5 % | Verdict |
+|---|---|---|
+| yes | yes | **regression**: blocks the merge |
+| yes | no | warning: a maintainer decides |
+| no | yes | warning: a maintainer decides |
+| no | no | pass; **faster** if significantly faster (`p < 0.01` for "head is faster") by more than 5 % |
+
+Both thresholds are strict (`p = 0.01` or exactly 5 % do not count). With fewer than 30 samples
+on either side a regression is reported as a warning. A scenario that is missing, failed or
+skipped on only one side cannot be compared and counts as a warning, as do results from
+different machines or several revisions on one side. Pairs skipped on both sides (e.g. no
+Docker CLI) are left out. The overall outcome is `fail` if any scenario regressed, otherwise
+`warn` if anything warned, otherwise `pass`.
+
+### Measuring for the gate
+
+Both revisions run on **the same machine, alternating**: `bench/gate.sh` runs
+`cargo xtask bench-vm` in rounds in ABBA order (base, head, head, base, …), so slow drift
+(thermal state, background work) hits both sides equally. Defaults: 3 rounds of 10 iterations
+after 3 warm-up iterations, i.e. 30 samples per side (`HAFEN_GATE_ROUNDS`,
+`HAFEN_GATE_ITERATIONS`, `HAFEN_GATE_WARMUP`). Before the rounds, one untimed run per checkout
+builds and signs everything. The guest kernel comes from `$HAFEN_TEST_KERNEL` for both sides
+if set; otherwise each checkout builds its own (`cargo xtask kernel`, needs Docker), so kernel
+changes are measured too (a leftover `target/kernel/Image` in a checkout is reused). The
+comparison uses the head's `hafen` CLI. Today the gate covers the VM scenarios; the Docker API
+scenarios join once Hafen has its own Docker API (#37).
+
+### In CI
+
+GitHub-hosted macOS runners are VMs without nested virtualization, so the VM benchmarks cannot
+run there. The gate needs a self-hosted Apple Silicon runner (#8, `hardware.md`):
+
+- `.github/workflows/bench.yml` (**Bench gate**) runs `bench/gate.sh` for every pull request
+  from this repository (not forks: untrusted code must not run on a persistent machine; not
+  drafts) against its base commit, writes the summary to the run, uploads the raw results and
+  posts or updates one comment on the pull request (from a separate job, so the job running
+  pull request code has a read-only token). A regression fails the job; a warning is an
+  annotation. It can also be started by hand for any two revisions.
+- `.github/workflows/bench-trend.yml` (**Bench trend**) is the weekly trend report: every
+  Monday it compares `main` with `main` of seven days earlier, measured fresh and alternately
+  on the same runner (5 rounds, 50 samples per side), so many small regressions that each passed
+  the gate do not add up unnoticed. Measuring both now, rather than comparing stored results of
+  different weeks, keeps changes of the machine itself out of the comparison. The report is the
+  run summary, the raw results are kept for 90 days, and a regression fails the run.
+- Both are **off** until the repository variable `HAFEN_BENCH_RUNNER` is set; their jobs are then
+  skipped, which fails nothing. Neither is part of the required `CI ok` check.
+
+Setting up the runner:
+
+1. Register the Mac as a self-hosted runner of this repository with a custom label, e.g.
+   `hafen-bench` (it also carries the default labels `self-hosted`, `macOS`, `ARM64`). Use it
+   for nothing else, keep it on AC power, prevent sleep, and keep the host quiet (see "Host
+   isolation").
+2. Install the tools of `cargo xtask bench-vm`: Xcode command line tools (`codesign`), rustup,
+   `brew bundle` (zig, cargo-zigbuild, …), and Docker for `cargo xtask kernel`, or set
+   `HAFEN_TEST_KERNEL` in the runner's environment (`.env` of the runner) to a prebuilt kernel;
+   then kernel changes in a pull request are not measured.
+3. In the repository settings, keep "Require approval for all outside collaborators" for fork
+   pull requests, and set the variable `HAFEN_BENCH_RUNNER` to the custom label.
+4. Once the gate has run reliably for a while, add **Bench gate** as a required check of the
+   `main` ruleset (a skipped job counts as passed).
 
 ## Host isolation
 

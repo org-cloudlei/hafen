@@ -1,0 +1,98 @@
+name: Bench trend
+
+# Weekly trend report (ADR-010): many small regressions that each pass the pull request gate can
+# add up. Once a week this benchmarks `main` against `main` as it was seven days earlier,
+# alternately on the same self-hosted runner, with the same gate as pull requests (more rounds,
+# so smaller drifts become significant). Measuring both revisions fresh on one machine keeps
+# runner drift (macOS updates, thermal state) out of the comparison, which stored numbers from
+# different weeks would not.
+#
+# The report is the run summary; the raw results stay attached to the run for 90 days. A
+# regression fails the run, which notifies the maintainers. Off until the repository variable
+# HAFEN_BENCH_RUNNER is set (see bench.yml and bench/methodology.md, section "Regression gate").
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays, 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      days:
+        description: Compare main with main of this many days ago
+        required: true
+        default: "7"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned by commit SHA; Dependabot keeps them up to date.
+jobs:
+  trend:
+    name: Weekly trend
+    if: vars.HAFEN_BENCH_RUNNER != ''
+    runs-on: [self-hosted, macOS, ARM64, "${{ vars.HAFEN_BENCH_RUNNER }}"]
+    timeout-minutes: 120
+    permissions:
+      contents: read # checkout only
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find the base revision
+        id: base
+        env:
+          DAYS: ${{ inputs.days || '7' }}
+        run: |
+          if ! [[ "$DAYS" =~ ^[0-9]+$ ]]; then
+            echo "::error::days must be a whole number"
+            exit 2
+          fi
+          sha=$(git -C head rev-list -1 --first-parent --before="$DAYS days ago" HEAD)
+          if [[ -z "$sha" ]]; then
+            echo "::error::main has no commit older than $DAYS days"
+            exit 1
+          fi
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+      - name: Checkout the base revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: base
+          persist-credentials: false
+      - name: Benchmark both revisions alternately
+        env:
+          HAFEN_GATE_ROUNDS: "5" # 50 samples per side
+        run: caffeinate -dims head/bench/gate.sh base head results
+      - name: Report
+        if: always()
+        env:
+          DAYS: ${{ inputs.days || '7' }}
+        run: |
+          {
+            echo "# Weekly benchmark trend: main vs. main $DAYS days ago"
+            echo
+            if [[ -f results/gate.md ]]; then
+              cat results/gate.md
+            else
+              echo "The benchmark did not finish; see the log."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          if grep -q '"outcome": "warn"' results/gate.json 2>/dev/null; then
+            echo "::warning title=Bench trend::possible regression over the last $DAYS days"
+          fi
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-trend
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 90
