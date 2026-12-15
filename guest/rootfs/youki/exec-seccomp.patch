@@ -1,0 +1,23 @@
+Carry the container's seccomp profile into processes started by exec.
+
+The tenant builder reconstructs Linux settings for an additional process. Reuse
+the resolved profile so the normal init path applies the same rules as at
+container start. An absent profile stays absent. Covered by the signed VM
+container test and Moby's TestSeccomp (Hafen #119).
+
+Applies to youki v0.8.0 (696ed8cebac84902ef1bdc2ff1d3a559914971ee).
+Apache-2.0 like youki. Remove when the upstream release retains the profile.
+
+--- a/crates/libcontainer/src/container/tenant_builder.rs
++++ b/crates/libcontainer/src/container/tenant_builder.rs
+@@ -468,6 +468,10 @@
+             linux_builder = linux_builder.cgroups_path(cgroup_path.clone());
+         }
+
++        if let Some(seccomp) = spec_linux.seccomp() {
++            linux_builder = linux_builder.seccomp(seccomp.clone());
++        }
++
+         if let Some(personality) = spec_linux.personality() {
+             linux_builder = linux_builder.personality(personality.clone());
+         }

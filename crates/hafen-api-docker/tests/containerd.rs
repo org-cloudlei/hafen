@@ -1080,6 +1080,8 @@ async fn auto_remove(api: &TestApi) {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+const DENY_MKDIR: &str = r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO"}]}"#;
+
 /// Docker's default seccomp profile and `--security-opt`, enforced by youki: `unshare` needs
 /// `CAP_SYS_ADMIN` (EPERM otherwise); `seccomp=unconfined` and `--privileged` run without a filter.
 async fn security_options(api: &TestApi) {
@@ -1112,9 +1114,7 @@ async fn security_options(api: &TestApi) {
         (
             "seccomp-custom",
             r"! mkdir /x 2>/dev/null && touch /y",
-            json!({"HostConfig": {"SecurityOpt": [
-                r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO"}]}"#,
-            ]}}),
+            json!({"HostConfig": {"SecurityOpt": [DENY_MKDIR]}}),
         ),
         (
             "no-new-privileges",
@@ -1351,6 +1351,7 @@ async fn runs_docker_containers_on_containerd() {
     working_dirs(&api).await;
     auto_remove(&api).await;
     security_options(&api).await;
+    exec_security_options(&api, &server.socket).await;
     users_and_oom(&api).await;
     standard_streams(&api, &server.socket).await;
     restart_policies(&api).await;
@@ -1648,6 +1649,63 @@ async fn execs(api: &TestApi, socket: &std::path::Path) {
     remove(api, "execs").await;
 }
 
+/// Run a command in an existing container over the same hijacked socket as `docker exec`.
+async fn exec_output(
+    api: &TestApi,
+    socket: &std::path::Path,
+    name: &str,
+    cmd: &Value,
+) -> (String, String) {
+    let (status, created) = call(
+        api,
+        ApiRequest::new(Method::POST, &format!("/containers/{name}/exec")).json(&json!({
+            "Cmd": cmd, "AttachStdout": true, "AttachStderr": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let exec_id = created["Id"].as_str().expect("Id");
+    let mut exec = hijack(socket, &format!("POST /v1.51/exec/{exec_id}/start"), "{}").await;
+    streams_of(&read_to_end(&mut exec).await)
+}
+
+/// The runtime builds a new process spec for exec. Check both the filter mode and the
+/// effect of an explicit profile, including when the container is privileged (#119).
+async fn exec_security_options(api: &TestApi, socket: &std::path::Path) {
+    let cmd = json!([
+        "sh",
+        "-c",
+        r"
+        awk '/^Seccomp:/ {print $2}' /proc/self/status
+        if mkdir /from-exec 2>/dev/null; then echo allowed; else echo denied; fi
+    "
+    ]);
+    for (host, expected) in [
+        (json!({}), "2\nallowed\n"),
+        (
+            json!({"SecurityOpt": ["seccomp=unconfined"]}),
+            "0\nallowed\n",
+        ),
+        (json!({"SecurityOpt": [DENY_MKDIR]}), "2\ndenied\n"),
+        (
+            json!({"Privileged": true, "SecurityOpt": [DENY_MKDIR]}),
+            "2\ndenied\n",
+        ),
+    ] {
+        create(
+            api,
+            "exec-filter",
+            json!({"Cmd": ["sleep", "60"], "HostConfig": host}),
+        )
+        .await;
+        let (status, body) = post(api, "/containers/exec-filter/start").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let output = exec_output(api, socket, "exec-filter", &cmd).await;
+        remove(api, "exec-filter").await;
+        assert_eq!(output, (expected.to_owned(), String::new()), "{host}");
+    }
+}
+
 /// Signals in a container and in an exec process of the running container `execs` (#36): none
 /// blocked or ignored, as with Docker. hafen-init's mask used to reach both, and youki left
 /// `SIGPIPE` ignored, so `yes | head` spun forever. Here the writer must die of `SIGPIPE`
@@ -1671,18 +1729,8 @@ async fn signals(api: &TestApi, socket: &std::path::Path) {
         ),
         (json!(["timeout", "30", "sh", "-c", PIPE]), "141\n"),
     ] {
-        let (_, created) = call(
-            api,
-            ApiRequest::new(Method::POST, "/containers/execs/exec").json(&json!({
-                "Cmd": cmd, "AttachStdout": true, "AttachStderr": true,
-            })),
-        )
-        .await;
-        let exec_id = created["Id"].as_str().expect("Id");
-        let mut exec = hijack(socket, &format!("POST /v1.51/exec/{exec_id}/start"), "{}").await;
-        let output = read_to_end(&mut exec).await;
         assert_eq!(
-            streams_of(&output),
+            exec_output(api, socket, "execs", &cmd).await,
             (expected.to_owned(), String::new()),
             "exec {cmd}"
         );

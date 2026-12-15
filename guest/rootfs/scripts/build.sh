@@ -68,7 +68,7 @@ echo "==> building hafen-init with $JOBS jobs"
 init="$BUILD/target/$TARGET/dist/hafen-init"
 
 # 2. containerd: the official static arm64 release, pinned by version and SHA-256. youki: the
-# official source, pinned the same way, built with one patch (scripts/youki.sh, #36).
+# official source, pinned the same way, built with two patches (scripts/youki.sh, #36 and #119).
 releases="$BUILD/releases"
 mkdir -p "$releases/containerd"
 tar -xzf "$(fetch "https://github.com/containerd/containerd/releases/download/v$CONTAINERD_VERSION/containerd-static-$CONTAINERD_VERSION-linux-arm64.tar.gz" "$CONTAINERD_SHA256")" \
