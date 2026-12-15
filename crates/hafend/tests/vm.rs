@@ -662,7 +662,11 @@ impl Daemon {
             .arg("--console-log")
             .arg(&console)
             .args(private_files(scratch))
-            .arg("--no-share")
+            .args(if extra.contains(&"--share") {
+                &[][..]
+            } else {
+                &["--no-share"][..]
+            })
             .args(extra)
             .env("HAFEN_LOG", "info")
             .env("NO_COLOR", "1")
@@ -726,6 +730,91 @@ impl Daemon {
             self.logs()
         );
     }
+}
+
+/// A share below `/Users` without `/Users` itself (`--share ~/project`) is mounted on a tmpfs
+/// mount point in the read-only root, and a container sees it through a bind mount in both
+/// directions (#43).
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
+fn a_share_below_users_is_mounted_and_bind_mountable() {
+    const IMAGE: &str = "hafen.test/selftest:1";
+    let cli = hafen_cli();
+    let pid = std::process::id();
+    let path = env::temp_dir().join(format!("hafend-subshare-{pid}"));
+    fs::create_dir(&path).expect("create a fresh scratch directory");
+    let scratch = Scratch(path);
+    let hafend = signed_hafend(&scratch.0);
+    // Below $HOME, so below /Users on macOS (the temporary directory is in /var/folders).
+    let home = PathBuf::from(env::var_os("HOME").expect("HOME"));
+    let path = home.join(format!(".hafen-test-share-{pid}"));
+    fs::create_dir(&path).expect("create a fresh share below the home directory");
+    let share = Scratch(path);
+    fs::create_dir(share.0.join("app")).expect("create the shared directory");
+    let share_path = fs::canonicalize(&share.0).expect("canonical share path");
+    fs::write(share_path.join("app/hello"), "from the Mac\n").expect("write host file");
+    let share_arg = share_path.to_str().expect("UTF-8 share path");
+
+    let daemon = Daemon::start(
+        &hafend,
+        &cli,
+        &scratch.0,
+        "subshare",
+        &["--share", share_arg],
+    );
+    let console = read(&daemon.console);
+    assert!(
+        console.contains("tmpfs for share mount points")
+            && console.contains(&format!("mount_point={}", share_path.display())),
+        "{}",
+        daemon.logs()
+    );
+
+    let image = fs::read(env_path("HAFEN_TEST_IMAGE")).expect("read the self-test image");
+    let (code, body) = docker_request(
+        &daemon.docker_socket,
+        "POST",
+        "/v1.51/images/load?quiet=1",
+        Some(("application/x-tar", &image)),
+    );
+    assert_eq!(code, 200, "load: {}", String::from_utf8_lossy(&body));
+    let app = share_path.join("app");
+    let script =
+        r#"test "$(cat /app/hello)" = "from the Mac" && echo from the guest > /app/back && exit 3"#;
+    let (code, created) = docker_json(
+        &daemon.docker_socket,
+        "POST",
+        "/v1.51/containers/create?name=subshare",
+        Some(&serde_json::json!({
+            "Image": IMAGE,
+            "Cmd": ["/bin/sh", "-c", script],
+            "HostConfig": {"Binds": [format!("{}:/app", app.display())]},
+        })),
+    );
+    assert_eq!(code, 201, "create: {created}\n{}", daemon.logs());
+    let (code, started) = docker_request(
+        &daemon.docker_socket,
+        "POST",
+        "/v1.51/containers/subshare/start",
+        None,
+    );
+    assert_eq!(code, 204, "start: {}", String::from_utf8_lossy(&started));
+    let (code, waited) = docker_json(
+        &daemon.docker_socket,
+        "POST",
+        "/v1.51/containers/subshare/wait",
+        None,
+    );
+    assert_eq!(code, 200, "wait: {waited}");
+    assert_eq!(
+        waited["StatusCode"], 3,
+        "the container read the host file: {waited}"
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("back")).expect("file written in the container"),
+        "from the guest\n"
+    );
+    daemon.stop();
 }
 
 #[test]

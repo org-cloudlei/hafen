@@ -95,7 +95,7 @@ These SLOs from PLAN.md, chapter 4 get their scenarios with the work that makes 
 | Daemon RAM while the VM sleeps | ≤ 15 MB | #79 |
 | Idle CPU | 0.0 % | #79 |
 | Bind mount read, 1 GB (virtiofs) | ≥ 2 GB/s | #43 |
-| Bind mount, `npm install` on a large repo | ≤ 1.5× native | #43 |
+| Bind mount, `npm install` on a large repo | ≤ 1.5× native | #43 (`bench/npm-install.sh`, outside `hafen bench`) |
 | Kubernetes cluster ready (warm / cold) | ≤ 10 s / ≤ 20 s | #73 |
 | 10 idle containers, host RAM | ≤ 400 MB | #79 |
 | App: cold start to first frame | ≤ 300 ms | #30 |
@@ -331,6 +331,76 @@ unchanged. Read results add `bytes` and `gb_per_s` (GB/s = 10⁹ bytes per secon
 `p95`, `min`, `max`), workload results `files`, `bytes` and `phases_median_ms`. The table at the
 end prints the SLO verdicts: the median cold read against 2 GB/s and the ratio of the workload
 medians against 1.5.
+
+## Real `npm ci` on a bind mount (`bench/npm-install.sh`)
+
+The `npm install` SLO measured end to end: the real npm, a real lockfile, in a container on
+`hafend`, against the same npm on the Mac. `bench-fs` above stays the synthetic, below-the-daemon
+view of the same path. Results and analysis: `fs.md`, "Real `npm ci`".
+
+```sh
+cargo xtask rootfs && cargo xtask sign        # once: guest files and a signed hafend
+bench/npm-install.sh                          # docs/ lockfile, 10 samples per side
+bench/npm-install.sh -n 5 --trace /tmp/fuse.txt   # plus a FUSE request trace of one run
+bench/npm-install.sh --help                   # all options
+```
+
+**Input.** `package.json`, `package-lock.json` and `.npmrc` of a project (`--project`, default
+`docs/`: Astro + Starlight, 394 packages, ≈ 11 700 files, 155 MB installed), copied into fresh
+trees below `~/.hafen/bench/npm.XXXXXX` (the volume a project in `~` lives on); the originals
+are never written. Node and npm must have the same versions on both sides; the container image
+is pinned by digest (`node:26.15.0-bookworm-slim`, matching `docs/.nvmrc`). The script stops if
+the versions differ.
+
+**Caches.** Both sides install from a warm npm cache, never from the network: an online
+`npm ci` (untimed) fills it once natively, for the Mac's and the container's platform packages,
+and the container gets a byte-identical copy in a named volume (on the VM's data disk, as
+`~/.npm` is on the Mac's disk). Samples run `npm ci --offline --ignore-scripts --no-audit
+--no-fund`, the container with `--network none`. `--offline` silently skips an optional
+package that is missing from the cache, which is why the cache must hold both platforms.
+
+**Same work on both sides.** By default the native install selects the container's platform
+packages (`--os linux --cpu arm64 --libc glibc`), so both sides write the same tree;
+`--native-platform host` installs the Mac's own packages instead (different files and sizes).
+After every sample the tree is listed (relative path, type, mode, size, link target) and hashed;
+the run fails if any sample of either side produced a different tree. Nothing is moved to a
+volume and no step is skipped: `node_modules` is written to the bind mount.
+
+**The daemon.** The script starts its own signed `hafend` with private sockets, state database,
+container logs, MAC file, a scratch data disk cloned from `target/rootfs/data.ext4`, and exactly
+one share (the bench directory), with the `FSEvents` → inotify bridge on, as by default
+(`--hafend-arg --no-file-events` turns it off). The VM has `hafend`'s default size (2 vCPUs,
+1 GiB). All container samples run in one container (`docker exec`), started once.
+
+### Definitions
+
+| Side | One sample |
+|---|---|
+| `native` | `npm ci …` in `native/app` on the Mac |
+| `container` | `npm ci …` in the container's `/app`, a bind mount of `share/app` |
+| `container-volume` (`--modules-volume`) | the usual workaround, **not the SLO**: `npm ci …` in a second container with the project bind-mounted at `/app` and `node_modules` in a named volume (`-v "$PWD:/app" -v modules:/app/node_modules`), so the packages land on the VM's disk, not on the Mac |
+
+- **Timed:** the same Node snippet on both sides, from spawning `npm` until it exits
+  (`process.hrtime`): npm's own start, reading the lockfile and cache, extracting every package.
+  In the container it also records how busy the guest's CPUs were (`cpu_busy`, from
+  `/proc/stat`).
+- **Not timed:** removing the previous `node_modules`, natively on the Mac (as `bench-fs`
+  does; for `container-volume` inside the container, where the volume is), then `--settle` seconds (3) so the bridge has forwarded the removal before the next
+  sample; listing the tree; `docker exec`'s own overhead.
+- **Order:** native and container alternate within each round (native first), after 1 warm-up
+  round (`--warmup`); 10 measured rounds (`-n`). The summary reports median, minimum and maximum
+  per side and the ratio of the medians, the SLO's measure.
+- **`--variant NAME=CMD`** compares guest settings in one VM: each round runs the native sample
+  and then one container sample per variant, each after `CMD` ran in a `--privileged`
+  container (for example writing `/sys/module/…/parameters`). Used for the kernel experiments
+  in `fs.md`; interleaving keeps the host's load drift out of the comparison.
+- **`--trace FILE`** runs one more, unmeasured container install in a `--privileged` container
+  with the guest kernel's `fuse_request_send` / `fuse_request_end` tracepoints on, and
+  summarizes the requests per FUSE opcode (`bench/fuse-trace.js`: count, errors, mean and total
+  latency, the time at least one request was in flight). Tracing slows the run down; its
+  timings only compare opcodes with each other.
+
+The summary is one line of JSON on stdout; `--out FILE` also writes every sample.
 
 ## Iterations, warm-up and order
 
