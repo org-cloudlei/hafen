@@ -758,14 +758,19 @@ async fn lifecycle(api: &TestApi) {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
-/// Exit codes, Docker's spec defaults and options as the process sees them, a failed start and
-/// `AutoRemove`.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one scenario on one VM boot, checked step by step"
-)]
+/// The Docker CLI uses a missing image response to decide whether to pull it.
+async fn unknown_image(api: &TestApi) {
+    let (status, body) = call(
+        api,
+        ApiRequest::new(Method::POST, "/containers/create").json(&json!({"Image": "nope"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["message"], "No such image: nope:latest");
+}
+
+/// Exit codes and Docker's spec defaults and options as the process sees them.
 async fn spec_and_exit_codes(api: &TestApi) {
-    // Exit codes and the spec Docker would give the process.
     assert_eq!(run_script(api, "exit3", "exit 3", json!({})).await, 3);
     let checks = [
         // Own PID namespace: the process is PID 1.
@@ -843,9 +848,10 @@ async fn spec_and_exit_codes(api: &TestApi) {
             "{name}: {script}"
         );
     }
+}
 
-    // Commands that cannot be run: 400, Moby's exit code and runc's wording, which the Docker
-    // CLI turns into its own exit code.
+/// Failed starts return 400, Moby's exit code and the wording the CLI maps to an exit code.
+async fn failed_starts(api: &TestApi) {
     for (cmd, code, wording) in [
         ("/no/such/binary", 127, "no such file or directory"),
         ("commandNotFound", 127, "executable file not found"),
@@ -861,8 +867,10 @@ async fn spec_and_exit_codes(api: &TestApi) {
         let (status, _) = call(api, ApiRequest::new(Method::DELETE, "/containers/missing")).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
+}
 
-    // `docker run --rm` of a command that does not exist: removed after the failed start.
+/// `docker run --rm` removes the container after both a failed start and a normal exit.
+async fn auto_remove(api: &TestApi) {
     create(
         api,
         "sparkles",
@@ -1106,10 +1114,6 @@ async fn restart_policies(api: &TestApi) {
 
 #[tokio::test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
-#[allow(
-    clippy::too_many_lines,
-    reason = "one VM boot covers the whole scenario, step by step"
-)]
 async fn runs_docker_containers_on_containerd() {
     let console = env::temp_dir().join(format!("hafen-containerd-{}.log", std::process::id()));
     let config = vm_config(&console);
@@ -1171,17 +1175,11 @@ async fn runs_docker_containers_on_containerd() {
     );
     let server = Served::start(Arc::clone(&api));
 
-    // An unknown image: 404 as Docker words it, so the CLI would pull.
-    let (status, body) = call(
-        &api,
-        ApiRequest::new(Method::POST, "/containers/create").json(&json!({"Image": "nope"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["message"], "No such image: nope:latest");
-
+    unknown_image(&api).await;
     lifecycle(&api).await;
     spec_and_exit_codes(&api).await;
+    failed_starts(&api).await;
+    auto_remove(&api).await;
     security_options(&api).await;
     users_and_oom(&api).await;
     standard_streams(&api, &server.socket).await;
