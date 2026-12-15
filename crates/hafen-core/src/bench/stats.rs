@@ -9,21 +9,21 @@ use serde::{Deserialize, Serialize};
 
 /// Summary of one sample, all values in nanoseconds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Summary {
-    pub(crate) n: usize,
-    pub(crate) min: f64,
-    pub(crate) max: f64,
-    pub(crate) mean: f64,
+pub struct Summary {
+    pub n: usize,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
     /// Sample standard deviation (Bessel-corrected, `n - 1`); 0 for a single value.
-    pub(crate) stddev: f64,
-    pub(crate) p50: f64,
-    pub(crate) p99: f64,
+    pub stddev: f64,
+    pub p50: f64,
+    pub p99: f64,
 }
 
 impl Summary {
     /// Summarizes `samples` (in nanoseconds). `None` for an empty sample.
     #[must_use]
-    pub(crate) fn of(samples: &[u64]) -> Option<Self> {
+    pub fn of(samples: &[u64]) -> Option<Self> {
         if samples.is_empty() {
             return None;
         }
@@ -51,7 +51,7 @@ impl Summary {
 
 /// Percentile `p` (in `[0, 1]`) of an ascending, non-empty slice; Hyndman & Fan type 7.
 #[must_use]
-pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+pub fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     debug_assert!(!sorted.is_empty(), "percentile of an empty sample");
     debug_assert!((0.0..=1.0).contains(&p), "percentile out of range");
     let h = as_f64(sorted.len() as u64 - 1) * p;

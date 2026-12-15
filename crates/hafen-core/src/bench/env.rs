@@ -2,13 +2,32 @@
 
 use std::process::Command;
 
-use super::report::{Environment, Revision};
+use serde::{Deserialize, Serialize};
+
+/// Source revision the benchmark ran from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revision {
+    pub commit: String,
+    /// Uncommitted changes to tracked files; `None` if unknown (revision set via environment).
+    pub dirty: Option<bool>,
+}
+
+/// Host state that affects measurements.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Environment {
+    /// As reported by `pmset -g batt`, e.g. `AC Power` or `Battery Power`.
+    pub power_source: Option<String>,
+    pub low_power_mode: Option<bool>,
+    /// 1, 5 and 15 minute load averages at the start.
+    pub load_average: Option<[f64; 3]>,
+}
 
 /// Environment variable that sets the recorded revision (CI, or runs outside a Git checkout).
-pub(crate) const REVISION_ENV: &str = "HAFEN_BENCH_REVISION";
+pub const REVISION_ENV: &str = "HAFEN_BENCH_REVISION";
 
 /// Reads power source, Low Power Mode and load average. Missing values stay `None`.
-pub(crate) fn detect() -> Environment {
+#[must_use]
+pub fn detect() -> Environment {
     Environment {
         power_source: output("/usr/bin/pmset", &["-g", "batt"])
             .as_deref()
@@ -23,7 +42,8 @@ pub(crate) fn detect() -> Environment {
 }
 
 /// `$HAFEN_BENCH_REVISION`, else `HEAD` of the Git checkout in the current directory.
-pub(crate) fn revision() -> Option<Revision> {
+#[must_use]
+pub fn revision() -> Option<Revision> {
     if let Some(commit) = std::env::var(REVISION_ENV).ok().filter(|v| !v.is_empty()) {
         return Some(Revision {
             commit,

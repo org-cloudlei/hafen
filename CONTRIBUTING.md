@@ -27,6 +27,7 @@ cargo xtask ci       # check everything CI checks
 | `cargo xtask kernel [--verify]` | Build the guest kernel in Docker (OrbStack or Docker Desktop) → `target/kernel/Image`; `--verify` builds twice and compares |
 | `cargo xtask initramfs` | Pack `hafen-init` into a test initramfs (cpio, built on the Mac) |
 | `cargo xtask vm-test [--kernel <Image>]` | Boot a real VM and talk to `hafen-init` over vsock, then run the signed `hafend` lifecycle test with `hafen status` (opt-in; default kernel `target/kernel/Image` from `cargo xtask kernel`) |
+| `cargo xtask bench-vm` | Measure VM cold start and wake through `hafen-vmm` (opt-in, signed; [bench/methodology.md](./bench/methodology.md), results in [bench/vm.md](./bench/vm.md)) |
 | `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny (not the VM boot test) |
 | `cargo xtask fmt` | Format |
 | `cd docs && npm ci && npm run dev` | Preview the documentation site (Node version in `docs/.nvmrc`, details in [docs/README.md](./docs/README.md)) |

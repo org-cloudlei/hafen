@@ -25,7 +25,7 @@ pub mod vz;
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use cmdline::{CmdlineError, KernelCmdline};
@@ -72,6 +72,32 @@ pub trait VirtualMachine: Send + Sync {
     /// Opens a stream to a vsock port the guest listens on. Fails (without retrying) if nobody
     /// listens yet, so callers retry while the guest boots.
     fn connect_vsock(&self, port: u32) -> Result<VsockStream, VmmError>;
+
+    /// Writes the complete state of a paused VM (memory and devices) to `path`; the VM stays
+    /// paused. Allowed in [`VmState::Paused`]. Together with [`stop`](Self::stop) and
+    /// [`restore_state`](Self::restore_state) this lets a VM sleep without holding its memory.
+    ///
+    /// Open vsock streams do not survive a stop: after a restore, connect again.
+    ///
+    /// The default implementation fails with [`VmmError::NotSupported`].
+    fn save_state(&self, path: &Path) -> Result<(), VmmError> {
+        let _ = path;
+        Err(VmmError::NotSupported {
+            operation: "save the state of",
+        })
+    }
+
+    /// Restores a state written by [`save_state`](Self::save_state) of this VM. Allowed in
+    /// [`VmState::Stopped`]; on success the VM is [`VmState::Paused`] and continues with
+    /// [`resume`](Self::resume).
+    ///
+    /// The default implementation fails with [`VmmError::NotSupported`].
+    fn restore_state(&self, path: &Path) -> Result<(), VmmError> {
+        let _ = path;
+        Err(VmmError::NotSupported {
+            operation: "restore the state of",
+        })
+    }
 }
 
 /// Lifecycle state of a VM.
@@ -146,7 +172,7 @@ pub enum VmmError {
     /// A file of the configuration cannot be used.
     #[error("{what} {}: {source}", path.display())]
     File {
-        /// Role of the file: kernel, initrd, disk or console.
+        /// Role of the file: kernel, initrd, disk, console or state.
         what: &'static str,
         /// The path from the configuration.
         path: PathBuf,
@@ -163,6 +189,12 @@ pub enum VmmError {
         operation: &'static str,
         /// The state at that moment.
         state: VmState,
+    },
+    /// The backend does not implement this operation.
+    #[error("this hypervisor backend cannot {operation} a VM")]
+    NotSupported {
+        /// The rejected operation.
+        operation: &'static str,
     },
     /// The VM has no vsock device (`VmConfig::vsock` was off).
     #[error("the VM has no vsock device")]
@@ -276,5 +308,17 @@ mod tests {
         };
         let vm = Fake.create_vm(&config).expect("valid config");
         assert!(matches!(vm.pause(), Err(VmmError::InvalidState { .. })));
+        // Save and restore are optional for backends.
+        let error = vm
+            .save_state(Path::new("/state"))
+            .expect_err("not implemented");
+        assert_eq!(
+            error.to_string(),
+            "this hypervisor backend cannot save the state of a VM"
+        );
+        assert!(matches!(
+            vm.restore_state(Path::new("/state")),
+            Err(VmmError::NotSupported { .. })
+        ));
     }
 }

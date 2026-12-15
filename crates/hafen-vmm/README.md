@@ -4,8 +4,13 @@ Hypervisor abstraction for Hafen (`PLAN.md` chapters 6 and 7.2, ADR-004).
 
 - `Hypervisor` / `VirtualMachine` traits: platform-independent, no macOS types. Configure CPUs,
   memory, kernel, initrd, kernel command line, disks, console, vsock, entropy and memory balloon;
-  start, stop, pause, resume, query the state, wait for the stop and open vsock streams to guest
-  ports. Errors are `VmmError`.
+  start, stop, pause, resume, save and restore the state (optional for backends: the default
+  implementation returns `VmmError::NotSupported`), query the state, wait for the stop and open
+  vsock streams to guest ports. Errors are `VmmError`.
+- Save/restore (`vz`, macOS 14+): `save_state` writes a paused VM to a file (encrypted with a
+  key bound to this Mac); after `stop`, `restore_state` brings the same `VzVm` back, paused.
+  Restore into the VM object that saved the state: the framework checks that the configuration
+  matches. vsock streams do not survive; connect again after `resume`.
 - `vz` (macOS only): the Virtualization.framework backend via `objc2-virtualization`. Every VM
   lives on its own serial dispatch queue; all framework calls run there.
 
@@ -34,8 +39,8 @@ The process needs the `com.apple.security.virtualization` entitlement
 `tests/boot.rs` boots a VM with a kernel and an initramfs that contains `hafen-init` as `/init`,
 connects with `hafen_guest_api::client::ControlClient` (retry, `Hello` check), sends `Ping`,
 `GetInfo` and `Shutdown`, and checks that the guest
-powers the VM off by itself. It also covers pause/resume, a host stop and a restart. The tests are
-`#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
+powers the VM off by itself. It also covers pause/resume, save/restore, a host stop and a
+restart. The tests are `#[ignore]`d and do not run in CI, because they need a kernel and the entitlement.
 
 ```sh
 cargo xtask kernel    # once: builds Hafen's guest kernel → target/kernel/Image (needs Docker)
@@ -63,3 +68,11 @@ other arm64 kernel passed with `--kernel` must
 Distribution kernels such as Debian or LinuxKit build vsock as a module and do not work.
 
 Do not commit kernels or initramfs images.
+
+## Benchmark (real VM, opt-in)
+
+`benches/vm/` measures VM cold start and wake (pause/resume, save/restore) through this crate,
+with per-phase timings. Run it with `cargo xtask bench-vm` (same kernel lookup and signing as
+`vm-test`, optimized build); options: `cargo xtask bench-vm --help`. Definitions:
+`bench/methodology.md`; results and where the time goes: `bench/vm.md`. The console-log parser
+of the benchmark is unit-tested by `tests/bench_vm_parse.rs`.

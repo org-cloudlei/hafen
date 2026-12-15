@@ -6,10 +6,8 @@
 
 mod docker;
 mod engine;
-mod env;
 mod report;
 mod scenario;
-mod stats;
 
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
@@ -22,11 +20,11 @@ use serde_json::json;
 
 use self::docker::DockerApi;
 use self::engine::{Candidate, KNOWN_ENGINES};
+use self::report::Summary;
 use self::report::{
     Config, EngineReport, EngineStatus, Report, ResultStatus, ScenarioResult, render_table,
 };
-use self::scenario::{Order, PLANNED, Phase, Scenario, Target};
-use self::stats::Summary;
+use self::scenario::{ELSEWHERE, Order, PLANNED, Phase, Scenario, Target};
 
 /// At least one scenario failed; the results file is still written.
 const EXIT_FAILED: u8 = 1;
@@ -167,7 +165,7 @@ async fn run_async(
     }
 
     let host = Host::detect();
-    let environment = env::detect();
+    let environment = hafen_core::bench::env::detect();
     warn_about_environment(&environment, args.iterations);
     let scenarios = if args.scenarios.is_empty() {
         Scenario::ALL.to_vec()
@@ -189,9 +187,9 @@ async fn run_async(
         format: report::FORMAT.to_owned(),
         schema_version: report::SCHEMA_VERSION,
         hafen_version: hafen_core::VERSION.to_owned(),
-        revision: env::revision(),
-        started_at: report::rfc3339(started),
-        finished_at: report::rfc3339(SystemTime::now()),
+        revision: hafen_core::bench::env::revision(),
+        started_at: hafen_core::bench::rfc3339(started),
+        finished_at: hafen_core::bench::rfc3339(SystemTime::now()),
         host,
         environment,
         config: Config {
@@ -211,7 +209,7 @@ async fn run_async(
         None => hafen_core::paths::home_dir()
             .context("could not determine the home directory")?
             .join("bench")
-            .join(format!("{}.json", report::file_stamp(started))),
+            .join(format!("{}.json", hafen_core::bench::file_stamp(started))),
     };
     write_report(&report, &path)?;
 
@@ -467,7 +465,18 @@ fn print_list(engines: &[EngineReport], json: bool) -> anyhow::Result<()> {
             .iter()
             .map(|(metric, target, issue)| json!({ "metric": metric, "slo": target, "issue": issue }))
             .collect();
-        let doc = json!({ "engines": engines, "scenarios": scenarios, "planned": planned });
+        let elsewhere: Vec<_> = ELSEWHERE
+            .iter()
+            .map(|(metric, target, command)| {
+                json!({ "metric": metric, "slo": target, "command": command })
+            })
+            .collect();
+        let doc = json!({
+            "engines": engines,
+            "scenarios": scenarios,
+            "elsewhere": elsewhere,
+            "planned": planned,
+        });
         println!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
@@ -491,6 +500,10 @@ fn print_list(engines: &[EngineReport], json: bool) -> anyhow::Result<()> {
     println!("\nScenarios:");
     for s in Scenario::ALL {
         println!("  {:<16} {} [v1.0: {}]", s.id(), s.description(), s.slo());
+    }
+    println!("\nMeasured elsewhere:");
+    for (metric, target, command) in ELSEWHERE {
+        println!("  {metric} [v1.0: {target}] `{command}`");
     }
     println!("\nPlanned (not measured yet):");
     for (metric, target, issue) in PLANNED {

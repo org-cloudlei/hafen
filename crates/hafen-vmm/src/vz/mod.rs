@@ -189,6 +189,26 @@ fn file_url(path: &Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(path))
 }
 
+/// File URL for a saved state, which may not exist yet (save) or must exist (restore; the
+/// framework reports a missing file).
+fn state_url(path: &Path) -> Result<QueueBound<Retained<NSURL>>, VmmError> {
+    let absolute = std::path::absolute(path).map_err(|source| VmmError::File {
+        what: "state",
+        path: path.to_owned(),
+        source,
+    })?;
+    let Some(text) = absolute.to_str() else {
+        return Err(VmmError::File {
+            what: "state",
+            path: path.to_owned(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "path is not valid UTF-8"),
+        });
+    };
+    Ok(QueueBound(NSURL::fileURLWithPath(&NSString::from_str(
+        text,
+    ))))
+}
+
 fn ns_error_message(error: &NSError) -> String {
     let description = error.localizedDescription().to_string();
     match error.localizedFailureReason() {
@@ -307,6 +327,14 @@ struct QueueBound<T>(T);
 unsafe impl<T> Send for QueueBound<T> {}
 // SAFETY: see `Send`; shared references never reach the objects outside the queue.
 unsafe impl<T> Sync for QueueBound<T> {}
+
+impl<T> QueueBound<T> {
+    /// The wrapped object. Only call this on the VM's queue. (A method, not `.0`: closures
+    /// capture single fields, which would move the non-`Send` object out of the wrapper.)
+    fn get(&self) -> &T {
+        &self.0
+    }
+}
 
 /// A VM of the [`VzHypervisor`].
 pub struct VzVm {
@@ -451,6 +479,33 @@ impl VirtualMachine for VzVm {
 
     fn state(&self) -> VmState {
         self.on_queue(state_of)
+    }
+
+    fn save_state(&self, path: &Path) -> Result<(), VmmError> {
+        let url = state_url(path)?;
+        self.complete(
+            "save state",
+            |vm| state_of(vm) == VmState::Paused,
+            // SAFETY: runs on the VM's queue; the framework copies the completion block and
+            // retains the URL.
+            move |vm, handler| unsafe {
+                vm.saveMachineStateToURL_completionHandler(url.get(), handler);
+            },
+        )
+    }
+
+    fn restore_state(&self, path: &Path) -> Result<(), VmmError> {
+        let url = state_url(path)?;
+        self.stop.reset();
+        self.complete(
+            "restore state",
+            |vm| state_of(vm) == VmState::Stopped,
+            // SAFETY: runs on the VM's queue; the framework copies the completion block and
+            // retains the URL.
+            move |vm, handler| unsafe {
+                vm.restoreMachineStateFromURL_completionHandler(url.get(), handler);
+            },
+        )
     }
 
     fn wait_for_stop(&self, timeout: Option<Duration>) -> Result<StopReason, VmmError> {

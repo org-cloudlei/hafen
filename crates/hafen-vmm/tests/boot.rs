@@ -38,12 +38,13 @@ fn env_path(name: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// A scratch directory for console log and disk image, removed when the test passes.
+/// A scratch directory per test (tests run in parallel in one process), removed when the test
+/// passes.
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> Self {
-        let dir = env::temp_dir().join(format!("hafen-vmm-boot-{}", std::process::id()));
+    fn new(test: &str) -> Self {
+        let dir = env::temp_dir().join(format!("hafen-vmm-{test}-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("create scratch dir");
         Self(dir)
     }
@@ -83,7 +84,7 @@ fn console_log(path: &Path) -> String {
 fn boots_hafen_init_and_shuts_down_over_vsock() {
     let kernel = env_path("HAFEN_TEST_KERNEL");
     let initramfs = env_path("HAFEN_TEST_INITRAMFS");
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("boot");
     let console = scratch.0.join("console.log");
     // An empty disk: hafen-init does not use it yet, but the framework must accept it.
     let disk = scratch.0.join("disk.img");
@@ -194,4 +195,54 @@ fn host_stop_ends_a_running_vm() {
     // A stopped VM can boot again.
     vm.start().expect("restart");
     drop(connect(&vm));
+}
+
+#[test]
+#[ignore = "needs the entitlement (cargo xtask vm-test)"]
+fn saves_and_restores_a_vm() {
+    let kernel = env_path("HAFEN_TEST_KERNEL");
+    let initramfs = env_path("HAFEN_TEST_INITRAMFS");
+    let scratch = Scratch::new("restore");
+    let state = scratch.0.join("vm.state");
+    let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
+    let mut boot = BootConfig::new(&kernel);
+    boot.initrd = Some(initramfs);
+    let config = VmConfig {
+        memory_mib: 512,
+        ..VmConfig::new(boot)
+    };
+    let vm = hypervisor.create_vm(&config).expect("create VM");
+    vm.start().expect("start");
+    let mut client = connect(&vm);
+    let before = client.get_info().expect("get_info").uptime_ms;
+    drop(client);
+    assert!(
+        matches!(vm.save_state(&state), Err(VmmError::InvalidState { .. })),
+        "only a paused VM can be saved"
+    );
+
+    vm.pause().expect("pause");
+    vm.save_state(&state).expect("save state");
+    assert_eq!(vm.state(), VmState::Paused, "saving keeps the VM paused");
+    assert!(state.metadata().expect("state file").len() > 0);
+    assert!(
+        matches!(vm.restore_state(&state), Err(VmmError::InvalidState { .. })),
+        "only a stopped VM can be restored"
+    );
+    vm.stop().expect("stop");
+
+    // Twice from the same file: a saved state is not consumed by a restore.
+    for _ in 0..2 {
+        vm.restore_state(&state).expect("restore state");
+        assert_eq!(vm.state(), VmState::Paused, "a restored VM starts paused");
+        vm.resume().expect("resume");
+        let mut client = connect(&vm);
+        let after = client.get_info().expect("get_info after restore").uptime_ms;
+        assert!(
+            after >= before,
+            "the guest kept running from its saved state"
+        );
+        drop(client);
+        vm.stop().expect("stop after restore");
+    }
 }

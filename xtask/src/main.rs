@@ -32,6 +32,9 @@ Commands:
                 Boot real VMs: hafen-vmm with hafen-init over vsock, and the signed hafend VM
                 lifecycle with `hafen status` (kernel from --kernel, HAFEN_TEST_KERNEL or
                 target/kernel/Image, see crates/hafen-vmm/README.md)
+  bench-vm [--kernel <path>] [<benchmark options>]
+                Measure VM cold start and wake through hafen-vmm (signed, optimized build);
+                `cargo xtask bench-vm --help` lists the options, see bench/methodology.md
 ";
 
 pub(crate) type Result<T = ()> = std::result::Result<T, String>;
@@ -45,7 +48,9 @@ fn main() -> ExitCode {
         Some("guest") => guest(),
         Some("kernel") => kernel::kernel(&args[1..]),
         Some("sign") => sign(args.iter().any(|a| a == "--release")),
-        Some(command @ ("initramfs" | "vm-test" | "run-signed")) => vm::main(command, &args[1..]),
+        Some(command @ ("initramfs" | "vm-test" | "bench-vm" | "run-signed")) => {
+            vm::main(command, &args[1..])
+        }
         Some("-h" | "--help" | "help") | None => {
             print!("{HELP}");
             Ok(())
