@@ -354,26 +354,40 @@ pub(crate) fn invocations(
     }
     groups
         .into_iter()
-        .map(|(suite, units)| {
-            let names: Vec<&str> = units
-                .iter()
-                .map(|u| u.rsplit('/').next().unwrap_or(u))
-                .collect();
-            let alternation = format!("^({})$", names.join("|"));
-            let run = if package.suites {
-                format!("^{suite}$/{alternation}")
-            } else {
-                alternation
-            };
-            Invocation {
-                package: package.path.clone(),
-                binary: package.binary(),
-                depth: package.depth(),
-                run,
-                units,
-            }
+        .map(|(_, units)| Invocation {
+            package: package.path.clone(),
+            binary: package.binary(),
+            depth: package.depth(),
+            run: run_pattern(package.suites, &units),
+            units,
         })
         .collect()
+}
+
+/// The `-test.run` pattern for `units`, which are all top-level tests or all methods of one suite.
+fn run_pattern(suites: bool, units: &[String]) -> String {
+    let names: Vec<&str> = units
+        .iter()
+        .map(|u| u.rsplit('/').next().unwrap_or(u))
+        .collect();
+    let alternation = format!("^({})$", names.join("|"));
+    match units.first() {
+        Some(first) if suites => format!("^{}$/{alternation}", Package::top_level(first)),
+        _ => alternation,
+    }
+}
+
+impl Invocation {
+    /// The same invocation for a subset of its units (a restart after the binary died).
+    pub(crate) fn narrowed(&self, units: &[String]) -> Invocation {
+        Invocation {
+            package: self.package.clone(),
+            binary: self.binary.clone(),
+            depth: self.depth,
+            run: run_pattern(self.depth > 1, units),
+            units: units.to_vec(),
+        }
+    }
 }
 
 /// Checks the list against the scanned tests: every `run` and `skip` must match something.
@@ -497,6 +511,15 @@ skip    integration-cli TestDockerAPISuite/TestBuildAPI* builds are Phase 2
             "^TestDockerAPISuite$/^(TestExecStart|TestInfo)$"
         );
         assert_eq!(runs[0].depth, 2);
+
+        // A restart runs only the units that did not start, in the same suite.
+        let rest = runs[0].narrowed(&["TestDockerAPISuite/TestInfo".into()]);
+        assert_eq!(rest.run, "^TestDockerAPISuite$/^(TestInfo)$");
+        assert_eq!(rest.units, ["TestDockerAPISuite/TestInfo"]);
+        assert_eq!(rest.binary, runs[0].binary);
+        let rest = all[0].narrowed(&["TestExecStart".into()]);
+        assert_eq!(rest.run, "^(TestExecStart)$");
+        assert_eq!(rest.depth, 1);
     }
 
     #[test]

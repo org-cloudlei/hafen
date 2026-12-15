@@ -67,9 +67,32 @@ dashboard instead.
    entries that match nothing, e.g. after a Moby update). Each package runs with an explicit
    `-test.run` list; integration-cli runs once per suite and reports suite methods as tests.
 5. **Results.** `-test.v` output is parsed into pass/fail/skip per test, with the skip reason or
-   the end of the failure output. A test binary that dies mid-test (panic, timeout) fails the
-   running test; one that dies before any test (e.g. `TestMain` cannot reach the engine) marks
-   its tests `blocked`. Each test gets an area from `suite.txt`.
+   the end of the failure output. Each test gets an area from `suite.txt`. Every selected test
+   gets exactly one result, even when a test binary dies (see below), so the totals always add
+   up to the selection `cargo xtask moby list` shows for the same `--area`/`--filter`.
+
+## Reading the results
+
+| Status | Meaning |
+|---|---|
+| `pass` | The test passed. |
+| `fail` | The test failed, or the test binary died while it ran (panic, `-test.timeout`, a stopped runner container). The message ends with "(no result: the test binary exited during this test)" in the second case; a panic printed right after the test's `--- FAIL` line ("(the test binary exited after this test)") is kept with that test. |
+| `skip` | The test skipped itself (remote engine, missing feature, platform); the message is Moby's reason. Skips do not count against the pass rate. Tests excluded in `suite.txt` are not selected at all and appear only in the exclusion list. |
+| `blocked` | The test never ran: the engine lacks a setup endpoint (summary line "setup blocked by missing endpoint …"), `TestMain` failed before any test ("test setup failed before any test ran"), or it was still waiting when its test binary died too often ("not run: …"). Blocked tests count against the pass rate. |
+
+**When a test binary dies mid-run** (a Go panic in a test or one of its goroutines, the per-run
+`--timeout`, a killed runner), Go stops the whole package: the tests after it would otherwise
+have no result. The harness records what finished, fails the tests that had started, and starts
+the binary again (a fresh `TestMain`, a new log `<binary>-<n>.<restart>.log`) with only the tests
+that had not started yet. Tests that started, including the one that crashed or hung, are never
+run again. Each invocation restarts at most 5 times (`MAX_RESTARTS` in `xtask/src/moby/mod.rs`);
+a restart whose setup fails, or a binary that dies before starting another test, ends it, and
+the tests left over are `blocked` with the reason. A hang costs up to `--timeout` (default 60m)
+before Go reports it as a timeout.
+
+To look into a `fail`, open the test binary's log in the run directory: the result message holds
+only the last lines. A crash shows up as a `panic:` in the message of the test that caused it;
+fix that first, since it also shortened the run of every test after it.
 
 ## What the suite's setup needs from the engine
 
@@ -92,9 +115,9 @@ engine answers that route with Docker's "page not found" (an unknown route, not 
 so the stub switches itself off once Hafen serves the endpoint. Stubbed endpoints are listed in
 the results and on the dashboard; `--no-stub` reports them as blocking instead.
 
-As of #134, Hafen serves the system, container, exec/attach/logs, image and volume endpoints;
-networks (#42) and plugins are not served yet, so those two are stubbed. Tests of those areas
-still talk to Hafen and fail where an endpoint is missing.
+Hafen serves the system, container, exec/attach/logs, image, volume and network endpoints
+(networks since #42), so of these only `GET /plugins` is still stubbed (plugins are out of
+scope). Tests of the plugin area still talk to Hafen and fail where an endpoint is missing.
 
 The frozen images (`busybox:latest`, `busybox:glibc`, `debian:bookworm-slim`,
 `hello-world:frozen`, `hello-world:amd64`, `hello-world:arm64`) are downloaded with Moby's own
