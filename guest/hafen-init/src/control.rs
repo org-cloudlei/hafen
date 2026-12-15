@@ -526,7 +526,7 @@ mod tests {
         fn set_default_route(
             &mut self,
             _: &str,
-            _: Option<(&str, std::net::Ipv4Addr)>,
+            _: Option<&crate::bridge::DefaultRoute>,
         ) -> Result<(), String> {
             Ok(())
         }

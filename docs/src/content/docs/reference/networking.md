@@ -30,6 +30,13 @@ docker run --rm --network app alpine wget -qO- web
 `--dns`, `--dns-search`, `--dns-option`, `--add-host` (also `host-gateway`) and `--hostname`.
 A network with running containers cannot be removed.
 
+Hafen sets the bridge and container interfaces to MTU 65535 by default. This lets large
+IPv4 packets from the Mac reach a published port without fragmentation. The container's
+default route uses at most 1500 bytes to match the VM uplink. For applications that require
+a smaller interface MTU, create a network with
+`docker network create -o com.docker.network.driver.mtu=1500 app-small`. This can reduce
+upload throughput from the Mac.
+
 Inside the container, `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are written as
 Docker writes them. On user-defined networks `/etc/resolv.conf` points to the embedded DNS
 server at `127.0.0.11`, which answers container names and forwards everything else to the
@@ -50,7 +57,7 @@ A published port is reachable from the Mac in two ways:
 
 Inside the VM the forwarding is always done by the kernel. The forwarding on the Mac is a
 stopgap: forwarding `localhost` without a process in between needs network access that Hafen
-does not have yet. Throughput into a container is lower than out of it today; the numbers are in
+does not have yet. See the published-port measurements in
 [`bench/network.md`](https://github.com/org-cloudlei/hafen/blob/main/bench/network.md).
 
 ## Not supported yet

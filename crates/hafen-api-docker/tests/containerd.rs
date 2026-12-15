@@ -1587,6 +1587,7 @@ async fn networking(api: &TestApi, net: &Net) {
         r#"grep -q "$(hostname)" /etc/hosts"#,
         r#"[ "$(cat /etc/hostname)" = "$(hostname)" ]"#,
         "ip route | grep -q 'default via 172.18.0.1'",
+        r#"[ "$(cat /sys/class/net/eth0/mtu)" = 65535 ]"#,
     ];
     for (i, script) in user_network.iter().enumerate() {
         let config = json!({"HostConfig": {"NetworkMode": "testnet"}});

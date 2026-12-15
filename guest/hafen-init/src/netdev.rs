@@ -12,7 +12,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
@@ -31,7 +31,7 @@ use nix::sys::socket::{
 use nix::sys::time::TimeVal;
 use tracing::{debug, info, warn};
 
-use crate::bridge::{Bridge, Endpoint, Files, NetSystem};
+use crate::bridge::{Bridge, DefaultRoute, Endpoint, Files, NetSystem};
 use crate::dns;
 use crate::dns_server::DnsServer;
 use crate::nftables::{self, Reply};
@@ -310,17 +310,15 @@ impl NetSystem for LinuxNet {
         }
     }
 
-    fn set_default_route(
-        &mut self,
-        id: &str,
-        route: Option<(&str, Ipv4Addr)>,
-    ) -> Result<(), String> {
+    fn set_default_route(&mut self, id: &str, route: Option<&DefaultRoute>) -> Result<(), String> {
         in_namespace(&netns_path(id), || {
             let mut socket = Route::open()?;
             match route {
-                Some((interface, gateway)) => {
-                    let index = index(interface)?;
-                    socket.call(|seq| rtnetlink::replace_default_route(seq, gateway, index))
+                Some(route) => {
+                    let index = index(&route.interface)?;
+                    socket.call(|seq| {
+                        rtnetlink::replace_default_route(seq, route.gateway, index, route.mtu)
+                    })
                 }
                 None => match socket.call(rtnetlink::delete_default_route) {
                     Err(error) if error.raw_os_error() == Some(nix::libc::ESRCH) => Ok(()),

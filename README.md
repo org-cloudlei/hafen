@@ -99,7 +99,8 @@ changes from the Mac as inotify events; `--share PATH[:ro]` shares other directo
 `--no-share` none ([docs](./docs/src/content/docs/reference/file-sharing.md)).
 Containers get Docker's bridge networks with name resolution on user-defined networks, and
 ports published with `-p`/`-P` are reachable at `localhost` on the Mac
-([docs](./docs/src/content/docs/reference/networking.md)).
+([docs](./docs/src/content/docs/reference/networking.md)). Bridge interfaces default to MTU 65535
+for local traffic. The container default route stays at or below 1500 bytes.
 The guest console goes to `~/.hafen/vm/console.log`. The guest's MAC address is generated on
 the first boot and kept in `~/.hafen/vm/mac-address`, so the guest keeps its network address
 across restarts.

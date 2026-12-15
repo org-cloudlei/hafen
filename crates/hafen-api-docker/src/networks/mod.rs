@@ -44,7 +44,9 @@ pub use self::ipam::VZ_NAT_SUBNET;
 const OPT_BRIDGE_NAME: &str = "com.docker.network.bridge.name";
 const OPT_MTU: &str = "com.docker.network.driver.mtu";
 const OPT_MASQUERADE: &str = "com.docker.network.bridge.enable_ip_masquerade";
-const DEFAULT_MTU: u32 = 1500;
+// VZ can deliver full-size IPv4 datagrams from the Mac. Keep them intact through
+// the bridge and veth pair. The guest limits the outbound default route separately.
+const DEFAULT_MTU: u32 = 65_535;
 const MAX_IFNAME_LEN: usize = 15;
 
 /// A network driver, as `Driver` reports it.
@@ -349,7 +351,7 @@ impl Networks {
                 (OPT_MASQUERADE, "true"),
                 ("com.docker.network.bridge.host_binding_ipv4", "0.0.0.0"),
                 (OPT_BRIDGE_NAME, DEFAULT_BRIDGE),
-                (OPT_MTU, "1500"),
+                (OPT_MTU, &DEFAULT_MTU.to_string()),
             ]
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
