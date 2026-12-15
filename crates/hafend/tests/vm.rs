@@ -181,6 +181,11 @@ fn assert_containerd_answers(cli: &Path, socket: &Path, daemon_log: &Path, conso
 /// hafen-init configures the uplink (the NAT network device) by DHCP: address, default route
 /// and a DNS server. DHCP finishes a moment after the VM runs, so this waits for the line.
 fn assert_network_configured(daemon_log: &Path, console: &Path) {
+    network_configured(daemon_log, console);
+}
+
+/// The guest's `network configured` line, once DHCP has finished; checks route and DNS.
+fn network_configured(daemon_log: &Path, console: &Path) -> String {
     let started = Instant::now();
     let network = loop {
         let log = read(console);
@@ -203,6 +208,15 @@ fn assert_network_configured(daemon_log: &Path, console: &Path) {
     );
     assert!(!network.contains("gateway=none"), "{network}");
     assert!(!network.contains("dns=none"), "{network}");
+    network
+}
+
+/// The `address=` field of a `network configured` line (`192.168.64.3/24`).
+fn guest_address(network: &str) -> &str {
+    network
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("address="))
+        .unwrap_or_else(|| panic!("no address in {network:?}"))
 }
 
 /// The guest booted from the root file system image and hafen-init powered it off.
@@ -244,6 +258,9 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
         .arg(&rootfs)
         .arg("--console-log")
         .arg(&console)
+        // Not the user's `~/.hafen/vm/mac-address`.
+        .arg("--mac-file")
+        .arg(scratch.0.join("mac-address"))
         .env("HAFEN_LOG", "info")
         .env("NO_COLOR", "1")
         .stderr(log_file.try_clone().expect("clone daemon log"))
@@ -327,4 +344,115 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
     let after = status_json(&cli, &socket);
     assert_eq!(after["running"], false, "{after}");
     eprintln!("{all}");
+}
+
+/// One boot of `hafend` with the stored MAC address in `mac_file`: waits until the guest has its
+/// DHCP lease, shuts the daemon down in order and returns the guest's address.
+fn boot_for_address(
+    hafend: &Path,
+    cli: &Path,
+    scratch: &Path,
+    run: u32,
+    mac_file: &Path,
+) -> String {
+    let kernel = env_path("HAFEN_TEST_KERNEL");
+    let rootfs = env_path("HAFEN_TEST_ROOTFS");
+    let console = scratch.join(format!("console-{run}.log"));
+    let daemon_log = scratch.join(format!("hafend-{run}.log"));
+    // Short path: Unix sockets on macOS are limited to 104 bytes.
+    let socket = PathBuf::from(format!("/tmp/hafend-mac-{}-{run}.sock", std::process::id()));
+    let docker_socket = socket.with_extension("docker.sock");
+    let log_file = fs::File::create(&daemon_log).expect("create daemon log");
+    let mut daemon = Command::new(hafend)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--docker-socket")
+        .arg(&docker_socket)
+        .arg("--kernel")
+        .arg(&kernel)
+        .arg("--rootfs")
+        .arg(&rootfs)
+        .arg("--console-log")
+        .arg(&console)
+        .arg("--mac-file")
+        .arg(mac_file)
+        .arg("--no-share")
+        .env("HAFEN_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stderr(log_file.try_clone().expect("clone daemon log"))
+        .stdout(log_file)
+        .spawn()
+        .expect("start hafend");
+
+    let booted = Instant::now();
+    loop {
+        let report = status_json(cli, &socket);
+        if report["vm_state"] == "running" {
+            break;
+        }
+        if report["vm_state"] == "failed" || booted.elapsed() > BOOT_TIMEOUT {
+            let _ = daemon.kill();
+            panic!(
+                "VM did not reach running: {report}\n{}",
+                logs(&daemon_log, &console)
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let network = network_configured(&daemon_log, &console);
+    eprintln!("boot {run}: {network}");
+
+    let kill = Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(kill.success());
+    let Some(exit) = wait_with_timeout(&mut daemon, STOP_TIMEOUT) else {
+        let _ = daemon.kill();
+        panic!(
+            "hafend did not exit within {STOP_TIMEOUT:?}\n{}",
+            logs(&daemon_log, &console)
+        );
+    };
+    assert!(
+        exit.success(),
+        "hafend exited with {exit}\n{}",
+        logs(&daemon_log, &console)
+    );
+    guest_address(&network).to_owned()
+}
+
+/// The guest keeps its address across restarts (#123): the first boot generates the MAC
+/// address and stores it, the second reuses it, so VZ's DHCP server hands out the same lease.
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
+fn the_guest_keeps_its_address_across_restarts() {
+    let cli = hafen_cli();
+    let scratch = Scratch(env::temp_dir().join(format!("hafend-mac-{}", std::process::id())));
+    fs::create_dir_all(&scratch.0).expect("create scratch dir");
+    let hafend = signed_hafend(&scratch.0);
+    let mac_file = scratch.0.join("vm").join("mac-address");
+
+    let first = boot_for_address(&hafend, &cli, &scratch.0, 1, &mac_file);
+    let stored = fs::read_to_string(&mac_file).expect("the MAC address was stored");
+    let log = read(&scratch.0.join("hafend-1.log"));
+    assert!(log.contains("generated the guest's MAC address"), "{log}");
+    assert!(
+        log.contains(stored.trim()),
+        "the VM used the stored address\n{log}"
+    );
+
+    let second = boot_for_address(&hafend, &cli, &scratch.0, 2, &mac_file);
+    assert_eq!(
+        fs::read_to_string(&mac_file).expect("still stored"),
+        stored,
+        "the second boot reused the file"
+    );
+    let log = read(&scratch.0.join("hafend-2.log"));
+    assert!(!log.contains("generated the guest's MAC address"), "{log}");
+    assert!(
+        log.contains(stored.trim()),
+        "the VM used the stored address\n{log}"
+    );
+    assert_eq!(first, second, "the guest got a different address");
 }

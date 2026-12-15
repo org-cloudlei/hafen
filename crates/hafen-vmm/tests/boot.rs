@@ -535,7 +535,7 @@ fn reaches_a_published_port_over_the_nat_network() {
     let hypervisor = VzHypervisor::new().expect("Virtualization.framework is available");
     let root = GuestRoot::Initramfs(env_path("HAFEN_NETBENCH_INITRAMFS"));
     let mut config = config(&root, debug_cmdline());
-    config.network = Network::Nat;
+    config.network = Network::Nat { mac: None };
     config.console = ConsoleOutput::File(console.clone());
     let vm = hypervisor.create_vm(&config).expect("create VM");
     vm.start().expect("start");

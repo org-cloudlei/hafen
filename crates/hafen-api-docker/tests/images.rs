@@ -105,7 +105,7 @@ fn vm_config(console: &std::path::Path) -> VmConfig {
     let mut config = VmConfig {
         memory_mib: 1024,
         console: ConsoleOutput::File(console.to_owned()),
-        network: Network::Nat,
+        network: Network::Nat { mac: None },
         ..VmConfig::new(boot)
     };
     GuestRoot::Erofs(env_path("HAFEN_TEST_ROOTFS")).apply(&mut config);
