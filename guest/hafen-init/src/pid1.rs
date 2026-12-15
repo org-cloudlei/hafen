@@ -66,6 +66,7 @@ use crate::mounts::{
 };
 use crate::netlink::NftFirewall;
 use crate::ports::PortForwarding;
+use crate::shares::{Mounter, Share, Shares};
 use crate::shutdown::{PowerAction, ShutdownPlan};
 use crate::supervisor::{self, Supervised};
 
@@ -131,6 +132,7 @@ fn run() -> Result<PowerAction> {
         listener: Some(listener),
         connections: Vec::new(),
         ports: PortForwarding::new(NftFirewall::new()),
+        shares: Shares::new(Virtiofs),
         containerd: Supervised::containerd().context("cannot create the restart timer")?,
         selftest: None,
     };
@@ -266,6 +268,8 @@ struct Init {
     connections: Vec<Connection>,
     /// Published ports; applied to `nf_tables` on every change.
     ports: PortForwarding<NftFirewall>,
+    /// Mounted virtiofs shares.
+    shares: Shares<Virtiofs>,
     /// containerd, restarted whenever it ends.
     containerd: Supervised,
     /// The running self-test (`hafen.selftest=`); its end powers the VM off.
@@ -364,7 +368,12 @@ impl Init {
                 continue;
             }
             let mut connection = connection;
-            match serve_connection(&mut connection, &mut self.ports, &containerd) {
+            match serve_connection(
+                &mut connection,
+                &mut self.ports,
+                &mut self.shares,
+                &containerd,
+            ) {
                 Ok(Flow::Open) => self.connections.push(connection),
                 Ok(Flow::Closed) => debug!("control connection closed by the host"),
                 Ok(Flow::Shutdown(plan)) => {
@@ -473,11 +482,13 @@ enum Flow {
 fn serve_connection(
     connection: &mut Connection,
     ports: &mut PortForwarding<NftFirewall>,
+    shares: &mut Shares<Virtiofs>,
     containerd: &ServiceStatus,
 ) -> io::Result<Flow> {
     let received = connection.receive()?;
     for message in received.messages {
-        let Some(handled) = control::handle(message, || guest_info(containerd.clone()), ports)
+        let Some(handled) =
+            control::handle(message, || guest_info(containerd.clone()), ports, shares)
         else {
             trace!("ignoring host message without a request (the host's probe)");
             continue;
@@ -492,6 +503,35 @@ fn serve_connection(
     } else {
         Flow::Open
     })
+}
+
+/// Mounts virtiofs devices with `mount(2)`.
+#[derive(Debug)]
+struct Virtiofs;
+
+impl Mounter for Virtiofs {
+    fn mount(&mut self, share: &Share) -> io::Result<()> {
+        // Fails on the read-only root unless the mount point is in the image or on a tmpfs.
+        fs::create_dir_all(&share.mount_point)?;
+        let mut flags = MsFlags::empty();
+        flags.set(MsFlags::MS_RDONLY, share.read_only);
+        // Linux's virtiofs takes no cache options (only `dax`, which Virtualization.framework
+        // does not offer): the file server decides the attribute and entry timeouts.
+        mount(
+            Some(share.tag.as_str()),
+            &share.mount_point,
+            Some("virtiofs"),
+            flags,
+            None::<&str>,
+        )?;
+        info!(
+            tag = share.tag,
+            mount_point = %share.mount_point.display(),
+            read_only = share.read_only,
+            "share mounted"
+        );
+        Ok(())
+    }
 }
 
 fn guest_info(containerd: ServiceStatus) -> GuestInfo {

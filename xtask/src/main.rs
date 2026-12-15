@@ -56,6 +56,11 @@ Commands:
                 Measure host ↔ guest network throughput (virtio-net NAT + DNAT, vsock) through
                 hafen-vmm, booting the test-only guest/hafen-netbench initramfs;
                 `cargo xtask bench-net --help` lists the options, see bench/network.md
+  bench-fs [--kernel <path>] [<benchmark options>]
+                Measure virtiofs bind mounts (1 GiB sequential read, an npm-install-like
+                many-small-files workload vs. native macOS) through hafen-vmm, booting the
+                test-only guest/hafen-fsbench initramfs; `cargo xtask bench-fs --help` lists the
+                options, see bench/fs.md
 ";
 
 pub(crate) type Result<T = ()> = std::result::Result<T, String>;
@@ -72,9 +77,10 @@ fn main() -> ExitCode {
         Some("install-vm") => install::install_vm(&args[1..]),
         Some("qemu-test") => qemu::qemu_test(&args[1..]),
         Some("sign") => sign(args.iter().any(|a| a == "--release")),
-        Some(command @ ("initramfs" | "vm-test" | "bench-vm" | "bench-net" | "run-signed")) => {
-            vm::main(command, &args[1..])
-        }
+        Some(
+            command @ ("initramfs" | "vm-test" | "bench-vm" | "bench-net" | "bench-fs"
+            | "run-signed"),
+        ) => vm::main(command, &args[1..]),
         Some("-h" | "--help" | "help") | None => {
             print!("{HELP}");
             Ok(())
@@ -167,6 +173,8 @@ fn ci() -> Result {
     // no cross linker is needed.
     cargo(&[
         "clippy",
+        "--package",
+        "hafen-fsbench",
         "--package",
         "hafen-init",
         "--package",

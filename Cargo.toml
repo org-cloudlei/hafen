@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "guest/hafen-init", "guest/hafen-netbench", "xtask"]
+members = ["crates/*", "guest/hafen-fsbench", "guest/hafen-init", "guest/hafen-netbench", "xtask"]
 default-members = ["crates/*"]
 
 [workspace.package]
@@ -18,6 +18,8 @@ hafen-api = { path = "crates/hafen-api" }
 hafen-api-docker = { path = "crates/hafen-api-docker" }
 hafen-client = { path = "crates/hafen-client" }
 hafen-core = { path = "crates/hafen-core" }
+hafen-fs = { path = "crates/hafen-fs" }
+hafen-fsbench = { path = "guest/hafen-fsbench" }
 hafen-guest-api = { path = "crates/hafen-guest-api" }
 hafen-netbench = { path = "guest/hafen-netbench" }
 hafen-vmm = { path = "crates/hafen-vmm" }

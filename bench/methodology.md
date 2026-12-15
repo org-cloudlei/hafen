@@ -260,6 +260,78 @@ Each result adds `bytes` (per sample), `streams` and `gbit_per_s` (`median`, `p5
 the inverse of time, the median throughput is the throughput of the median time, and the
 throughput `p5` (95 % of samples were faster) is that of the time's p95.
 
+## Bind mounts over virtiofs (`cargo xtask bench-fs`)
+
+The bind mount SLOs (PLAN.md, chapter 4: reading 1 GB ≥ 2 GB/s, `npm install` ≤ 1.5× native)
+are measured below the daemon, through `hafen-vmm` directly: a host directory shared with the VM
+over virtiofs (`SharedDirectory`, Virtualization.framework's `VZVirtioFileSystemDeviceConfiguration`
+with a `VZSingleDirectoryShare`), mounted by `hafen-init` (`MountShares`) at `/mnt/bench`.
+Containers (#44) do not exist yet, so the guest works on the mount directly; a bind mount into a
+container is the same mount seen through the container's mount namespace. Results and analysis:
+`fs.md`.
+
+```sh
+cargo xtask bench-fs                                 # 9 scenarios, 10 samples each
+cargo xtask bench-fs -s virtiofs-npm,native-npm --threads 1 -n 20
+cargo xtask bench-fs -s virtiofs-npm,native-npm --file-events   # with the FSEvents bridge
+cargo xtask bench-fs --help                          # all options
+```
+
+**Guest side.** The test-only binary `guest/hafen-fsbench` is `/init` of a separate initramfs
+(`target/aarch64-unknown-linux-musl/dist/initramfs-fsbench.cpio`, built by `bench-fs` and
+`vm-test`) that also contains `hafen-init`. Like `hafen-netbench` it forks: the parent `exec`s
+`hafen-init` (PID 1 as in production), the child serves a line protocol on vsock port 5202
+(`hafen_fsbench::protocol`): read a file, run the workload, `stat` a path n times, or watch a
+directory with inotify. Nothing is added to the production rootfs.
+
+**Setup (untimed).** The shared directory is a new directory under `~/.hafen/bench` (`--dir`),
+on the volume a project in `~` lives on; it is removed afterwards. The read file (1 GiB of
+incompressible data, `--read-mib`) is written and `fsync`ed first, so **the host's page cache
+holds it**: every read measures the virtiofs path, not the Mac's SSD.
+
+### Definitions
+
+| Scenario | What one sample is |
+|---|---|
+| `virtiofs-read-cold` | the guest drops its caches (`sync`, `drop_caches = 3`), then reads the file in 1 MiB `read`s |
+| `virtiofs-read-warm` | the guest reads the file again without dropping caches |
+| `native-read` | the host reads the same file the same way (reference) |
+| `virtiofs-npm` | the guest runs the workload in a new directory in the share |
+| `native-npm` | the host runs the same workload in the share directory natively |
+| `virtiofs-stat`, `native-stat` | 10 000 `stat`s of the existing read file (`--stats`); the sample is the time per call |
+| `virtiofs-stat-miss`, `native-stat-miss` | the same for a path that does not exist (a negative lookup) |
+
+**The workload** (`hafen_fsbench::workload`) stands in for `npm install` with a warm npm cache:
+the file system work only, no downloads and no JavaScript. It is deterministic (`--packages`
+1500, seed 1: ≈ 20 000 files, ≈ 180 MB) and runs on 4 threads
+(`--threads`, libuv's pool) in three timed phases: **extract** (per file `create` + `write` +
+`fchmod` + `close`, like `node-tar`; `package.json` last), **resolve** (Node's module resolution
+for three dependencies per package, with two missing `node_modules` candidates each) and
+**scan** (`readdir` + `lstat` over the tree, like npm's tree loading). The same code runs in the
+guest and natively, so the ratio compares like with like; because the CPU-heavy parts of a real
+install are left out, **the ratio is a pessimistic bound** for a real `npm install`. Removing
+the tree after a sample is done natively and not timed.
+
+- **Order:** sequential per round (a cold read always before the warm one); 1 warm-up round
+  (`--warmup`), then 10 measured (`-n`). All scenarios share one VM. The first failure ends that
+  scenario; the others keep running (exit code 1). Every read checks the size and a checksum.
+- The VM: 4 vCPUs, 2048 MiB (`--cpus`, `--memory-mib`: enough to keep the file in the guest's
+  cache), vsock, virtio-rng, balloon, the share, `KernelCmdline::guest_defaults()`, no console
+  unless `--console <file>`.
+- Without `--file-events` the `FSEvents` → inotify bridge is off. With it, the bridge runs on
+  the share as in `hafend` (50 ms latency, echo suppression), so the guest's own writes come back
+  as host events; the document records how many paths it forwarded.
+
+### Result document
+
+Schema v1 like `bench-vm`, engine `hafen-vmm`, `config.suite: "fs"`, `config.fs` (read size,
+workload parameters, mount point, `file_events`) and `config.vm`. `samples` are nanoseconds per
+sample (per call for the `stat` scenarios), so `hafen bench compare` and the regression gate work
+unchanged. Read results add `bytes` and `gb_per_s` (GB/s = 10⁹ bytes per second; `median`, `p5`,
+`p95`, `min`, `max`), workload results `files`, `bytes` and `phases_median_ms`. The table at the
+end prints the SLO verdicts: the median cold read against 2 GB/s and the ratio of the workload
+medians against 1.5.
+
 ## Iterations, warm-up and order
 
 - **Warm-up:** 5 iterations per engine and scenario by default. They fill caches (image layers,

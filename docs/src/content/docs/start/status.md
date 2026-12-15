@@ -15,6 +15,8 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 - `hafen bench`: benchmarks installed container engines through their Docker API.
 - The Docker Engine API on `~/.hafen/run/docker.sock`: `docker version` and `docker info` work
   against `hafend`. Containers, images and everything else are not there yet.
+- [File sharing](../../reference/file-sharing/): `hafend` shares `/Users` with its VM over
+  virtiofs and forwards file changes from the Mac as inotify events.
 - Underneath: a minimal guest kernel and root file system that `hafend` boots in a
   Virtualization.framework VM. Inside it, the init process starts containerd with youki as the
   container runtime; so far only a development self-test runs containers there.
@@ -23,7 +25,7 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 
 - An installer or Homebrew cask.
 - Running containers from the outside: the rest of the Docker Engine API and image pulls.
-- Networking, local domains, file sharing, Kubernetes, the desktop app and the MCP server.
+- Networking, local domains, Kubernetes, the desktop app and the MCP server.
 
 ## Planned for v1.0
 

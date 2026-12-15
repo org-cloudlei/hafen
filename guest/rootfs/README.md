@@ -132,6 +132,7 @@ output):
 | `/usr/bin/youki` | The OCI runtime (ADR-006). Official static aarch64 musl release |
 | `/usr/bin/runc` → `youki` | The runc v2 shim runs `runc` from `PATH`. The link makes youki the runtime for every client without per-client options, and there is no other runtime in the image (ADR-006: one runtime path) |
 | `/etc/containerd/config.toml` | containerd's configuration (`files/etc/containerd/config.toml`): defaults plus the plugins Hafen does not use switched off (CRI, other snapshotters, NRI, tracing) |
+| `/Users` (empty) | Mount point of `hafend`'s default virtiofs share: the Mac's `/Users` at the same path, so `docker run -v /Users/me/app:/app` needs no path translation (#43). Other shares need a mount point here or inside another share |
 
 **No shell or other tools.** `hafen-init` does everything with system calls and starts only
 containerd, so a shell, busybox or coreutils would only add size and attack surface. `ctr` (the
@@ -234,19 +235,20 @@ compares the images (`rootfs.erofs` and both test images). The `Guest rootfs` CI
 The image hash changes with every change to `hafen-init`, so the reference below documents one
 point in time; CI is what enforces reproducibility.
 
-Reference (2026-12-15, #44: `hafen-init` with containerd supervision, containerd 2.4.3,
-youki 0.8.0, Rust 1.100.1, erofs-utils 1.8.6; `--verify` on an x86-64 host emulating arm64):
+Reference (2026-12-15, #43 on top of #44: `hafen-init` with containerd supervision and virtiofs
+shares, the `/Users` mount point, containerd 2.4.3, youki 0.8.0, Rust 1.100.1, erofs-utils 1.8.6;
+built on an Apple Silicon Mac, OrbStack):
 
 ```
-881b7be71b0443e3ae8ce49a986c2c4598f3760fdf624ee72faaaabd2df7bfa4  rootfs.erofs
+10266f9186463483dbf181cab0453f8834d093305abffb242c58124fe3fa6d6d  rootfs.erofs
 ```
 
 ## Numbers
 
 | Metric | Value |
 |---|---|
-| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 27.7 MiB (29 020 160 bytes); 900 KiB (921 600 bytes) before #44 |
-| `hafen-init` in it, uncompressed | 1.62 MiB (1 703 344 bytes) |
+| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 27.7 MiB (29 036 544 bytes); 900 KiB (921 600 bytes) before #44 |
+| `hafen-init` in it, uncompressed | 1.69 MiB (1 774 368 bytes) |
 | `containerd`, uncompressed | 35.6 MiB (37 365 800 bytes) |
 | `containerd-shim-runc-v2`, uncompressed | 7.7 MiB (8 061 088 bytes) |
 | `youki`, uncompressed | 7.0 MiB (7 291 448 bytes) |

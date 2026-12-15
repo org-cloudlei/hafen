@@ -134,6 +134,16 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<std::proces
     None
 }
 
+/// The default share (/Users) was mounted, and host file events were forwarded into the guest.
+fn assert_default_share(daemon_log: &str, console: &str, all: &str) {
+    assert!(daemon_log.contains("shared directories mounted"), "{all}");
+    assert!(daemon_log.contains("FSEvents → inotify"), "{all}");
+    assert!(
+        console.contains("share mounted") && console.contains("mount_point=/Users"),
+        "the guest mounted /Users\n{all}"
+    );
+}
+
 #[test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
@@ -228,6 +238,7 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
     // The VM is gone, and it went in order: the guest powered itself off, no hard stop.
     let log = read(&daemon_log);
     assert!(log.contains("VM running"), "{all}");
+    assert_default_share(&log, &read(&console), &all);
     assert!(log.contains("the guest powered off"), "{all}");
     assert!(!log.contains("stopping the VM"), "no hard stop\n{all}");
     assert!(!log.contains("unexpectedly"), "{all}");

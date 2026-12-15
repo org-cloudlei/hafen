@@ -1,0 +1,16 @@
+[package]
+name = "hafen-fsbench"
+description = "Test-only guest binary for the virtiofs benchmark and VM test: file reads, a many-small-files workload and inotify watches on request over vsock, then exec hafen-init as PID 1. Never part of the rootfs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["fs", "inotify", "poll", "process", "socket"] }
+
+[lints]
+workspace = true

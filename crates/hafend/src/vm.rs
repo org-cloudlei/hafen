@@ -5,6 +5,10 @@
 //! daemon ([`Supervisor::shutdown`]) or the VM stopping by itself. Every state change is
 //! published through a [`watch`] channel that the gRPC API reads.
 //!
+//! Once `hafen-init` answers, the supervisor mounts the shared directories ([`GuestSetup`]) and
+//! starts the `FSEvents` → inotify bridge (`hafen_fs::Bridge`), which forwards host changes over
+//! its own control connection, before it reports the VM as running.
+//!
 //! Nothing polls. Blocking `hafen-vmm` and control-channel calls run on tokio's blocking pool; a
 //! dedicated watcher thread blocks in [`VirtualMachine::wait_for_stop`], which the backend wakes
 //! when the VM stops, and hands the reason to the supervisor through a oneshot channel.
@@ -14,9 +18,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use hafen_fs::{Bridge, BridgeConfig};
 use hafen_guest_api::CONTROL_PORT;
 use hafen_guest_api::client::{AttemptError, ClientError, ControlClient, RetryPolicy};
-use hafen_guest_api::v1::ShutdownAction;
+use hafen_guest_api::v1::{Share, ShutdownAction};
 use hafen_vmm::{StopReason, VirtualMachine, VmmError, VsockStream};
 use tokio::sync::{oneshot, watch};
 
@@ -124,6 +129,36 @@ impl Timeouts {
     }
 }
 
+/// What to set up in the guest once it answers.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GuestSetup {
+    /// virtiofs shares to mount, in order.
+    pub(crate) shares: Vec<Share>,
+    /// Forward host changes in the shares as inotify events; `None` turns the bridge off.
+    pub(crate) bridge: Option<BridgeConfig>,
+}
+
+/// Calls on an open control connection to `hafen-init`. All methods block.
+pub(crate) trait GuestControl: Send {
+    /// Mounts virtiofs shares.
+    fn mount_shares(&mut self, shares: Vec<Share>) -> anyhow::Result<()>;
+
+    /// Raises inotify events for changed guest paths.
+    fn notify_file_changes(&mut self, paths: Vec<String>) -> anyhow::Result<()>;
+}
+
+impl GuestControl for ControlClient<VsockStream> {
+    fn mount_shares(&mut self, shares: Vec<Share>) -> anyhow::Result<()> {
+        ControlClient::mount_shares(self, shares).context("MountShares request failed")
+    }
+
+    fn notify_file_changes(&mut self, paths: Vec<String>) -> anyhow::Result<()> {
+        ControlClient::notify_file_changes(self, paths)
+            .map(drop)
+            .context("NotifyFileChanges request failed")
+    }
+}
+
 /// What the supervisor needs from a VM. Every [`VirtualMachine`] implements it, talking to
 /// `hafen-init` over the control channel; tests use a fake. All methods block.
 pub(crate) trait GuestVm: Send + Sync + 'static {
@@ -142,6 +177,9 @@ pub(crate) trait GuestVm: Send + Sync + 'static {
     /// Asks `hafen-init` to stop its processes (SIGTERM, `grace_period`, SIGKILL) and power off.
     /// Returns once the guest accepted, not when the VM has stopped.
     fn request_shutdown(&self, grace_period: Duration) -> anyhow::Result<()>;
+
+    /// Opens a control connection to the running guest.
+    fn control(&self) -> anyhow::Result<Box<dyn GuestControl>>;
 }
 
 impl<V: VirtualMachine + 'static> GuestVm for V {
@@ -180,6 +218,12 @@ impl<V: VirtualMachine + 'static> GuestVm for V {
         client
             .shutdown(ShutdownAction::PowerOff, grace_period)
             .context("Shutdown request failed")
+    }
+
+    fn control(&self) -> anyhow::Result<Box<dyn GuestControl>> {
+        let mut client = connect(self, Duration::from_secs(2))?;
+        client.set_request_timeout(Duration::from_secs(10))?;
+        Ok(Box::new(client))
     }
 }
 
@@ -227,13 +271,14 @@ pub(crate) fn spawn<V, F>(
     create: F,
     status: watch::Sender<VmStatus>,
     timeouts: Timeouts,
+    setup: GuestSetup,
 ) -> Supervisor
 where
     V: GuestVm,
     F: FnOnce() -> anyhow::Result<V> + Send + 'static,
 {
     let (shutdown, shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(supervise(create, status, timeouts, shutdown_rx));
+    let task = tokio::spawn(supervise(create, status, timeouts, setup, shutdown_rx));
     Supervisor { shutdown, task }
 }
 
@@ -241,6 +286,7 @@ async fn supervise<V, F>(
     create: F,
     status: watch::Sender<VmStatus>,
     timeouts: Timeouts,
+    setup: GuestSetup,
     mut shutdown: oneshot::Receiver<()>,
 ) where
     V: GuestVm,
@@ -268,20 +314,20 @@ async fn supervise<V, F>(
     let mut stopped = watch_for_stop(Arc::clone(&vm));
     tracing::info!("VM started, waiting for hafen-init");
 
-    let guest = {
+    let answer = {
         let vm = Arc::clone(&vm);
         blocking(move || vm.wait_for_guest(timeouts.boot))
     };
-    tokio::select! {
-        result = guest => match result {
+    let guest = tokio::select! {
+        result = answer => match result {
             Ok(guest) => {
                 tracing::info!(
                     init_version = guest.init_version,
                     kernel = guest.kernel_release.as_deref().unwrap_or("unknown"),
                     boot_ms = started.elapsed().as_millis(),
-                    "VM running"
+                    "hafen-init answers"
                 );
-                status.send_replace(VmStatus::running(guest));
+                guest
             }
             Err(error) => {
                 let error = format!("hafen-init did not answer: {error:#}");
@@ -303,15 +349,83 @@ async fn supervise<V, F>(
             status.send_replace(VmStatus::new(Phase::Stopped));
             return;
         }
-    }
+    };
+
+    let bridge = set_up_guest(&vm, setup).await;
+    tracing::info!(boot_ms = started.elapsed().as_millis(), "VM running");
+    status.send_replace(VmStatus::running(guest));
 
     tokio::select! {
         reason = &mut stopped => fail_unexpected(&status, &reason),
         _ = &mut shutdown => {
             status.send_replace(VmStatus::new(Phase::Stopping));
+            // No more file events into a guest that shuts down.
+            stop_bridge(bridge).await;
             stop_in_order(&vm, &mut stopped, timeouts).await;
             status.send_replace(VmStatus::new(Phase::Stopped));
+            return;
         }
+    }
+    stop_bridge(bridge).await;
+}
+
+/// Mounts the shares and starts the file change bridge. Failures are logged, not fatal: the VM
+/// is still useful without bind mounts.
+async fn set_up_guest<V: GuestVm>(vm: &Arc<V>, setup: GuestSetup) -> Option<Bridge> {
+    if setup.shares.is_empty() {
+        return None;
+    }
+    let count = setup.shares.len();
+    let mounted = {
+        let vm = Arc::clone(vm);
+        let shares = setup.shares;
+        blocking(move || vm.control()?.mount_shares(shares)).await
+    };
+    if let Err(error) = mounted {
+        tracing::error!(error = %format!("{error:#}"), "cannot mount the shared directories");
+        return None;
+    }
+    tracing::info!(shares = count, "shared directories mounted");
+    let config = setup.bridge?;
+    let vm = Arc::clone(vm);
+    let started = blocking(move || {
+        let mut control: Option<Box<dyn GuestControl>> = None;
+        let notify = move |paths: Vec<String>| {
+            if control.is_none() {
+                control = Some(vm.control().map_err(|e| format!("{e:#}"))?);
+            }
+            let result = control
+                .as_mut()
+                .map_or_else(|| Ok(()), |c| c.notify_file_changes(paths));
+            if result.is_err() {
+                // Reconnect for the next batch.
+                control = None;
+            }
+            result.map_err(|e| format!("{e:#}"))
+        };
+        Ok(Bridge::start(config, notify)?)
+    })
+    .await;
+    match started {
+        Ok(bridge) => {
+            tracing::info!("forwarding host file changes into the guest (FSEvents → inotify)");
+            Some(bridge)
+        }
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "cannot watch the shared directories");
+            None
+        }
+    }
+}
+
+/// Stops the bridge; joining its thread blocks, so it runs on the blocking pool.
+async fn stop_bridge(bridge: Option<Bridge>) {
+    if let Some(bridge) = bridge {
+        let _ = blocking(move || {
+            drop(bridge);
+            Ok(())
+        })
+        .await;
     }
 }
 
@@ -422,12 +536,15 @@ mod tests {
 
     /// How the fake guest behaves.
     #[derive(Debug, Clone, Copy, Default)]
+    #[allow(clippy::struct_excessive_bools, reason = "independent test switches")]
     struct Behavior {
         start_fails: bool,
         /// `hafen-init` never answers: `wait_for_guest` blocks until the VM stops, then fails.
         guest_silent: bool,
         /// The guest accepts `Shutdown` but never powers off.
         ignores_shutdown: bool,
+        /// `MountShares` fails.
+        mount_fails: bool,
     }
 
     #[derive(Debug, Default)]
@@ -436,6 +553,7 @@ mod tests {
         started: bool,
         kills: u32,
         shutdown_grace: Option<Duration>,
+        mounted: Vec<Share>,
     }
 
     /// A VM whose stop is signalled through a condition variable, like the real backend.
@@ -524,6 +642,26 @@ mod tests {
             }
             Ok(())
         }
+
+        fn control(&self) -> anyhow::Result<Box<dyn GuestControl>> {
+            Ok(Box::new(FakeControl(Arc::clone(&self.0))))
+        }
+    }
+
+    struct FakeControl(Arc<FakeVm>);
+
+    impl GuestControl for FakeControl {
+        fn mount_shares(&mut self, shares: Vec<Share>) -> anyhow::Result<()> {
+            if self.0.behavior.mount_fails {
+                anyhow::bail!("no such device");
+            }
+            self.0.inner().mounted.extend(shares);
+            Ok(())
+        }
+
+        fn notify_file_changes(&mut self, _paths: Vec<String>) -> anyhow::Result<()> {
+            Ok(())
+        }
     }
 
     const TIMEOUTS: Timeouts = Timeouts {
@@ -534,7 +672,22 @@ mod tests {
     fn start(vm: &Arc<FakeVm>) -> (Supervisor, watch::Receiver<VmStatus>) {
         let (sender, receiver) = watch::channel(VmStatus::disabled());
         let vm = Arc::clone(vm);
-        (spawn(move || Ok(Shared(vm)), sender, TIMEOUTS), receiver)
+        (
+            spawn(move || Ok(Shared(vm)), sender, TIMEOUTS, setup()),
+            receiver,
+        )
+    }
+
+    /// One share, no bridge (that needs `FSEvents` and a real file system).
+    fn setup() -> GuestSetup {
+        GuestSetup {
+            shares: vec![Share {
+                tag: "hafen0".into(),
+                mount_point: "/Users".into(),
+                read_only: false,
+            }],
+            bridge: None,
+        }
     }
 
     async fn wait_for(status: &mut watch::Receiver<VmStatus>, phase: Phase) -> VmStatus {
@@ -554,6 +707,7 @@ mod tests {
         let running = wait_for(&mut status, Phase::Running).await;
         assert!(vm.inner().started);
         assert_eq!(running.kernel_release.as_deref(), Some("6.12.0-test"));
+        assert_eq!(vm.inner().mounted, setup().shares, "mounted before running");
 
         supervisor.shutdown().await;
         assert_eq!(*status.borrow(), VmStatus::new(Phase::Stopped));
@@ -617,6 +771,7 @@ mod tests {
             || -> anyhow::Result<Shared> { anyhow::bail!("kernel /x/Image: not found") },
             sender,
             TIMEOUTS,
+            GuestSetup::default(),
         );
         let failed = wait_for(&mut status, Phase::Failed).await;
         assert!(failed.error.expect("error").contains("/x/Image"));
@@ -631,7 +786,12 @@ mod tests {
         });
         let (sender, mut status) = watch::channel(VmStatus::disabled());
         let fake = Arc::clone(&vm);
-        let supervisor = spawn(move || Ok(Shared(fake)), sender, TIMEOUTS);
+        let supervisor = spawn(
+            move || Ok(Shared(fake)),
+            sender,
+            TIMEOUTS,
+            GuestSetup::default(),
+        );
         // The fake blocks until stopped; stand in for the backend's connect timeout.
         wait_for(&mut status, Phase::Starting).await;
         let killer = Arc::clone(&vm);
@@ -656,6 +816,20 @@ mod tests {
         supervisor.shutdown().await;
         assert_eq!(status.borrow().phase, Phase::Stopped);
         assert_eq!(vm.inner().kills, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_mount_does_not_fail_the_vm() {
+        let vm = FakeVm::new(Behavior {
+            mount_fails: true,
+            ..Behavior::default()
+        });
+        let (supervisor, mut status) = start(&vm);
+        let running = wait_for(&mut status, Phase::Running).await;
+        assert_eq!(running.error, None);
+        assert_eq!(vm.inner().mounted, []);
+        supervisor.shutdown().await;
+        assert_eq!(status.borrow().phase, Phase::Stopped);
     }
 
     #[test]

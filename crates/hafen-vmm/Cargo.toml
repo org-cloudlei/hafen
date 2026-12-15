@@ -28,6 +28,8 @@ objc2-virtualization = { workspace = true, features = [
   "block2",
   "dispatch2",
   "VZBootLoader",
+  "VZDirectoryShare",
+  "VZDirectorySharingDeviceConfiguration",
   "VZDiskImageStorageDeviceAttachment",
   "VZEntropyDeviceConfiguration",
   "VZFileHandleSerialPortAttachment",
@@ -38,6 +40,8 @@ objc2-virtualization = { workspace = true, features = [
   "VZNetworkDeviceConfiguration",
   "VZSerialPortAttachment",
   "VZSerialPortConfiguration",
+  "VZSharedDirectory",
+  "VZSingleDirectoryShare",
   "VZSocketDevice",
   "VZSocketDeviceConfiguration",
   "VZStorageDeviceAttachment",
@@ -45,6 +49,7 @@ objc2-virtualization = { workspace = true, features = [
   "VZVirtioBlockDeviceConfiguration",
   "VZVirtioConsoleDeviceSerialPortConfiguration",
   "VZVirtioEntropyDeviceConfiguration",
+  "VZVirtioFileSystemDeviceConfiguration",
   "VZVirtioNetworkDeviceConfiguration",
   "VZVirtioSocketConnection",
   "VZVirtioSocketDevice",
@@ -59,6 +64,8 @@ objc2-virtualization = { workspace = true, features = [
 anyhow.workspace = true
 clap.workspace = true
 hafen-core.workspace = true
+hafen-fs.workspace = true
+hafen-fsbench.workspace = true
 hafen-guest-api = { workspace = true, features = ["client"] }
 hafen-netbench.workspace = true
 serde_json.workspace = true
@@ -71,6 +78,11 @@ harness = false
 # Network throughput benchmark; needs the entitlement, run it with `cargo xtask bench-net`.
 [[bench]]
 name = "net"
+harness = false
+
+# virtiofs benchmark; needs the entitlement, run it with `cargo xtask bench-fs`.
+[[bench]]
+name = "fs"
 harness = false
 
 [lints]

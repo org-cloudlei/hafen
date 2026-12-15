@@ -1,4 +1,5 @@
-//! VM commands (`initramfs`, `vm-test`, `bench-vm`, `bench-net`, internal `run-signed`), kept in
+//! VM commands (`initramfs`, `vm-test`, `bench-vm`, `bench-net`, `bench-fs`, internal
+//! `run-signed`), kept in
 //! their own module so `main.rs` only dispatches to them.
 
 use std::env;
@@ -18,6 +19,10 @@ const INITRAMFS: &str = "target/aarch64-unknown-linux-musl/dist/initramfs.cpio";
 const NETBENCH: &str = "target/aarch64-unknown-linux-musl/dist/hafen-netbench";
 /// The network benchmark initramfs: `hafen-netbench` as `/init`, plus `hafen-init`.
 const NETBENCH_INITRAMFS: &str = "target/aarch64-unknown-linux-musl/dist/initramfs-netbench.cpio";
+/// The test-only guest binary of the file system benchmark (`guest/hafen-fsbench`).
+const FSBENCH: &str = "target/aarch64-unknown-linux-musl/dist/hafen-fsbench";
+/// The file system benchmark initramfs: `hafen-fsbench` as `/init`, plus `hafen-init`.
+const FSBENCH_INITRAMFS: &str = "target/aarch64-unknown-linux-musl/dist/initramfs-fsbench.cpio";
 /// Where `cargo xtask kernel` puts the guest kernel, relative to the workspace root.
 const KERNEL: &str = "target/kernel/Image";
 /// Where `cargo xtask rootfs` puts the root file system image, relative to the workspace root.
@@ -44,6 +49,10 @@ pub(crate) fn main(command: &str, args: &[String]) -> Result {
         "bench-net" => {
             let (kernel, rest) = split_option(args, "--kernel")?;
             bench_net(kernel, &rest)
+        }
+        "bench-fs" => {
+            let (kernel, rest) = split_option(args, "--kernel")?;
+            bench_fs(kernel, &rest)
         }
         // Cargo runner for `vm-test`: `run-signed <test binary> <args>…`.
         "run-signed" => run_signed(args),
@@ -136,13 +145,13 @@ fn initramfs_entries(init: Vec<u8>) -> Vec<cpio::Entry> {
     ]
 }
 
-/// The entries of the network benchmark initramfs: `hafen-netbench` as `/init` (it forks its
-/// server and `exec`s `/hafen-init` as PID 1, see `guest/hafen-netbench`).
-fn netbench_entries(netbench: Vec<u8>, init: Vec<u8>) -> Vec<cpio::Entry> {
+/// The entries of a benchmark initramfs: the test-only `server` as `/init` (it forks itself and
+/// `exec`s `/hafen-init` as PID 1, see `guest/hafen-netbench` and `guest/hafen-fsbench`).
+fn bench_entries(server: Vec<u8>, init: Vec<u8>) -> Vec<cpio::Entry> {
     vec![
         cpio::Entry::dir("dev", 0o755),
         cpio::Entry::char_device("dev/console", 0o600, 5, 1),
-        cpio::Entry::file("init", 0o755, netbench),
+        cpio::Entry::file("init", 0o755, server),
         cpio::Entry::file("hafen-init", 0o755, init),
     ]
 }
@@ -154,26 +163,37 @@ fn read_guest_binary(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Builds `hafen-init` and `hafen-netbench` and packs the network benchmark initramfs.
-fn netbench_initramfs() -> Result<PathBuf> {
+/// Builds `hafen-init` and the test-only guest `package` (`binary`) and packs them into the
+/// benchmark initramfs `out`.
+fn bench_initramfs(package: &str, binary: &str, out: &str) -> Result<PathBuf> {
     guest()?;
     run(Command::new(cargo_program()).args([
         "zigbuild",
         "--package",
-        "hafen-netbench",
+        package,
         "--target",
         crate::GUEST_TARGET,
         "--profile",
         "dist",
         "--locked",
     ]))?;
-    let netbench = read_guest_binary(&root().join(NETBENCH))?;
+    let server = read_guest_binary(&root().join(binary))?;
     let init = read_guest_binary(&root().join(GUEST_INIT))?;
-    let archive = cpio::archive(&netbench_entries(netbench, init))?;
-    let out = root().join(NETBENCH_INITRAMFS);
-    fs::write(&out, archive).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
-    eprintln!("→ {NETBENCH_INITRAMFS}");
-    Ok(out)
+    let archive = cpio::archive(&bench_entries(server, init))?;
+    let path = root().join(out);
+    fs::write(&path, archive).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    eprintln!("→ {out}");
+    Ok(path)
+}
+
+/// The network benchmark initramfs (`guest/hafen-netbench`).
+fn netbench_initramfs() -> Result<PathBuf> {
+    bench_initramfs("hafen-netbench", NETBENCH, NETBENCH_INITRAMFS)
+}
+
+/// The file system benchmark initramfs (`guest/hafen-fsbench`).
+fn fsbench_initramfs() -> Result<PathBuf> {
+    bench_initramfs("hafen-fsbench", FSBENCH, FSBENCH_INITRAMFS)
 }
 
 fn initramfs(init: Option<&str>) -> Result {
@@ -286,8 +306,10 @@ fn cargo_program() -> String {
 
 fn vm_test(kernel: Option<String>, rootfs: Option<String>) -> Result {
     let signed = Signed::new(kernel, rootfs)?;
-    // The NAT network test boots the network benchmark initramfs.
+    // The NAT network test boots the network benchmark initramfs, the virtiofs test the file
+    // system benchmark initramfs.
     let netbench = netbench_initramfs()?;
+    let fsbench = fsbench_initramfs()?;
     // The hafend test drives the `hafen` CLI from the same build.
     run(Command::new(cargo_program()).args(["build", "--package", "hafen-cli", "--locked"]))?;
     // hafen-vmm boots VMs in the test binary itself; hafend's test signs its own copy of hafend.
@@ -304,7 +326,8 @@ fn vm_test(kernel: Option<String>, rootfs: Option<String>) -> Result {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("HAFEN_NETBENCH_INITRAMFS", &netbench))?;
+            .env("HAFEN_NETBENCH_INITRAMFS", &netbench)
+            .env("HAFEN_FSBENCH_INITRAMFS", &fsbench))?;
     }
     Ok(())
 }
@@ -348,6 +371,32 @@ fn bench_net(kernel: Option<String>, args: &[String]) -> Result {
     run(signed
         .cargo(&cargo_args)
         .env("HAFEN_NETBENCH_INITRAMFS", initramfs))
+}
+
+/// Runs the virtiofs benchmark (`crates/hafen-vmm/benches/fs`) with the bench profile; `args` go
+/// to the benchmark (`--help` lists them). Boots the file system benchmark initramfs.
+fn bench_fs(kernel: Option<String>, args: &[String]) -> Result {
+    let cwd = env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    let args = absolute_paths(
+        args,
+        &cwd,
+        &["-o", "--output", "--initramfs", "--console", "--dir"],
+    );
+    let signed = Signed::with(kernel_path(kernel)?, None)?;
+    let initramfs = fsbench_initramfs()?;
+    let mut cargo_args = vec![
+        "bench",
+        "--package",
+        "hafen-vmm",
+        "--bench",
+        "fs",
+        "--locked",
+        "--",
+    ];
+    cargo_args.extend(args.iter().map(String::as_str));
+    run(signed
+        .cargo(&cargo_args)
+        .env("HAFEN_FSBENCH_INITRAMFS", initramfs))
 }
 
 /// Makes the values of the path options `names` absolute against `cwd`: `cargo bench` runs the
@@ -482,8 +531,8 @@ mod tests {
     }
 
     #[test]
-    fn netbench_initramfs_has_both_binaries() {
-        let entries = netbench_entries(vec![1], vec![2]);
+    fn bench_initramfs_has_both_binaries() {
+        let entries = bench_entries(vec![1], vec![2]);
         let paths: Vec<_> = entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["dev", "dev/console", "init", "hafen-init"]);
         assert!(entries[2..].iter().all(|e| e.perm == 0o755));

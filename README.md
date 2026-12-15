@@ -90,6 +90,9 @@ DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker version   # the Docker AP
 `hafend --kernel <Image> --rootfs <erofs>` boots other files, `--initramfs <cpio>` boots a test
 initramfs (`cargo xtask initramfs`, no Docker) instead of the root file system, and `--no-vm`
 serves only the API.
+`hafend` shares `/Users` with the VM over virtiofs (mounted at `/Users`) and forwards file
+changes from the Mac as inotify events; `--share PATH[:ro]` shares other directories,
+`--no-share` none ([docs](./docs/src/content/docs/reference/file-sharing.md)).
 The guest console goes to `~/.hafen/vm/console.log`.
 
 Details in [CONTRIBUTING.md](./CONTRIBUTING.md).

@@ -46,9 +46,10 @@ use std::time::{Duration, Instant};
 
 use crate::v1::{
     AddPortMappingsRequest, ErrorCode, GetInfoRequest, GetInfoResponse, GuestMessage, Hello,
-    HostMessage, ListPortMappingsRequest, PingRequest, PortMapping, PortMappingKey,
-    RemovePortMappingsRequest, Request, Response, ShutdownAction, ShutdownRequest, guest_message,
-    host_message, request, response,
+    HostMessage, ListPortMappingsRequest, MountSharesRequest, NotifyFileChangesRequest,
+    NotifyFileChangesResponse, PingRequest, PortMapping, PortMappingKey, RemovePortMappingsRequest,
+    Request, Response, Share, ShutdownAction, ShutdownRequest, guest_message, host_message,
+    request, response,
 };
 use crate::{FrameDecoder, FrameError, PROTOCOL_VERSION, encode_frame};
 
@@ -505,6 +506,29 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
         }
     }
 
+    /// Mounts virtiofs shares in the guest, in order. Shares that are already mounted at the same
+    /// place are left alone, so retries are safe.
+    pub fn mount_shares(&mut self, shares: Vec<Share>) -> Result<(), ClientError> {
+        match self.call(request::Kind::MountShares(MountSharesRequest { shares }))? {
+            response::Kind::MountShares(_) => Ok(()),
+            other => Err(self.unexpected("MountShares", &other)),
+        }
+    }
+
+    /// Tells the guest that these guest paths changed on the host, so that inotify watchers in
+    /// the guest see an event (`FSEvents` → inotify bridge, see `control.proto`).
+    pub fn notify_file_changes(
+        &mut self,
+        paths: Vec<String>,
+    ) -> Result<NotifyFileChangesResponse, ClientError> {
+        match self.call(request::Kind::NotifyFileChanges(NotifyFileChangesRequest {
+            paths,
+        }))? {
+            response::Kind::NotifyFileChanges(response) => Ok(response),
+            other => Err(self.unexpected("NotifyFileChanges", &other)),
+        }
+    }
+
     /// Sends one request and returns the matching response; `Error` becomes [`GuestError`].
     fn call(&mut self, kind: request::Kind) -> Result<response::Kind, ClientError> {
         if self.broken {
@@ -635,8 +659,8 @@ mod tests {
 
     use super::*;
     use crate::v1::{
-        AddPortMappingsResponse, Error as WireError, ListPortMappingsResponse, PingResponse,
-        PortProtocol, RemovePortMappingsResponse, ShutdownResponse,
+        AddPortMappingsResponse, Error as WireError, ListPortMappingsResponse, MountSharesResponse,
+        PingResponse, PortProtocol, RemovePortMappingsResponse, ShutdownResponse,
     };
 
     const SHORT: Duration = Duration::from_millis(100);
@@ -728,6 +752,18 @@ mod tests {
                     Some(request::Kind::ListPortMappings(_)) => {
                         response::Kind::ListPortMappings(ListPortMappingsResponse {
                             mappings: Vec::new(),
+                        })
+                    }
+                    Some(request::Kind::MountShares(mount)) if mount.shares.is_empty() => {
+                        error_kind(ErrorCode::Invalid, "no shares")
+                    }
+                    Some(request::Kind::MountShares(_)) => {
+                        response::Kind::MountShares(MountSharesResponse {})
+                    }
+                    Some(request::Kind::NotifyFileChanges(notify)) => {
+                        response::Kind::NotifyFileChanges(NotifyFileChangesResponse {
+                            notified: u32::try_from(notify.paths.len()).expect("few paths"),
+                            skipped: 0,
                         })
                     }
                     None => error_kind(ErrorCode::Unsupported, "unknown"),
@@ -1408,5 +1444,30 @@ mod tests {
             .expect("remove");
         assert_eq!(removed[0].owner, "web");
         assert_eq!(client.list_port_mappings().expect("list"), Vec::new());
+    }
+
+    #[test]
+    fn share_calls_send_their_requests_and_unwrap_the_responses() {
+        let (host, _guest) = spawn_guest(|guest| {
+            guest.hello(PROTOCOL_VERSION);
+            guest.serve();
+        });
+        let mut client = handshake(host).expect("handshake");
+        client
+            .mount_shares(vec![Share {
+                tag: "hafen-users".to_owned(),
+                mount_point: "/Users".to_owned(),
+                read_only: false,
+            }])
+            .expect("mount");
+        let error = client.mount_shares(Vec::new()).expect_err("no shares");
+        assert!(
+            matches!(&error, ClientError::Guest(e) if e.code == GuestErrorCode::Invalid),
+            "{error:?}"
+        );
+        let notified = client
+            .notify_file_changes(vec!["/Users/a".to_owned(), "/Users/b".to_owned()])
+            .expect("notify");
+        assert_eq!(notified.notified, 2);
     }
 }

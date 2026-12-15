@@ -18,7 +18,7 @@ use hafen_api::v1::{GetInfoRequest, GetInfoResponse, VmState};
 use hafen_api_docker::{Api as DockerApi, Engine as DockerEngine, SystemState};
 use hafen_core::host::Host;
 use hafen_core::paths;
-use hafen_vmm::{BootConfig, ConsoleOutput, GuestRoot, KernelCmdline, VmConfig};
+use hafen_vmm::{BootConfig, ConsoleOutput, GuestRoot, KernelCmdline, SharedDirectory, VmConfig};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -69,17 +69,76 @@ struct Args {
     #[arg(long, env = "HAFEN_CONSOLE_LOG", conflicts_with = "no_vm")]
     console_log: Option<PathBuf>,
 
+    /// Host directory to share with the VM over virtiofs, mounted at the same path in the guest
+    /// so bind mounts need no translation; append `:ro` for read-only. Repeatable. The guest's
+    /// root is read-only, so the mount point must exist in it (`/Users`) or inside another
+    /// share [default: /Users].
+    #[arg(long = "share", value_name = "PATH[:ro]", conflicts_with = "no_vm")]
+    shares: Vec<String>,
+
+    /// Share nothing with the VM.
+    #[arg(long, conflicts_with = "shares")]
+    no_share: bool,
+
+    /// Do not forward host file changes in the shares as inotify events (the `FSEvents` bridge).
+    #[arg(long)]
+    no_file_events: bool,
+
     /// Seconds the guest gets to shut down in order before the VM is stopped hard.
     #[arg(long, value_name = "SECONDS", default_value_t = 15)]
     stop_timeout: u64,
 }
 
-/// Files the VM boots from.
+/// Files the VM boots from, and the directories it shares.
 #[derive(Debug, Clone)]
 struct VmFiles {
     kernel: PathBuf,
     root: GuestRoot,
     console_log: PathBuf,
+    shares: Vec<HostShare>,
+}
+
+/// The directory shared by default: where macOS keeps home directories and projects.
+const DEFAULT_SHARE: &str = "/Users";
+
+/// A host directory shared with the guest at the same path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostShare {
+    /// Absolute path as given; also the guest's mount point.
+    path: PathBuf,
+    read_only: bool,
+}
+
+impl HostShare {
+    /// Parses `PATH[:ro]`.
+    fn parse(spec: &str) -> anyhow::Result<Self> {
+        let (path, read_only) = match spec.strip_suffix(":ro") {
+            Some(path) => (path, true),
+            None => (spec, false),
+        };
+        // `components()` drops a `.` in the middle, so check the text, too.
+        let dotted = path.split('/').any(|part| part == "." || part == "..");
+        let path = Path::new(path);
+        let clean = !dotted
+            && path.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )
+            });
+        if !path.is_absolute() || !clean || path == Path::new("/") {
+            bail!("--share {spec}: needs an absolute path below / without `.` or `..`");
+        }
+        Ok(Self {
+            path: path.components().collect(),
+            read_only,
+        })
+    }
+
+    /// The virtiofs tag of the `index`-th share.
+    fn tag(index: usize) -> String {
+        format!("hafen{index}")
+    }
 }
 
 impl VmFiles {
@@ -94,12 +153,64 @@ impl VmFiles {
             Some(initramfs) => GuestRoot::Initramfs(initramfs.clone()),
             None => GuestRoot::Erofs(or_default(&args.rootfs, paths::rootfs_path)?),
         };
+        let shares = if args.no_share {
+            Vec::new()
+        } else if args.shares.is_empty() {
+            vec![HostShare::parse(DEFAULT_SHARE)?]
+        } else {
+            args.shares
+                .iter()
+                .map(|s| HostShare::parse(s))
+                .collect::<anyhow::Result<_>>()?
+        };
         Ok(Self {
             kernel: or_default(&args.kernel, paths::kernel_path)?,
             root,
             console_log: or_default(&args.console_log, paths::console_log_path)?,
+            shares,
         })
     }
+
+    /// What to mount in the guest once it answers, and the bridge configuration (unless
+    /// `file_events` is off).
+    fn guest_setup(&self, file_events: bool) -> vm::GuestSetup {
+        use hafen_fs::{BridgeConfig, Mapping, ShareMap};
+        use hafen_guest_api::v1::Share;
+
+        let shares = self
+            .shares
+            .iter()
+            .enumerate()
+            .map(|(index, share)| Share {
+                tag: HostShare::tag(index),
+                mount_point: share.path.display().to_string(),
+                read_only: share.read_only,
+            })
+            .collect();
+        // FSEvents reports canonical paths (`/private/tmp`, not `/tmp`).
+        let mappings = self
+            .shares
+            .iter()
+            .map(|share| Mapping {
+                host: std::fs::canonicalize(&share.path).unwrap_or_else(|_| share.path.clone()),
+                guest: share.path.clone(),
+            })
+            .collect();
+        let bridge = (file_events && !self.shares.is_empty())
+            .then(|| BridgeConfig::new(ShareMap::new(mappings, noisy_paths())));
+        vm::GuestSetup { shares, bridge }
+    }
+}
+
+/// Host paths whose changes are not forwarded: macOS and apps write there all the time, and
+/// no container watches them. Excluded at the `FSEvents` level, so they do not even wake the
+/// daemon.
+fn noisy_paths() -> Vec<PathBuf> {
+    let Some(home) = std::env::home_dir() else {
+        return Vec::new();
+    };
+    let home = std::fs::canonicalize(&home).unwrap_or(home);
+    vec![home.join("Library"), home.join(".Trash")]
 }
 
 #[derive(Debug)]
@@ -264,7 +375,8 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
             boot: BOOT_TIMEOUT,
             stop: Duration::from_secs(args.stop_timeout),
         };
-        vm::spawn(move || create_vm(&files), vm_status, timeouts)
+        let setup = files.guest_setup(!args.no_file_events);
+        vm::spawn(move || create_vm(&files), vm_status, timeouts, setup)
     });
 
     // The APIs keep answering while the VM shuts down, so clients see `stopping`.
@@ -313,8 +425,19 @@ fn vm_config(files: &VmFiles) -> VmConfig {
     let mut boot = BootConfig::new(&files.kernel);
     // Among others, a kernel panic ends the VM at once (reported as an unexpected stop).
     boot.cmdline = KernelCmdline::guest_defaults();
+    let shares = files
+        .shares
+        .iter()
+        .enumerate()
+        .map(|(index, share)| SharedDirectory {
+            tag: HostShare::tag(index),
+            path: share.path.clone(),
+            read_only: share.read_only,
+        })
+        .collect();
     let mut config = VmConfig {
         console: ConsoleOutput::File(files.console_log.clone()),
+        shares,
         ..VmConfig::new(boot)
     };
     // The erofs image as `/dev/vda` (plus `root=`), or the initramfs.
@@ -353,6 +476,7 @@ fn create_vm(files: &VmFiles) -> anyhow::Result<hafen_vmm::vz::VzVm> {
         console = %files.console_log.display(),
         cpus = config.cpus,
         memory_mib = config.memory_mib,
+        shares = ?files.shares.iter().map(|s| s.path.display()).collect::<Vec<_>>(),
         "creating the VM"
     );
     Ok(VzHypervisor::new()?.create_vm(&config)?)
@@ -382,6 +506,9 @@ impl vm::GuestVm for NoVm {
         match *self {}
     }
     fn request_shutdown(&self, _: Duration) -> anyhow::Result<()> {
+        match *self {}
+    }
+    fn control(&self) -> anyhow::Result<Box<dyn vm::GuestControl>> {
         match *self {}
     }
 }
@@ -463,6 +590,61 @@ mod tests {
             GuestRoot::Initramfs("/vm/initramfs.cpio".into())
         );
         assert_eq!(files.kernel, PathBuf::from("/vm/Image"));
+    }
+
+    #[test]
+    fn shares_users_by_default() {
+        let defaults = files(&["--kernel", "/vm/Image"]).expect("valid arguments");
+        assert_eq!(
+            defaults.shares,
+            [HostShare {
+                path: "/Users".into(),
+                read_only: false
+            }]
+        );
+        let setup = defaults.guest_setup(true);
+        assert_eq!(setup.shares[0].tag, "hafen0");
+        assert_eq!(setup.shares[0].mount_point, "/Users");
+        assert!(setup.bridge.is_some());
+        assert!(defaults.guest_setup(false).bridge.is_none());
+
+        let none = files(&["--kernel", "/vm/Image", "--no-share"]).expect("valid arguments");
+        assert_eq!(none.shares, []);
+        let setup = none.guest_setup(true);
+        assert!(setup.shares.is_empty() && setup.bridge.is_none());
+        assert!(files(&["--no-share", "--share", "/Users"]).is_err());
+    }
+
+    #[test]
+    fn parses_share_options() {
+        let files = files(&[
+            "--kernel",
+            "/vm/Image",
+            "--share",
+            "/Users/",
+            "--share",
+            "/Users/me/data:ro",
+        ])
+        .expect("valid arguments");
+        assert_eq!(
+            files.shares,
+            [
+                HostShare {
+                    path: "/Users".into(),
+                    read_only: false
+                },
+                HostShare {
+                    path: "/Users/me/data".into(),
+                    read_only: true
+                }
+            ]
+        );
+        let setup = files.guest_setup(true);
+        assert_eq!(setup.shares[1].tag, "hafen1");
+        assert!(setup.shares[1].read_only);
+        for bad in ["relative", "/", "/Users/../etc", "/Users/./x:ro", ":ro"] {
+            assert!(HostShare::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
