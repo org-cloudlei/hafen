@@ -21,6 +21,11 @@ message GetInfoResponse {
   VmState vm_state = 3;
   // Why the VM is in VM_STATE_FAILED (boot error, unexpected stop); empty otherwise.
   string vm_error = 4;
+  // Version of containerd in the guest as it reports it (e.g. "v2.4.3"), asked for on every call while the VM is
+  // running; empty if the VM is not running or containerd did not answer.
+  string containerd_version = 5;
+  // Why containerd did not answer while the VM is running; empty otherwise.
+  string containerd_error = 6;
 }
 
 // Lifecycle state of the guest VM as hafend sees it.

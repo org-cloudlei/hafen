@@ -1,0 +1,149 @@
+//! The daemon's connection to containerd in the guest.
+//!
+//! [`connect`] returns a [`Containerd`] handle that dials through the running VM: a vsock
+//! connection to [`CONTAINERD_PORT`], which `hafen-init` relays to containerd's socket. The
+//! handle exists for the daemon's whole life; it only connects on the first request and dials
+//! again after the VM restarted or the connection broke (see `hafen-containerd`). While no VM
+//! runs, requests fail at once with `Unavailable`.
+//!
+//! [`GuestLink`] is how the handle finds the VM: the supervisor ([`crate::vm`]) attaches the VM
+//! when it is running and detaches it when it stops.
+
+use std::io;
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use hafen_containerd::Containerd;
+use hafen_guest_api::CONTAINERD_PORT;
+use hafen_vmm::{VmmError, VsockStream};
+use tokio::net::UnixStream;
+
+/// Opens vsock connections to the guest. Blocking.
+pub(crate) trait VsockConnect: Send + Sync + 'static {
+    /// A stream to `port` in the guest.
+    fn connect_port(&self, port: u32) -> Result<VsockStream, VmmError>;
+}
+
+/// The VM to dial through, while one is running. Cheap to clone; clones share the slot.
+#[derive(Clone, Default)]
+pub(crate) struct GuestLink(Arc<Mutex<Option<Arc<dyn VsockConnect>>>>);
+
+impl std::fmt::Debug for GuestLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("GuestLink")
+            .field(&self.current().is_some())
+            .finish()
+    }
+}
+
+impl GuestLink {
+    /// Dial through `vm` from now on.
+    pub(crate) fn attach(&self, vm: Arc<dyn VsockConnect>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(vm);
+    }
+
+    /// No VM to dial through any more.
+    pub(crate) fn detach(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Is a VM attached?
+    #[cfg(test)]
+    pub(crate) fn is_attached(&self) -> bool {
+        self.current().is_some()
+    }
+
+    fn current(&self) -> Option<Arc<dyn VsockConnect>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// A connection to containerd in the guest. The blocking vsock connect runs on tokio's
+    /// blocking pool.
+    async fn dial(&self) -> io::Result<UnixStream> {
+        let vm = self
+            .current()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the VM is not running"))?;
+        let stream = tokio::task::spawn_blocking(move || vm.connect_port(CONTAINERD_PORT))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("cannot reach containerd in the VM: {error}"),
+                )
+            })?;
+        // The backend hands over a connected stream socket.
+        let socket = std::os::unix::net::UnixStream::from(OwnedFd::from(stream));
+        socket.set_nonblocking(true)?;
+        UnixStream::from_std(socket)
+    }
+}
+
+/// The daemon's containerd handle, dialing through `link`. Must be called inside the runtime.
+pub(crate) fn connect(link: GuestLink) -> Containerd {
+    Containerd::lazy(move || {
+        let link = link.clone();
+        async move { link.dial().await }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    /// Hands out one end of a socket pair per connect and records the port.
+    #[derive(Default)]
+    struct Pairs {
+        port: AtomicU32,
+        peers: Mutex<Vec<std::os::unix::net::UnixStream>>,
+    }
+
+    impl VsockConnect for Pairs {
+        fn connect_port(&self, port: u32) -> Result<VsockStream, VmmError> {
+            self.port.store(port, Ordering::SeqCst);
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+            self.peers.lock().expect("lock").push(theirs);
+            Ok(VsockStream::from_fd(ours.into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn dials_containerds_port_through_the_attached_vm() {
+        let link = GuestLink::default();
+        let error = link.dial().await.expect_err("no VM yet");
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+
+        let vm = Arc::new(Pairs::default());
+        link.attach(Arc::clone(&vm) as Arc<dyn VsockConnect>);
+        let mut stream = link.dial().await.expect("dial");
+        assert_eq!(vm.port.load(Ordering::SeqCst), CONTAINERD_PORT);
+
+        // The stream is usable from tokio.
+        stream.write_all(b"ping").await.expect("write");
+        let mut peer = vm.peers.lock().expect("lock").pop().expect("peer");
+        let mut buf = [0; 4];
+        peer.read_exact(&mut buf).expect("read");
+        assert_eq!(&buf, b"ping");
+        peer.write_all(b"pong").expect("write");
+        stream.read_exact(&mut buf).await.expect("read");
+        assert_eq!(&buf, b"pong");
+
+        link.detach();
+        assert!(link.dial().await.is_err(), "detached");
+    }
+
+    #[tokio::test]
+    async fn requests_without_a_vm_fail_as_unavailable() {
+        let containerd = connect(GuestLink::default());
+        let status = containerd.version().await.expect_err("no VM");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    }
+}

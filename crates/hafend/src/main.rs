@@ -2,8 +2,10 @@
 //!
 //! Checks the host, boots the guest VM ([`vm`]), serves the gRPC API (`hafen.v1`) and the Docker
 //! Engine API ([`hafen_api_docker`]) on one Unix socket each, and on SIGINT/SIGTERM shuts the VM
-//! down in order before it exits. Both APIs keep answering until the VM has stopped.
+//! down in order before it exits. Both APIs keep answering until the VM has stopped. containerd
+//! in the guest is reached through [`containerd`].
 
+mod containerd;
 mod vm;
 
 use std::os::unix::fs::PermissionsExt as _;
@@ -16,6 +18,7 @@ use clap::Parser;
 use hafen_api::v1::system_service_server::{SystemService, SystemServiceServer};
 use hafen_api::v1::{GetInfoRequest, GetInfoResponse, VmState};
 use hafen_api_docker::{Api as DockerApi, Engine as DockerEngine, SystemState};
+use hafen_containerd::Containerd;
 use hafen_core::host::Host;
 use hafen_core::paths;
 use hafen_vmm::{BootConfig, ConsoleOutput, GuestRoot, KernelCmdline, SharedDirectory, VmConfig};
@@ -30,6 +33,9 @@ use crate::vm::{Phase, VmStatus};
 
 /// How long the guest may take from `start` until `hafen-init` answers.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long `GetInfo` waits for containerd's version.
+const CONTAINERD_INFO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Parser)]
 #[command(name = "hafend", version, about = "The Hafen daemon")]
@@ -216,6 +222,24 @@ fn noisy_paths() -> Vec<PathBuf> {
 #[derive(Debug)]
 struct System {
     vm: watch::Receiver<VmStatus>,
+    containerd: Containerd,
+}
+
+impl System {
+    /// containerd's version, or why it is unknown; both empty while the VM is not running.
+    async fn containerd_version(&self) -> (String, String) {
+        if self.vm.borrow().phase != Phase::Running {
+            return (String::new(), String::new());
+        }
+        match tokio::time::timeout(CONTAINERD_INFO_TIMEOUT, self.containerd.version()).await {
+            Ok(Ok(version)) => (version.version, String::new()),
+            Ok(Err(status)) => (String::new(), status.message().to_owned()),
+            Err(_) => (
+                String::new(),
+                format!("no answer within {CONTAINERD_INFO_TIMEOUT:?}"),
+            ),
+        }
+    }
 }
 
 /// The API's view of a VM status: `(vm_running, vm_state, vm_error)`.
@@ -241,12 +265,15 @@ impl SystemService for System {
         &self,
         _request: Request<GetInfoRequest>,
     ) -> Result<Response<GetInfoResponse>, Status> {
+        let (containerd_version, containerd_error) = self.containerd_version().await;
         let (vm_running, vm_state, vm_error) = api_vm_state(&self.vm.borrow());
         Ok(Response::new(GetInfoResponse {
             version: hafen_core::VERSION.to_owned(),
             vm_running,
             vm_state: vm_state.into(),
             vm_error,
+            containerd_version,
+            containerd_error,
         }))
     }
 }
@@ -314,6 +341,27 @@ fn use_space_efficient_malloc() -> Option<std::io::Error> {
     Some(command.args(args).env(MALLOC_SPACE_EFFICIENT, "1").exec())
 }
 
+/// Starts the VM supervisor; the VM is linked to `guest_link` while it runs.
+fn spawn_vm(
+    files: VmFiles,
+    args: &Args,
+    vm_status: watch::Sender<VmStatus>,
+    guest_link: containerd::GuestLink,
+) -> vm::Supervisor {
+    let timeouts = vm::Timeouts {
+        boot: BOOT_TIMEOUT,
+        stop: Duration::from_secs(args.stop_timeout),
+    };
+    let setup = files.guest_setup(!args.no_file_events);
+    vm::spawn(
+        move || create_vm(&files),
+        vm_status,
+        guest_link,
+        timeouts,
+        setup,
+    )
+}
+
 async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     let args = Args::parse();
     tracing_subscriber::fmt()
@@ -360,6 +408,9 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
     );
 
     let (vm_status, vm_status_rx) = watch::channel(VmStatus::disabled());
+    // One containerd connection for the whole daemon; it dials through the VM while it runs.
+    let guest_link = containerd::GuestLink::default();
+    let containerd = containerd::connect(guest_link.clone());
     let docker = DockerApi::new(
         host,
         Docker {
@@ -370,14 +421,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
             }),
         },
     );
-    let supervisor = vm_files.map(|files| {
-        let timeouts = vm::Timeouts {
-            boot: BOOT_TIMEOUT,
-            stop: Duration::from_secs(args.stop_timeout),
-        };
-        let setup = files.guest_setup(!args.no_file_events);
-        vm::spawn(move || create_vm(&files), vm_status, timeouts, setup)
-    });
+    let supervisor = vm_files.map(|files| spawn_vm(files, &args, vm_status, guest_link));
 
     // The APIs keep answering while the VM shuts down, so clients see `stopping`.
     let (stopped, stopped_rx) = watch::channel(false);
@@ -400,7 +444,10 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         when_stopped(stopped_rx),
     ));
     let result = tonic::transport::Server::builder()
-        .add_service(SystemServiceServer::new(System { vm: vm_status_rx }))
+        .add_service(SystemServiceServer::new(System {
+            vm: vm_status_rx,
+            containerd,
+        }))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
         .await
         .context("gRPC server failed");
@@ -490,6 +537,13 @@ fn create_vm(_files: &VmFiles) -> anyhow::Result<NoVm> {
 /// Stand-in VM type where no hypervisor backend exists; never constructed.
 #[cfg(not(target_os = "macos"))]
 enum NoVm {}
+
+#[cfg(not(target_os = "macos"))]
+impl containerd::VsockConnect for NoVm {
+    fn connect_port(&self, _: u32) -> Result<hafen_vmm::VsockStream, hafen_vmm::VmmError> {
+        match *self {}
+    }
+}
 
 #[cfg(not(target_os = "macos"))]
 impl vm::GuestVm for NoVm {

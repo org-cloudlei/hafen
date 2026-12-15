@@ -60,6 +60,10 @@ struct StatusReport {
     vm_state: Option<&'static str>,
     /// Why the VM failed.
     vm_error: Option<String>,
+    /// Version of containerd in the guest, if it answered.
+    containerd_version: Option<String>,
+    /// Why containerd did not answer while the VM runs.
+    containerd_error: Option<String>,
     error: Option<String>,
 }
 
@@ -137,6 +141,8 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
             socket: socket.display().to_string(),
             vm_state: Some(vm_state_name(&info)),
             vm_error: Some(info.vm_error).filter(|e| !e.is_empty()),
+            containerd_version: Some(info.containerd_version).filter(|v| !v.is_empty()),
+            containerd_error: Some(info.containerd_error).filter(|e| !e.is_empty()),
             daemon_version: Some(info.version),
             vm_running: Some(info.vm_running),
             error: None,
@@ -148,6 +154,8 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
             vm_running: None,
             vm_state: None,
             vm_error: None,
+            containerd_version: None,
+            containerd_error: None,
             error: Some(format!("{e:#}")),
         },
     };
@@ -159,6 +167,11 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
         match &report.vm_error {
             Some(error) => println!("VM:      ❌ {vm}: {error}"),
             None => println!("VM:      {vm}"),
+        }
+        match (&report.containerd_version, &report.containerd_error) {
+            (Some(version), _) => println!("containerd: {version}"),
+            (None, Some(error)) => println!("containerd: ❌ {error}"),
+            (None, None) => {}
         }
     } else {
         println!("hafend:  ❌ not running ({})", report.socket);

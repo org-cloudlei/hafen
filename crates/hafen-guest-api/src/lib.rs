@@ -36,6 +36,11 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// vsock port on which `hafen-init` accepts control connections from the host.
 pub const CONTROL_PORT: u32 = 1024;
 
+/// vsock port on which `hafen-init` forwards every connection, byte for byte, to containerd's
+/// gRPC socket (`/run/containerd/containerd.sock`). The host speaks containerd's own API over it
+/// (`hafen-containerd`); the control protocol of this crate is not involved.
+pub const CONTAINERD_PORT: u32 = 1025;
+
 /// Size of the length prefix in front of every frame.
 pub const HEADER_LEN: usize = 4;
 

@@ -235,12 +235,12 @@ compares the images (`rootfs.erofs` and both test images). The `Guest rootfs` CI
 The image hash changes with every change to `hafen-init`, so the reference below documents one
 point in time; CI is what enforces reproducibility.
 
-Reference (2026-12-15, #43 on top of #44: `hafen-init` with containerd supervision and virtiofs
-shares, the `/Users` mount point, containerd 2.4.3, youki 0.8.0, Rust 1.100.1, erofs-utils 1.8.6;
+Reference (2026-12-15, #40 on top of #43 and #44: `hafen-init` with containerd supervision, the
+containerd relay and virtiofs shares, the `/Users` mount point, containerd 2.4.3, youki 0.8.0, Rust 1.100.1, erofs-utils 1.8.6;
 built on an Apple Silicon Mac, OrbStack):
 
 ```
-10266f9186463483dbf181cab0453f8834d093305abffb242c58124fe3fa6d6d  rootfs.erofs
+571b82470da6e9eec351cd7e290208f8622c52bba260f2f748bcce6b5e747381  rootfs.erofs
 ```
 
 ## Numbers

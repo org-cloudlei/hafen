@@ -18,6 +18,16 @@ use std::time::{Duration, Instant};
 
 /// From spawning `hafend` until `hafen status` reports a running VM.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(45);
+/// The containerd release in the root file system, as containerd reports it (`v2.4.3`).
+fn containerd_version() -> String {
+    let version = include_str!("../../../guest/rootfs/rootfs.env")
+        .lines()
+        .find_map(|line| line.strip_prefix("CONTAINERD_VERSION="))
+        .expect("CONTAINERD_VERSION in guest/rootfs/rootfs.env");
+    format!("v{}", version.trim())
+}
+/// From a running VM until containerd answers.
+const CONTAINERD_TIMEOUT: Duration = Duration::from_secs(15);
 /// From SIGTERM until `hafend` has exited.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -144,6 +154,28 @@ fn assert_default_share(daemon_log: &str, console: &str, all: &str) {
     );
 }
 
+/// containerd in the guest answers through the vsock forward (hafen-containerd → hafen-init's
+/// relay → containerd.sock); `hafen status` reports its version. containerd starts a moment
+/// after hafen-init answers, so this waits a little.
+fn assert_containerd_answers(cli: &Path, socket: &Path, daemon_log: &Path, console: &Path) {
+    let started = Instant::now();
+    let report = loop {
+        let report = status_json(cli, socket);
+        if report["containerd_version"].is_string() || started.elapsed() > CONTAINERD_TIMEOUT {
+            break report;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    eprintln!("containerd answered after {:?}", started.elapsed());
+    assert_eq!(
+        report["containerd_version"],
+        containerd_version().as_str(),
+        "{report}\n{}",
+        logs(daemon_log, console)
+    );
+    assert!(report["containerd_error"].is_null(), "{report}");
+}
+
 #[test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
@@ -201,10 +233,16 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
     assert_eq!(report["daemon_version"], env!("CARGO_PKG_VERSION"));
     assert!(report["vm_error"].is_null(), "{report}");
 
+    assert_containerd_answers(&cli, &socket, &daemon_log, &console);
+
     let text = status(&cli, &socket, false);
     assert!(text.status.success(), "hafen status exits 0");
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("VM:      running"), "{text}");
+    assert!(
+        text.contains(&format!("containerd: {}", containerd_version())),
+        "{text}"
+    );
 
     // The Docker API reports the running guest, including the kernel it booted.
     let info = docker_get(&docker_socket, "/v1.47/info");
@@ -236,18 +274,15 @@ fn hafend_boots_the_vm_and_shuts_it_down_in_order() {
     assert!(exit.success(), "hafend exited with {exit}\n{all}");
 
     // The VM is gone, and it went in order: the guest powered itself off, no hard stop.
-    let log = read(&daemon_log);
+    let (log, guest) = (read(&daemon_log), read(&console));
     assert!(log.contains("VM running"), "{all}");
-    assert_default_share(&log, &read(&console), &all);
+    assert_default_share(&log, &guest, &all);
     assert!(log.contains("the guest powered off"), "{all}");
     assert!(!log.contains("stopping the VM"), "no hard stop\n{all}");
     assert!(!log.contains("unexpectedly"), "{all}");
+    assert!(guest.contains("goodbye"), "init powered off\n{all}");
     assert!(
-        read(&console).contains("goodbye"),
-        "init powered off\n{all}"
-    );
-    assert!(
-        read(&console).contains("VFS: Mounted root (erofs filesystem) readonly"),
+        guest.contains("VFS: Mounted root (erofs filesystem) readonly"),
         "booted from the root file system image\n{all}"
     );
     assert!(!socket.exists(), "socket was removed");

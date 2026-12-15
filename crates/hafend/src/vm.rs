@@ -3,7 +3,8 @@
 //! One supervisor task owns the VM ([`spawn`]). It boots the VM, waits for `hafen-init` to answer
 //! on the control channel and then waits for one of two events: a shutdown request from the
 //! daemon ([`Supervisor::shutdown`]) or the VM stopping by itself. Every state change is
-//! published through a [`watch`] channel that the gRPC API reads.
+//! published through a [`watch`] channel that the gRPC API reads. While the VM runs, it is
+//! attached to a [`GuestLink`], through which the containerd handle dials.
 //!
 //! Once `hafen-init` answers, the supervisor mounts the shared directories ([`GuestSetup`]) and
 //! starts the `FSEvents` → inotify bridge (`hafen_fs::Bridge`), which forwards host changes over
@@ -24,6 +25,8 @@ use hafen_guest_api::client::{AttemptError, ClientError, ControlClient, RetryPol
 use hafen_guest_api::v1::{Share, ShutdownAction};
 use hafen_vmm::{StopReason, VirtualMachine, VmmError, VsockStream};
 use tokio::sync::{oneshot, watch};
+
+use crate::containerd::{GuestLink, VsockConnect};
 
 /// Time the guest gets between `Shutdown` and powering off, minus the guest's grace period:
 /// syncing and unmounting after every process has exited.
@@ -161,7 +164,7 @@ impl GuestControl for ControlClient<VsockStream> {
 
 /// What the supervisor needs from a VM. Every [`VirtualMachine`] implements it, talking to
 /// `hafen-init` over the control channel; tests use a fake. All methods block.
-pub(crate) trait GuestVm: Send + Sync + 'static {
+pub(crate) trait GuestVm: VsockConnect {
     /// Boots the VM.
     fn start(&self) -> Result<(), VmmError>;
 
@@ -180,6 +183,12 @@ pub(crate) trait GuestVm: Send + Sync + 'static {
 
     /// Opens a control connection to the running guest.
     fn control(&self) -> anyhow::Result<Box<dyn GuestControl>>;
+}
+
+impl<V: VirtualMachine + 'static> VsockConnect for V {
+    fn connect_port(&self, port: u32) -> Result<VsockStream, VmmError> {
+        VirtualMachine::connect_vsock(self, port)
+    }
 }
 
 impl<V: VirtualMachine + 'static> GuestVm for V {
@@ -266,10 +275,12 @@ impl Supervisor {
 }
 
 /// Starts the supervisor: creates the VM with `create`, boots it and keeps `status` up to date.
-/// Returns at once; the boot runs in the background.
+/// The VM is attached to `link` while it is running. Returns at once; the boot runs in the
+/// background.
 pub(crate) fn spawn<V, F>(
     create: F,
     status: watch::Sender<VmStatus>,
+    link: GuestLink,
     timeouts: Timeouts,
     setup: GuestSetup,
 ) -> Supervisor
@@ -278,13 +289,18 @@ where
     F: FnOnce() -> anyhow::Result<V> + Send + 'static,
 {
     let (shutdown, shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(supervise(create, status, timeouts, setup, shutdown_rx));
+    let task = tokio::spawn(async move {
+        supervise(create, status, &link, timeouts, setup, shutdown_rx).await;
+        // Whatever way the VM ended, nobody may dial through it any more.
+        link.detach();
+    });
     Supervisor { shutdown, task }
 }
 
 async fn supervise<V, F>(
     create: F,
     status: watch::Sender<VmStatus>,
+    link: &GuestLink,
     timeouts: Timeouts,
     setup: GuestSetup,
     mut shutdown: oneshot::Receiver<()>,
@@ -353,11 +369,16 @@ async fn supervise<V, F>(
 
     let bridge = set_up_guest(&vm, setup).await;
     tracing::info!(boot_ms = started.elapsed().as_millis(), "VM running");
+    link.attach(Arc::clone(&vm) as Arc<dyn VsockConnect>);
     status.send_replace(VmStatus::running(guest));
 
     tokio::select! {
-        reason = &mut stopped => fail_unexpected(&status, &reason),
+        reason = &mut stopped => {
+            link.detach();
+            fail_unexpected(&status, &reason);
+        }
         _ = &mut shutdown => {
+            link.detach();
             status.send_replace(VmStatus::new(Phase::Stopping));
             // No more file events into a guest that shuts down.
             stop_bridge(bridge).await;
@@ -602,6 +623,15 @@ mod tests {
         }
     }
 
+    impl VsockConnect for Shared {
+        fn connect_port(&self, port: u32) -> Result<VsockStream, VmmError> {
+            Err(VmmError::Backend {
+                operation: "vsock connect",
+                message: format!("the fake has no port {port}"),
+            })
+        }
+    }
+
     impl GuestVm for Shared {
         fn start(&self) -> Result<(), VmmError> {
             if self.behavior.start_fails {
@@ -670,10 +700,14 @@ mod tests {
     };
 
     fn start(vm: &Arc<FakeVm>) -> (Supervisor, watch::Receiver<VmStatus>) {
+        start_linked(vm, GuestLink::default())
+    }
+
+    fn start_linked(vm: &Arc<FakeVm>, link: GuestLink) -> (Supervisor, watch::Receiver<VmStatus>) {
         let (sender, receiver) = watch::channel(VmStatus::disabled());
         let vm = Arc::clone(vm);
         (
-            spawn(move || Ok(Shared(vm)), sender, TIMEOUTS, setup()),
+            spawn(move || Ok(Shared(vm)), sender, link, TIMEOUTS, setup()),
             receiver,
         )
     }
@@ -770,6 +804,7 @@ mod tests {
         let supervisor = spawn(
             || -> anyhow::Result<Shared> { anyhow::bail!("kernel /x/Image: not found") },
             sender,
+            GuestLink::default(),
             TIMEOUTS,
             GuestSetup::default(),
         );
@@ -789,6 +824,7 @@ mod tests {
         let supervisor = spawn(
             move || Ok(Shared(fake)),
             sender,
+            GuestLink::default(),
             TIMEOUTS,
             GuestSetup::default(),
         );
@@ -830,6 +866,25 @@ mod tests {
         assert_eq!(vm.inner().mounted, []);
         supervisor.shutdown().await;
         assert_eq!(status.borrow().phase, Phase::Stopped);
+    }
+
+    #[tokio::test]
+    async fn the_vm_is_linked_only_while_it_runs() {
+        let vm = FakeVm::new(Behavior::default());
+        let link = GuestLink::default();
+        let (supervisor, mut status) = start_linked(&vm, link.clone());
+        wait_for(&mut status, Phase::Running).await;
+        assert!(link.is_attached(), "attached once running");
+        supervisor.shutdown().await;
+        assert!(!link.is_attached(), "detached after the shutdown");
+
+        let vm = FakeVm::new(Behavior::default());
+        let (supervisor, mut status) = start_linked(&vm, link.clone());
+        wait_for(&mut status, Phase::Running).await;
+        vm.set_stopped(StopReason::Error("guest crashed".into()));
+        wait_for(&mut status, Phase::Failed).await;
+        assert!(!link.is_attached(), "detached after an unexpected stop");
+        supervisor.shutdown().await;
     }
 
     #[test]

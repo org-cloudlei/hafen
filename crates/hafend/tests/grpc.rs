@@ -70,6 +70,9 @@ async fn serves_get_info_and_cleans_up() {
     assert!(!info.vm_running);
     assert_eq!(info.vm_state(), VmState::Disabled);
     assert_eq!(info.vm_error, "");
+    // Without a VM, containerd is not asked.
+    assert_eq!(info.containerd_version, "");
+    assert_eq!(info.containerd_error, "");
 
     // SIGTERM → clean shutdown, both sockets are removed.
     let docker_socket = socket.with_extension("docker.sock");
