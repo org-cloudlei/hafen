@@ -1,0 +1,2 @@
+application/vnd.oci.image.config.v1+json
+{"architecture":"arm64","os":"linux","variant":"v8","created":"2025-01-08T12:07:30Z","config":{"Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],"Cmd":["/bin/sh"],"WorkingDir":"/","ArgsEscaped":true},"rootfs":{"type":"layers","diff_ids":["sha256:a16e98724c05975ee8c40d8fe389c3481373d34ab20a1cf52ea2accc43f71f4c"]},"history":[{"created":"2025-01-08T12:07:30Z","created_by":"ADD alpine-minirootfs-3.21.2-aarch64.tar.gz / # buildkit","comment":"buildkit.dockerfile.v0"}]}

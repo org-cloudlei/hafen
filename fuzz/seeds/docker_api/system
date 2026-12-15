@@ -1,0 +1,16 @@
+GET /_ping
+
+=====
+GET /v1.44/version
+
+=====
+GET /v1.51/info
+
+=====
+GET /v1.12/info
+
+=====
+GET /v1.99/version
+
+=====
+PUT /containers/json

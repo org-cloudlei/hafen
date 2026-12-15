@@ -1,0 +1,6 @@
+22 1 254:0 / / ro,relatime - erofs /dev/vda ro
+23 22 0:5 / /dev rw,nosuid - devtmpfs devtmpfs rw,size=1000k
+30 22 254:16 / /var/lib rw,relatime - ext4 /dev/vdb rw
+41 30 0:40 / /var/lib/containerd/io.containerd.runtime.v2.task/moby/abc/rootfs rw,relatime - overlay overlay rw,lowerdir=/var/lib/a:/var/lib/b
+42 22 0:41 / /run/hafen/rootfs\040view ro - overlay overlay ro
+43 22 0:42 / /Users rw - virtiofs users rw

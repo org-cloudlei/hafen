@@ -26,6 +26,10 @@ pub mod version;
 mod serde_util;
 mod time;
 
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;

@@ -24,6 +24,19 @@ pub(crate) struct Manifest {
     pub(crate) layers: Vec<Descriptor>,
 }
 
+impl Manifest {
+    /// Bytes of the image's content: the manifest itself (`manifest_len`), its configuration and
+    /// its layers. The sizes come from the registry, so the sum saturates instead of overflowing
+    /// and a negative size counts as 0.
+    pub(crate) fn content_size(&self, manifest_len: i64) -> i64 {
+        std::iter::once(&self.config)
+            .chain(&self.layers)
+            .fold(manifest_len.max(0), |sum, descriptor| {
+                sum.saturating_add(descriptor.size.max(0))
+            })
+    }
+}
+
 /// An image configuration (OCI `application/vnd.oci.image.config.v1+json`, Docker's is a
 /// superset).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -68,29 +81,31 @@ impl ImageConfig {
 }
 
 /// Seconds since the Unix epoch of an RFC 3339 time (`2024-01-02T03:04:05.123Z`,
-/// `…+02:00`); `None` if it is not one.
+/// `…+02:00`); `None` if it is not one. Every field must be in its RFC 3339 range (years
+/// 0000–9999), so a hostile `created` cannot overflow the arithmetic.
 pub(crate) fn unix_seconds(time: &str) -> Option<i64> {
-    let parse = |s: &str| s.parse::<i64>().ok();
+    let field = |s: &str, max: i64| s.parse::<i64>().ok().filter(|n| (0..=max).contains(n));
     let (date, rest) = time.split_once(['T', 't', ' '])?;
     let mut date = date.splitn(3, '-');
     let (year, month, day) = (
-        parse(date.next()?)?,
-        parse(date.next()?)?,
-        parse(date.next()?)?,
+        field(date.next()?, 9999)?,
+        field(date.next()?, 12)?,
+        field(date.next()?, 31)?,
     );
     let (clock, offset) = rest.split_at(rest.find(['Z', 'z', '+', '-'])?);
     let mut clock = clock.split(':');
-    let (hour, minute) = (parse(clock.next()?)?, parse(clock.next()?)?);
-    let second = parse(clock.next()?.split('.').next()?)?;
+    let (hour, minute) = (field(clock.next()?, 23)?, field(clock.next()?, 59)?);
+    // 60: a leap second.
+    let second = field(clock.next()?.split('.').next()?, 60)?;
     let offset = match offset {
         "Z" | "z" => 0,
         _ => {
             let sign = if offset.starts_with('-') { -1 } else { 1 };
             let (h, m) = offset[1..].split_once(':')?;
-            sign * (parse(h)? * 3600 + parse(m)? * 60)
+            sign * (field(h, 23)? * 3600 + field(m, 59)? * 60)
         }
     };
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if month == 0 || day == 0 {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
@@ -105,6 +120,21 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let day_of_year = (153 * month_index + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+/// Fuzzing hook (`fuzz/`, `--cfg fuzzing`): the parsers a registry's documents reach.
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(data: &[u8]) {
+    if let Ok(manifest) = serde_json::from_slice::<Manifest>(data) {
+        let _ = manifest.content_size(i64::try_from(data.len()).unwrap_or(i64::MAX));
+    }
+    if let Ok(config) = serde_json::from_slice::<ImageConfig>(data) {
+        let _ = config.labels();
+        let _ = unix_seconds(&config.created);
+    }
+    if let Ok(time) = std::str::from_utf8(data) {
+        let _ = unix_seconds(time);
+    }
 }
 
 #[cfg(test)]
@@ -124,6 +154,20 @@ mod tests {
             "application/vnd.oci.image.manifest.v1+json"
         );
         assert_eq!((manifest.config.size, manifest.layers[0].size), (5, 7));
+    }
+
+    #[test]
+    fn content_size_saturates_on_hostile_sizes() {
+        let manifest: Manifest = serde_json::from_str(&format!(
+            r#"{{"config":{{"size":{max}}},"layers":[{{"size":{max}}},{{"size":-5}}]}}"#,
+            max = i64::MAX
+        ))
+        .expect("valid manifest");
+        assert_eq!(manifest.content_size(100), i64::MAX);
+        let small: Manifest =
+            serde_json::from_str(r#"{"config":{"size":5},"layers":[{"size":7},{"size":-3}]}"#)
+                .expect("valid manifest");
+        assert_eq!(small.content_size(10), 22);
     }
 
     #[test]
@@ -158,5 +202,24 @@ mod tests {
         assert_eq!(unix_seconds(""), None);
         assert_eq!(unix_seconds("2024-13-01T00:00:00Z"), None);
         assert_eq!(unix_seconds("yesterday"), None);
+    }
+
+    #[test]
+    fn rfc3339_fields_out_of_range_are_no_time() {
+        // Found by the `image_manifest` fuzz target: these overflowed the arithmetic.
+        assert_eq!(
+            unix_seconds("0224-01-3T02:30:5.6+7000000000000000003:0"),
+            None
+        );
+        assert_eq!(unix_seconds("99999999999999-01-01T00:00:00Z"), None);
+        assert_eq!(unix_seconds("2024-01-01T9223372036854775807:00:00Z"), None);
+        assert_eq!(unix_seconds("2024-01-01T24:00:00Z"), None);
+        assert_eq!(unix_seconds("2024-01-01T00:00:00+24:00"), None);
+        assert_eq!(unix_seconds("2024-01-01T00:00:-1Z"), None);
+        assert_eq!(unix_seconds("2016-12-31T23:59:60Z"), Some(1_483_228_800));
+        assert_eq!(
+            unix_seconds("9999-12-31T23:59:59-23:59"),
+            Some(253_402_387_139)
+        );
     }
 }

@@ -1,0 +1,7 @@
+nginx:1.27
+waiting|application/vnd.oci.image.layer.v1.tar+gzip|sha256:6e771e15690e2fabf2332d3a3b744495411d6e0b00b2aea64419b58b0066cf81|0|0
+downloading|application/vnd.oci.image.layer.v1.tar+gzip|sha256:6e771e15690e2fabf2332d3a3b744495411d6e0b00b2aea64419b58b0066cf81|1048576|3623807
+extracting|application/vnd.oci.image.layer.v1.tar+gzip|sha256:6e771e15690e2fabf2332d3a3b744495411d6e0b00b2aea64419b58b0066cf81|1048576|3623807
+extracted|application/vnd.oci.image.layer.v1.tar+gzip|sha256:6e771e15690e2fabf2332d3a3b744495411d6e0b00b2aea64419b58b0066cf81|0|0
+already exists|application/vnd.oci.image.layer.v1.tar+gzip|sha256:aaaa|0|0
+saved|application/vnd.oci.image.index.v1+json|sha256:1111|0|0

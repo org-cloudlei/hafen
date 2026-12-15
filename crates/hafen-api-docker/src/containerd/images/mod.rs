@@ -15,6 +15,8 @@
 
 mod load;
 mod oci;
+#[cfg(fuzzing)]
+pub(crate) use self::oci::fuzz as fuzz_oci;
 mod pull;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -222,9 +224,7 @@ impl ContainerdImages {
             ))
         })?;
         let manifest_size = i64::try_from(blob.len()).unwrap_or(i64::MAX);
-        let size = manifest_size
-            + manifest.config.size
-            + manifest.layers.iter().map(|l| l.size).sum::<i64>();
+        let size = manifest.content_size(manifest_size);
         let media_type = if manifest.media_type.is_empty() {
             OCI_MANIFEST.to_owned()
         } else {
