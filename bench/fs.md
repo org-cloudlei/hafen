@@ -26,7 +26,8 @@ Results of `cargo xtask bench-fs` (#43). What is measured and how: `methodology.
 | VM | 4 vCPUs, 2048 MiB, vsock, virtio-rng, balloon, one virtiofs share, no console |
 | Samples | 10 per scenario after 1 warm-up round; read file 1 GiB; workload 1500 packages (20 906 files, 184 MB), 4 threads |
 
-Caveat: a developer laptop, not a reference runner (`hardware.md` is still TODO).
+Caveat: measured on the local baseline Mac (`hardware.md`; there are no dedicated benchmark
+hosts), a laptop with other sessions open.
 
 ## Results
 

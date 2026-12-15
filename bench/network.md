@@ -32,9 +32,9 @@ So the `bench-net` numbers below are an **upper bound for hops 2 + 3**. Hops 1 a
 | VM | 2 vCPUs, 1024 MiB (`VmConfig` defaults), vsock, virtio-rng, balloon, `Network::Nat`, no console |
 | Samples | 1 GiB each, 30 per scenario after 3 warm-up rounds, all 12 scenarios interleaved |
 
-Caveats: a developer laptop, not a reference runner (`hardware.md` is still TODO), with other
-sessions open. Earlier runs the same day overlapped with `mediaanalysisd` using 2–3 cores; they
-are only used where noted.
+Caveats: measured on the local baseline Mac (`hardware.md`; there are no dedicated benchmark
+hosts), a laptop with other sessions open. Earlier runs the same day overlapped with
+`mediaanalysisd` using 2–3 cores; they are only used where noted.
 
 ## Results
 

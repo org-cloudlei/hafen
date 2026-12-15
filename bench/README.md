@@ -16,7 +16,7 @@ bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, t
 ```
 
 - `methodology.md`: how and what is measured, options, result format (schema v1), regression
-  gate (statistics, CI, runner setup)
+  gate (statistics, local use, CI)
 - `gate.sh`: the regression gate's measuring script (CI workflows `bench.yml`, `bench-trend.yml`)
 - `vm.md`: VM cold start and wake: results, where the time goes, optimization leads
 - `idle-memory.sh`, `memory.md`: hafend's idle memory (footprint, RSS) and CPU with a running VM:
@@ -25,7 +25,8 @@ bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, t
 - `fs.md`: virtiofs bind mounts: read throughput, the npm-like workload vs. native, metadata
   caching, the `FSEvents` → inotify bridge
 - `sources.md`: origin of all third-party figures (vendor claims, version, hardware)
-- `hardware.md`: reference hardware of the benchmark runners
+- `hardware.md`: the local baseline Mac all results come from (there are no dedicated benchmark
+  hosts or CI runners), how to read its specs and reproduce a baseline run
 - `results/`: local results (not versioned); pass `--output bench/results/<name>.json`
 
 The harness lives in `crates/hafen-cli/src/bench/`, the VM benchmark in
