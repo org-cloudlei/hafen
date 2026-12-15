@@ -107,6 +107,10 @@ The guest console goes to `~/.hafen/vm/console.log`. The guest's MAC address is 
 the first boot and kept in `~/.hafen/vm/mac-address`, so the guest keeps its network address
 across restarts.
 
+Internal alpha (#49): `tests/alpha/smoke.sh` runs a daily `docker` workload (pull, ports, bind
+mounts, volumes, a daemon restart) against a private, throw-away `hafend`; what to record and
+how to triage is in the [runbook](./tests/alpha/README.md).
+
 Details in [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ## License
