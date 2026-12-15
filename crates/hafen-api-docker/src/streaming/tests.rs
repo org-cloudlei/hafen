@@ -754,3 +754,62 @@ async fn exec_start_upgrades_and_closes_stdin_at_eof() {
     assert_eq!(frames(&output), [(1, "via exec\n".to_owned())]);
     assert_eq!(h.exec_inspect(&exec_id).await["ExitCode"], 0);
 }
+
+#[tokio::test]
+async fn restarts_get_fresh_streams_and_append_to_the_same_log() {
+    let h = harness();
+    let id = h
+        .run(
+            &["echo", "hi"],
+            json!({"HostConfig": {"RestartPolicy": {"Name": "always"}}}),
+        )
+        .await;
+    let inspect = || async {
+        h.json(ApiRequest::new(
+            Method::GET,
+            &format!("/containers/{id}/json"),
+        ))
+        .await
+        .1
+    };
+    // Back-off 100 ms, then 200 ms: wait until the third run is pending.
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        let state = inspect().await;
+        if state["RestartCount"].as_u64() >= Some(2) && state["State"]["Status"] == "restarting" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{state}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // No exec into a restarting container (Moby's message).
+    let (status, body) = h
+        .json(
+            ApiRequest::new(Method::POST, &format!("/containers/{id}/exec"))
+                .json(&json!({"Cmd": ["true"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        message(&body),
+        format!("Container {id} is restarting, wait until the container is running")
+    );
+
+    let (status, _) = h
+        .json(ApiRequest::new(
+            Method::POST,
+            &format!("/containers/{id}/stop"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let runs = h.runtime.starts(&id);
+    let count = inspect().await["RestartCount"].as_u64().expect("count");
+    // The count went up when the cancelled restart was scheduled, as in Moby.
+    assert_eq!(runs, usize::try_from(count).expect("count"));
+    assert!(runs >= 2);
+
+    // Every run's output, in one log.
+    let response = h.logs(&id, "stdout=1").await;
+    let frames = frames(&body_bytes(response).await);
+    assert_eq!(frames, vec![(1, "hi\n".to_owned()); runs]);
+}

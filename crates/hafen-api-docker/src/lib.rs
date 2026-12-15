@@ -4,8 +4,9 @@
 //! can talk to Hafen (`DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock`). It answers the system
 //! endpoints (`/_ping`, `/version`, `/info`, with API version negotiation, [`version`]) and the
 //! container lifecycle ([`containers`]: create, start, stop, kill, restart, wait, inspect, list,
-//! remove), the standard streams of containers (attach, logs, exec, resize; [`hijack`],
-//! [`stdcopy`]) and images ([`images`]). Everything else is a Docker-style `404`.
+//! remove, update of the restart policy, which it applies: [`containers::restart`]), the standard
+//! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]) and images
+//! ([`images`]). Everything else is a Docker-style `404`.
 //!
 //! [`Api`] maps a request to a response; only the container operations reach out, through the
 //! [`ContainerRuntime`] trait, so routing and JSON shapes are tested with a fake runtime.
@@ -190,7 +191,7 @@ impl<'a> Endpoint<'a> {
             [
                 "containers",
                 id,
-                action @ ("start" | "stop" | "restart" | "kill" | "wait"),
+                action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update"),
             ] if !id.is_empty() => Self::ContainerAction(id, action),
             [
                 "containers",
@@ -321,7 +322,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
                 .await
                 .map(|()| no_content()),
             Endpoint::ContainerAction(id, action) => {
-                self.container_action(id, action, &query).await
+                self.container_action(id, action, &query, request).await
             }
             Endpoint::ContainerStream(id, "attach") => self.attach(request, id, &query),
             Endpoint::ContainerStream(id, "logs") => self.logs(id, &query),
@@ -376,6 +377,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
         id: &str,
         action: &str,
         query: &Query,
+        request: &ApiRequest,
     ) -> Result<ApiResponse, containers::Error> {
         let timeout = || query.int("t").map_err(containers::Error::InvalidParameter);
         let signal = query.get("signal").filter(|s| !s.is_empty());
@@ -384,6 +386,20 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore> Api<E, R, I> {
             "stop" => self.containers.stop(id, timeout()?, signal).await?,
             "restart" => self.containers.restart(id, timeout()?, signal).await?,
             "kill" => self.containers.kill(id, signal).await?,
+            "update" => {
+                let body: containers::config::UpdateBody = if request.body.is_empty() {
+                    containers::config::UpdateBody::default()
+                } else {
+                    serde_json::from_slice(&request.body).map_err(|error| {
+                        containers::Error::InvalidParameter(format!("invalid JSON: {error}"))
+                    })?
+                };
+                let warnings = self.containers.update(id, body).await?;
+                return Ok(json_response(
+                    StatusCode::OK,
+                    &json!({"Warnings": warnings}),
+                ));
+            }
             _ => {
                 let condition = WaitCondition::parse(query.get("condition"))?;
                 let wait = self.containers.wait(id, condition)?;
