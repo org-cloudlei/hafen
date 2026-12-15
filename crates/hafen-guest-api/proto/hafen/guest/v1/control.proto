@@ -7,6 +7,11 @@
 // that the host sends `HostMessage.request` frames and the guest answers each one with a
 // `GuestMessage.response` carrying the same `id`.
 //
+// A `HostMessage` without a field set (an empty frame) is valid and ignored. The host sends one
+// right after connecting, without waiting for `Hello`: on a connection that the guest kernel has
+// already reset (vsock transport reset after a VM restore) it provokes an RST, so the host notices
+// at once instead of waiting for a `Hello` that never comes.
+//
 // Rules: additive changes only within v1, field numbers are never reused, breaking changes only
 // in a new package (v2). A guest that does not know a request kind answers with
 // `Error.code = ERROR_CODE_UNSUPPORTED`.

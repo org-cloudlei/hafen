@@ -22,7 +22,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::symlink;
 use std::panic;
 use std::time::{Duration, Instant};
@@ -38,11 +38,12 @@ use nix::sys::reboot::{RebootMode, reboot, set_cad_enabled};
 use nix::sys::signal::{SigSet, Signal, kill};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::socket::{
-    AddressFamily, Backlog, SockFlag, SockType, VsockAddr, accept4, bind, listen, socket,
+    AddressFamily, Backlog, SockFlag, SockType, VsockAddr, accept4, bind, getpeername, listen,
+    socket,
 };
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{Pid, getpid, sync};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::time::Uptime;
 
@@ -170,10 +171,7 @@ fn listen_vsock(port: u32) -> nix::Result<OwnedFd> {
         SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
         None,
     )?;
-    bind(
-        std::os::fd::AsRawFd::as_raw_fd(&fd),
-        &VsockAddr::new(VMADDR_CID_ANY, port),
-    )?;
+    bind(fd.as_raw_fd(), &VsockAddr::new(VMADDR_CID_ANY, port))?;
     listen(&fd, Backlog::new(16)?)?;
     Ok(fd)
 }
@@ -283,17 +281,20 @@ impl Init {
                 SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
             ) {
                 Ok(fd) => {
+                    // The host's port tells connections apart in the log.
+                    let peer = getpeername::<VsockAddr>(fd.as_raw_fd())
+                        .map_or(u32::MAX, |addr| addr.port());
                     if self.connections.len() >= MAX_CONNECTIONS {
-                        warn!(max = MAX_CONNECTIONS, "too many control connections");
+                        warn!(max = MAX_CONNECTIONS, peer, "too many control connections");
                         continue;
                     }
                     let mut connection = Connection::new(fd);
                     match connection.send(&control::hello()) {
                         Ok(()) => {
-                            debug!("control connection accepted");
+                            debug!(peer, "control connection accepted");
                             self.connections.push(connection);
                         }
-                        Err(error) => warn!(%error, "cannot greet control connection"),
+                        Err(error) => warn!(%error, peer, "cannot greet control connection"),
                     }
                 }
                 Err(Errno::EAGAIN) => return,
@@ -361,7 +362,7 @@ fn serve_connection(
     let received = connection.receive()?;
     for message in received.messages {
         let Some(handled) = control::handle(message, guest_info, ports) else {
-            debug!("ignoring host message without a request");
+            trace!("ignoring host message without a request (the host's probe)");
             continue;
         };
         connection.send(&handled.reply)?;

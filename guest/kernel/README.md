@@ -91,10 +91,10 @@ hafen-init timestamps in the boot log. The console (`hvc0`) only shows messages 
 
 Since #16, `cargo xtask bench-vm` measures this properly; results and the breakdown are in
 `bench/vm.md` (cold start p50 155 ms without console and with a 1 ms connection retry). The
-`Hello` figure above is higher mainly because `vm-test` uses `RetryPolicy`'s default backoff
-and a console. Of the kernel's time to `/init`, about 37 ms is virtio-pci probing: each device
-waits two jiffies (`msleep(1)` at `CONFIG_HZ=250`) in `vp_reset()`. That is the main kernel-side
-optimization lead.
+`Hello` figure above is higher mainly because `vm-test` used `RetryPolicy`'s old default
+backoff (10 ms, doubling; 1 ms since #98) and a console. Of the kernel's time to `/init`, about
+37 ms is virtio-pci probing: each device waits two jiffies (`msleep(1)` at `CONFIG_HZ=250`) in
+`vp_reset()`. That is the main kernel-side optimization lead.
 
 ## Updating
 
