@@ -2,6 +2,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Go's zero `time.Time` in RFC 3339: what Moby reports for a time that has not happened yet.
+pub(crate) const GO_ZERO_TIME: &str = "0001-01-01T00:00:00Z";
+
 /// Formats `time` as UTC RFC 3339 with nanoseconds (`2026-12-15T09:30:00.123456789Z`). Trailing
 /// zeros of the fraction are dropped, as Go does; times before 1970 are clamped to the epoch.
 pub(crate) fn rfc3339_nanos(time: SystemTime) -> String {

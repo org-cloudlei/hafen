@@ -1,10 +1,10 @@
-use std::future::Future as _;
 use std::time::{Duration, UNIX_EPOCH};
 
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::containers::fake::FakeRuntime;
 
 struct FakeEngine(SystemState);
 
@@ -36,26 +36,25 @@ fn running() -> SystemState {
     }
 }
 
-fn api(state: SystemState) -> Api<FakeEngine> {
-    Api::new(host(), FakeEngine(state))
+fn api(state: SystemState) -> Api<FakeEngine, FakeRuntime> {
+    Api::new(host(), FakeEngine(state), FakeRuntime::default())
 }
 
-fn body(response: ApiResponse) -> Bytes {
-    // `Full` is ready at once; no runtime needed.
-    let collected = response.into_body().collect();
-    let mut collected = std::pin::pin!(collected);
-    let waker = std::task::Waker::noop();
-    match collected
-        .as_mut()
-        .poll(&mut std::task::Context::from_waker(waker))
-    {
-        std::task::Poll::Ready(Ok(body)) => body.to_bytes(),
-        other => panic!("body not ready: {other:?}"),
-    }
+async fn handle(api: &Api<FakeEngine, FakeRuntime>, method: Method, path: &str) -> ApiResponse {
+    api.handle(ApiRequest::new(method, path)).await
 }
 
-fn json_body(response: ApiResponse) -> Value {
-    serde_json::from_slice(&body(response)).expect("JSON body")
+async fn body(response: ApiResponse) -> Bytes {
+    response
+        .into_body()
+        .collect()
+        .await
+        .expect("infallible")
+        .to_bytes()
+}
+
+async fn json_body(response: ApiResponse) -> Value {
+    serde_json::from_slice(&body(response).await).expect("JSON body")
 }
 
 fn header<'a>(response: &'a ApiResponse, name: &str) -> &'a str {
@@ -67,11 +66,11 @@ fn header<'a>(response: &'a ApiResponse, name: &str) -> &'a str {
         .expect("ASCII header")
 }
 
-#[test]
-fn ping_answers_ok_with_the_negotiation_headers() {
+#[tokio::test]
+async fn ping_answers_ok_with_the_negotiation_headers() {
     let api = api(running());
     for path in ["/_ping", "/v1.47/_ping", "/v1.51/_ping", "/v1.44/_ping"] {
-        let response = api.handle(&Method::GET, path);
+        let response = handle(&api, Method::GET, path).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         assert_eq!(header(&response, "api-version"), "1.51");
         assert_eq!(header(&response, "docker-experimental"), "false");
@@ -82,37 +81,37 @@ fn ping_answers_ok_with_the_negotiation_headers() {
             "no-cache, no-store, must-revalidate"
         );
         assert!(header(&response, "server").starts_with("Hafen/"));
-        assert_eq!(body(response), "OK");
+        assert_eq!(body(response).await, "OK");
     }
 }
 
-#[test]
-fn ping_head_has_headers_but_no_body() {
-    let response = api(running()).handle(&Method::HEAD, "/_ping");
+#[tokio::test]
+async fn ping_head_has_headers_but_no_body() {
+    let response = handle(&api(running()), Method::HEAD, "/_ping").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(header(&response, "api-version"), "1.51");
     assert_eq!(header(&response, "content-length"), "0");
-    assert!(body(response).is_empty());
+    assert!(body(response).await.is_empty());
 }
 
-#[test]
-fn rejects_a_too_new_version_in_docker_format() {
-    let response = api(running()).handle(&Method::GET, "/v1.99/version");
+#[tokio::test]
+async fn rejects_a_too_new_version_in_docker_format() {
+    let response = handle(&api(running()), Method::GET, "/v1.99/version").await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(header(&response, "content-type"), "application/json");
     // The negotiation header is there even on errors, so a client can retry with it.
     assert_eq!(header(&response, "api-version"), "1.51");
     assert_eq!(
-        json_body(response),
+        json_body(response).await,
         json!({"message": "client version 1.99 is too new. Maximum supported API version is 1.51"})
     );
 }
 
-#[test]
-fn rejects_a_too_old_version() {
-    let response = api(running()).handle(&Method::GET, "/v1.12/_ping");
+#[tokio::test]
+async fn rejects_a_too_old_version() {
+    let response = handle(&api(running()), Method::GET, "/v1.12/_ping").await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let message = json_body(response)["message"]
+    let message = json_body(response).await["message"]
         .as_str()
         .expect("message")
         .to_owned();
@@ -122,39 +121,43 @@ fn rejects_a_too_old_version() {
     );
 }
 
-#[test]
-fn unknown_endpoints_are_docker_style_404() {
+#[tokio::test]
+async fn unknown_endpoints_are_docker_style_404() {
     let api = api(running());
     for path in [
-        "/containers/json",
+        "/containers",
+        "/containers/json/",
         "/v1.47/images/json",
         "/v1/info",
         "/",
         "/_pingx",
     ] {
-        let response = api.handle(&Method::GET, path);
+        let response = handle(&api, Method::GET, path).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         assert_eq!(header(&response, "content-type"), "application/json");
-        assert_eq!(json_body(response), json!({"message": "page not found"}));
+        assert_eq!(
+            json_body(response).await,
+            json!({"message": "page not found"})
+        );
     }
 }
 
-#[test]
-fn wrong_methods_are_rejected() {
-    let response = api(running()).handle(&Method::POST, "/v1.47/info");
+#[tokio::test]
+async fn wrong_methods_are_rejected() {
+    let response = handle(&api(running()), Method::POST, "/v1.47/info").await;
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(header(&response, "allow"), "GET");
-    assert!(json_body(response)["message"].is_string());
+    assert!(json_body(response).await["message"].is_string());
 }
 
-#[test]
-fn version_has_the_moby_shape() {
-    let response = api(running()).handle(&Method::GET, "/v1.47/version");
+#[tokio::test]
+async fn version_has_the_moby_shape() {
+    let response = handle(&api(running()), Method::GET, "/v1.47/version").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(header(&response, "content-type"), "application/json");
     let version = hafen_core::VERSION;
     assert_eq!(
-        json_body(response),
+        json_body(response).await,
         json!({
             "Platform": {"Name": format!("Hafen {version}")},
             "Components": [{
@@ -186,8 +189,8 @@ fn version_has_the_moby_shape() {
     );
 }
 
-#[test]
-fn version_without_a_running_guest_has_no_kernel() {
+#[tokio::test]
+async fn version_without_a_running_guest_has_no_kernel() {
     let state = SystemState {
         vm_state: "disabled".to_owned(),
         ..SystemState::default()
@@ -196,8 +199,8 @@ fn version_without_a_running_guest_has_no_kernel() {
     assert_eq!(version.kernel_version, "");
 }
 
-#[test]
-fn info_has_the_moby_shape() {
+#[tokio::test]
+async fn info_has_the_moby_shape() {
     let now = UNIX_EPOCH + Duration::new(1_797_327_000, 250_000_000);
     let info = serde_json::to_value(api(running()).info(now)).expect("JSON");
     let version = hafen_core::VERSION;
@@ -286,16 +289,16 @@ fn info_has_the_moby_shape() {
     );
 }
 
-#[test]
-fn info_warns_when_the_vm_is_not_running() {
+#[tokio::test]
+async fn info_warns_when_the_vm_is_not_running() {
     let state = SystemState {
         vm_state: "failed".to_owned(),
         vm_error: Some("kernel /x/Image: not found".to_owned()),
         ..SystemState::default()
     };
-    let response = api(state).handle(&Method::GET, "/info");
+    let response = handle(&api(state), Method::GET, "/info").await;
     assert_eq!(response.status(), StatusCode::OK);
-    let info = json_body(response);
+    let info = json_body(response).await;
     assert_eq!(
         info["Warnings"],
         json!([

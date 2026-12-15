@@ -1,41 +1,53 @@
 //! Docker Engine API (Moby-compatible) over a Unix socket.
 //!
 //! `hafend` serves it next to its gRPC API, so the unchanged `docker` CLI and every Docker SDK
-//! can talk to Hafen (`DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock`). So far it answers the
-//! system endpoints: `/_ping`, `/version` and `/info`, with API version negotiation
-//! ([`version`]). Everything else is a Docker-style `404`.
+//! can talk to Hafen (`DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock`). It answers the system
+//! endpoints (`/_ping`, `/version`, `/info`, with API version negotiation, [`version`]) and the
+//! container lifecycle ([`containers`]: create, start, stop, kill, restart, wait, inspect, list,
+//! remove). Everything else is a Docker-style `404`.
 //!
-//! [`Api`] maps a request to a response without any I/O, so routing and JSON shapes are tested
-//! directly; [`server::serve`] runs it on a socket with hyper (HTTP/1.1, as the Docker clients
-//! speak it). The daemon's state comes in through the [`Engine`] trait.
+//! [`Api`] maps a request to a response; only the container operations reach out, through the
+//! [`ContainerRuntime`] trait, so routing and JSON shapes are tested with a fake runtime.
+//! [`server::serve`] runs it on a socket with hyper (HTTP/1.1, as the Docker clients speak it).
+//! The daemon's system state comes in through the [`Engine`] trait.
 
 // The `json!` literal of the full `/info` body in the tests nests deeply.
 #![cfg_attr(test, recursion_limit = "256")]
 
+pub mod body;
+pub mod containers;
+pub mod query;
 pub mod server;
 pub mod types;
 pub mod version;
 
+mod serde_util;
 mod time;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use hafen_core::host::Host;
-use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Response, StatusCode};
 use serde::Serialize;
+use serde_json::json;
 
+pub use crate::body::ApiBody;
+use crate::containers::config::CreateBody;
+pub use crate::containers::runtime::ContainerRuntime;
+use crate::containers::{Containers, WaitCondition};
+use crate::query::Query;
 use crate::types::{
     Commit, ComponentVersion, ErrorResponse, IndexInfo, Info, Platform, PluginsInfo,
     RegistryConfig, SwarmInfo, Version,
 };
 use crate::version::{MAX_VERSION, MIN_VERSION};
 
-/// Response type of the API: the whole body is known up front.
-pub type ApiResponse = Response<Full<Bytes>>;
+/// Response type of the API.
+pub type ApiResponse = Response<ApiBody>;
 
 /// Operating system the containers run on (the guest), as Docker names it.
 pub const OS_TYPE: &str = "linux";
@@ -76,22 +88,111 @@ pub trait Engine: Send + Sync + 'static {
     fn system(&self) -> SystemState;
 }
 
-/// The Docker Engine API of one daemon.
-#[derive(Debug)]
-pub struct Api<E> {
-    host: Host,
-    engine: E,
+/// One HTTP request, its body read completely.
+#[derive(Debug, Clone)]
+pub struct ApiRequest {
+    pub method: Method,
+    /// The path, without the query.
+    pub path: String,
+    /// The raw query string, without `?`.
+    pub query: Option<String>,
+    pub content_type: Option<String>,
+    pub body: Bytes,
 }
 
-impl<E: Engine> Api<E> {
+impl ApiRequest {
+    /// A request without a body; `target` may carry a query (`/containers/json?all=1`).
     #[must_use]
-    pub fn new(host: Host, engine: E) -> Self {
-        Self { host, engine }
+    pub fn new(method: Method, target: &str) -> Self {
+        let (path, query) = target
+            .split_once('?')
+            .map_or((target, None), |(path, query)| {
+                (path, Some(query.to_owned()))
+            });
+        Self {
+            method,
+            path: path.to_owned(),
+            query,
+            content_type: None,
+            body: Bytes::new(),
+        }
     }
 
-    /// Answers a request. Only the method and the path matter for the endpoints so far.
-    pub fn handle(&self, method: &Method, path: &str) -> ApiResponse {
-        let mut response = self.route(method, path);
+    /// The same request with a JSON body.
+    #[must_use]
+    pub fn json(mut self, body: &serde_json::Value) -> Self {
+        self.content_type = Some("application/json".to_owned());
+        self.body = Bytes::from(body.to_string());
+        self
+    }
+}
+
+/// The Docker Engine API of one daemon.
+#[derive(Debug)]
+pub struct Api<E, R> {
+    host: Host,
+    engine: E,
+    containers: Arc<Containers<R>>,
+}
+
+/// The endpoints, by path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Endpoint<'a> {
+    Ping,
+    Version,
+    Info,
+    ContainerCreate,
+    ContainerList,
+    Container(&'a str),
+    ContainerInspect(&'a str),
+    ContainerAction(&'a str, &'a str),
+}
+
+impl<'a> Endpoint<'a> {
+    fn parse(path: &'a str) -> Option<Self> {
+        let segments: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+        Some(match segments.as_slice() {
+            ["_ping"] => Self::Ping,
+            ["version"] => Self::Version,
+            ["info"] => Self::Info,
+            ["containers", "create"] => Self::ContainerCreate,
+            ["containers", "json"] => Self::ContainerList,
+            ["containers", id] if !id.is_empty() => Self::Container(id),
+            ["containers", id, "json"] if !id.is_empty() => Self::ContainerInspect(id),
+            [
+                "containers",
+                id,
+                action @ ("start" | "stop" | "restart" | "kill" | "wait"),
+            ] if !id.is_empty() => Self::ContainerAction(id, action),
+            _ => return None,
+        })
+    }
+
+    fn allowed(self) -> &'static [Method] {
+        match self {
+            Self::Ping => &[Method::GET, Method::HEAD],
+            Self::Version | Self::Info | Self::ContainerList | Self::ContainerInspect(_) => {
+                &[Method::GET]
+            }
+            Self::ContainerCreate | Self::ContainerAction(..) => &[Method::POST],
+            Self::Container(_) => &[Method::DELETE],
+        }
+    }
+}
+
+impl<E: Engine, R: ContainerRuntime> Api<E, R> {
+    #[must_use]
+    pub fn new(host: Host, engine: E, runtime: R) -> Self {
+        Self {
+            host,
+            engine,
+            containers: Containers::new(runtime),
+        }
+    }
+
+    /// Answers a request.
+    pub async fn handle(&self, request: ApiRequest) -> ApiResponse {
+        let mut response = self.route(&request).await;
         let headers = response.headers_mut();
         headers.insert("Api-Version", header_value(&MAX_VERSION.to_string()));
         headers.insert("Docker-Experimental", HeaderValue::from_static("false"));
@@ -103,22 +204,22 @@ impl<E: Engine> Api<E> {
         response
     }
 
-    fn route(&self, method: &Method, path: &str) -> ApiResponse {
-        let (requested, endpoint) = version::split_path(path);
+    async fn route(&self, request: &ApiRequest) -> ApiResponse {
+        let (requested, path) = version::split_path(&request.path);
         if let Some(requested) = requested
             && let Err(error) = version::check(requested)
         {
             return error_response(StatusCode::BAD_REQUEST, error.to_string());
         }
-        let allowed: &[Method] = match endpoint {
-            "/_ping" => &[Method::GET, Method::HEAD],
-            "/version" | "/info" => &[Method::GET],
-            _ => return error_response(StatusCode::NOT_FOUND, "page not found".to_owned()),
+        let Some(endpoint) = Endpoint::parse(path) else {
+            return error_response(StatusCode::NOT_FOUND, "page not found".to_owned());
         };
+        let method = &request.method;
+        let allowed = endpoint.allowed();
         if !allowed.contains(method) {
             let mut response = error_response(
                 StatusCode::METHOD_NOT_ALLOWED,
-                format!("method {method} not allowed for {endpoint}"),
+                format!("method {method} not allowed for {path}"),
             );
             let allow = allowed.iter().map(Method::as_str).collect::<Vec<_>>();
             response
@@ -126,11 +227,106 @@ impl<E: Engine> Api<E> {
                 .insert(header::ALLOW, header_value(&allow.join(", ")));
             return response;
         }
-        match endpoint {
-            "/_ping" => ping(method),
-            "/version" => json_response(&self.version()),
-            _ => json_response(&self.info(SystemTime::now())),
+        let query = Query::parse(request.query.as_deref());
+        let result = match endpoint {
+            Endpoint::Ping => return ping(method),
+            Endpoint::Version => return json_response(StatusCode::OK, &self.version()),
+            Endpoint::Info => return json_response(StatusCode::OK, &self.info(SystemTime::now())),
+            Endpoint::ContainerCreate => self.create_container(request, &query).await,
+            Endpoint::ContainerList => self
+                .containers
+                .list(&query)
+                .map(|list| json_response(StatusCode::OK, &list)),
+            Endpoint::ContainerInspect(id) => self
+                .containers
+                .inspect(id, query.bool("size"))
+                .map(|body| json_response(StatusCode::OK, &body)),
+            Endpoint::Container(id) => self
+                .containers
+                .remove(id, query.bool("force"))
+                .await
+                .map(|()| no_content()),
+            Endpoint::ContainerAction(id, action) => {
+                self.container_action(id, action, &query).await
+            }
+        };
+        result.unwrap_or_else(|error| container_error(&error))
+    }
+
+    async fn create_container(
+        &self,
+        request: &ApiRequest,
+        query: &Query,
+    ) -> Result<ApiResponse, containers::Error> {
+        let invalid = containers::Error::InvalidParameter;
+        if let Some(content_type) = &request.content_type
+            && !(request.body.is_empty() && content_type.is_empty())
+            && !is_json(content_type)
+        {
+            return Err(invalid(format!(
+                "unsupported Content-Type header ({content_type}): must be 'application/json'"
+            )));
         }
+        if request.body.is_empty() {
+            return Err(invalid(
+                "invalid JSON: got EOF while reading request body".to_owned(),
+            ));
+        }
+        let body: CreateBody = serde_json::from_slice(&request.body)
+            .map_err(|error| invalid(format!("invalid JSON: {error}")))?;
+        if let Some(platform) = query.get("platform").filter(|p| !p.is_empty())
+            && !platform.starts_with("linux")
+        {
+            return Err(invalid(format!(
+                "\"{platform}\": unsupported platform: Hafen runs linux/{GO_ARCH} containers"
+            )));
+        }
+        let (id, warnings) = self.containers.create(query.get("name"), body).await?;
+        Ok(json_response(
+            StatusCode::CREATED,
+            &json!({"Id": id, "Warnings": warnings}),
+        ))
+    }
+
+    async fn container_action(
+        &self,
+        id: &str,
+        action: &str,
+        query: &Query,
+    ) -> Result<ApiResponse, containers::Error> {
+        let timeout = || query.int("t").map_err(containers::Error::InvalidParameter);
+        let signal = query.get("signal").filter(|s| !s.is_empty());
+        match action {
+            "start" => self.containers.start(id).await?,
+            "stop" => self.containers.stop(id, timeout()?, signal).await?,
+            "restart" => self.containers.restart(id, timeout()?, signal).await?,
+            "kill" => self.containers.kill(id, signal).await?,
+            _ => {
+                let condition = WaitCondition::parse(query.get("condition"))?;
+                let wait = self.containers.wait(id, condition)?;
+                let (mut sender, body) = body::deferred();
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        result = wait => result,
+                        () = sender.closed() => return,
+                    };
+                    let mut response = json!({"StatusCode": result.status_code});
+                    if let Some(message) = result.error {
+                        response["Error"] = json!({"Message": message});
+                    }
+                    let mut bytes = response.to_string().into_bytes();
+                    bytes.push(b'\n');
+                    let _ = sender.send(Bytes::from(bytes));
+                });
+                let mut response = Response::new(body);
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                return Ok(response);
+            }
+        }
+        Ok(no_content())
     }
 
     /// The body of `GET /version`.
@@ -197,13 +393,13 @@ impl<E: Engine> Api<E> {
             }
             warnings.push(warning);
         }
+        let counts = self.containers.counts();
         Info {
             id: String::new(),
-            // No container runtime yet (Phase 1): nothing to count.
-            containers: 0,
-            containers_running: 0,
+            containers: counts.total,
+            containers_running: counts.running,
             containers_paused: 0,
-            containers_stopped: 0,
+            containers_stopped: counts.stopped,
             images: 0,
             driver: String::new(),
             driver_status: Vec::new(),
@@ -283,7 +479,7 @@ fn ping(method: &Method) -> ApiResponse {
     } else {
         Bytes::from_static(b"OK")
     };
-    let mut response = Response::new(Full::new(body));
+    let mut response = Response::new(body::full(body));
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -301,9 +497,17 @@ fn ping(method: &Method) -> ApiResponse {
     response
 }
 
-fn json_response(body: &impl Serialize) -> ApiResponse {
+/// Whether a `Content-Type` is JSON (`application/json`, parameters allowed).
+fn is_json(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+fn json_response(status: StatusCode, body: &impl Serialize) -> ApiResponse {
     match serde_json::to_vec(body) {
-        Ok(json) => json_bytes(StatusCode::OK, json),
+        Ok(json) => json_bytes(status, json),
         Err(error) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("cannot encode the response: {error}"),
@@ -311,8 +515,31 @@ fn json_response(body: &impl Serialize) -> ApiResponse {
     }
 }
 
+fn no_content() -> ApiResponse {
+    let mut response = Response::new(body::full(Bytes::new()));
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    response
+}
+
+/// A failed container operation as Moby answers it.
+fn container_error(error: &containers::Error) -> ApiResponse {
+    use containers::Error;
+    let status = match error {
+        Error::NotModified => {
+            let mut response = Response::new(body::full(Bytes::new()));
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            return response;
+        }
+        Error::NoSuchContainer(_) | Error::NoSuchImage(_) => StatusCode::NOT_FOUND,
+        Error::Conflict(_) => StatusCode::CONFLICT,
+        Error::InvalidParameter(_) => StatusCode::BAD_REQUEST,
+        Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    error_response(status, error.to_string())
+}
+
 /// A Docker-style error: `{"message": "..."}` with `status`.
-fn error_response(status: StatusCode, message: String) -> ApiResponse {
+pub(crate) fn error_response(status: StatusCode, message: String) -> ApiResponse {
     let body = serde_json::to_vec(&ErrorResponse { message })
         .unwrap_or_else(|_| br#"{"message":"internal error"}"#.to_vec());
     json_bytes(status, body)
@@ -321,7 +548,7 @@ fn error_response(status: StatusCode, message: String) -> ApiResponse {
 fn json_bytes(status: StatusCode, mut json: Vec<u8>) -> ApiResponse {
     // Moby's encoder ends every JSON body with a newline.
     json.push(b'\n');
-    let mut response = Response::new(Full::new(Bytes::from(json)));
+    let mut response = Response::new(body::full(json));
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONTENT_TYPE,

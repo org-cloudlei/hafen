@@ -3,6 +3,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use std::future::Future;
+
+use hafen_api_docker::containers::runtime::{
+    ContainerRuntime, CreateRequest, Exit, Image, RuntimeError,
+};
 use hafen_api_docker::{Api, Engine, SystemState, server};
 use hafen_core::host::Host;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -19,9 +24,53 @@ impl Engine for Disabled {
     }
 }
 
+fn unsupported() -> RuntimeError {
+    RuntimeError::Failed("no containers in this test".to_owned())
+}
+
+/// A runtime without images: every create ends in "No such image".
+struct NoImages;
+
+impl ContainerRuntime for NoImages {
+    fn image(&self, _: &str) -> impl Future<Output = Result<Option<Image>, RuntimeError>> + Send {
+        std::future::ready(Ok(None))
+    }
+    fn create(&self, _: CreateRequest) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+    fn start(&self, _: &str) -> impl Future<Output = Result<u32, RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+    fn kill(&self, _: &str, _: i32) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+    fn wait(&self, _: &str) -> impl Future<Output = Result<Exit, RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+    fn delete_task(&self, _: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+    fn remove(&self, _: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(Err(unsupported()))
+    }
+}
+
 async fn request(socket: &PathBuf, method: &str, path: &str) -> String {
+    request_with_body(socket, method, path, "").await
+}
+
+async fn request_with_body(socket: &PathBuf, method: &str, path: &str, body: &str) -> String {
     let mut stream = UnixStream::connect(socket).await.expect("connect");
-    let request = format!("{method} {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n");
+    let content_type = if body.is_empty() {
+        ""
+    } else {
+        "Content-Type: application/json\r\n"
+    };
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n{content_type}\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
     stream.write_all(request.as_bytes()).await.expect("write");
     let mut response = String::new();
     stream.read_to_string(&mut response).await.expect("read");
@@ -34,7 +83,7 @@ async fn serves_http_on_a_unix_socket_until_shutdown() {
     let socket = PathBuf::from(format!("/tmp/hafen-docker-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).expect("bind");
-    let api = Arc::new(Api::new(Host::detect(), Disabled));
+    let api = Arc::new(Api::new(Host::detect(), Disabled, NoImages));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(server::serve(listener, api, async {
         let _ = stopped.await;
@@ -63,6 +112,23 @@ async fn serves_http_on_a_unix_socket_until_shutdown() {
         too_new.contains("{\"message\":\"client version 9.0 is too new"),
         "{too_new}"
     );
+
+    // Request bodies reach the API.
+    let create = request_with_body(
+        &socket,
+        "POST",
+        "/v1.47/containers/create?name=web",
+        r#"{"Image": "alpine"}"#,
+    )
+    .await;
+    assert!(create.starts_with("HTTP/1.1 404 Not Found\r\n"), "{create}");
+    assert!(
+        create.contains("{\"message\":\"No such image: alpine:latest\"}"),
+        "{create}"
+    );
+    let list = request(&socket, "GET", "/v1.47/containers/json?all=1").await;
+    assert!(list.starts_with("HTTP/1.1 200 OK\r\n"), "{list}");
+    assert!(list.ends_with("\r\n\r\n[]\n"), "{list}");
 
     stop.send(()).expect("server alive");
     server.await.expect("server task");

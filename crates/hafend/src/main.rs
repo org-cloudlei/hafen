@@ -6,6 +6,7 @@
 //! in the guest is reached through [`containerd`].
 
 mod containerd;
+mod runtime;
 mod vm;
 
 use std::os::unix::fs::PermissionsExt as _;
@@ -420,6 +421,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
                 (config.cpus, config.memory_bytes())
             }),
         },
+        runtime::NotConnected,
     );
     let supervisor = vm_files.map(|files| spawn_vm(files, &args, vm_status, guest_link));
 
