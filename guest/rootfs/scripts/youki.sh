@@ -3,8 +3,8 @@
 #
 # Builds the official v0.8.0 source as upstream builds its static musl release (`just
 # youki-release`: `cargo build --release --bin youki` in the workspace, so the features are
-# the workspace's: seccomp, systemd, cgroup v1 and v2, the eBPF device filter), with one patch:
-# youki/sigpipe.patch. The C libraries the release links statically come from their release
+# the workspace's: seccomp, systemd, cgroup v1 and v2, the eBPF device filter), with two
+# patches in youki/. The C libraries the release links statically come from their release
 # tarballs, built for musl with musl-gcc into $BUILD/musl. Everything is pinned by SHA-256,
 # Rust crates by youki's Cargo.lock (--locked); nothing is installed outside $BUILD.
 
@@ -73,6 +73,7 @@ build_youki() {
     (
         cd "$src/youki-$YOUKI_VERSION"
         patch --quiet -p1 <"$ROOTFS/youki/sigpipe.patch"
+        patch --quiet -p1 <"$ROOTFS/youki/exec-seccomp.patch"
         # libseccomp-sys and libbpf-sys link the static libraries from $prefix; vergen reports
         # the pinned commit instead of looking for a .git directory.
         CARGO_HOME="$CACHE/cargo" CARGO_TARGET_DIR="$BUILD/youki-target" \
