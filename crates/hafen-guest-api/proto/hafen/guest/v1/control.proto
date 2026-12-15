@@ -88,6 +88,36 @@ message GetInfoResponse {
   // containerd, which hafen-init starts and restarts (ADR-005). Unset by a guest older than
   // #44.
   ServiceStatus containerd = 4;
+  // The writable file system on /var/lib (container data). Unset by a guest older than #113.
+  DataDiskStatus data_disk = 5;
+}
+
+// What is mounted on /var/lib: the data disk named by `hafen.data=`, or a tmpfs.
+message DataDiskStatus {
+  DataDiskState state = 1;
+  // The device from `hafen.data=` (e.g. "/dev/vdb"); empty without one.
+  string device = 2;
+  // Size, used and available space of the file system on /var/lib (statvfs), whichever it is.
+  uint64 size_bytes = 3;
+  uint64 used_bytes = 4;
+  uint64 available_bytes = 5;
+  // Why the disk could not be mounted (DATA_DISK_STATE_FAILED), or a problem growing it while
+  // it is mounted (the file system then keeps its old size); empty otherwise.
+  string error = 6;
+  // The disk passes discard through and is mounted with `discard`: freed blocks are returned
+  // to the host's sparse image file at once.
+  bool discard = 7;
+}
+
+enum DataDiskState {
+  DATA_DISK_STATE_UNSPECIFIED = 0;
+  // No `hafen.data=`: /var/lib is a tmpfs, container data is lost when the VM stops.
+  DATA_DISK_STATE_NONE = 1;
+  // The data disk is mounted on /var/lib.
+  DATA_DISK_STATE_MOUNTED = 2;
+  // The data disk could not be mounted (see `error`); /var/lib is a tmpfs instead. The guest
+  // never formats a disk.
+  DATA_DISK_STATE_FAILED = 3;
 }
 
 // A long-running guest service that hafen-init supervises.

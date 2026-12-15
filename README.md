@@ -80,7 +80,7 @@ cargo run -p hafen-cli -- doctor
 Run the daemon with its VM (the kernel build needs Docker):
 
 ```sh
-cargo xtask install-vm                          # build kernel and rootfs, install into ~/.hafen/vm
+cargo xtask install-vm                          # build kernel, rootfs, data disk template → ~/.hafen/vm
 cargo xtask sign && target/debug/hafend         # boots the VM; Ctrl-C shuts it down in order
 cargo run -p hafen-cli -- status                # in a second terminal: daemon and VM state
 DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker run --rm alpine echo hi
@@ -91,6 +91,9 @@ DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker run --rm alpine echo hi
 `hafend --kernel <Image> --rootfs <erofs>` boots other files, `--initramfs <cpio>` boots a test
 initramfs (`cargo xtask initramfs`, no Docker) instead of the root file system, and `--no-vm`
 serves only the API.
+Images live on a sparse data disk, `~/.hafen/vm/data.img` (64 GiB by default, `--data-size`),
+created from the installed template on the first start and never reformatted
+([docs](./docs/src/content/docs/reference/storage.md)).
 `hafend` shares `/Users` with the VM over virtiofs (mounted at `/Users`) and forwards file
 changes from the Mac as inotify events; `--share PATH[:ro]` shares other directories,
 `--no-share` none ([docs](./docs/src/content/docs/reference/file-sharing.md)).

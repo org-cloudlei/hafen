@@ -754,6 +754,7 @@ mod tests {
                         kernel_release: "6.18.0-test".to_owned(),
                         uptime_ms: 42,
                         containerd: None,
+                        data_disk: None,
                     }),
                     Some(request::Kind::Shutdown(_)) => {
                         self.respond(request.id, response::Kind::Shutdown(ShutdownResponse {}));

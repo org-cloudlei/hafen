@@ -109,7 +109,7 @@ pub(crate) fn qemu_test(args: &[String]) -> Result {
     let images = root().join("target/rootfs");
     let rootfs = images.join("rootfs.erofs");
     let selftest = images.join("selftest.erofs");
-    let data_template = images.join("selftest-data.ext4");
+    let data_template = images.join("data.ext4");
     for (path, how) in [
         (&kernel, "cargo xtask kernel"),
         (&rootfs, "cargo xtask rootfs"),

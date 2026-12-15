@@ -32,12 +32,15 @@ Commands:
   rootfs [--verify] [--jobs N]
                 Build the guest root file system in Docker → target/rootfs/rootfs.erofs
                 (hafen-init, containerd, youki on a read-only erofs image), plus the container
-                self-test disk selftest.erofs and an empty data disk selftest-data.ext4;
-                --verify as for kernel
-  install-vm [--no-build] [--kernel <path>] [--rootfs <path>] [--dir <path>]
+                empty data disk template data.ext4 and the container self-test disk
+                selftest.erofs; --verify as for kernel
+  install-vm [--no-build] [--kernel <path>] [--rootfs <path>] [--data <path>] [--dir <path>]
                 Build kernel and rootfs (as above) and install them atomically into ~/.hafen/vm,
-                where hafend boots them from; --no-build installs the existing target/kernel/Image
-                and target/rootfs/rootfs.erofs, --kernel/--rootfs install the given files instead
+                where hafend boots them from (Image, rootfs.erofs, and the data disk template
+                data.ext4; an existing data disk data.img is never touched); --no-build installs
+                the existing target/kernel/Image and target/rootfs/{rootfs.erofs,data.ext4},
+                --kernel/--rootfs/--data install the given files instead (the template defaults
+                to the data.ext4 next to a given rootfs)
   qemu-test [--kernel <path>] [--qemu <binary>]
                 Boot the guest under QEMU (HVF on a Mac, KVM on arm64 Linux, else TCG) and run
                 the container self-test (containerd + youki) without and with a data disk;

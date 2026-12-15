@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use hafen_guest_api::PROTOCOL_VERSION;
 use hafen_guest_api::v1::{
-    self, AddPortMappingsRequest, AddPortMappingsResponse, Error, ErrorCode, GetInfoResponse,
-    GuestMessage, Hello, HostMessage, IpFamily, ListPortMappingsResponse, MountSharesResponse,
-    NotifyFileChangesResponse, PingResponse, PortProtocol, ReadRootfsFilesRequest,
-    ReadRootfsFilesResponse, RemovePortMappingsRequest, RemovePortMappingsResponse, Response,
-    RootfsFile, ServiceStatus, ShutdownResponse, guest_message, host_message, request, response,
+    self, AddPortMappingsRequest, AddPortMappingsResponse, DataDiskStatus, Error, ErrorCode,
+    GetInfoResponse, GuestMessage, Hello, HostMessage, IpFamily, ListPortMappingsResponse,
+    MountSharesResponse, NotifyFileChangesResponse, PingResponse, PortProtocol,
+    ReadRootfsFilesRequest, ReadRootfsFilesResponse, RemovePortMappingsRequest,
+    RemovePortMappingsResponse, Response, RootfsFile, ServiceStatus, ShutdownResponse,
+    guest_message, host_message, request, response,
 };
 
 use crate::ports::{self, Family, Firewall, PortError, PortForwarding, Protocol, Selector};
@@ -32,6 +33,8 @@ pub struct GuestInfo {
     pub uptime: Duration,
     /// containerd's supervision state.
     pub containerd: ServiceStatus,
+    /// What is mounted on `/var/lib`, and its usage.
+    pub data_disk: DataDiskStatus,
 }
 
 /// Result of handling one message from the host.
@@ -82,6 +85,7 @@ pub fn handle(
                     kernel_release: info.kernel_release,
                     uptime_ms,
                     containerd: Some(info.containerd),
+                    data_disk: Some(info.data_disk),
                 }),
                 None,
             )
@@ -296,8 +300,8 @@ pub fn parse_proc_uptime(content: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use hafen_guest_api::v1::{
-        GetInfoRequest, ListPortMappingsRequest, PingRequest, PortMappingKey, Request,
-        ServiceState, ShutdownAction, ShutdownRequest,
+        DataDiskState, GetInfoRequest, ListPortMappingsRequest, PingRequest, PortMappingKey,
+        Request, ServiceState, ShutdownAction, ShutdownRequest,
     };
 
     use super::*;
@@ -392,6 +396,19 @@ mod tests {
                 restarts: 1,
                 last_exit: "killed by SIGKILL".into(),
             },
+            data_disk: data_disk(),
+        }
+    }
+
+    fn data_disk() -> DataDiskStatus {
+        DataDiskStatus {
+            state: DataDiskState::Mounted.into(),
+            device: "/dev/vdb".into(),
+            size_bytes: 64 << 30,
+            used_bytes: 1 << 30,
+            available_bytes: 60 << 30,
+            error: String::new(),
+            discard: true,
         }
     }
 
@@ -438,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn get_info_reports_kernel_uptime_and_containerd() {
+    fn get_info_reports_kernel_uptime_containerd_and_the_data_disk() {
         let handled = handle(
             request(1, Some(request::Kind::GetInfo(GetInfoRequest {}))),
             info,
@@ -459,6 +476,7 @@ mod tests {
                     restarts: 1,
                     last_exit: "killed by SIGKILL".into(),
                 }),
+                data_disk: Some(data_disk()),
             })
         );
     }

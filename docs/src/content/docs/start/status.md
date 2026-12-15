@@ -24,6 +24,8 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
   are kept in Docker's `json-file` format under `~/.hafen/containers`.
 - [File sharing](../../reference/file-sharing/): `hafend` shares `/Users` with its VM over
   virtiofs and forwards file changes from the Mac as inotify events.
+- [Storage](../../reference/storage/): images and containerd's data live on a sparse data disk
+  that survives restarts and gives space back to the Mac when images are deleted.
 - Underneath: a minimal guest kernel and root file system that `hafend` boots in a
   Virtualization.framework VM. Inside it, the init process starts containerd with youki as the
   container runtime; so far only a development self-test runs containers there.

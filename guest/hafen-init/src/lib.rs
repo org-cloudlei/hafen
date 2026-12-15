@@ -8,12 +8,16 @@
 //!
 //! The platform-independent logic ([`boot`], [`cgroups`], [`control`], [`dhcp`], [`mounts`],
 //! [`network`], [`nftables`], [`ports`], [`relay`], [`rootfs`] (its planning), [`service`],
-//! [`shares`], [`shutdown`]) is tested on the host; the Linux runtime (`pid1`, `netlink`,
-//! `stdio`, `supervisor`, `uplink`) only builds for the guest (`cargo xtask guest`).
+//! [`shares`], [`shutdown`], [`datadisk`]) is tested on the host; the Linux runtime (`pid1`,
+//! `data`, `netlink`, `stdio`, `supervisor`, `uplink`) only builds for the guest
+//! (`cargo xtask guest`).
 
 pub mod boot;
 pub mod cgroups;
 pub mod control;
+#[cfg(target_os = "linux")]
+pub mod data;
+pub mod datadisk;
 pub mod dhcp;
 pub mod mounts;
 #[cfg(target_os = "linux")]

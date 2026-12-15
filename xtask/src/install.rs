@@ -1,5 +1,7 @@
 //! `cargo xtask install-vm`: builds the guest kernel and root file system and installs them where
-//! `hafend` boots them from (`~/.hafen/vm/{Image,rootfs.erofs}`, see `hafen_core::paths`).
+//! `hafend` boots them from (`~/.hafen/vm/{Image,rootfs.erofs}`, see `hafen_core::paths`), plus
+//! the empty data disk template `data.ext4` that `hafend` clones into `data.img` on its first
+//! start. `data.img` itself, the user's images and containers, is never touched.
 //!
 //! Every file is copied to a temporary file in the target directory, synced and then renamed over
 //! the old one, so `hafend` never sees a half-written image. A VM that is running keeps the old
@@ -17,11 +19,15 @@ use crate::{Result, kernel, root, rootfs};
 const KERNEL: &str = "target/kernel/Image";
 /// Where `cargo xtask rootfs` puts the root file system, relative to the workspace root.
 const ROOTFS: &str = "target/rootfs/rootfs.erofs";
+/// The data disk template `cargo xtask rootfs` writes next to the root file system.
+const DATA_TEMPLATE: &str = "data.ext4";
 
 /// Magic of an arm64 Linux `Image` at offset 0x38 (`Documentation/arch/arm64/booting.rst`).
 const ARM64_MAGIC: (usize, &[u8]) = (0x38, b"ARM\x64");
 /// Magic of an erofs super block at offset 1024 (`EROFS_SUPER_MAGIC_V1`, little-endian).
 const EROFS_MAGIC: (usize, &[u8]) = (1024, &0xE0F5_E1E2_u32.to_le_bytes());
+/// Magic of an ext2/3/4 super block (`s_magic` at 1024 + 0x38, little-endian).
+const EXT4_MAGIC: (usize, &[u8]) = (1024 + 0x38, &0xEF53_u16.to_le_bytes());
 
 /// Parsed options of `cargo xtask install-vm`.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -32,6 +38,8 @@ struct Options {
     kernel: Option<PathBuf>,
     /// Install this root file system instead of building one.
     rootfs: Option<PathBuf>,
+    /// Install this data disk template instead of the one next to the root file system.
+    data: Option<PathBuf>,
     /// Target directory instead of `~/.hafen/vm`.
     dir: Option<PathBuf>,
 }
@@ -50,6 +58,7 @@ impl Options {
                 "--no-build" => options.no_build = true,
                 "--kernel" => options.kernel = Some(value("--kernel")?),
                 "--rootfs" => options.rootfs = Some(value("--rootfs")?),
+                "--data" => options.data = Some(value("--data")?),
                 "--dir" => options.dir = Some(value("--dir")?),
                 other => {
                     return Err(format!("unknown option `{other}` (see `cargo xtask help`)"));
@@ -84,6 +93,9 @@ pub(crate) fn install_vm(args: &[String]) -> Result {
     };
     let kernel = build(options.kernel, kernel::kernel, KERNEL)?;
     let rootfs = build(options.rootfs, rootfs::rootfs, ROOTFS)?;
+    let data = options
+        .data
+        .unwrap_or_else(|| rootfs.with_file_name(DATA_TEMPLATE));
     let files = [
         Install {
             source: kernel,
@@ -96,6 +108,13 @@ pub(crate) fn install_vm(args: &[String]) -> Result {
             name: "rootfs.erofs",
             magic: EROFS_MAGIC,
             what: "an erofs image",
+        },
+        // Only the template: hafend clones it once into `data.img` and never replaces that.
+        Install {
+            source: data,
+            name: DATA_TEMPLATE,
+            magic: EXT4_MAGIC,
+            what: "an ext4 image",
         },
     ];
     // Check everything before touching the target directory.
@@ -239,6 +258,7 @@ mod tests {
         assert!(options.no_build);
         assert_eq!(options.kernel, Some(PathBuf::from("/k/Image")));
         assert_eq!(options.rootfs, None);
+        assert_eq!(options.data, None);
         assert_eq!(options.dir, Some(PathBuf::from("/vm")));
         assert!(Options::parse(&args(&["--rootfs"])).is_err());
         assert!(Options::parse(&args(&["--verify"])).is_err());
@@ -259,6 +279,12 @@ mod tests {
         fs::write(&path, &erofs).expect("write");
         assert!(check_magic(&path, EROFS_MAGIC).is_ok());
         assert!(check_magic(&path, ARM64_MAGIC).is_err());
+        assert!(check_magic(&path, EXT4_MAGIC).is_err());
+
+        let mut ext4 = vec![0; 2048];
+        ext4[1080..1082].copy_from_slice(&[0x53, 0xef]);
+        fs::write(&path, &ext4).expect("write");
+        assert!(check_magic(&path, EXT4_MAGIC).is_ok());
         let _ = fs::remove_dir_all(dir);
     }
 

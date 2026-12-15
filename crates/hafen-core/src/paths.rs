@@ -78,6 +78,20 @@ pub fn mac_address_path() -> Option<PathBuf> {
     vm_dir().map(|d| d.join("mac-address"))
 }
 
+/// Default data disk: `~/.hafen/vm/data.img`, the guest's `/var/lib` (images, containers).
+/// `hafend` creates it from [`data_template_path`] on its first start and never replaces it.
+#[must_use]
+pub fn data_disk_path() -> Option<PathBuf> {
+    vm_dir().map(|d| d.join("data.img"))
+}
+
+/// Default empty data disk template (sparse ext4, built by `cargo xtask rootfs`, installed by
+/// `cargo xtask install-vm`): `~/.hafen/vm/data.ext4`.
+#[must_use]
+pub fn data_template_path() -> Option<PathBuf> {
+    vm_dir().map(|d| d.join("data.ext4"))
+}
+
 /// Default guest console log: `~/.hafen/vm/console.log`.
 #[must_use]
 pub fn console_log_path() -> Option<PathBuf> {
@@ -99,6 +113,8 @@ mod tests {
             rootfs_path(),
             console_log_path(),
             mac_address_path(),
+            data_disk_path(),
+            data_template_path(),
         ] {
             assert_eq!(path.expect("home is known").parent(), Some(dir.as_path()));
         }

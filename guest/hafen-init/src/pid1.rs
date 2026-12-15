@@ -64,9 +64,7 @@ use hafen_guest_api::v1::ServiceStatus;
 
 use crate::boot::BootOptions;
 use crate::control::{self, GuestInfo, INIT_VERSION, parse_proc_uptime};
-use crate::mounts::{
-    DATA_MOUNT_POINT, DATA_TMPFS, DEV_SYMLINKS, DataMount, MOUNTS, Mount, data_mount, unmount_order,
-};
+use crate::mounts::{DATA_MOUNT_POINT, DEV_SYMLINKS, MOUNTS, Mount, unmount_order};
 use crate::netlink::NftFirewall;
 use crate::ports::PortForwarding;
 use crate::relay::Relays;
@@ -136,7 +134,7 @@ fn run() -> Result<PowerAction> {
     }
     mount_all()?;
     let boot = boot_options();
-    mount_data(boot.data_disk.as_deref());
+    crate::data::mount(boot.data_disk.as_deref());
     supervisor::prepare_system_cgroup();
     crate::uplink::start();
     let listener = listen_vsock(CONTROL_PORT)
@@ -198,40 +196,6 @@ fn boot_options() -> BootOptions {
         warn!("{problem}");
     }
     options
-}
-
-/// Mounts the data file system on `/var/lib`: the data disk, or a tmpfs if there is none or it
-/// cannot be mounted (not formatted, wrong file system), so containers still run.
-fn mount_data(disk: Option<&str>) {
-    let mount_one = |spec: &DataMount<'_>| {
-        fs::create_dir_all(DATA_MOUNT_POINT)
-            .with_context(|| format!("cannot create {DATA_MOUNT_POINT}"))?;
-        mount(
-            Some(spec.source),
-            DATA_MOUNT_POINT,
-            Some(spec.fstype),
-            MsFlags::empty(),
-            spec.data,
-        )
-        .with_context(|| {
-            format!(
-                "cannot mount {} ({}) on {DATA_MOUNT_POINT}",
-                spec.source, spec.fstype
-            )
-        })
-    };
-    let spec = data_mount(disk);
-    match mount_one(&spec) {
-        Ok(()) if disk.is_some() => info!(device = spec.source, "data disk mounted on /var/lib"),
-        Ok(()) => info!("no data disk: container data lives in memory (tmpfs on /var/lib)"),
-        Err(error) if disk.is_some() => {
-            error!("{error:#}; container data lives in memory instead");
-            if let Err(error) = mount_one(&DATA_TMPFS) {
-                error!("{error:#}");
-            }
-        }
-        Err(error) => error!("{error:#}"),
-    }
 }
 
 fn block_signals() -> nix::Result<SignalFd> {
@@ -661,6 +625,7 @@ fn guest_info(containerd: ServiceStatus) -> GuestInfo {
         kernel_release,
         uptime,
         containerd,
+        data_disk: crate::data::status(),
     }
 }
 

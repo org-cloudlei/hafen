@@ -18,7 +18,9 @@
 #   boot_ms         VM boot time as logged by hafend (create + start until hafen-init answers)
 #
 # The VM boots from ~/.hafen/vm/{Image,rootfs.erofs} (`cargo xtask install-vm`) unless
-# HAFEN_KERNEL / HAFEN_ROOTFS point elsewhere. The guest console goes to a temporary file.
+# HAFEN_KERNEL / HAFEN_ROOTFS point elsewhere. The guest console goes to a temporary file, and
+# the data disk is a fresh clone (64 GiB, sparse) of ~/.hafen/vm/data.ext4 (or
+# HAFEN_DATA_TEMPLATE) in the same temporary directory, never the user's data.img.
 # hafend sets MallocSpaceEfficient=1 itself (crates/hafend/src/main.rs); run with
 # MallocSpaceEfficient=0 to measure without it. MallocNanoZone is removed from the environment so
 # a value inherited from a terminal or IDE does not change the result.
@@ -45,7 +47,7 @@ hafen=target/debug/hafen
 work=$(mktemp -d /tmp/hafen-idle.XXXXXX) # short: socket paths are limited to 104 bytes
 socket=$work/hafend.sock
 args=(--socket "$socket" --docker-socket "$work/docker.sock" --containers-dir "$work/containers" "${no_vm[@]}")
-[[ ${#no_vm[@]} -eq 0 ]] && args+=(--console-log "$work/console.log")
+[[ ${#no_vm[@]} -eq 0 ]] && args+=(--console-log "$work/console.log" --data-disk "$work/data.img")
 HAFEN_LOG=${HAFEN_LOG:-info} env -u MallocNanoZone "$hafend" "${args[@]}" >"$work/hafend.log" 2>&1 &
 pid=$!
 cleanup() {
