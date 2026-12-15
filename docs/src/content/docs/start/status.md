@@ -34,6 +34,9 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
   Virtualization.framework VM. Inside it, the init process starts containerd with youki as the
   container runtime; so far only a development self-test runs containers there.
 
+- A [Moby compatibility dashboard](../../compatibility/moby/): Docker's own integration tests
+  against Hafen, per API area.
+
 ## Not available yet
 
 - An installer or Homebrew cask.

@@ -1,0 +1,37 @@
+---
+title: Moby compatibility
+description: How much of Moby's own integration test suite passes against Hafen, per API area.
+---
+
+import MobyDashboard from '../../../components/MobyDashboard.astro';
+
+Hafen serves the Docker Engine API, so Docker's own integration tests are the yardstick for
+compatibility. This page shows the latest run of a curated part of
+[Moby](https://github.com/moby/moby)'s `integration/` and `integration-cli/` suites against
+Hafen, per API area, and how the pass rate develops. PLAN.md sets the targets: over 90 % for
+Phase 2 and over 98 % for v1.0.
+
+<MobyDashboard />
+
+## How the numbers come about
+
+- **Suite:** a pinned Moby release, built with the Go version of that release. The curated list
+  ([`tests/moby/suite.txt`](https://github.com/org-cloudlei/hafen/blob/main/tests/moby/suite.txt))
+  names the packages and suites, and every exclusion with its reason; nothing else is filtered.
+- **Setup:** the tests talk to Hafen as a remote engine (`DOCKER_REMOTE_DAEMON=1`), so Moby skips
+  the tests that need a daemon on the test machine. The images the suite expects (`busybox`,
+  `debian:bookworm-slim`, `hello-world`) are loaded with `docker load` before the run.
+- **Where:** Hafen's VM needs an Apple Silicon Mac, which hosted CI runners cannot provide. A
+  maintainer runs the suite on a Mac with `hafend` running and commits the results; the nightly
+  CI job checks the harness and this page against the committed results.
+- **Statuses:** *pass* and *fail* are Go test results; *skipped* tests were skipped by Moby
+  itself; *blocked* tests could not start because an endpoint the suite's setup needs is
+  missing.
+
+To run it yourself, see
+[`tests/moby/README.md`](https://github.com/org-cloudlei/hafen/blob/main/tests/moby/README.md):
+
+```sh
+cargo xtask sign && target/debug/hafend &   # the engine under test
+cargo xtask moby run                        # results in target/moby/runs/<date>/
+```

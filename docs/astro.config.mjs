@@ -40,6 +40,10 @@ export default defineConfig({
           ],
         },
         {
+          label: 'Compatibility',
+          items: [{ label: 'Moby test suite', slug: 'compatibility/moby' }],
+        },
+        {
           label: 'Benchmarks',
           items: [{ label: 'Methodology', slug: 'benchmarks/methodology' }],
         },

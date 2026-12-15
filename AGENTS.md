@@ -34,6 +34,8 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | Measure hafend's idle memory and CPU | `cargo xtask sign --release && bench/idle-memory.sh` (VM running, 60 s idle; results in `bench/memory.md`) |
 | Query the daemon and VM state | `cargo run -p hafen-cli -- status` |
 | Use the `docker` CLI against `hafend` | `DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock docker version` (`docker info` too; never change the user's docker contexts for this) |
+| Run Moby's integration tests against `hafend` | `cargo xtask moby run` (pinned Moby release, curated list `tests/moby/suite.txt`; on the Mac the Linux test binaries run in a container of a second engine such as OrbStack; `--area`, `--filter`, `--docker-host`; `--publish` updates the dashboard data in `docs/src/data/moby/`; see `tests/moby/README.md`) |
+| Check the curated Moby test list (no engine needed) | `cargo xtask moby list` |
 | Benchmark installed engines | `cargo run -p hafen-cli -- bench` (methodology: `bench/methodology.md`) |
 | Compare two benchmark runs (regression gate, ADR-010) | `cargo run -p hafen-cli -- bench compare --base <FILE>… --head <FILE>…` |
 | Run the regression gate on two checkouts | `bench/gate.sh <base> <head> <out-dir>` (alternating `bench-vm` rounds, then `bench compare`) |
@@ -80,8 +82,9 @@ Status: **Phase 0 (Foundation).** Most crates are scaffolds.
 | `xtask/` | Build automation, deliberately dependency-free | done |
 | `rfcs/` | RFC process and template | done |
 | `bench/` | Benchmark methodology, sources, reference hardware, VM boot results (`vm.md`), idle memory (`memory.md`, `idle-memory.sh`), network throughput results (`network.md`), virtiofs results (`fs.md`), regression gate script (`gate.sh`) | started |
-| `docs/` | User docs: Astro Starlight site (npm, lockfile committed); built by the `Docs · build` CI job, deployed to GitHub Pages by `.github/workflows/docs.yml` | started |
-| `tests/`, `design/` | E2E, design | empty |
+| `docs/` | User docs: Astro Starlight site (npm, lockfile committed); built by the `Docs · build` CI job, deployed to GitHub Pages by `.github/workflows/docs.yml`; the Moby compatibility dashboard (`compatibility/moby.mdx`) renders the committed results in `src/data/moby/` at build time | started |
+| `tests/moby` | Moby integration suite: curated list (`suite.txt`), `moby-proxy` (Go, stdlib only: loopback TCP → engine, stubs for missing setup endpoints); the harness is `xtask/src/moby/`; nightly check in `.github/workflows/moby.yml` | works (runs against Docker; first Hafen run pending) |
+| `design/` | Design | empty |
 
 Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them starts**.
 
@@ -159,6 +162,7 @@ Crates for v1.x (e.g. `hafen-machine`) are **only created once work on them star
 - Unix socket paths on macOS are limited to 104 bytes; `hafend` refuses longer paths.
 - `hafend` binds two sockets: gRPC (`--socket`, `HAFEN_SOCKET`) and the Docker API (`--docker-socket`, `HAFEN_DOCKER_SOCKET`). Tests and scripts that start their own `hafend` must set both (and `--containers-dir`), or they collide with a running daemon on `~/.hafen/run/docker.sock`.
 - Raise `hafen_api_docker::version::MAX_VERSION` only together with the JSON changes of that Moby API version; clients send the negotiated version on every request and expect its shapes.
+- Moby integration suite (`cargo xtask moby`): the pinned Moby release (`xtask/src/moby/mod.rs`) is the last one with API 1.51 = `MAX_VERSION`; raise them together. Moby's test packages only compile for Linux, so on the Mac they run in a container of a second engine (the `docker` CLI's default, never `DOCKER_HOST`), which reaches `hafend` through `moby-proxy` at `host.docker.internal`. Moby's own CI runs integration-cli with docker CLI 18.06 (API 1.38, below Hafen's minimum), the harness uses CLI 28.5.2; tests that assert old CLI texts are excluded in `suite.txt`. The suite removes what its tests create, and its prune tests remove unused images, volumes and networks: never point it at an engine with data you care about. Real runs only happen on the Mac; commit `docs/src/data/moby/latest.json` + `history.jsonl` from `--publish`.
 - The regression gate workflows (`bench.yml`, `bench-trend.yml`) need a self-hosted Apple Silicon runner and stay skipped until the repository variable `HAFEN_BENCH_RUNNER` names its label; they are not part of `CI ok`. Never let them run fork pull requests.
 - `hafend` logs to stdout. A VM that cannot boot (missing kernel, unsigned binary) does not stop the daemon: `hafen status` shows `failed` with the reason. Use `--no-vm` for tests that only need the API.
 - `hafend` reaches containerd's own gRPC API through vsock port `CONTAINERD_PORT` (1025), which `hafen-init` relays byte for byte to `/run/containerd/containerd.sock`. Use the shared `Containerd` handle (`hafen-containerd`), never a second connection; it reconnects by itself after the VM restarts. Wrap only idempotent calls in `Containerd::retry`. Everything Docker-facing lives in containerd namespace `moby` (`hafen_containerd::NAMESPACE`). When the guest's containerd is updated (`guest/rootfs/rootfs.env`), update `crates/hafen-containerd/proto` to the same tag.

@@ -1,0 +1,137 @@
+# Curated Moby integration tests for `cargo xtask moby` (Moby v28.5.2, see tests/moby/README.md).
+#
+#   package <path> <area> [suites]     a Go test package; tests no `area` rule matches get <area>;
+#                                      `suites`: top-level tests are suites, their methods are the
+#                                      units (integration-cli)
+#   area    <path> <prefix> <area>     tests whose name starts with <prefix> (longest wins)
+#   run     <path> <test>              only these top-level tests (or suites); default: all
+#   skip    <path> <pattern> <reason>  leave out a test (`Name`, `Suite/Name`, or a `Prefix*`)
+#
+# Areas: containers, exec, images, networks, volumes, system. `cargo xtask moby list` prints the
+# selection and fails on entries that match no test (CI runs it nightly).
+#
+# Moby skips many tests by itself because the engine is remote (DOCKER_REMOTE_DAEMON=1): tests
+# that start their own daemon, read its files or its network namespace. Those count as `skip`, not
+# as failures. Entries below exclude what is out of Hafen's scope or cannot work with this setup;
+# every exclusion shows up on the dashboard with its reason.
+
+# --- integration/: API-level tests (Go client) -------------------------------------------------
+
+package integration/container containers
+area    integration/container TestExec               exec
+area    integration/container TestFailedExecExitCode exec
+skip    integration/container TestCheckpoint*        checkpoint/restore (CRIU) is not in Hafen's scope
+skip    integration/container TestRunWithAlternativeContainerdShim  needs a custom shim binary on the engine's host
+skip    integration/container TestAttachDisconnectLeak  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
+skip    integration/container TestCDISpecDirsAreInSystemInfo  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
+
+package integration/image images
+skip    integration/image TestAPIImagesListSizeShared  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
+skip    integration/image TestRemoveImageGarbageCollector  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
+
+package integration/system system
+skip    integration/system TestPingSwarmHeader       Swarm is not in Hafen's scope
+skip    integration/system TestLoginFailsWithBadCredentials  contacts Docker Hub with test credentials
+skip    integration/system TestDiskUsage  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
+skip    integration/system TestCgroupDriverSystemdMemoryLimit  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
+
+package integration/volume volumes
+skip    integration/volume TestVolumesRemoveSwarmEnabled  Swarm is not in Hafen's scope
+skip    integration/volume TestVolumesInspect  needs the engine on the test machine: changes the volume directory under /var/lib/docker
+
+package integration/network networks
+skip    integration/network TestService*            Swarm services are not in Hafen's scope
+skip    integration/network TestForbidDuplicateNetworkNames  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
+skip    integration/network TestMixL3IPVlanAndBridge  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
+skip    integration/network TestCustomIfname*  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
+skip    integration/network TestExtDNSInIPv6OnlyNw  needs the engine on the test machine: serves DNS on its 127.0.0.1:53
+skip    integration/network TestHostGatewayFromDocker0  needs the engine on the test machine: creates network namespaces on it
+
+# --- integration-cli/: tests through the docker CLI and raw API calls --------------------------
+
+package integration-cli containers suites
+run     integration-cli TestDockerAPISuite
+run     integration-cli TestDockerCLIAttachSuite
+run     integration-cli TestDockerCLICommitSuite
+run     integration-cli TestDockerCLICpSuite
+run     integration-cli TestDockerCLICreateSuite
+run     integration-cli TestDockerCLIEventSuite
+run     integration-cli TestDockerCLIExecSuite
+run     integration-cli TestDockerCLIHealthSuite
+run     integration-cli TestDockerCLIHistorySuite
+run     integration-cli TestDockerCLIImagesSuite
+run     integration-cli TestDockerCLIImportSuite
+run     integration-cli TestDockerCLIInfoSuite
+run     integration-cli TestDockerCLIInspectSuite
+run     integration-cli TestDockerCLILinksSuite
+run     integration-cli TestDockerCLILogsSuite
+run     integration-cli TestDockerCLINetmodeSuite
+run     integration-cli TestDockerCLINetworkSuite
+run     integration-cli TestDockerCLIPortSuite
+run     integration-cli TestDockerCLIPruneSuite
+run     integration-cli TestDockerCLIPsSuite
+run     integration-cli TestDockerCLIPullSuite
+run     integration-cli TestDockerCLIRestartSuite
+run     integration-cli TestDockerCLIRmiSuite
+run     integration-cli TestDockerCLIRunSuite
+run     integration-cli TestDockerCLISaveLoadSuite
+run     integration-cli TestDockerCLIStartSuite
+run     integration-cli TestDockerCLIStatsSuite
+run     integration-cli TestDockerCLITopSuite
+run     integration-cli TestDockerCLIUpdateSuite
+run     integration-cli TestDockerCLIVolumeSuite
+# Not run: Build (BuildKit integration has not started; it gets its own area), Swarm, Plugin,
+# PluginLogDriver, ExternalVolume and DockerNetwork (plugins), Daemon (starts its own daemons),
+# Registry*, Push, Login, Search, HubPull (need a local registry or Docker Hub accounts), SNI,
+# Proxy, Benchmark.
+
+area    integration-cli TestDockerAPISuite/TestExec                exec
+area    integration-cli TestDockerAPISuite/TestAPIImages           images
+area    integration-cli TestDockerAPISuite/TestInspectAPIImage     images
+area    integration-cli TestDockerAPISuite/TestAPINetwork          networks
+area    integration-cli TestDockerAPISuite/TestAPICreateDeletePredefinedNetworks  networks
+area    integration-cli TestDockerAPISuite/TestAPIClientVersion    system
+area    integration-cli TestDockerAPISuite/TestAPIError            system
+area    integration-cli TestDockerAPISuite/TestAPIGetEnabledCORS   system
+area    integration-cli TestDockerAPISuite/TestAPIOptionsRoute     system
+area    integration-cli TestDockerCLIExecSuite                     exec
+area    integration-cli TestDockerCLICommitSuite                   images
+area    integration-cli TestDockerCLIHistorySuite                  images
+area    integration-cli TestDockerCLIImagesSuite                   images
+area    integration-cli TestDockerCLIImportSuite                   images
+area    integration-cli TestDockerCLIPullSuite                     images
+area    integration-cli TestDockerCLIRmiSuite                      images
+area    integration-cli TestDockerCLISaveLoadSuite                 images
+area    integration-cli TestDockerCLILinksSuite                    networks
+area    integration-cli TestDockerCLINetmodeSuite                  networks
+area    integration-cli TestDockerCLINetworkSuite                  networks
+area    integration-cli TestDockerCLIPortSuite                     networks
+area    integration-cli TestDockerCLIVolumeSuite                   volumes
+area    integration-cli TestDockerCLIEventSuite                    system
+area    integration-cli TestDockerCLIInfoSuite                     system
+area    integration-cli TestDockerCLIPruneSuite                    system
+
+skip    integration-cli TestDockerAPISuite/TestBuild*              image builds: BuildKit integration has not started
+skip    integration-cli TestDockerAPISuite/TestContainerAPITopWindows  Windows containers
+skip    integration-cli TestDockerAPISuite/TestAPIImagesSearchJSONContentType  contacts Docker Hub search
+skip    integration-cli TestDockerCLIRunSuite/TestRunCreateVolumeWithSymlink  needs the engine on the test machine: reads the volume directory under /var/lib/docker
+skip    integration-cli TestDockerCLICommitSuite/TestCommitAfterContainerIsDone  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLICommitSuite/TestCommitWithoutPause  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIInspectSuite/TestInspectContainerFilterInt  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIInspectSuite/TestInspectStopWhenNotFound  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIInspectSuite/TestInspectTemplateError  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIInspectSuite/TestInspectTypeFlagWithInvalidValue  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLINetworkSuite/TestDockerInspectMultipleNetworksIncludingNonexistent  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLINetworkSuite/TestUserDefinedNetworkConnectDisconnectAlias  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIRunSuite/TestRunAttachWithDetach  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIRunSuite/TestRunDNSOptions  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIRunSuite/TestRunStdinPipe  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIRunSuite/TestRunWithNetAliasOnDefaultNetworks  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIRunSuite/TestRunWithOomScoreAdjInvalidRange  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIVolumeSuite/TestVolumeCLIInspectMulti  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIVolumeSuite/TestVolumeCLIInspectTmplError  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIVolumeSuite/TestVolumeCLINoArgs  fails against Docker 28.5.2 too: asserts the output of docker CLI 18.06 (Moby's integration-cli client), the harness uses CLI 28.5.2
+skip    integration-cli TestDockerCLIAttachSuite/TestAttachAfterDetach  fails against Docker 28.5.2 too: detach keys over a pty with docker CLI 28.5.2
+skip    integration-cli TestDockerCLIAttachSuite/TestAttachDetach  fails against Docker 28.5.2 too: detach keys over a pty with docker CLI 28.5.2
+skip    integration-cli TestDockerCLIRunSuite/TestRunAttachDetach*  fails against Docker 28.5.2 too: detach keys over a pty with docker CLI 28.5.2
+skip    integration-cli TestDockerCLISaveLoadSuite/TestSaveXz*  pipes the image through xz on the test machine; the runner image has none

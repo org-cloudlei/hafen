@@ -1,0 +1,88 @@
+name: Moby suite
+
+# Nightly check of the Moby integration test harness (`cargo xtask moby`, tests/moby/) and of the
+# compatibility dashboard (docs/src/data/moby/ → docs/src/content/docs/compatibility/moby.mdx).
+#
+# The suite itself runs against Hafen on an Apple Silicon Mac: hosted runners have no nested
+# virtualization, so `hafend` cannot boot its VM here. A maintainer runs `cargo xtask moby run
+# --publish` on the Mac and commits the results (tests/moby/README.md). This workflow makes sure
+# the harness still builds against the pinned Moby release, the curated list still matches it,
+# the harness works end to end against a real engine (the runner's own Docker), and the dashboard
+# builds from the committed results.
+on:
+  schedule:
+    - cron: '17 3 * * *' # nightly, 03:17 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - tests/moby/**
+      - xtask/src/moby/**
+      - docs/src/data/moby/**
+      - docs/src/lib/moby.ts
+      - docs/src/components/MobyDashboard.astro
+      - .github/workflows/moby.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+# Actions are pinned by commit SHA; Dependabot keeps them up to date.
+jobs:
+  harness:
+    name: Harness · build + smoke run against Docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The runner's preinstalled Go fetches the pinned toolchain (GOTOOLCHAIN, checksum-verified).
+      - name: Check the curated list against the pinned Moby release
+        run: cargo xtask moby list > /dev/null
+      - name: Build the test binaries and moby-proxy
+        run: cargo xtask moby build
+      - name: Test moby-proxy
+        working-directory: tests/moby/proxy
+        env:
+          GOTOOLCHAIN: go1.24.9
+        run: go test ./...
+      # End to end against a real engine: frozen-image load, proxy, runner, parser, report.
+      # The system area is small and quick; Docker's own result is not the point here.
+      - name: Smoke run against the runner's Docker
+        run: cargo xtask moby run --no-build --docker-host unix:///var/run/docker.sock --area system --out target/moby/smoke
+      - name: Check the smoke results
+        run: |
+          jq -e '.schema == 1 and .totals.pass > 0 and (.setup.blocked | length) == 0' target/moby/smoke/results.json
+          cat target/moby/smoke/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+  dashboard:
+    name: Dashboard · build from the committed results
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: docs
+    env:
+      ASTRO_TELEMETRY_DISABLED: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: docs/.nvmrc
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - run: npm ci
+      # src/lib/moby.ts validates every results file and history line; bad data fails the build.
+      - run: npm run build
+      - name: The dashboard page exists
+        run: grep -q 'By area' dist/compatibility/moby/index.html
