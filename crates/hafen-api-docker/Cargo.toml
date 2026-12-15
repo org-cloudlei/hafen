@@ -11,6 +11,10 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+# `docker import`: decompress xz and bzip2, compress plain tarballs to gzip (`images/import`).
+bzip2-rs.workspace = true
+flate2.workspace = true
+lzma-rust2.workspace = true
 hafen-containerd.workspace = true
 # `state`: containers are kept in its SQLite store.
 hafen-core = { workspace = true, features = ["state"] }
@@ -25,9 +29,12 @@ prost-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 # Status and request metadata of containerd calls; already a dependency of hafen-containerd.
 tonic.workspace = true
+# The request stream of containerd's content `Write` (`docker import`); already a dependency of
+# hafen-containerd.
+tokio-stream.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

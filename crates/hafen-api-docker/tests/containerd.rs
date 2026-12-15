@@ -9,7 +9,7 @@
 //! virtiofs share (`/Users`, as `hafend` shares it) and tmpfs mounts. Containers get networks
 //! from the guest as in `hafend` (bridges, embedded DNS, published ports by guest DNAT; the Mac
 //! reaches them at the guest's address, `hafend`'s `localhost` forwarder is not part of this
-//! test).
+//! test). Finally `docker import` of the self-test image's root file system ([`imports`]).
 //!
 //! Opt-in: needs a kernel, the rootfs with its self-test image and the virtualization
 //! entitlement, so it is `#[ignore]`d. Run it with `cargo xtask vm-test` (after
@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hafen_api_docker::containerd::images::ContainerdImages;
 use hafen_api_docker::containerd::{ContainerdRuntime, Guest};
 use hafen_api_docker::networks::driver::{
     BridgeSpec, NetworkDriver, NetworkError, SandboxPaths, SandboxSpec, Uplink,
@@ -33,7 +34,7 @@ use hafen_api_docker::networks::driver::{
 use hafen_api_docker::networks::ipam::{Ipv4Net, parse_cidr};
 use hafen_api_docker::networks::ports::{PortBinding, PortRequest, Protocol};
 use hafen_api_docker::volumes::host::SharedDir;
-use hafen_api_docker::{Api, ApiRequest, Engine, NoImageStore, SystemState};
+use hafen_api_docker::{Api, ApiRequest, Engine, SystemState};
 use hafen_containerd::Containerd;
 use hafen_containerd::services::streaming::v1::StreamInit;
 use hafen_containerd::services::transfer::v1::TransferRequest;
@@ -302,7 +303,10 @@ impl NetworkDriver for Net {
     }
 }
 
-type TestApi = Api<Running, ContainerdRuntime<TestGuest>, NoImageStore, Net>;
+#[path = "containerd/imports.rs"]
+mod imports;
+
+type TestApi = Api<Running, ContainerdRuntime<TestGuest>, ContainerdImages, Net>;
 
 /// A containerd connection through the VM's vsock, as `hafend` dials it.
 fn containerd(vm: Arc<VzVm>) -> Containerd {
@@ -756,6 +760,10 @@ async fn lifecycle(api: &TestApi) {
 
 /// Exit codes, Docker's spec defaults and options as the process sees them, a failed start and
 /// `AutoRemove`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scenario on one VM boot, checked step by step"
+)]
 async fn spec_and_exit_codes(api: &TestApi) {
     // Exit codes and the spec Docker would give the process.
     assert_eq!(run_script(api, "exit3", "exit 3", json!({})).await, 3);
@@ -1098,6 +1106,10 @@ async fn restart_policies(api: &TestApi) {
 
 #[tokio::test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one VM boot covers the whole scenario, step by step"
+)]
 async fn runs_docker_containers_on_containerd() {
     let console = env::temp_dir().join(format!("hafen-containerd-{}.log", std::process::id()));
     let config = vm_config(&console);
@@ -1138,7 +1150,7 @@ async fn runs_docker_containers_on_containerd() {
     wait_for_containerd(&containerd, booted, &console_log).await;
 
     let imported = Instant::now();
-    import(&containerd, tar).await;
+    import(&containerd, tar.clone()).await;
     eprintln!("imported {IMAGE} in {:?}", imported.elapsed());
 
     let containers_dir =
@@ -1154,7 +1166,8 @@ async fn runs_docker_containers_on_containerd() {
         .with_shares([SharedDir {
             path: PathBuf::from(USERS),
             read_only: false,
-        }]),
+        }])
+        .with_images(ContainerdImages::new(containerd.clone(), Vec::new())),
     );
     let server = Served::start(Arc::clone(&api));
 
@@ -1176,6 +1189,7 @@ async fn runs_docker_containers_on_containerd() {
     bind_mounts(&api).await;
     volumes(&api).await;
     networking(&api, &Net(Arc::clone(&vm))).await;
+    imports::imports(&api, &tar).await;
 
     // Nothing left behind in containerd.
     let (_, list) = call(&api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;

@@ -54,6 +54,14 @@ pub(crate) struct ImageConfig {
     pub(crate) rootfs: RootFs,
     pub(crate) comment: String,
     pub(crate) docker_version: String,
+    pub(crate) history: Vec<History>,
+}
+
+/// One entry of an image's history.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub(crate) struct History {
+    pub(crate) comment: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -65,6 +73,18 @@ pub(crate) struct RootFs {
 }
 
 impl ImageConfig {
+    /// The image's comment as Moby's `docker inspect` reports it: the config's own, else that of
+    /// the last history entry (where `docker import --message` and `docker commit` put it).
+    pub(crate) fn comment(&self) -> &str {
+        if self.comment.is_empty() {
+            self.history
+                .last()
+                .map_or("", |entry| entry.comment.as_str())
+        } else {
+            &self.comment
+        }
+    }
+
     /// `config.Labels`, if any.
     pub(crate) fn labels(&self) -> std::collections::BTreeMap<String, String> {
         self.config
@@ -184,6 +204,20 @@ mod tests {
             [("a".into(), "b".into())]
         );
         assert_eq!(config.docker_version, "20.10.23");
+        assert_eq!(config.comment(), "");
+    }
+
+    #[test]
+    fn the_comment_falls_back_to_the_history() {
+        let config: ImageConfig = serde_json::from_str(
+            r#"{"history":[{"created_by":"x"},{"comment":"Imported from -"}]}"#,
+        )
+        .expect("valid config");
+        assert_eq!(config.comment(), "Imported from -");
+        let config: ImageConfig =
+            serde_json::from_str(r#"{"comment":"own","history":[{"comment":"h"}]}"#)
+                .expect("valid config");
+        assert_eq!(config.comment(), "own");
     }
 
     #[test]

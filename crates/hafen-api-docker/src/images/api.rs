@@ -1,5 +1,6 @@
 //! The image endpoints as HTTP: requests to [`ImageStore`] calls, results to Docker's responses,
-//! and Docker's image events (`pull`, `load`, `tag`, `untag`, `delete`) for what succeeded.
+//! and Docker's image events (`pull`, `import`, `load`, `tag`, `untag`, `delete`) for what
+//! succeeded.
 
 use std::collections::BTreeMap;
 
@@ -9,8 +10,8 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Response, StatusCode};
 
 use super::{
-    DeleteItem, ImageError, ImageStore, JsonMessage, LoginRequest, LoginResponse, PullRequest,
-    PullStream, REGISTRY_AUTH_HEADER, Route, SaveStream, tag_target,
+    DeleteItem, ImageError, ImageStore, ImportRequest, JsonMessage, LoginRequest, LoginResponse,
+    PullRequest, PullStream, REGISTRY_AUTH_HEADER, Route, SaveStream, tag_target,
 };
 use crate::query::Query;
 use crate::{ApiRequest, ApiResponse, body, error_response, json_response};
@@ -29,6 +30,8 @@ enum Done {
     Pull(String),
     /// `load` of every image a `Loaded image` message names.
     Load,
+    /// `import` of the image whose ID the last status message is.
+    Import,
 }
 
 /// An image event; `name` and the image's labels are its attributes, as Moby sends them.
@@ -87,6 +90,16 @@ pub(crate) async fn handle<I: ImageStore>(
                 Err(ImageError::InvalidArgument("no images to save".into()))
             } else {
                 store.save(names).await.map(tar_response)
+            }
+        }
+        // Moby pulls when `fromImage` is set and imports otherwise.
+        Route::Create if query.get("fromImage").is_none_or(str::is_empty) => {
+            let upload = request.upload.as_ref().and_then(super::Upload::take);
+            match ImportRequest::from_query(query.pairs(), upload) {
+                Ok(import) => {
+                    Ok(streamed(store.import(import), events.clone(), Done::Import).await)
+                }
+                Err(error) => Err(error),
             }
         }
         Route::Create => {
@@ -226,9 +239,13 @@ async fn streamed(mut messages: PullStream, events: EventBus, done: Done) -> Api
     let (sender, body) = body::stream(STREAM_BUFFER);
     tokio::spawn(async move {
         let mut loaded = Vec::new();
+        let mut imported = None;
         let mut note = |message: &JsonMessage| {
             if let Some(image) = loaded_image(message) {
                 loaded.push(image.to_owned());
+            }
+            if message.status.starts_with("sha256:") {
+                imported = Some(message.status.clone());
             }
         };
         if let Some(first) = first {
@@ -257,6 +274,11 @@ async fn streamed(mut messages: PullStream, events: EventBus, done: Done) -> Api
             Done::Load => {
                 for image in loaded {
                     events.publish(image_event("load", &image, &image, BTreeMap::new()));
+                }
+            }
+            Done::Import => {
+                if let Some(id) = imported {
+                    events.publish(image_event("import", &id, &id, BTreeMap::new()));
                 }
             }
         }
@@ -387,6 +409,33 @@ mod tests {
             );
             assert_eq!(event.attributes["name"], expected);
         }
+    }
+
+    #[tokio::test]
+    async fn an_import_publishes_its_image_id() {
+        let (sender, receiver) = mpsc::channel(4);
+        sender
+            .send(Ok(JsonMessage::status("Downloading from http://x/r.tar")))
+            .await
+            .expect("open");
+        sender
+            .send(Ok(JsonMessage::status("sha256:1")))
+            .await
+            .expect("open");
+        drop(sender);
+        let bus = EventBus::new();
+        let (_, mut subscription) = bus.subscribe(
+            hafen_core::events::EventFilter::default(),
+            hafen_core::events::Window::default(),
+        );
+        let (status, body) = text(streamed(receiver, bus, Done::Import).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.ends_with("{\"status\":\"sha256:1\"}\r\n"), "{body}");
+        let event = subscription.next().await.expect("import event");
+        assert_eq!(
+            (event.action.as_str(), event.actor_id.as_str()),
+            ("import", "sha256:1")
+        );
     }
 
     #[tokio::test]

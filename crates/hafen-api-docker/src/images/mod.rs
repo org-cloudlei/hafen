@@ -1,16 +1,18 @@
-//! The image endpoints: pull (`POST /images/create`), load (`POST /images/load`), save
+//! The image endpoints: pull and import (`POST /images/create`), load (`POST /images/load`), save
 //! (`GET /images/get`, `GET /images/{name}/get`), list (`GET /images/json`), inspect
 //! (`GET /images/{name}/json`), remove (`DELETE /images/{name}`) and tag
 //! (`POST /images/{name}/tag`), and `POST /auth` (`docker login`).
 //!
 //! The daemon's image store comes in through [`ImageStore`] (in `hafend`: containerd's image,
 //! content and transfer services). This module parses requests, normalizes references
-//! ([`reference`]), decodes credentials ([`auth`]), lays out saved archives ([`archive`]) and
-//! maps results and errors to Docker's shapes; it does no I/O itself.
+//! ([`reference`]), decodes credentials ([`auth`]), lays out saved archives ([`archive`]),
+//! prepares imports ([`import`]) and maps results and errors to Docker's shapes. Its only I/O is
+//! an import's download from a URL ([`import::fetch`]).
 
 pub(crate) mod api;
 pub mod archive;
 pub mod auth;
+pub mod import;
 pub mod login;
 pub mod progress;
 pub mod reference;
@@ -24,6 +26,7 @@ use hyper::{Method, StatusCode};
 use tokio::sync::mpsc;
 
 pub use self::auth::{AuthConfig, Credentials};
+pub use self::import::{ImportRequest, ImportSource};
 pub use self::login::{LoginRequest, LoginResponse};
 pub use self::progress::{JsonMessage, PullProgress, TransferEvent};
 pub use self::reference::{Reference, ReferenceError};
@@ -140,7 +143,7 @@ pub struct PullRequest {
 
 impl PullRequest {
     /// Builds a pull from the query of `POST /images/create` and the `X-Registry-Auth` header.
-    /// Importing (`fromSrc`) is not supported yet.
+    /// Imports (`fromSrc` without `fromImage`) are [`ImportRequest`]s.
     pub fn from_query(query: &[(String, String)], auth_header: &str) -> Result<Self, ImageError> {
         let get = |key: &str| {
             query
@@ -149,11 +152,6 @@ impl PullRequest {
                 .map(|(_, v)| v.as_str())
                 .filter(|v| !v.is_empty())
         };
-        if get("fromSrc").is_some() {
-            return Err(ImageError::InvalidArgument(
-                "importing images (fromSrc) is not supported yet".into(),
-            ));
-        }
         let from_image = get("fromImage").ok_or_else(|| {
             ImageError::InvalidArgument("fromImage or fromSrc must be specified".into())
         })?;
@@ -233,6 +231,13 @@ pub trait ImageStore: Send + Sync + 'static {
     /// Checks credentials with the registry (`docker login`): `Ok` if it accepts them,
     /// [`ImageError::Unauthorized`] with Docker's message if it refuses them.
     fn login(&self, request: LoginRequest) -> impl Future<Output = Result<(), ImageError>> + Send;
+
+    /// Imports a root file system tarball as a single-layer image (`docker import`) and returns
+    /// the messages: for a URL `Downloading from …` and progress, then the image ID as a status.
+    /// As with [`pull`](Self::pull), an `Err` before the first message becomes an HTTP error.
+    fn import(&self, _request: ImportRequest) -> PullStream {
+        failed_stream()
+    }
 }
 
 /// The chunks of an uploaded body; an `Err` means the upload broke off.
@@ -305,7 +310,8 @@ impl ImageStore for NoImageStore {
 /// Chunks the server reads ahead of a slow import.
 const UPLOAD_BUFFER: usize = 8;
 
-/// A request body handed to the endpoint as it arrives (`docker load` sends whole images).
+/// A request body handed to the endpoint as it arrives (`docker load` sends whole images,
+/// `docker import` whole root file systems).
 /// Cloning shares it; the first [`take`](Self::take) gets it.
 #[derive(Debug, Clone)]
 pub struct Upload(Arc<Mutex<Option<Archive>>>);
@@ -352,7 +358,10 @@ impl Upload {
 #[must_use]
 pub fn is_upload(method: &Method, path: &str) -> bool {
     let (_, endpoint) = crate::version::split_path(path);
-    Route::parse(method, endpoint) == Some(Route::Load)
+    matches!(
+        Route::parse(method, endpoint),
+        Some(Route::Load | Route::Create)
+    )
 }
 
 /// An image endpoint, from method and path (after the version prefix).

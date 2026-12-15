@@ -61,10 +61,6 @@ fn invalid_pulls_are_bad_requests() {
         ImageError::InvalidArgument(m) if m.contains("all tags")
     ));
     assert!(matches!(
-        error(&[("fromSrc", "-")]),
-        ImageError::InvalidArgument(m) if m.contains("fromSrc")
-    ));
-    assert!(matches!(
         error(&[("fromImage", "alpine"), ("tag", "x"), ("platform", "linux/arm64/v8/x")]),
         ImageError::InvalidArgument(m) if m.contains("platform")
     ));
@@ -117,7 +113,7 @@ fn routes() {
         Some(Route::Load)
     );
     assert!(is_upload(&Method::POST, "/v1.47/images/load"));
-    assert!(!is_upload(&Method::POST, "/v1.47/images/create"));
+    assert!(is_upload(&Method::POST, "/v1.47/images/create"));
     assert!(!is_upload(&Method::GET, "/images/load"));
     assert_eq!(
         Route::parse(&Method::GET, "/images/get"),
