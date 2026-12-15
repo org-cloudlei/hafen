@@ -36,6 +36,7 @@ pub mod nftables;
 #[cfg(target_os = "linux")]
 pub mod pid1;
 pub mod ports;
+pub mod registry;
 pub mod relay;
 pub mod rootfs;
 pub mod rtnetlink;

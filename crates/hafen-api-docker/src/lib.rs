@@ -28,6 +28,7 @@ pub mod hijack;
 pub mod images;
 pub mod networks;
 pub mod query;
+pub mod registry;
 pub mod server;
 pub mod stdcopy;
 mod streaming;

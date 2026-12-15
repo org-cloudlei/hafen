@@ -22,7 +22,7 @@ hafen-core = { workspace = true, features = ["state"] }
 hafen-guest-api.workspace = true
 # HTTP/1.1 server; hyper is in the graph through tonic already, these only enable features.
 http-body-util.workspace = true
-hyper = { workspace = true, features = ["http1", "server"] }
+hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util.workspace = true
 prost.workspace = true
 prost-types.workspace = true

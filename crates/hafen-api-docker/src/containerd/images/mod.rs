@@ -18,7 +18,11 @@
 //! - **Import:** a root file system tarball becomes a one-layer image, digested and unpacked by
 //!   containerd ([`import`]).
 //! - **Login:** credentials are checked by containerd's registry client in the guest ([`login`]).
+//! - **Pull of all tags** (`docker pull --all-tags`): the tags are listed with the registry
+//!   client of [`crate::registry`] (containerd has no call for it), then each one is pulled as
+//!   above ([`all_tags`]).
 
+mod all_tags;
 mod import;
 mod load;
 mod login;
@@ -37,6 +41,7 @@ use crate::images::{
     LoginRequest, ManifestImageData, ManifestSize, ManifestSummary, OciDescriptor, OciPlatform,
     Platform, PullRequest, PullStream, Reference, SaveStream, UnpackedSize,
 };
+use crate::registry::Dialer;
 use hafen_containerd::Containerd;
 use hafen_containerd::services::containers::v1::ListContainersRequest;
 use hafen_containerd::services::images::v1::{
@@ -101,6 +106,18 @@ pub struct ContainerdImages {
     cache: Arc<Mutex<HashMap<String, Arc<Resolved>>>>,
     /// Registries reached over plain HTTP (`--insecure-registry`).
     insecure_registries: Arc<[String]>,
+    /// Connections to registries for calls containerd has no API for; `None`: not available.
+    registry: Option<RegistryDialer>,
+}
+
+/// The [`Dialer`] of a [`ContainerdImages`].
+#[derive(Clone)]
+struct RegistryDialer(Arc<dyn Dialer>);
+
+impl std::fmt::Debug for RegistryDialer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RegistryDialer")
+    }
 }
 
 /// Maps a containerd error to the API's.
@@ -206,7 +223,16 @@ impl ContainerdImages {
             containerd,
             cache: Arc::default(),
             insecure_registries: insecure_registries.into(),
+            registry: None,
         }
+    }
+
+    /// Lets the store talk to registries itself over `dialer`'s connections (`docker pull
+    /// --all-tags` lists tags with it). Without it, those requests fail.
+    #[must_use]
+    pub fn with_registry(mut self, dialer: impl Dialer) -> Self {
+        self.registry = Some(RegistryDialer(Arc::new(dialer)));
+        self
     }
 
     /// Resolves a record to the configuration of the guest's platform, and sums its content.
@@ -684,7 +710,11 @@ impl ContainerdImages {
 
 impl ImageStore for ContainerdImages {
     fn pull(&self, request: PullRequest) -> PullStream {
-        pull::start(self.clone(), request)
+        if request.all_tags() {
+            all_tags::start(self.clone(), request)
+        } else {
+            pull::start(self.clone(), request)
+        }
     }
 
     fn load(&self, archive: Archive) -> PullStream {

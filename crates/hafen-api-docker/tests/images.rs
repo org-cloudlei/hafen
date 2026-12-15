@@ -2,8 +2,10 @@
 //! drives [`Api::handle`] with [`ContainerdImages`]: `docker load` of the self-test image,
 //! list (with unpacked sizes), inspect (by name and id prefix), `docker save` → `rmi` → `load`
 //! round trip, tag, the `rmi` conflicts (several names, a container using it) and removal; then
-//! `docker pull` from Docker Hub and a `docker login` there with wrong credentials (both skipped
-//! with `HAFEN_TEST_NO_PULL=1`, e.g. offline).
+//! `docker pull --all-tags` from a registry this test serves on the host (Basic auth, paginated
+//! tag list, over the guest's `REGISTRY_PORT` relay and containerd); then `docker pull` and
+//! `docker pull --all-tags` from Docker Hub and a `docker login` there with wrong credentials
+//! (skipped with `HAFEN_TEST_NO_PULL=1`, e.g. offline).
 //!
 //! Opt-in: needs a kernel, the rootfs with its self-test image and the virtualization
 //! entitlement, so it is `#[ignore]`d. Run it with `cargo xtask vm-test` (after
@@ -12,26 +14,30 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+use std::collections::HashMap;
+use std::convert::Infallible;
 use std::env;
 use std::io;
+use std::net::IpAddr;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use hafen_api_docker::containerd::images::ContainerdImages;
 use hafen_api_docker::containerd::{ContainerdRuntime, Guest};
+use hafen_api_docker::registry::{self, Connection, Dialer, Target};
 use hafen_api_docker::{Api, ApiRequest, Engine, SystemState, Upload};
 use hafen_containerd::Containerd;
 use hafen_guest_api::client::{AttemptError, ControlClient, RetryPolicy};
 use hafen_guest_api::v1::ShutdownAction;
-use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT};
+use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT, REGISTRY_PORT};
 use hafen_vmm::vz::{VzHypervisor, VzVm};
 use hafen_vmm::{
     BootConfig, ConsoleOutput, GuestRoot, Hypervisor, KernelCmdline, Network, StopReason,
     VirtualMachine, VmConfig, VmState, VmmError,
 };
-use http_body_util::BodyExt as _;
+use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -414,6 +420,363 @@ async fn pull(api: &TestApi) {
     assert!(output.contains("pull access denied"), "{output}");
 }
 
+/// Registry connections through the VM's `REGISTRY_PORT`, as `hafend` dials them.
+struct VsockDialer(Arc<VzVm>);
+
+impl Dialer for VsockDialer {
+    fn dial(
+        &self,
+        target: Target,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Connection, String>> + Send + '_>>
+    {
+        let vm = Arc::clone(&self.0);
+        Box::pin(async move {
+            let stream = tokio::task::spawn_blocking(move || vm.connect_vsock(REGISTRY_PORT))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            let socket = std::os::unix::net::UnixStream::from(OwnedFd::from(stream));
+            socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let stream = tokio::net::UnixStream::from_std(socket).map_err(|e| e.to_string())?;
+            let stream = registry::guest_handshake(stream, &target).await?;
+            Ok(Box::new(stream) as Connection)
+        })
+    }
+}
+
+/// Every file of a tar (ustar), by name.
+fn tar_files(tar: &[u8]) -> HashMap<String, Vec<u8>> {
+    let mut files = HashMap::new();
+    let mut at = 0;
+    while at + 512 <= tar.len() && tar[at..at + 512].iter().any(|&b| b != 0) {
+        let header = &tar[at..at + 512];
+        let name = String::from_utf8_lossy(&header[..100])
+            .trim_end_matches('\0')
+            .to_owned();
+        let size = usize::from_str_radix(&String::from_utf8_lossy(&header[124..135]), 8)
+            .expect("octal size");
+        files.insert(name, tar[at + 512..at + 512 + size].to_vec());
+        at += 512 + size.div_ceil(512) * 512;
+    }
+    files
+}
+
+const REGISTRY_USER: &str = "hafen";
+const REGISTRY_PASSWORD: &str = "s3cret";
+const REGISTRY_REPOSITORY: &str = "hafen/selftest";
+
+/// A private registry like `registry:2` with htpasswd: Basic auth on every request, the
+/// self-test image under two tags, and a tag list that pages one tag at a time.
+struct LocalRegistry {
+    blobs: HashMap<String, Vec<u8>>,
+    manifest: String,
+    seen: Mutex<Vec<String>>,
+}
+
+impl LocalRegistry {
+    fn seen(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn respond(&self, method: &Method, path: &str, authorization: Option<&str>) -> Response {
+        use base64::Engine as _;
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!("{method} {path}"));
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{REGISTRY_USER}:{REGISTRY_PASSWORD}"))
+        );
+        if authorization != Some(expected.as_str()) {
+            return reply(
+                StatusCode::UNAUTHORIZED,
+                &[("www-authenticate", "Basic realm=\"hafen-test\"".to_owned())],
+                br#"{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}"#
+                    .to_vec(),
+            );
+        }
+        let json = ("content-type", "application/json".to_owned());
+        let prefix = format!("/v2/{REGISTRY_REPOSITORY}/");
+        let Some(rest) = path.strip_prefix(&prefix) else {
+            return if path == "/v2/" {
+                reply(StatusCode::OK, &[json], b"{}".to_vec())
+            } else {
+                not_found()
+            };
+        };
+        match rest {
+            "tags/list" => reply(
+                StatusCode::OK,
+                &[
+                    json,
+                    (
+                        "link",
+                        format!("</v2/{REGISTRY_REPOSITORY}/tags/list?last=1&n=1>; rel=\"next\""),
+                    ),
+                ],
+                format!(r#"{{"name":"{REGISTRY_REPOSITORY}","tags":["1"]}}"#).into_bytes(),
+            ),
+            "tags/list?last=1&n=1" => reply(
+                StatusCode::OK,
+                &[json],
+                format!(r#"{{"name":"{REGISTRY_REPOSITORY}","tags":["2"]}}"#).into_bytes(),
+            ),
+            _ => {
+                let (kind, name) = rest.split_once('/').unwrap_or((rest, ""));
+                let digest = match kind {
+                    "manifests" if name == "1" || name == "2" || name == self.manifest => {
+                        self.manifest.as_str()
+                    }
+                    "blobs" => name,
+                    _ => return not_found(),
+                };
+                let Some(blob) = self.blobs.get(digest) else {
+                    return not_found();
+                };
+                let media_type = if kind == "manifests" {
+                    "application/vnd.oci.image.manifest.v1+json"
+                } else {
+                    "application/octet-stream"
+                };
+                let headers = [
+                    ("content-type", media_type.to_owned()),
+                    ("docker-content-digest", digest.to_owned()),
+                    ("content-length", blob.len().to_string()),
+                ];
+                let body = if method == Method::HEAD {
+                    Vec::new()
+                } else {
+                    blob.clone()
+                };
+                reply(StatusCode::OK, &headers, body)
+            }
+        }
+    }
+}
+
+type Response = hyper::Response<Full<Bytes>>;
+
+fn reply(status: StatusCode, headers: &[(&'static str, String)], body: Vec<u8>) -> Response {
+    let mut response = hyper::Response::new(Full::new(Bytes::from(body)));
+    *response.status_mut() = status;
+    for (name, value) in headers {
+        response
+            .headers_mut()
+            .insert(*name, value.parse().expect("header value"));
+    }
+    response
+}
+
+fn not_found() -> Response {
+    reply(
+        StatusCode::NOT_FOUND,
+        &[],
+        br#"{"errors":[{"code":"NAME_UNKNOWN","message":"repository name not known to registry"}]}"#
+            .to_vec(),
+    )
+}
+
+/// Serves [`LocalRegistry`] with the blobs of the self-test archive on `address` (the host's
+/// side of VZ's NAT, so only the VM reaches it); returns the port.
+async fn serve_registry(address: IpAddr, tar: &[u8]) -> (u16, Arc<LocalRegistry>) {
+    let files = tar_files(tar);
+    let index: Value = serde_json::from_slice(&files["index.json"]).expect("index.json");
+    let manifest = index["manifests"][0]["digest"]
+        .as_str()
+        .expect("manifest digest")
+        .to_owned();
+    let blobs = files
+        .into_iter()
+        .filter_map(|(name, bytes)| {
+            let hex = name.strip_prefix("blobs/sha256/")?;
+            (!hex.is_empty()).then(|| (format!("sha256:{hex}"), bytes))
+        })
+        .collect();
+    let registry = Arc::new(LocalRegistry {
+        blobs,
+        manifest,
+        seen: Mutex::default(),
+    });
+    let listener = tokio::net::TcpListener::bind((address, 0))
+        .await
+        .expect("bind the test registry");
+    let port = listener.local_addr().expect("address").port();
+    let serving = Arc::clone(&registry);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let registry = Arc::clone(&serving);
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |request| {
+                    let registry = Arc::clone(&registry);
+                    async move {
+                        let request: hyper::Request<hyper::body::Incoming> = request;
+                        let path = request
+                            .uri()
+                            .path_and_query()
+                            .map_or("/", hyper::http::uri::PathAndQuery::as_str);
+                        let authorization = request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok());
+                        Ok::<_, Infallible>(registry.respond(request.method(), path, authorization))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (port, registry)
+}
+
+/// `POST /images/create` for every tag of `repository`, with `X-Registry-Auth` for `auth`.
+fn pull_all(repository: &str, auth: Option<(&str, &str, &str)>) -> ApiRequest {
+    use base64::Engine as _;
+    let mut request = ApiRequest::new(
+        Method::POST,
+        &format!("/v1.51/images/create?fromImage={repository}"),
+    );
+    if let Some((username, password, server)) = auth {
+        let header = base64::engine::general_purpose::URL_SAFE.encode(
+            json!({"username": username, "password": password, "serveraddress": server})
+                .to_string(),
+        );
+        request
+            .headers
+            .insert("x-registry-auth", header.parse().expect("header value"));
+    }
+    request
+}
+
+/// `docker pull --all-tags` from the local registry: refused without the right password,
+/// then both tags over two pages of the tag list.
+async fn all_tags_local(api: &TestApi, registry: &str, local: &LocalRegistry) {
+    let repository = format!("{registry}/{REGISTRY_REPOSITORY}");
+    let (status, output) = call_text(
+        api,
+        pull_all(&repository, Some((REGISTRY_USER, "wrong", registry))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{output}");
+    assert!(output.contains("pull access denied"), "{output}");
+    assert!(
+        local.seen().iter().all(|s| !s.contains("/manifests/")),
+        "nothing pulled with a wrong password: {:?}",
+        local.seen()
+    );
+
+    let pulled = Instant::now();
+    let (status, output) = call_text(
+        api,
+        pull_all(
+            &repository,
+            Some((REGISTRY_USER, REGISTRY_PASSWORD, registry)),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{output}");
+    eprintln!(
+        "pulled all tags of {repository} in {:?}:\n{output}",
+        pulled.elapsed()
+    );
+    assert!(!output.contains("errorDetail"), "{output}");
+    for tag in ["1", "2"] {
+        assert!(
+            output.contains(&format!(
+                r#"{{"status":"Pulling from {REGISTRY_REPOSITORY}","id":"{tag}"}}"#
+            )),
+            "{output}"
+        );
+        assert!(
+            output.contains(&format!(
+                "Status: Downloaded newer image for {repository}:{tag}"
+            )),
+            "{output}"
+        );
+        let (status, body) = call(
+            api,
+            Method::GET,
+            &format!("/images/{repository}:{tag}/json"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["Architecture"], "arm64");
+    }
+    let seen = local.seen();
+    assert!(
+        seen.contains(&format!(
+            "GET /v2/{REGISTRY_REPOSITORY}/tags/list?last=1&n=1"
+        )),
+        "second page not fetched: {seen:?}"
+    );
+
+    for tag in ["1", "2"] {
+        let (status, body) =
+            call(api, Method::DELETE, &format!("/images/{repository}:{tag}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
+/// `docker pull --all-tags --platform linux/amd64 tianon/true` from Docker Hub: a repository
+/// with a handful of tags of a few hundred bytes each (most only for amd64), anonymous token.
+async fn all_tags_hub(api: &TestApi) {
+    let pulled = Instant::now();
+    let mut request = pull_all("tianon/true", None);
+    request.query = Some("fromImage=tianon%2Ftrue&platform=linux%2Famd64".to_owned());
+    let (status, output) = call_text(api, request).await;
+    assert_eq!(status, StatusCode::OK, "{output}");
+    eprintln!("pulled all tags of tianon/true in {:?}", pulled.elapsed());
+    assert!(!output.contains("errorDetail"), "{output}");
+    let pulled: Vec<&str> = output
+        .lines()
+        .filter_map(|line| line.split("Downloaded newer image for ").nth(1))
+        .map(|rest| rest.trim_end_matches(['"', '}', '\r']))
+        .collect();
+    for tag in ["latest", "multiarch", "oci", "yolo", "yoloci"] {
+        assert!(
+            pulled.contains(&format!("tianon/true:{tag}").as_str()),
+            "{tag} missing in {pulled:?}\n{output}"
+        );
+    }
+    // Not inspected: `inspect` resolves the guest's platform (arm64), which these tags lack.
+}
+
+/// The pulls from registries: the local one always, Docker Hub unless `HAFEN_TEST_NO_PULL`.
+async fn registries(
+    api: &TestApi,
+    vm: &Arc<VzVm>,
+    containerd: &Containerd,
+    gateway: IpAddr,
+    tar: &[u8],
+) {
+    let (port, local) = serve_registry(gateway, tar).await;
+    let local_name = format!("{gateway}:{port}");
+    let registry_api = Api::new(
+        hafen_core::host::Host::detect(),
+        Running,
+        ContainerdRuntime::new(containerd.clone(), NoFiles),
+    )
+    .with_images(
+        ContainerdImages::new(containerd.clone(), vec![local_name.clone()])
+            .with_registry(VsockDialer(Arc::clone(vm))),
+    );
+    all_tags_local(&registry_api, &local_name, &local).await;
+
+    if env::var_os("HAFEN_TEST_NO_PULL").is_some() {
+        eprintln!("HAFEN_TEST_NO_PULL is set: not pulling from Docker Hub");
+    } else {
+        pull(api).await;
+        all_tags_hub(&registry_api).await;
+        login_refused(api).await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 async fn manages_docker_images_on_containerd() {
@@ -468,23 +831,33 @@ async fn manages_docker_images_on_containerd() {
     )
     .with_images(ContainerdImages::new(containerd.clone(), Vec::new()));
 
-    local_images(&api, tar).await;
-    if env::var_os("HAFEN_TEST_NO_PULL").is_some() {
-        eprintln!("HAFEN_TEST_NO_PULL is set: not pulling from Docker Hub");
-    } else {
-        // Registries are reached once hafen-init has leased an address and written the DNS
-        // configuration.
-        while !console_log().contains("network configured") {
-            assert!(
-                booted.elapsed() < NETWORK_TIMEOUT,
-                "no network after {NETWORK_TIMEOUT:?}\n{}",
-                console_log()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        pull(&api).await;
-        login_refused(&api).await;
+    local_images(&api, tar.clone()).await;
+
+    // Registries are reached once hafen-init has leased an address and written the DNS
+    // configuration.
+    while !console_log().contains("network configured") {
+        assert!(
+            booted.elapsed() < NETWORK_TIMEOUT,
+            "no network after {NETWORK_TIMEOUT:?}\n{}",
+            console_log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let (control, info) = tokio::task::spawn_blocking(move || {
+        let mut control = control;
+        let info = control.get_info();
+        (control, info)
+    })
+    .await
+    .expect("join");
+    let gateway: IpAddr = info
+        .expect("GetInfo")
+        .uplink
+        .expect("uplink")
+        .gateway
+        .parse()
+        .expect("gateway address");
+    registries(&api, &vm, &containerd, gateway, &tar).await;
 
     tokio::task::spawn_blocking(move || {
         control

@@ -177,7 +177,7 @@ output):
 | `/Users` (empty) | Mount point of `hafend`'s default virtiofs share: the Mac's `/Users` at the same path, so `docker run -v /Users/me/app:/app` needs no path translation (#43). Other shares need a mount point here or inside another share |
 | `/etc/resolv.conf` → `/run/resolv.conf` | The resolver configuration for containerd's image pulls (Go's resolver reads it). `hafen-init` writes `/run/resolv.conf` from the DHCP lease (option 6, the NAT gateway under VZ); the link keeps the root read-only |
 | `/etc/hosts` | `localhost` for 127.0.0.1 and ::1 (`files/etc/hosts`). Go's resolver consults it before DNS (no `/etc/nsswitch.conf` means "files, then DNS") |
-| `/etc/ssl/certs/ca-certificates.crt` | The Mozilla CA bundle from Debian's `ca-certificates` package (build image, fixed snapshot), so containerd can verify registries over HTTPS (Docker Hub). Go reads exactly this path on Linux. 218 KiB of PEM, the only data file in the image |
+| `/etc/ssl/certs/ca-certificates.crt` | The Mozilla CA bundle from Debian's `ca-certificates` package (build image, fixed snapshot), so containerd can verify registries over HTTPS (Docker Hub). Go reads exactly this path on Linux; `hafen-init`'s registry connections (`REGISTRY_PORT`, rustls) read it too. 218 KiB of PEM, the only data file in the image |
 
 **No shell or other tools.** `hafen-init` does everything with system calls and starts only
 containerd, so a shell, busybox or coreutils would only add size and attack surface. `ctr` (the
@@ -258,7 +258,7 @@ Two drivers boot it:
 | Path | Purpose |
 |---|---|
 | `rootfs.env` | Fixed build time (`SOURCE_DATE_EPOCH`), file system UUIDs, containerd and youki versions with their SHA-256 |
-| `Dockerfile` | Build environment: `rust` image pinned by digest (same Rust as `rust-toolchain.toml`); erofs-utils, curl, ca-certificates (the image's CA bundle), and for the test images busybox-static and e2fsprogs, from a fixed snapshot.debian.org date |
+| `Dockerfile` | Build environment: `rust` image pinned by digest (same Rust as `rust-toolchain.toml`); erofs-utils, curl, ca-certificates (the image's CA bundle), musl-tools (`musl-gcc` for the C part of ring, the crypto under `hafen-init`'s rustls), and for the test images busybox-static and e2fsprogs, from a fixed snapshot.debian.org date |
 | `scripts/build.sh` | The build (runs in the container): compile `hafen-init`, fetch and verify containerd and youki, stage the tree, `mkfs.erofs`, `fsck.erofs`; then the test images |
 | `files/` | Files copied into the image as they are (`/etc/containerd/config.toml`, `/etc/hosts`) |
 | `selftest/run` | The container self-test script (on `selftest.erofs` only) |
@@ -302,8 +302,8 @@ a02c77ac25eb46c28aceaf1581b1cac6e4ba6525614c32abbe4520057f2efc98  rootfs.erofs
 
 | Metric | Value |
 |---|---|
-| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 28.2 MiB (29 548 544 bytes); 28.0 MiB (29 351 936 bytes) before #42, 28.0 MiB (29 335 552 bytes) before #41, 28.0 MiB (29 323 264 bytes) before #113, 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
-| `hafen-init` in it, uncompressed | 2.19 MiB (2 294 704 bytes); 1.88 MiB (1 967 816 bytes) before #42 |
+| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 29.0 MiB (30 408 704 bytes); 28.2 MiB (29 548 544 bytes) before #129, 28.0 MiB (29 351 936 bytes) before #42, 28.0 MiB (29 335 552 bytes) before #41, 28.0 MiB (29 323 264 bytes) before #113, 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
+| `hafen-init` in it, uncompressed | 3.40 MiB (3 570 328 bytes; rustls and ring for registry connections, #129); 2.19 MiB (2 294 704 bytes) before #129, 1.88 MiB (1 967 816 bytes) before #42 |
 | `/etc/ssl/certs/ca-certificates.crt`, uncompressed | 218 KiB (222 849 bytes) |
 | `containerd`, uncompressed | 35.6 MiB (37 365 800 bytes) |
 | `containerd-shim-runc-v2`, uncompressed | 7.7 MiB (8 061 088 bytes) |

@@ -28,6 +28,8 @@ fn image_error(error: &ImageError) -> ApiResponse {
 enum Done {
     /// `pull` of this reference (familiar form).
     Pull(String),
+    /// `pull` of every tag a `Status: … for …` message names (`docker pull --all-tags`).
+    PullAll,
     /// `load` of every image a `Loaded image` message names.
     Load,
     /// `import` of the image whose ID the last status message is.
@@ -111,7 +113,11 @@ pub(crate) async fn handle<I: ImageStore>(
                 });
             match PullRequest::from_query(query.pairs(), &auth) {
                 Ok(pull) => {
-                    let done = Done::Pull(pull.reference.familiar());
+                    let done = if pull.all_tags() {
+                        Done::PullAll
+                    } else {
+                        Done::Pull(pull.reference.familiar())
+                    };
                     Ok(streamed(store.pull(pull), events.clone(), done).await)
                 }
                 Err(error) => Err(error),
@@ -215,6 +221,15 @@ fn loaded_image(message: &JsonMessage) -> Option<&str> {
         .or_else(|| text.strip_prefix("Loaded image: "))
 }
 
+/// The image a pull's last message (`Status: Downloaded newer image for …`, `Status: Image is
+/// up to date for …`) names.
+fn pulled_image(message: &JsonMessage) -> Option<&str> {
+    let status = message.status.strip_prefix("Status: ")?;
+    status
+        .strip_prefix("Downloaded newer image for ")
+        .or_else(|| status.strip_prefix("Image is up to date for "))
+}
+
 /// `[{"Untagged": "…"}, {"Deleted": "…"}]`.
 fn delete_items(items: &[DeleteItem]) -> Vec<serde_json::Value> {
     items
@@ -240,12 +255,16 @@ async fn streamed(mut messages: PullStream, events: EventBus, done: Done) -> Api
     tokio::spawn(async move {
         let mut loaded = Vec::new();
         let mut imported = None;
+        let mut pulled = Vec::new();
         let mut note = |message: &JsonMessage| {
             if let Some(image) = loaded_image(message) {
                 loaded.push(image.to_owned());
             }
             if message.status.starts_with("sha256:") {
                 imported = Some(message.status.clone());
+            }
+            if let Some(image) = pulled_image(message) {
+                pulled.push(image.to_owned());
             }
         };
         if let Some(first) = first {
@@ -279,6 +298,11 @@ async fn streamed(mut messages: PullStream, events: EventBus, done: Done) -> Api
         match done {
             Done::Pull(reference) => {
                 events.publish(image_event("pull", &reference, &reference, BTreeMap::new()));
+            }
+            Done::PullAll => {
+                for image in pulled {
+                    events.publish(image_event("pull", &image, &image, BTreeMap::new()));
+                }
             }
             Done::Load => {
                 for image in loaded {
@@ -465,6 +489,38 @@ mod tests {
             (event.action.as_str(), event.actor_id.as_str()),
             ("import", "sha256:1")
         );
+    }
+
+    #[tokio::test]
+    async fn a_pull_of_all_tags_publishes_one_event_per_tag() {
+        let (sender, receiver) = mpsc::channel(4);
+        for status in [
+            "Status: Downloaded newer image for ghcr.io/o/a:1",
+            "Digest: sha256:2",
+            "Status: Image is up to date for ghcr.io/o/a:2",
+        ] {
+            sender
+                .send(Ok(JsonMessage::status(status)))
+                .await
+                .expect("open");
+        }
+        drop(sender);
+        let bus = EventBus::new();
+        let (_, mut subscription) = bus.subscribe(
+            hafen_core::events::EventFilter::default(),
+            hafen_core::events::Window::default(),
+        );
+        let (status, _) = text(streamed(receiver, bus.clone(), Done::PullAll).await).await;
+        assert_eq!(status, StatusCode::OK);
+        drop(bus);
+        for expected in ["ghcr.io/o/a:1", "ghcr.io/o/a:2"] {
+            let event = subscription.next().await.expect("pull event");
+            assert_eq!(
+                (event.action.as_str(), event.actor_id.as_str()),
+                ("pull", expected)
+            );
+        }
+        assert!(subscription.next().await.is_none());
     }
 
     #[tokio::test]

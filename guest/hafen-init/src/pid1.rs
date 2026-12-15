@@ -44,9 +44,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use hafen_guest_api::v1::{GuestMessage, HostMessage, Request, host_message, request};
-use hafen_guest_api::{CONTAINERD_PORT, CONTROL_PORT, FrameDecoder, STDIO_PORT, encode_frame};
+use hafen_guest_api::{
+    CONTAINERD_PORT, CONTROL_PORT, FrameDecoder, REGISTRY_PORT, STDIO_PORT, encode_frame,
+};
 use nix::errno::Errno;
-use nix::libc::VMADDR_CID_ANY;
+use nix::libc::{VMADDR_CID_ANY, VMADDR_CID_HOST};
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::reboot::{RebootMode, reboot, set_cad_enabled};
@@ -72,6 +74,7 @@ use crate::mounts::{DATA_MOUNT_POINT, DEV_SYMLINKS, MOUNTS, Mount, unmount_order
 use crate::netdev::LinuxNet;
 use crate::netlink::NftFirewall;
 use crate::ports::PortForwarding;
+use crate::registry;
 use crate::relay::Relays;
 use crate::rootfs;
 use crate::service;
@@ -90,6 +93,9 @@ const MAX_CONTAINERD_RELAYS: usize = 16;
 /// More concurrent stdio sessions (one per running container process with connected streams)
 /// than a developer machine runs; extra ones are closed at once.
 const MAX_STDIO_SESSIONS: usize = 1024;
+
+/// Most registry connections (`REGISTRY_PORT`) open at a time; the host opens one per request.
+const MAX_REGISTRY_SESSIONS: usize = 16;
 
 /// How long to wait for processes to die after SIGKILL before powering off anyway (processes
 /// stuck in uninterruptible sleep never die).
@@ -156,6 +162,11 @@ fn run() -> Result<PowerAction> {
         .inspect(|_| info!(port = STDIO_PORT, "relaying standard streams of containers"))
         .inspect_err(|error| error!(%error, port = STDIO_PORT, "cannot listen on vsock"))
         .ok();
+    // Without it, pulls work but `docker pull --all-tags` cannot list tags.
+    let registry_listener = listen_vsock(REGISTRY_PORT)
+        .inspect(|_| info!(port = REGISTRY_PORT, "connecting the host to registries"))
+        .inspect_err(|error| error!(%error, port = REGISTRY_PORT, "cannot listen on vsock"))
+        .ok();
 
     let docker = docker::DockerSocket::bind()
         .inspect_err(|error| error!(%error, "cannot listen for Docker API clients"))
@@ -165,6 +176,7 @@ fn run() -> Result<PowerAction> {
         listener,
         containerd_listener,
         stdio_listener,
+        registry_listener,
         docker,
     )?;
     init.containerd.start();
@@ -271,6 +283,10 @@ struct Init {
     /// `None` if it could not be created or a shutdown has started.
     stdio_listener: Option<OwnedFd>,
     stdio: Sessions,
+    /// vsock listener for registry connections from the host ([`crate::registry`]); `None` if
+    /// it could not be created or a shutdown has started.
+    registry_listener: Option<OwnedFd>,
+    registry: registry::Sessions,
     docker: Option<docker::DockerSocket>,
     connections: Vec<Connection>,
     /// Published ports; applied to `nf_tables` on every change.
@@ -291,6 +307,7 @@ impl Init {
         listener: OwnedFd,
         containerd_listener: Option<OwnedFd>,
         stdio_listener: Option<OwnedFd>,
+        registry_listener: Option<OwnedFd>,
         docker: Option<docker::DockerSocket>,
     ) -> Result<Self> {
         Ok(Self {
@@ -301,6 +318,8 @@ impl Init {
             stdio_listener,
             docker,
             stdio: Sessions::new(MAX_STDIO_SESSIONS),
+            registry_listener,
+            registry: registry::Sessions::new(MAX_REGISTRY_SESSIONS),
             connections: Vec::new(),
             ports: PortForwarding::new(NftFirewall::new()),
             shares: Shares::new(Virtiofs),
@@ -333,6 +352,10 @@ impl Init {
             });
             let stdio = self.stdio_listener.as_ref().map(|stdio| {
                 fds.push(PollFd::new(stdio.as_fd(), PollFlags::POLLIN));
+                fds.len() - 1
+            });
+            let registry = self.registry_listener.as_ref().map(|registry| {
+                fds.push(PollFd::new(registry.as_fd(), PollFlags::POLLIN));
                 fds.len() - 1
             });
             let docker = self.docker.as_ref().map(|socket| {
@@ -368,6 +391,9 @@ impl Init {
             }
             if stdio.is_some_and(|index| ready[index]) {
                 self.accept_stdio_connections();
+            }
+            if registry.is_some_and(|index| ready[index]) {
+                self.accept_registry_connections();
             }
             if docker.is_some_and(|index| ready[index])
                 && let Some(socket) = &mut self.docker
@@ -533,11 +559,44 @@ impl Init {
         }
     }
 
+    /// Accepts registry connections; each gets its own thread. Only the host may open them
+    /// (a vsock peer other than `VMADDR_CID_HOST` is refused): the guest's own processes, a
+    /// container's included, never get a way out through `hafen-init`.
+    fn accept_registry_connections(&mut self) {
+        let Some(listener) = &self.registry_listener else {
+            return;
+        };
+        loop {
+            match accept4(listener.as_fd(), SockFlag::SOCK_CLOEXEC) {
+                Ok(fd) => {
+                    let peer = getpeername::<VsockAddr>(fd.as_raw_fd()).map(|addr| addr.cid());
+                    if peer != Ok(VMADDR_CID_HOST) {
+                        warn!(
+                            ?peer,
+                            "refusing a registry connection that is not from the host"
+                        );
+                        continue;
+                    }
+                    if let Err(error) = self.registry.spawn(fd) {
+                        warn!(%error, "dropping a registry connection");
+                    }
+                }
+                Err(Errno::EAGAIN) => return,
+                Err(Errno::EINTR | Errno::ECONNABORTED) => {}
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    return;
+                }
+            }
+        }
+    }
+
     fn stop_processes(mut self, plan: ShutdownPlan) -> Result<()> {
         let start = Instant::now();
         self.listener = None;
         self.containerd_listener = None;
         self.stdio_listener = None;
+        self.registry_listener = None;
         self.docker = None;
         // Finish writes before stopping containerd and unmounting the data disk.
         for connection in self.connections.drain(..) {
@@ -938,7 +997,7 @@ mod tests {
         // connection first and must still answer the other in the same round.
         let listener = UnixListener::bind(dir.join("control")).unwrap();
         let signals = SignalFd::with_flags(&SigSet::empty(), SfdFlags::SFD_NONBLOCK).unwrap();
-        let mut init = Init::new(signals, listener.into(), None, None, None).unwrap();
+        let mut init = Init::new(signals, listener.into(), None, None, None, None).unwrap();
         init.connections = vec![busy, other];
         let server = thread::spawn(move || init.serve().unwrap());
         expect_reply(&mut probe, 3, response::Kind::Ping(PingResponse {}));

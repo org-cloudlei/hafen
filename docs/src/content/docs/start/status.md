@@ -54,7 +54,7 @@ roadmap, is [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 
 - An installer or Homebrew cask.
 - The rest of the Docker Engine API: `docker cp`, `docker stats`,
-  `docker push`, `docker pull --all-tags`.
+  `docker push`.
 - IPv6 container networks, local domains, Kubernetes, the desktop app and the MCP server.
 
 ## Planned for v1.0
