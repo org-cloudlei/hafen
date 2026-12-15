@@ -432,7 +432,9 @@ after 3 warm-up iterations, i.e. 30 samples per side (`HAFEN_GATE_ROUNDS`,
 `HAFEN_GATE_ITERATIONS`, `HAFEN_GATE_WARMUP`). Before the rounds, one untimed run per checkout
 builds and signs everything. The guest kernel comes from `$HAFEN_TEST_KERNEL` for both sides
 if set; otherwise each checkout builds its own (`cargo xtask kernel`, needs Docker), so kernel
-changes are measured too (a leftover `target/kernel/Image` in a checkout is reused). The
+changes are measured too (a leftover `target/kernel/Image` in a checkout is reused). The root
+file system likewise comes from `$HAFEN_TEST_ROOTFS`, otherwise from each checkout's
+`target/rootfs/rootfs.erofs`, which `gate.sh` does not build (`cargo xtask rootfs`). The
 comparison uses the head's `hafen` CLI. Today the gate covers the VM scenarios; the Docker API
 scenarios join once Hafen has its own Docker API (#37). `cargo xtask bench-net` results can be
 compared the same way, but `gate.sh` does not run them yet: their single-stream upload flips
@@ -441,7 +443,10 @@ between two modes per VM (`network.md`), which needs several VMs per side first.
 ### In CI
 
 GitHub-hosted macOS runners are VMs without nested virtualization, so the VM benchmarks cannot
-run there. The gate needs a self-hosted Apple Silicon runner (#8, `hardware.md`):
+run there. The workflows below need a self-hosted Apple Silicon runner, and **there is none**:
+no dedicated benchmark host exists, so both stay skipped and the gate is run locally on the
+baseline Mac (`hardware.md`, "Reproducing a baseline run"). What the workflows do once a runner
+exists:
 
 - `.github/workflows/bench.yml` (**Bench gate**) runs `bench/gate.sh` for every pull request
   from this repository (not forks: untrusted code must not run on a persistent machine; not
@@ -458,7 +463,7 @@ run there. The gate needs a self-hosted Apple Silicon runner (#8, `hardware.md`)
 - Both are **off** until the repository variable `HAFEN_BENCH_RUNNER` is set; their jobs are then
   skipped, which fails nothing. Neither is part of the required `CI ok` check.
 
-Setting up the runner:
+Setting up a runner, should a dedicated one be added later (do not register a developer Mac):
 
 1. Register the Mac as a self-hosted runner of this repository with a custom label, e.g.
    `hafen-bench` (it also carries the default labels `self-hosted`, `macOS`, `ARM64`). Use it
@@ -483,7 +488,7 @@ Results are only comparable when the host is quiet and stable:
 - Quit other apps, pause Time Machine, and wait until Spotlight indexing has finished. The 1, 5
   and 15 minute load averages at the start are recorded in `environment.load_average`.
 - Do not use the machine while the benchmark runs; keep it awake (`caffeinate -dims hafen bench`).
-- Reference runners are listed in `hardware.md`.
+- The baseline Mac all published results come from is described in `hardware.md`.
 
 ## What every result records
 

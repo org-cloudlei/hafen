@@ -24,7 +24,7 @@ target/debug/hafen bench --engine orbstack --scenario run-api -n 100
 ## Comparing two runs
 
 `hafen bench compare` decides whether one run is slower than another with the statistical
-regression gate that also guards pull requests: a one-sided Mann-Whitney U test on the raw
+regression gate. It combines a one-sided Mann-Whitney U test on the raw
 samples plus an effect size (the Hodges–Lehmann shift relative to the base median, and Cliff's
 delta). A scenario counts as a regression if it is slower with p < 0.01 **and** by more than
 5 %; if only one of the two holds, it is a warning.
@@ -42,6 +42,8 @@ Details, including the CI setup, are in the
 of the methodology.
 
 :::note
-No benchmark results are published yet. Public results from fixed reference hardware are
-planned; until then, run the benchmarks on your own machine.
+Hafen currently uses a [local Apple Silicon Mac](https://github.com/org-cloudlei/hafen/blob/main/bench/hardware.md)
+as the baseline. The VM benchmarks require hardware virtualization. Run them locally with
+`bench/gate.sh` using two trusted checkouts. The optional self-hosted CI jobs stay idle
+without a dedicated runner.
 :::

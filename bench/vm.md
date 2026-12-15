@@ -22,9 +22,9 @@ retry, restore race), "Update (#99)" (cold start p50 155 → 115 ms, p95 under 1
 | Connection retry | fixed 1 ms between vsock connection attempts |
 | Iterations | 100 after 5 warm-up (cold start, resume, restore); 30 after 3 (breakdown runs) |
 
-Caveats: this is a developer laptop, not a reference runner (`hardware.md` is still TODO), it
-ran on battery, and other sessions were open. The numbers show where the time goes; they are
-not release figures. Rerun on the reference Mac mini before quoting them.
+Caveats: measured on the local baseline Mac (`hardware.md`; there are no dedicated benchmark
+hosts), a laptop that ran on battery with other sessions open. The numbers show where the time
+goes; they are not release figures. Rerun on AC power before quoting them.
 
 ## Results
 
