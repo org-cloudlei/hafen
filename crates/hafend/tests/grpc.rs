@@ -95,6 +95,26 @@ async fn serves_get_info_and_cleans_up() {
     assert!(!docker_socket.exists(), "Docker API socket was not removed");
 }
 
+#[tokio::test]
+async fn refuses_a_regular_file_at_the_docker_socket_and_releases_grpc() {
+    let socket = socket_path("occupied");
+    let docker = socket.with_extension("docker.sock");
+    std::fs::write(&docker, "keep").unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        hafend(&socket).arg("--no-vm").output(),
+    )
+    .await
+    .expect("hafend should refuse the occupied path")
+    .expect("start hafend");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not a Unix socket"));
+    assert!(!socket.exists());
+    assert_eq!(std::fs::read_to_string(&docker).unwrap(), "keep");
+    std::fs::remove_file(docker).unwrap();
+    std::fs::remove_dir_all(state_dir(&socket)).unwrap();
+}
+
 /// The desktop stays connected while the user stops the engine from a terminal.
 #[tokio::test]
 async fn shutdown_with_an_open_event_stream() {

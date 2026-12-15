@@ -21,9 +21,9 @@ mod forward;
 )]
 mod mac;
 mod network;
+mod socket;
 mod vm;
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,7 +49,6 @@ use hafen_vmm::{
     BootConfig, ConsoleOutput, DiskConfig, GuestRoot, KernelCmdline, Network, SharedDirectory,
     VmConfig,
 };
-use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
@@ -632,14 +631,8 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
             .with_shares(shared_dirs(vm_files.as_ref())),
     );
     let info_link = guest_link.clone();
-    let listener = bind(&socket).await?;
-    let docker_listener = match bind(&docker_socket).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            remove_socket(&socket);
-            return Err(error);
-        }
-    };
+    let (listener, _grpc_path) = socket::bind(&socket).await?;
+    let (docker_listener, _docker_path) = socket::bind(&docker_socket).await?;
     tracing::info!(
         version = hafen_core::VERSION,
         ?host,
@@ -698,8 +691,6 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         tracing::error!(%error, "Docker API server failed");
     }
 
-    remove_socket(&socket);
-    remove_socket(&docker_socket);
     tracing::info!("hafend stopped");
     result
 }
@@ -887,12 +878,6 @@ async fn reconcile_on_boot<E, R, I, N>(
     }
 }
 
-fn remove_socket(socket: &Path) {
-    if let Err(e) = std::fs::remove_file(socket) {
-        tracing::warn!(error = %e, socket = %socket.display(), "could not remove socket");
-    }
-}
-
 /// The VM's configuration: the default resources, booting `files`, with a NAT network device
 /// (the guest's uplink: `hafen-init` configures it by DHCP).
 fn vm_config(files: &VmFiles) -> VmConfig {
@@ -1013,39 +998,6 @@ impl vm::GuestVm for NoVm {
     fn control(&self) -> anyhow::Result<Box<dyn vm::GuestControl>> {
         match *self {}
     }
-}
-
-/// Binds the socket: directory `0700`, socket `0600`, stale sockets are replaced.
-async fn bind(socket: &Path) -> anyhow::Result<UnixListener> {
-    if socket.as_os_str().len() >= paths::MAX_SOCKET_PATH {
-        bail!(
-            "socket path is longer than {} bytes: {}",
-            paths::MAX_SOCKET_PATH - 1,
-            socket.display()
-        );
-    }
-    // New directories are private (0700); existing ones (e.g. /tmp) are left untouched.
-    if let Some(dir) = socket.parent().filter(|d| !d.as_os_str().is_empty()) {
-        tokio::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .await
-            .with_context(|| format!("could not create {}", dir.display()))?;
-    }
-    if tokio::fs::try_exists(socket).await? {
-        if UnixStream::connect(socket).await.is_ok() {
-            bail!("hafend is already running ({})", socket.display());
-        }
-        tracing::debug!(socket = %socket.display(), "removing stale socket");
-        tokio::fs::remove_file(socket).await?;
-    }
-    let listener = UnixListener::bind(socket)
-        .with_context(|| format!("could not bind {}", socket.display()))?;
-    tokio::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
-        .await
-        .context("could not restrict socket permissions")?;
-    Ok(listener)
 }
 
 async fn shutdown_signal() {
