@@ -61,6 +61,10 @@ message Request {
     RemoveSandboxRequest remove_sandbox = 14;
     // 15–19 are left to other additions; 20 matches the response's number.
     MakeWorkdirRequest make_workdir = 20;
+    // 37 matches the response's number.
+    ReadStatsRequest read_stats = 37;
+    // 43 matches the response's number.
+    ListProcessesRequest list_processes = 43;
   }
 }
 
@@ -82,6 +86,8 @@ message Response {
     RemoveSandboxResponse remove_sandbox = 14;
     Error error = 15;
     MakeWorkdirResponse make_workdir = 20;
+    ReadStatsResponse read_stats = 37;
+    ListProcessesResponse list_processes = 43;
   }
 }
 
@@ -396,6 +402,63 @@ message MakeWorkdirResponse {
   WorkdirState state = 1;
 }
 
+// --- Container statistics (`docker stats`) ------------------------------------------------------
+//
+// What `docker stats` needs besides containerd's cgroup metrics, read in one request per sampling
+// interval for every container a client watches: the guest's CPU time, as Moby reads it on Linux,
+// and each container's network interface counters, read in its network namespace. Answered at
+// once (a few small `/proc` reads, nothing waits).
+
+message ReadStatsRequest {
+  // The containers whose network counters to read. At most 1024 targets and 4096 interface
+  // names in all; the guest refuses more.
+  repeated StatsTarget targets = 1;
+}
+
+// A container's network namespace, by its init process, and the interfaces to report from it.
+message StatsTarget {
+  // The process whose namespace to read (`/proc/<pid>/net/dev`).
+  uint32 pid = 1;
+  // Interface names inside the namespace (`eth0`, ...): those of the container's own endpoints.
+  // Interfaces the namespace does not have are left out of the answer.
+  repeated string interfaces = 2;
+}
+
+message ReadStatsResponse {
+  // The guest's CPU time in clock ticks (`USER_HZ`, 100 per second): the sum of the first seven
+  // fields (user, nice, system, idle, iowait, irq, softirq) of `/proc/stat`'s `cpu` line, as Moby's
+  // `readSystemCPUUsage` adds them up.
+  uint64 cpu_ticks = 1;
+  // The number of `cpuN` lines in `/proc/stat` (online CPUs).
+  uint32 online_cpus = 2;
+  // One entry per target, in the request's order.
+  repeated ProcessNetwork processes = 3;
+}
+
+message ProcessNetwork {
+  uint32 pid = 1;
+  // Whether its namespace was read: false if the process is gone (no `/proc` entry) or the target
+  // named no interface (then nothing is read).
+  bool found = 2;
+  // The requested interfaces the namespace has, from `/proc/<pid>/net/dev`, in the kernel's
+  // order.
+  repeated InterfaceStats interfaces = 3;
+}
+
+// One line of `/proc/net/dev`. The kernel prints `rx_dropped + rx_missed_errors` as the receive
+// `drop` column and `rx_errors`, `tx_errors`, `tx_dropped` unchanged.
+message InterfaceStats {
+  string name = 1;
+  uint64 rx_bytes = 2;
+  uint64 rx_packets = 3;
+  uint64 rx_errors = 4;
+  uint64 rx_dropped = 5;
+  uint64 tx_bytes = 6;
+  uint64 tx_packets = 7;
+  uint64 tx_errors = 8;
+  uint64 tx_dropped = 9;
+}
+
 enum WorkdirState {
   WORKDIR_STATE_UNSPECIFIED = 0;
   // The directory existed already; nothing changed.
@@ -405,6 +468,68 @@ enum WorkdirState {
   // The path, or one of its parents, exists but is not a directory; nothing changed. Docker
   // fails the container with "Cannot mkdir: <path> is not a directory".
   WORKDIR_STATE_NOT_A_DIRECTORY = 3;
+}
+
+// --- Container processes (`docker top`) -------------------------------------------------------
+//
+// The host asks containerd for a container's PIDs (`tasks.ListPids`) and the guest reports what
+// `/proc` says about exactly those PIDs, nothing else: no other process of the guest is listed,
+// and nothing is executed. The host formats the columns (`ps` options) itself.
+
+message ListProcessesRequest {
+  // PIDs in the guest's PID namespace, at most `MAX_LIST_PROCESSES`; more are refused
+  // (`ERROR_CODE_INVALID`). The host splits longer lists into several requests.
+  repeated uint32 pids = 1;
+}
+
+message ListProcessesResponse {
+  // One entry per requested PID that still exists, in the requested order. A PID that exited
+  // meanwhile is left out.
+  repeated GuestProcess processes = 1;
+  // Time since the guest kernel booted, read together with the processes (`/proc/uptime`).
+  uint64 uptime_ms = 2;
+  // The guest's memory (`MemTotal` of `/proc/meminfo`), for `%MEM`.
+  uint64 memory_total_bytes = 3;
+}
+
+// One process, from `/proc/<pid>/{stat,status,cmdline}`.
+message GuestProcess {
+  uint32 pid = 1;
+  uint32 ppid = 2;
+  // Process group and session.
+  uint32 pgid = 3;
+  uint32 sid = 4;
+  // The controlling terminal's device number (`tty_nr`, 0 without one) and the foreground
+  // process group on it (-1 without one).
+  uint32 tty = 5;
+  int32 tpgid = 6;
+  // One-letter state (`R`, `S`, `D`, `Z`, `T`, `t`, `X`, `I`, …).
+  string state = 7;
+  // The kernel's `PF_*` flags.
+  uint32 flags = 8;
+  // CPU time in user and kernel mode, and the start time after boot.
+  uint64 user_time_ms = 9;
+  uint64 system_time_ms = 10;
+  uint64 start_time_ms = 11;
+  int32 priority = 12;
+  int32 nice = 13;
+  uint32 threads = 14;
+  // Virtual and resident memory (`VmSize`, `VmRSS`; 0 for a zombie).
+  uint64 virtual_bytes = 15;
+  uint64 resident_bytes = 16;
+  // The CPU it last ran on.
+  int32 processor = 17;
+  // Real and effective user and group IDs, as seen from the guest.
+  uint32 uid = 18;
+  uint32 euid = 19;
+  uint32 gid = 20;
+  uint32 egid = 21;
+  // The executable's name (`comm`, at most 15 bytes) and its arguments (`cmdline`, empty for a
+  // zombie). Not UTF-8 safe in the kernel: invalid bytes are replaced. The arguments are cut
+  // after `MAX_PROCESS_ARGS_LEN` bytes, then `args_truncated` is set.
+  string comm = 22;
+  repeated string args = 23;
+  bool args_truncated = 24;
 }
 
 // --- Container networks (Docker's bridge driver) ----------------------------------------------

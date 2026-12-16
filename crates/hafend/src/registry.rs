@@ -3,14 +3,15 @@
 //! `/run/resolv.conf`, and fail with a lookup on `[::1]:53` (Go's resolver then keeps that
 //! configuration for seconds). Only these two requests wait, and only until the uplink has an
 //! address ([`GuestNetwork::wait_for_uplink`], bounded); everything local (`load`, `save`, `tag`,
-//! `import`, listing, running containers from local images) never does. A `docker import` from a
+//! `import`, `commit`, listing, running containers from local images) never does. A `docker import` from a
 //! URL does not wait either: `hafend` downloads it on the Mac (`curl`), and only the layer goes
 //! into the guest.
 
 use hafen_api_docker::ImageStore;
 use hafen_api_docker::images::{
-    Archive, DeleteItem, ImageError, ImageInspect, ImageSummary, ImportRequest, LoginRequest,
-    PullRequest, PullStream, Reference, SaveRequest, SaveStream,
+    Archive, CommitRequest, DeleteItem, ImageError, ImageInspect, ImageSummary, ImportRequest,
+    InspectOptions, ListOptions, LoginRequest, PullRequest, PullStream, Reference, SaveRequest,
+    SaveStream,
 };
 use tokio::sync::mpsc;
 
@@ -78,12 +79,16 @@ impl<I: ImageStore + Clone, U: Uplink> ImageStore for RegistryGate<I, U> {
         receiver
     }
 
-    async fn list(&self) -> Result<Vec<ImageSummary>, ImageError> {
-        self.images.list().await
+    async fn list(&self, options: ListOptions) -> Result<Vec<ImageSummary>, ImageError> {
+        self.images.list(options).await
     }
 
-    async fn inspect(&self, name: &str) -> Result<ImageInspect, ImageError> {
-        self.images.inspect(name).await
+    async fn inspect(
+        &self,
+        name: &str,
+        options: InspectOptions,
+    ) -> Result<ImageInspect, ImageError> {
+        self.images.inspect(name, options).await
     }
 
     async fn remove(&self, name: &str, force: bool) -> Result<Vec<DeleteItem>, ImageError> {
@@ -104,6 +109,10 @@ impl<I: ImageStore + Clone, U: Uplink> ImageStore for RegistryGate<I, U> {
 
     fn import(&self, request: ImportRequest) -> PullStream {
         self.images.import(request)
+    }
+
+    async fn commit(&self, request: CommitRequest) -> Result<String, ImageError> {
+        self.images.commit(request).await
     }
 
     async fn login(&self, request: LoginRequest) -> Result<(), ImageError> {
@@ -154,11 +163,11 @@ mod tests {
             self.log("pull");
             answered("pulled")
         }
-        async fn list(&self) -> Result<Vec<ImageSummary>, ImageError> {
+        async fn list(&self, _: ListOptions) -> Result<Vec<ImageSummary>, ImageError> {
             self.log("list");
             Ok(Vec::new())
         }
-        async fn inspect(&self, _: &str) -> Result<ImageInspect, ImageError> {
+        async fn inspect(&self, _: &str, _: InspectOptions) -> Result<ImageInspect, ImageError> {
             Err(ImageError::NotFound(String::new()))
         }
         async fn remove(&self, _: &str, _: bool) -> Result<Vec<DeleteItem>, ImageError> {
@@ -224,7 +233,7 @@ mod tests {
         });
         tokio::task::yield_now().await;
         // Local requests do not wait.
-        gate.list().await.expect("list");
+        gate.list(ListOptions::default()).await.expect("list");
         let mut load = gate.load(mpsc::channel(1).1);
         let loaded = load.recv().await.expect("load message").expect("loaded");
         assert_eq!(loaded.status, "loaded");

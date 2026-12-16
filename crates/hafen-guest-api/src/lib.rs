@@ -108,6 +108,14 @@ pub const MAX_ROOTFS_FILES: usize = 8;
 /// below [`MAX_FRAME_LEN`].
 pub const MAX_ROOTFS_FILE_LEN: usize = 96 << 10;
 
+/// Most PIDs one `ListProcesses` request may name. With [`MAX_PROCESS_ARGS_LEN`] the response
+/// stays below [`MAX_FRAME_LEN`], even for processes with thousands of one-byte arguments.
+pub const MAX_LIST_PROCESSES: usize = 64;
+
+/// Most bytes of a process's command line (`/proc/<pid>/cmdline`, the NUL separators included)
+/// that `ListProcesses` returns.
+pub const MAX_PROCESS_ARGS_LEN: usize = 4096;
+
 /// Errors while encoding or decoding frames.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
@@ -248,6 +256,50 @@ mod tests {
             decoder.next_frame::<HostMessage>().expect("decode"),
             Some(HostMessage::default())
         );
+    }
+
+    #[test]
+    fn largest_process_list_fits_in_a_frame() {
+        use super::v1::{GuestProcess, ListProcessesResponse, Response, response};
+        // The worst case: every command line made of one-byte arguments (each with its NUL),
+        // all numbers at their widest.
+        let process = GuestProcess {
+            pid: u32::MAX,
+            ppid: u32::MAX,
+            pgid: u32::MAX,
+            sid: u32::MAX,
+            tty: u32::MAX,
+            tpgid: i32::MIN,
+            state: "R".to_owned(),
+            flags: u32::MAX,
+            user_time_ms: u64::MAX,
+            system_time_ms: u64::MAX,
+            start_time_ms: u64::MAX,
+            priority: i32::MIN,
+            nice: i32::MIN,
+            threads: u32::MAX,
+            virtual_bytes: u64::MAX,
+            resident_bytes: u64::MAX,
+            processor: i32::MIN,
+            uid: u32::MAX,
+            euid: u32::MAX,
+            gid: u32::MAX,
+            egid: u32::MAX,
+            comm: "\u{fffd}".repeat(15),
+            args: vec!["\u{fffd}".to_owned(); MAX_PROCESS_ARGS_LEN / 2],
+            args_truncated: true,
+        };
+        let message = GuestMessage {
+            message: Some(guest_message::Message::Response(Response {
+                id: u64::MAX,
+                kind: Some(response::Kind::ListProcesses(ListProcessesResponse {
+                    processes: vec![process; MAX_LIST_PROCESSES],
+                    uptime_ms: u64::MAX,
+                    memory_total_bytes: u64::MAX,
+                })),
+            })),
+        };
+        assert!(encode_frame(&message).is_ok(), "{}", message.encoded_len());
     }
 
     #[test]

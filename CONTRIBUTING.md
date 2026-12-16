@@ -39,6 +39,8 @@ cargo xtask ci       # check everything CI checks
 | `cargo xtask bench-fs` | Measure bind mounts over virtiofs through `hafen-vmm` (opt-in, signed; 1 GiB read and an npm-like workload in the guest vs. native; boots the test-only `guest/hafen-fsbench` initramfs; results in [bench/fs.md](./bench/fs.md)) |
 | `release/signing/test.sh [--binary <hafend>]` | Dry-test the Developer ID signing and notarization smoke path without an Apple account (throwaway self-signed identity and keychain, stub notary service); the real run is the manual `Signing smoke test` workflow, set up per [release/signing/README.md](./release/signing/README.md) |
 | `cargo xtask moby run` | Run the curated Moby integration tests against a running `hafend` (or `--docker-host`); see [tests/moby/README.md](./tests/moby/README.md) |
+| `tests/images/cli.sh --docker-host unix:///path/to/docker.sock` | Check image selection, save/load, removal and Docker Hub login through the real CLI against a disposable Hafen daemon. Successful login needs a test account |
+| `tests/compose/e2e.sh [--no-suite] [--load ARCHIVE]` | Run health checks and the Compose lifecycle on a private daemon. The full run includes the [upstream Compose suite](./tests/compose/README.md). Use a BusyBox 1.37.0 archive to run the exercises offline |
 | `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny (not the VM boot test) |
 | `cargo xtask fuzz [--time <s>] [<target>…]` | Run the cargo-fuzz targets in `fuzz/` (every parser of untrusted input; default all, 60 s each); needs `rustup toolchain install nightly` and `cargo install cargo-fuzz`, see [fuzz/README.md](./fuzz/README.md) |
 | `cargo xtask fmt` | Format |

@@ -197,6 +197,9 @@ struct StoredState {
     /// The health check's state (`State.Health`), if the container has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     health: Option<StoredHealth>,
+    /// Paused (`docker pause`); only written while true, so other rows keep their shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paused: bool,
 }
 
 /// A container's networks: what it gets addresses on when it starts.
@@ -241,6 +244,7 @@ pub(super) fn state_document(state: &State, net: &NetState) -> Result<String, St
             .health
             .as_ref()
             .map(|health| StoredHealth::of(health, nanos)),
+        paused: state.paused,
     };
     serde_json::to_string(&stored).map_err(|e| format!("cannot encode the state: {e}"))
 }
@@ -309,6 +313,8 @@ pub(super) fn from_row(row: &ContainerRow) -> Result<(Record, State, NetState), 
         manually_stopped: stored.manually_stopped,
         restart: RestartManager::default(),
         health: stored.health.map(|health| health.health(time)),
+        paused: stored.paused,
+        pauses: 0,
     };
     Ok((record, state, net))
 }

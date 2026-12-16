@@ -21,26 +21,35 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
   against `hafend`, and so do the image commands: `docker login`, `docker pull` (Docker Hub and
   private registries, including `docker pull --all-tags`), `docker save`, `docker load`,
   `docker import` (a root file system tarball from a file, stdin or a URL in plain, gzip, zstd,
-  xz or bzip2 format, with `--change` and `--message`), `docker images` (with Docker's sizes),
-  `docker image inspect`, `docker tag`
-  and `docker rmi`. The container commands work as well:
+  xz or bzip2 format, with `--change` and `--message`), `docker commit` (also of a running
+  container, with `--change`, `--message` and `--author`), `docker images` (with Docker's sizes,
+  `REPOSITORY[:TAG]` patterns and the `reference`, `dangling`, `label`, `before`, `since` and
+  `until` filters), `docker image inspect` (also `--platform`), `docker tag` and `docker rmi`
+  (also by `REPOSITORY@DIGEST`). An `until` time without a time zone is read as UTC, not as the
+  Mac's local time. The container commands work as well:
   `docker run` (also `-it` with a terminal and `-d`, and `--restart` with every restart policy),
   `docker start -a`, `docker stop`, `docker kill`, `docker restart`, `docker wait`,
+  `docker pause`, `docker unpause`,
   `docker inspect`, `docker ps`, `docker rm`, `docker rename`, `docker update --restart`,
   `docker logs` (with `-f`, `--since`, `--until`, `--tail` and `-t`), `docker exec` (also `-it`,
-  `-u`, `-e`, `-w`), `docker attach` with the detach keys (`ctrl-p ctrl-q`) and
+  `-u`, `-e`, `-w`), `docker attach` with the detach keys (`ctrl-p ctrl-q`) and `docker stats`
+  (CPU, memory, network, block I/O and PIDs, live or with `--no-stream`) and
   `docker export`. Container logs
-  are kept in Docker's `json-file` format under `~/.hafen/containers`.
+  are kept in Docker's `json-file` format under `~/.hafen/containers`. `docker top` lists a
+  running container's processes and takes the usual `ps` options (`aux`, `-o pid,user,args`,
+  `--sort`).
   [Volumes, bind mounts and tmpfs mounts](../../reference/file-sharing/#volumes-bind-mounts-and-tmpfs)
   work too: `-v`, `--mount`, `--tmpfs`, `--volumes-from` and `docker volume create`, `ls`,
   `inspect`, `rm` and `prune`. Trusted containers can also mount
   [Hafen's Docker socket](../../reference/file-sharing/#docker-socket) at `/var/run/docker.sock`.
-  `docker events` streams what happens to containers and images.
+  `docker events` streams what happens to containers, images, volumes and networks.
 - Health checks: `HEALTHCHECK` from the image, `--health-*` and `--no-healthcheck` on
   `docker run`, the `healthy`/`unhealthy` status in `docker ps` and `docker inspect`, the
-  `health` filter and `health_status` events. This is the status Compose's `depends_on` with
-  `condition: service_healthy` waits for; Docker Compose itself (including `watch`, profiles
-  and builds) has not been verified against Hafen yet.
+  `health` filter and `health_status` events. Compose waits for this status with
+  `depends_on` and `condition: service_healthy`.
+- Docker Compose has partial support. Local exercises cover startup order, profiles,
+  service discovery, scaling and `watch` with the restart action. Full compatibility
+  still requires a passing upstream Compose suite.
 - [Networking](../../reference/networking/): the default `bridge` network and user-defined
   networks (`docker network create`, `ls`, `inspect`, `rm`, `prune`, `connect`, `disconnect`),
   where containers reach each other by name through the embedded DNS server; `host`, `none`
@@ -63,7 +72,7 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
 ## Not available yet
 
 - An installer or Homebrew cask.
-- `docker cp`, `docker export`, `docker stats` and `docker push`. The
+- `docker cp` and `docker push`. The
   [compatibility dashboard](../../compatibility/moby/#tests) also lists cases where supported
   commands behave differently from Docker.
 - IPv6 container networks, local domains, Kubernetes and the MCP server.

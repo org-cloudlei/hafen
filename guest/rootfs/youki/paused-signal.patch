@@ -1,0 +1,27 @@
+Keep a paused container resumable after a signal to its init process.
+
+Hafen uses the unified cgroup hierarchy. In youki 0.8.0, kill(false) sends the
+signal and records Stopped even while the task is still frozen. refresh_status
+then reports Running for that live process, so resume refuses to thaw it.
+This breaks both docker stop of a paused container and docker unpause after
+a non-terminating signal. The separate all-processes path thaws the cgroup
+itself and is unchanged.
+
+Applied to youki v0.8.0 (696ed8cebac84902ef1bdc2ff1d3a559914971ee), Apache-2.0.
+Remove once the upstream runtime preserves the paused state through a signal.
+The regression exercise is in crates/hafen-api-docker/tests/containerd/pause.rs.
+
+--- a/crates/libcontainer/src/container/container_kill.rs
++++ b/crates/libcontainer/src/container/container_kill.rs
+@@ -42,5 +42,10 @@
+             }
+         }
+-        self.set_status(ContainerStatus::Stopped).save()?;
++        // A signal to the init process leaves a frozen cgroup frozen.
++        // Preserve Paused so resume can thaw it and deliver pending signals.
++        // refresh_status still recognizes a dead or missing process.
++        if all || self.status() != ContainerStatus::Paused {
++            self.set_status(ContainerStatus::Stopped).save()?;
++        }
+         Ok(())
+     }

@@ -7,7 +7,7 @@
 #
 # Isolation: hafend gets its own sockets, state database, containers directory, MAC file, data
 # disk (a clone of the template) and console log in a fresh /tmp/hfa.XXXXXX directory (short:
-# Unix socket paths are limited to 104 bytes). The docker CLI gets DOCKER_HOST and an empty
+# Unix socket paths are limited to 104 bytes). The docker CLI gets DOCKER_HOST and a private
 # DOCKER_CONFIG for this process only: no docker context, credential helper or other engine is
 # read or changed. Bind mounts use a directory under target/alpha/ of this checkout (it must lie
 # under /Users, hafend's default share).
@@ -106,6 +106,8 @@ unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 export DOCKER_HOST=unix://$work/docker.sock
 export DOCKER_CONFIG=$work/docker-config
 mkdir -p "$DOCKER_CONFIG"
+# With an empty config the CLI would automatically discover a system credential helper.
+printf '{"auths":{"placeholder.invalid":{}}}\n' >"$DOCKER_CONFIG/config.json"
 export HAFEN_SOCKET=$work/hafend.sock
 
 boot=0

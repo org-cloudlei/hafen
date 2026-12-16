@@ -45,10 +45,10 @@ use crate::images::import::{
 use crate::images::{Archive, ImageError, ImportRequest, ImportSource, JsonMessage, PullStream};
 
 /// Labels containerd's garbage collector follows from a manifest to its content.
-const GC_REF_CONFIG: &str = "containerd.io/gc.ref.content.config";
+pub(super) const GC_REF_CONFIG: &str = "containerd.io/gc.ref.content.config";
 const GC_REF_LAYER: &str = "containerd.io/gc.ref.content.l.0";
 /// Label containerd keeps a compressed layer's diff ID in.
-const UNCOMPRESSED: &str = "containerd.io/uncompressed";
+pub(super) const UNCOMPRESSED: &str = "containerd.io/uncompressed";
 /// Label of a lease's expiry.
 const GC_EXPIRE: &str = "containerd.io/gc.expire";
 /// How long an import's lease lives at most.
@@ -103,7 +103,7 @@ async fn run(
     result
 }
 
-async fn create_lease(containerd: &Containerd) -> Result<String, ImageError> {
+pub(super) async fn create_lease(containerd: &Containerd) -> Result<String, ImageError> {
     let expires = crate::time::rfc3339_nanos(SystemTime::now() + LEASE_LIFETIME);
     containerd
         .leases()
@@ -188,13 +188,13 @@ async fn store(
     Ok(manifest.digest)
 }
 
-fn json_bytes(value: &serde_json::Value) -> Result<Bytes, ImageError> {
+pub(super) fn json_bytes(value: &serde_json::Value) -> Result<Bytes, ImageError> {
     serde_json::to_vec(value)
         .map(Bytes::from)
         .map_err(|error| ImageError::Internal(format!("cannot encode a document: {error}")))
 }
 
-fn proto_descriptor(descriptor: &Descriptor) -> hafen_containerd::types::Descriptor {
+pub(super) fn proto_descriptor(descriptor: &Descriptor) -> hafen_containerd::types::Descriptor {
     hafen_containerd::types::Descriptor {
         media_type: descriptor.media_type.clone(),
         digest: descriptor.digest.clone(),
@@ -300,7 +300,7 @@ async fn apply_and_commit(
 }
 
 /// Stores `bytes` (a JSON document) in the content store.
-async fn write_blob(
+pub(super) async fn write_blob(
     containerd: &Containerd,
     lease: &str,
     media_type: &str,

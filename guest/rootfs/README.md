@@ -171,7 +171,7 @@ output):
 | `/var/lib` | Mount point of the writable data file system (data disk or tmpfs, see above); `/var` itself stays read-only |
 | `/usr/bin/containerd` | containerd (ADR-005): image store, snapshots, container lifecycle. Started and restarted by `hafen-init`. Official static arm64 release |
 | `/usr/bin/containerd-shim-runc-v2` | The shim containerd starts per container; it drives the OCI runtime and stays the container's parent. Same release |
-| `/usr/bin/youki` | The OCI runtime (ADR-006). Built from the official 0.8.0 source as upstream builds its static aarch64 musl release, plus two patches (see below) |
+| `/usr/bin/youki` | The OCI runtime (ADR-006). Built from the official 0.8.0 source as upstream builds its static aarch64 musl release, plus three patches (see below) |
 | `/usr/bin/runc` → `youki` | The runc v2 shim runs `runc` from `PATH`. The link makes youki the runtime for every client without per-client options, and there is no other runtime in the image (ADR-006: one runtime path) |
 | `/etc/containerd/config.toml` | containerd's configuration (`files/etc/containerd/config.toml`): defaults plus the plugins Hafen does not use switched off (CRI, other snapshotters, NRI, tracing) |
 | `/Users` (empty) | Mount point of `hafend`'s default virtiofs share. A project such as `/Users/me/app` can also be shared on its own. The guest uses a tmpfs on the empty directory to create the mount point without exposing the parent on the Mac (#43). |
@@ -192,7 +192,7 @@ published ports use nfnetlink directly instead of `nft` (#21).
 | | Version | License | Source | Verified by |
 |---|---|---|---|---|
 | containerd, containerd-shim-runc-v2 | 2.4.3 | Apache-2.0 | `containerd-static-2.4.3-linux-arm64.tar.gz` from the GitHub release | SHA-256 from the release's `.sha256sum` file, pinned in `rootfs.env` |
-| youki | 0.8.0 (commit `696ed8c`) + `youki/sigpipe.patch` and `youki/exec-seccomp.patch` | Apache-2.0 (both patches too) | GitHub's archive of the `v0.8.0` tag; its Rust dependencies from youki's `Cargo.lock` (`--locked`), libbpf from the `libbpf-sys` crate | SHA-256 of the archive and the commit in its pax header, pinned in `rootfs.env`; crates by the lock file's checksums |
+| youki | 0.8.0 (commit `696ed8c`) + `youki/sigpipe.patch`, `youki/exec-seccomp.patch` and `youki/paused-signal.patch` | Apache-2.0 (including patches) | GitHub's archive of the `v0.8.0` tag; its Rust dependencies from youki's `Cargo.lock` (`--locked`), libbpf from the `libbpf-sys` crate | SHA-256 of the archive and the commit in its pax header, pinned in `rootfs.env`; crates by the lock file's checksums |
 | libseccomp (linked into youki) | 2.6.0 | LGPL-2.1-only | `libseccomp-2.6.0.tar.gz` from the GitHub release | SHA-256 from the release's `.SHA256SUM` file, pinned in `rootfs.env` |
 | libelf of elfutils (linked into youki, for libbpf) | 0.193 | LGPL-3.0-or-later or GPL-2.0-or-later | `elfutils-0.193.tar.bz2` from sourceware.org | SHA-256 of the tarball (its SHA-512 matches the release's `sha512.sum`), pinned in `rootfs.env` |
 | zlib (linked into youki, for libelf and libbpf) | 1.3.1 | Zlib | `zlib-1.3.1.tar.gz` from zlib.net | SHA-256 published by zlib.net, pinned in `rootfs.env` |
@@ -225,14 +225,21 @@ The signed VM test checks the default filter, an unconfined container and a cust
 with and without privileged mode. Moby's `TestSeccomp` checks the same behavior through
 the Docker API.
 
+**Signals while paused.** After a signal to the init process, youki 0.8.0 saves the state as
+`Stopped` even if the cgroup is still frozen. Its next status check reports the live process as
+`Running` and refuses to resume it. `youki/paused-signal.patch` preserves `Paused` so that a stop
+can deliver its pending signal after thawing. A dead process is still detected on refresh.
+The VM exercise in `crates/hafen-api-docker/tests/containerd/pause.rs` checks both a normal
+stop and a notification followed by an explicit resume.
+
 The C libraries come from their release tarballs, built for musl with Debian's `musl-gcc`
 (only libelf of elfutils: its tools need argp, fts and obstack, which musl lacks). Upstream's
 open pull request youki-dev/youki#3760 resets every signal at the same place. Remove each patch when
-a release handles its case. Once a release both restores the signal and retains the
-seccomp profile on exec, go back to the release binary (`youki-<version>-aarch64-musl.tar.gz` with its
+a release handles its case. Once a release also preserves the paused state,
+restores SIGPIPE and retains seccomp on exec, return to the release binary (`youki-<version>-aarch64-musl.tar.gz` with its
 SHA-256 in `rootfs.env`, as before #36), drop `scripts/youki.sh`, `youki/` and the build
 packages it needs (`musl-tools`, `make`, `patch`, `gperf`, `pkg-config`, `bzip2`), and keep the
-signal and seccomp regression tests.
+signal, pause and seccomp regression tests.
 
 Official release binaries otherwise, instead of building from source: their checksums are published (for
 containerd), they are what upstream tests, and the build stays fast. A build from source with
@@ -298,6 +305,7 @@ Two drivers boot it:
 | `scripts/youki.sh` | Builds youki and the C libraries it links from their pinned sources (sourced by `build.sh`) |
 | `youki/sigpipe.patch` | Restore the default signal action for container processes |
 | `youki/exec-seccomp.patch` | Retain the container's seccomp profile for exec processes |
+| `youki/paused-signal.patch` | Preserve a frozen container’s paused state when signaling its init process |
 | `files/` | Files copied into the image as they are (`/etc/containerd/config.toml`, `/etc/hosts`) |
 | `selftest/run` | The container self-test script (on `selftest.erofs` only) |
 | `scripts/oci-image.sh` | Builds the self-test's OCI image reproducibly |
@@ -377,7 +385,7 @@ xtask bench-vm` on a Mac measures the effect of starting containerd on the cold 
    from the isolated bundle produced by `scripts/build.sh`.
 3. containerd, youki: update the version and SHA-256 in `rootfs.env` (containerd: the release's
    `.sha256sum` file; youki: `sha256sum` of the tag's source archive and the tag's commit, and
-   check its license; drop the source build once both patches are obsolete,
+   check its license; drop the source build once all patches are obsolete,
    see above), then `cargo xtask qemu-test` (or `vm-test` on the Mac). The C libraries youki
    links follow what upstream's release links; update them with their published checksums.
 4. `cargo xtask rootfs --verify`, then update the reference hash and the numbers above.

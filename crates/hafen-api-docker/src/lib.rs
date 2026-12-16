@@ -5,8 +5,9 @@
 //! endpoints (`/_ping`, `/version`, `/info`, with API version negotiation, [`version`]), the
 //! container lifecycle ([`containers`]: create, start, stop, kill, restart, wait, inspect, list,
 //! remove, update of the restart policy, which it applies: [`containers::restart`]), the standard
-//! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]), images
-//! ([`images`]), volumes ([`volumes`]: named, anonymous, bind mounts of shared Mac paths,
+//! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]), their statistics
+//! (`docker stats`, [`containers::stats`]), images
+//! ([`images`], including [`images::commit`]), volumes ([`volumes`]: named, anonymous, bind mounts of shared Mac paths,
 //! tmpfs) and the event stream (`/events`, [`events`]). Everything else is a Docker-style `404`.
 //!
 //! Containers are kept in a [`ContainerStore`] (in `hafend` the SQLite database of
@@ -26,6 +27,7 @@ pub mod containers;
 pub mod events;
 pub mod hijack;
 pub mod images;
+mod json_body;
 pub mod networks;
 pub mod query;
 pub mod registry;
@@ -44,6 +46,7 @@ mod time;
 pub mod fuzzing;
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -184,6 +187,8 @@ enum Endpoint<'a> {
     Container(&'a str),
     ContainerInspect(&'a str),
     ContainerAction(&'a str, &'a str),
+    /// `GET /containers/{id}/stats` ([`containers::stats`]).
+    ContainerStats(&'a str),
     /// `logs` (`GET`), `attach`, `resize` and `exec` (`POST`): [`streaming`].
     ContainerStream(&'a str, &'a str),
     /// `/exec/{id}/start`, `/exec/{id}/resize`, `/exec/{id}/json`.
@@ -195,6 +200,8 @@ enum Endpoint<'a> {
     NetworkPrune,
     Network(&'a str),
     NetworkAction(&'a str, &'a str),
+    /// `POST /commit?container=…` (`docker commit`).
+    Commit,
 }
 
 impl<'a> Endpoint<'a> {
@@ -205,6 +212,7 @@ impl<'a> Endpoint<'a> {
             ["version"] => Self::Version,
             ["info"] => Self::Info,
             ["events"] => Self::Events,
+            ["commit"] => Self::Commit,
             ["containers", "create"] => Self::ContainerCreate,
             ["containers", "json"] => Self::ContainerList,
             ["containers", id] if !id.is_empty() => Self::Container(id),
@@ -212,8 +220,10 @@ impl<'a> Endpoint<'a> {
             [
                 "containers",
                 id,
-                action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update" | "rename"),
+                action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update" | "rename"
+                | "pause" | "unpause"),
             ] if !id.is_empty() => Self::ContainerAction(id, action),
+            ["containers", id, "stats"] if !id.is_empty() => Self::ContainerStats(id),
             [
                 "containers",
                 id,
@@ -242,6 +252,7 @@ impl<'a> Endpoint<'a> {
             | Self::Events
             | Self::ContainerList
             | Self::ContainerInspect(_)
+            | Self::ContainerStats(_)
             | Self::NetworkList
             | Self::ContainerStream(_, "logs")
             | Self::ContainerExport(_)
@@ -252,7 +263,8 @@ impl<'a> Endpoint<'a> {
             | Self::Exec(..)
             | Self::NetworkCreate
             | Self::NetworkPrune
-            | Self::NetworkAction(..) => &[Method::POST],
+            | Self::NetworkAction(..)
+            | Self::Commit => &[Method::POST],
             Self::Container(_) => &[Method::DELETE],
             Self::Network(_) => &[Method::GET, Method::DELETE],
         }
@@ -408,6 +420,17 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         if let Some(route) = volumes::api::Route::parse(&request.method, path) {
             return volumes::api::handle(self.containers.volumes(), route, request).await;
         }
+        if let Some(id) = containers::top::route(&request.method, path) {
+            let query = Query::parse(request.query.as_deref());
+            return self
+                .containers
+                .top(id, query.get("ps_args"))
+                .await
+                .map_or_else(
+                    |error| container_error(&error),
+                    |top| json_response(StatusCode::OK, &top),
+                );
+        }
         let Some(endpoint) = Endpoint::parse(path) else {
             return error_response(StatusCode::NOT_FOUND, "page not found".to_owned());
         };
@@ -424,28 +447,49 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
                 .insert(header::ALLOW, header_value(&allow.join(", ")));
             return response;
         }
+        self.dispatch(request, endpoint, requested.unwrap_or(MAX_VERSION))
+            .await
+    }
+
+    /// The method and API version have already been checked by `route`.
+    async fn dispatch(
+        &self,
+        request: &ApiRequest,
+        endpoint: Endpoint<'_>,
+        version: version::ApiVersion,
+    ) -> ApiResponse {
+        let method = &request.method;
         let query = Query::parse(request.query.as_deref());
         let result = match endpoint {
             Endpoint::Ping => return ping(method),
             Endpoint::Version => return json_response(StatusCode::OK, &self.version()),
             Endpoint::Info => return json_response(StatusCode::OK, &self.info(SystemTime::now())),
             Endpoint::Events => return events::handle(self.events(), &query),
+            Endpoint::Commit => return self.commit(request, &query).await,
             Endpoint::ContainerCreate => self.create_container(request, &query).await,
             Endpoint::ContainerList => self
                 .containers
-                .list(&query, requested.unwrap_or(MAX_VERSION))
+                .list(&query, version)
+                .await
                 .map(|list| json_response(StatusCode::OK, &list)),
             Endpoint::ContainerInspect(id) => self
                 .containers
                 .inspect(id, query.bool("size"))
-                .map(|body| json_response(StatusCode::OK, &body)),
-            Endpoint::Container(id) => self
-                .containers
-                .remove(id, query.bool("force"), query.bool("v"))
                 .await
-                .map(|()| no_content()),
+                .map(|body| json_response(StatusCode::OK, &body)),
+            Endpoint::Container(id) => {
+                let containers = Arc::clone(&self.containers);
+                let (id, force, volumes) = (id.to_owned(), query.bool("force"), query.bool("v"));
+                to_completion(async move { containers.remove(&id, force, volumes).await })
+                    .await
+                    .map(|()| no_content())
+            }
             Endpoint::ContainerAction(id, action) => {
                 self.container_action(id, action, &query, request).await
+            }
+            Endpoint::ContainerStats(id) => {
+                let memory = self.engine.system().memory_bytes;
+                self.containers.stats(id, &query, memory).await
             }
             Endpoint::ContainerStream(id, "attach") => self.attach(request, id, &query),
             Endpoint::ContainerStream(id, "logs") => self.logs(id, &query),
@@ -476,12 +520,12 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
                 .await
                 .map(|()| no_content()),
             Endpoint::NetworkCreate => json_body(request)
-                .and_then(|body| self.containers.networks().create(body))
+                .and_then(|body| self.containers.create_network(body))
                 .map(|id| json_response(StatusCode::CREATED, &json!({"Id": id, "Warning": ""}))),
             Endpoint::NetworkPrune => query
                 .filters()
                 .map_err(containers::Error::InvalidParameter)
-                .and_then(|filters| self.containers.networks().prune(&filters))
+                .and_then(|filters| self.containers.prune_networks(&filters))
                 .map(|names| json_response(StatusCode::OK, &json!({"NetworksDeleted": names}))),
             Endpoint::NetworkAction(id, action) => self.network_action(id, action, request).await,
         };
@@ -493,38 +537,63 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         request: &ApiRequest,
         query: &Query,
     ) -> Result<ApiResponse, containers::Error> {
-        let invalid = containers::Error::InvalidParameter;
-        if let Some(content_type) = &request.content_type
-            && !(request.body.is_empty() && content_type.is_empty())
-            && !is_json(content_type)
-        {
-            return Err(invalid(format!(
-                "unsupported Content-Type header ({content_type}): must be 'application/json'"
-            )));
-        }
-        if request.body.is_empty() {
-            return Err(invalid(
-                "invalid JSON: got EOF while reading request body".to_owned(),
-            ));
-        }
-        let body: CreateBody = serde_json::from_slice(&request.body)
-            .map_err(|error| invalid(format!("invalid JSON: {error}")))?;
-        if let Some(platform) = query.get("platform").filter(|p| !p.is_empty())
-            && !platform.starts_with("linux")
-        {
-            return Err(invalid(format!(
-                "\"{platform}\": unsupported platform: Hafen runs linux/{GO_ARCH} containers"
-            )));
-        }
+        let body: CreateBody = json_body(request)?;
+        let platform = query
+            .get("platform")
+            .filter(|p| !p.is_empty())
+            .map(containers::platform::Platform::parse)
+            .transpose()
+            .map_err(containers::Error::InvalidParameter)?;
         let kernel = self.engine.system().kernel_version;
         let (id, warnings) = self
             .containers
-            .create(query.get("name"), body, kernel.as_deref())
+            .create(
+                query.get("name"),
+                body,
+                kernel.as_deref(),
+                platform.as_ref(),
+            )
             .await?;
         Ok(json_response(
             StatusCode::CREATED,
             &json!({"Id": id, "Warnings": warnings}),
         ))
+    }
+
+    /// `POST /commit`: the container's changes as a new image (`docker commit`, see
+    /// [`images::commit`]).
+    async fn commit(&self, request: &ApiRequest, query: &Query) -> ApiResponse {
+        let image_error =
+            |error: &images::ImageError| error_response(error.status(), error.to_string());
+        let options = match images::CommitOptions::parse(
+            query.pairs(),
+            request.content_type.as_deref(),
+            &request.body,
+        ) {
+            Ok(options) => options,
+            Err(error) => return image_error(&error),
+        };
+        let committed = self
+            .containers
+            .commit(
+                &options.container,
+                &options.comment,
+                &options.image_ref(),
+                |source| async {
+                    let request = options.request(source)?;
+                    let id = self.images.commit(request.clone()).await?;
+                    for event in images::commit::events(&id, &request) {
+                        self.events().publish(event);
+                    }
+                    Ok::<_, images::ImageError>(id)
+                },
+            )
+            .await;
+        match committed {
+            Ok(id) => json_response(StatusCode::CREATED, &json!({"Id": id})),
+            Err(containers::CommitError::Container(error)) => container_error(&error),
+            Err(containers::CommitError::Image(error)) => image_error(&error),
+        }
     }
 
     async fn network_action(
@@ -567,33 +636,42 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         request: &ApiRequest,
     ) -> Result<ApiResponse, containers::Error> {
         let timeout = || query.int("t").map_err(containers::Error::InvalidParameter);
-        let signal = query.get("signal").filter(|s| !s.is_empty());
+        let signal = query
+            .get("signal")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let containers = Arc::clone(&self.containers);
+        let id = id.to_owned();
         match action {
-            "start" => self.containers.start(id).await?,
-            "stop" => self.containers.stop(id, timeout()?, signal).await?,
-            "restart" => self.containers.restart(id, timeout()?, signal).await?,
-            "kill" => self.containers.kill(id, signal).await?,
+            "start" => to_completion(async move { containers.start(&id).await }).await?,
+            "stop" => {
+                let timeout = timeout()?;
+                to_completion(
+                    async move { containers.stop(&id, timeout, signal.as_deref()).await },
+                )
+                .await?;
+            }
+            "restart" => {
+                let timeout = timeout()?;
+                to_completion(
+                    async move { containers.restart(&id, timeout, signal.as_deref()).await },
+                )
+                .await?;
+            }
+            "kill" => {
+                to_completion(async move { containers.kill(&id, signal.as_deref()).await }).await?;
+            }
+            "pause" => to_completion(async move { containers.pause(&id).await }).await?,
+            "unpause" => to_completion(async move { containers.unpause(&id).await }).await?,
             "rename" => {
-                // The old name stays reserved during the guest DNS update. Finish the
-                // rename or its rollback even if the HTTP client disconnects meanwhile.
-                let containers = Arc::clone(&self.containers);
-                let id = id.to_owned();
+                // The old name stays reserved during the guest DNS update.
                 let name = query.get("name").unwrap_or_default().to_owned();
-                tokio::spawn(async move { containers.rename(&id, &name).await })
-                    .await
-                    .map_err(|error| {
-                        containers::Error::Internal(format!("rename failed: {error}"))
-                    })??;
+                to_completion(async move { containers.rename(&id, &name).await }).await?;
             }
             "update" => {
-                let body: containers::config::UpdateBody = if request.body.is_empty() {
-                    containers::config::UpdateBody::default()
-                } else {
-                    serde_json::from_slice(&request.body).map_err(|error| {
-                        containers::Error::InvalidParameter(format!("invalid JSON: {error}"))
-                    })?
-                };
-                let warnings = self.containers.update(id, body).await?;
+                let body: containers::config::UpdateBody = read_json(request)?.unwrap_or_default();
+                let warnings =
+                    to_completion(async move { containers.update(&id, body).await }).await?;
                 return Ok(json_response(
                     StatusCode::OK,
                     &json!({"Warnings": warnings}),
@@ -601,7 +679,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             }
             _ => {
                 let condition = WaitCondition::parse(query.get("condition"))?;
-                let wait = self.containers.wait(id, condition)?;
+                let wait = self.containers.wait(&id, condition)?;
                 let (mut sender, body) = body::deferred();
                 tokio::spawn(async move {
                     let result = tokio::select! {
@@ -696,7 +774,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             id: String::new(),
             containers: counts.total,
             containers_running: counts.running,
-            containers_paused: 0,
+            containers_paused: counts.paused,
             containers_stopped: counts.stopped,
             images: 0,
             driver: String::new(),
@@ -799,11 +877,34 @@ fn ping(method: &Method) -> ApiResponse {
     response
 }
 
-/// A JSON request body (`Content-Type: application/json` or none).
+/// Runs a container operation to its end even if the client disconnects meanwhile. hyper
+/// drops a request's future when its connection closes; Moby finishes a lifecycle change that
+/// has begun (a stop past its timeout kills, a restart starts again, a rename or its rollback
+/// completes), so the operation runs in its own task.
+async fn to_completion<T: Send + 'static>(
+    operation: impl Future<Output = Result<T, containers::Error>> + Send + 'static,
+) -> Result<T, containers::Error> {
+    tokio::spawn(operation)
+        .await
+        .map_err(|error| containers::Error::Internal(format!("the operation failed: {error}")))?
+}
+
+/// A JSON request body that must be there (`Content-Type: application/json` or none).
 fn json_body<T: serde::de::DeserializeOwned>(request: &ApiRequest) -> Result<T, containers::Error> {
+    read_json(request)?
+        .ok_or_else(|| containers::Error::InvalidParameter(json_body::BodyError::Eof.to_string()))
+}
+
+/// A JSON request body as Moby's `httputils.ReadJSON` reads it: the `Content-Type` checked
+/// first, `None` for an empty body, Go's error texts for invalid JSON.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(
+    request: &ApiRequest,
+) -> Result<Option<T>, containers::Error> {
     let invalid = containers::Error::InvalidParameter;
+    // `CheckForJSON`: no Content-Type is fine for an empty body; Hafen also accepts a body
+    // without one, as it always did.
     if let Some(content_type) = &request.content_type
-        && !content_type.is_empty()
+        && !(request.body.is_empty() && content_type.is_empty())
         && !is_json(content_type)
     {
         return Err(invalid(format!(
@@ -811,11 +912,11 @@ fn json_body<T: serde::de::DeserializeOwned>(request: &ApiRequest) -> Result<T, 
         )));
     }
     if request.body.is_empty() {
-        return Err(invalid(
-            "invalid JSON: got EOF while reading request body".to_owned(),
-        ));
+        return Ok(None);
     }
-    serde_json::from_slice(&request.body).map_err(|error| invalid(format!("invalid JSON: {error}")))
+    json_body::decode(&request.body)
+        .map(Some)
+        .map_err(|error| invalid(error.to_string()))
 }
 
 /// Whether a `Content-Type` is JSON (`application/json`, parameters allowed).
@@ -854,7 +955,8 @@ fn container_error(error: &containers::Error) -> ApiResponse {
         Error::NoSuchContainer(_)
         | Error::NoSuchImage(_)
         | Error::NoSuchExec(_)
-        | Error::NoSuchNetwork(_) => StatusCode::NOT_FOUND,
+        | Error::NoSuchNetwork(_)
+        | Error::NotFound(_) => StatusCode::NOT_FOUND,
         Error::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
         Error::Forbidden(_) => StatusCode::FORBIDDEN,
         Error::Conflict(_) => StatusCode::CONFLICT,

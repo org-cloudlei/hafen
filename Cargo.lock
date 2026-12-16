@@ -2341,6 +2341,7 @@ dependencies = [
  "prost-types",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
