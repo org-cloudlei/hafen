@@ -16,6 +16,7 @@
 
 use prost::Message;
 
+pub mod archive;
 #[cfg(all(feature = "client", unix))]
 pub mod client;
 pub mod stdio;
@@ -60,6 +61,10 @@ pub const DOCKER_SOCKET: &str = "/run/docker.sock";
 /// in `control.proto` asks, whose plaintext it relays. The host speaks HTTP over it for registry
 /// calls containerd has no API for (listing tags).
 pub const REGISTRY_PORT: u32 = 1028;
+
+/// vsock port on which `hafen-init` serves container file system archives (`docker cp`): one
+/// operation per connection, `ArchiveRequest` first (see `archive.proto` and [`archive`]).
+pub const ARCHIVE_PORT: u32 = 1031;
 
 /// Directory in the guest where `hafen-init` bind-mounts the network namespace of every sandbox
 /// (`ConfigureSandbox`) as `<dir>/<container id>`; containers join it by this path.
