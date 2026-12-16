@@ -3,6 +3,7 @@
 //! succeeded.
 
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use hafen_core::events::{Event, EventBus, EventType};
 use hyper::body::Bytes;
@@ -10,8 +11,9 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Response, StatusCode};
 
 use super::{
-    DeleteItem, ImageError, ImageStore, ImportRequest, JsonMessage, LoginRequest, LoginResponse,
-    PullRequest, PullStream, REGISTRY_AUTH_HEADER, Route, SaveRequest, SaveStream, tag_target,
+    DeleteItem, ImageError, ImageStore, ImportRequest, JsonMessage, ListOptions, LoginRequest,
+    LoginResponse, PullRequest, PullStream, REGISTRY_AUTH_HEADER, Route, SaveRequest, SaveStream,
+    tag_target,
 };
 use crate::query::Query;
 use crate::{ApiRequest, ApiResponse, body, error_response, json_response};
@@ -70,6 +72,9 @@ pub(crate) async fn handle<I: ImageStore>(
     events: &EventBus,
 ) -> ApiResponse {
     let query = Query::parse(request.query.as_deref());
+    let version = crate::version::split_path(&request.path)
+        .0
+        .unwrap_or(crate::version::MAX_VERSION);
     let result = match route {
         Route::Auth => match LoginRequest::from_body(&request.body) {
             Ok(login) => store
@@ -78,15 +83,10 @@ pub(crate) async fn handle<I: ImageStore>(
                 .map(|()| json_response(StatusCode::OK, &LoginResponse::succeeded())),
             Err(error) => Err(error),
         },
-        Route::Save(name) => {
-            let version = crate::version::split_path(&request.path)
-                .0
-                .unwrap_or(crate::version::MAX_VERSION);
-            match SaveRequest::new(name, query.pairs(), version) {
-                Ok(save) => store.save(save).await.map(tar_response),
-                Err(error) => Err(error),
-            }
-        }
+        Route::Save(name) => match SaveRequest::new(name, query.pairs(), version) {
+            Ok(save) => store.save(save).await.map(tar_response),
+            Err(error) => Err(error),
+        },
         // Moby pulls when `fromImage` is set and imports otherwise.
         Route::Create if query.get("fromImage").is_none_or(str::is_empty) => {
             let upload = request.upload.as_ref().and_then(super::Upload::take);
@@ -122,10 +122,13 @@ pub(crate) async fn handle<I: ImageStore>(
                 "the request has no archive".into(),
             )),
         },
-        Route::List => store
-            .list()
-            .await
-            .map(|list| json_response(StatusCode::OK, &list)),
+        Route::List => match ListOptions::from_query(&query, version, SystemTime::now()) {
+            Ok(options) => store
+                .list(options.clone())
+                .await
+                .map(|list| json_response(StatusCode::OK, &options.shape(list))),
+            Err(error) => Err(error),
+        },
         Route::Inspect(name) => store
             .inspect(name)
             .await

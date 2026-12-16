@@ -28,8 +28,10 @@ pub struct ImageSummary {
     /// The image's target (index or manifest), API 1.48.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub descriptor: Option<OciDescriptor>,
-    /// The manifests present locally, API 1.47 (the CLI's tree view reads sizes from it).
-    pub manifests: Vec<ManifestSummary>,
+    /// The manifests present locally, API 1.47 with `manifests=1` (the CLI's tree view reads
+    /// sizes from it); omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifests: Option<Vec<ManifestSummary>>,
 }
 
 /// An OCI content descriptor, in OCI's JSON spelling.

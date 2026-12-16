@@ -35,11 +35,13 @@ mod save;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::images::list::{Bounds, Candidate, UnixNanos};
 use crate::images::types::{GraphDriver, ImageMetadata, RootFs};
 use crate::images::{
     Archive, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary, ImportRequest,
-    LoginRequest, ManifestImageData, ManifestSize, ManifestSummary, OciDescriptor, OciPlatform,
-    Platform, PullRequest, PullStream, Reference, SaveRequest, SaveStream, UnpackedSize,
+    ListOptions, LoginRequest, ManifestImageData, ManifestSize, ManifestSummary, OciDescriptor,
+    OciPlatform, Platform, PullRequest, PullStream, Reference, SaveRequest, SaveStream,
+    UnpackedSize,
 };
 use crate::registry::Dialer;
 use hafen_containerd::Containerd;
@@ -207,6 +209,29 @@ fn manifest_summary(resolved: &Resolved) -> ManifestSummary {
             },
         }),
     }
+}
+
+/// The records `options` select (Moby filters record by record, so an image is listed with the
+/// names of its matching records only).
+fn select(entries: Vec<Entry>, options: &ListOptions, bounds: &Bounds) -> Vec<Entry> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            let labels = entry.resolved.config.labels();
+            let candidate = Candidate {
+                name: entry.name(),
+                dangling: entry.name().starts_with(DANGLING_PREFIX),
+                record_created: entry
+                    .image
+                    .created_at
+                    .as_ref()
+                    .map(|t| i128::from(t.seconds) * 1_000_000_000 + i128::from(t.nanos)),
+                image_created: oci::unix_nanos(&entry.resolved.config.created),
+                labels: &labels,
+            };
+            options.matches(&candidate, bounds)
+        })
+        .collect()
 }
 
 /// Docker's short id: 12 hex digits.
@@ -552,7 +577,7 @@ impl ContainerdImages {
                             size: target.size,
                             platform: None,
                         }),
-                    manifests: vec![manifest_summary(resolved)],
+                    manifests: Some(vec![manifest_summary(resolved)]),
                 }
             })
             .collect();
@@ -600,6 +625,17 @@ impl ContainerdImages {
                 last_tag_time: String::new(),
             },
         }
+    }
+
+    /// When the images `names` refer to were created (`before`, `since`): an unknown name fails
+    /// as in Moby, an image without a creation time is left out.
+    async fn created_of(&self, names: &[String]) -> Result<Vec<UnixNanos>, ImageError> {
+        let mut created = Vec::with_capacity(names.len());
+        for name in names {
+            let found = self.source(name).await?;
+            created.extend(oci::unix_nanos(&found[0].resolved.config.created));
+        }
+        Ok(created)
     }
 
     /// Every record with the same image id as `entry`.
@@ -725,9 +761,14 @@ impl ImageStore for ContainerdImages {
         import::start(self.clone(), request)
     }
 
-    async fn list(&self) -> Result<Vec<ImageSummary>, ImageError> {
+    async fn list(&self, options: ListOptions) -> Result<Vec<ImageSummary>, ImageError> {
         let entries = self.entries().await.map_err(|s| image_error(&s))?;
-        Ok(Self::summaries(&entries))
+        let bounds = Bounds {
+            before: self.created_of(&options.before).await?,
+            since: self.created_of(&options.since).await?,
+        };
+        let selected = select(entries, &options, &bounds);
+        Ok(Self::summaries(&selected))
     }
 
     async fn inspect(&self, name: &str) -> Result<ImageInspect, ImageError> {
@@ -785,6 +826,96 @@ mod tests {
                 "ghcr.io/o/a@sha256:2222222222222222222222222222222222222222222222222222222222222222".to_owned()
             ]
         );
+    }
+
+    fn entry(name: &str, id: &str, created: &str) -> Entry {
+        Entry {
+            image: Image {
+                name: name.to_owned(),
+                labels: HashMap::new(),
+                target: Some(hafen_containerd::types::Descriptor {
+                    media_type: OCI_MANIFEST.to_owned(),
+                    digest: id.to_owned(),
+                    size: 100,
+                    annotations: HashMap::new(),
+                }),
+                created_at: None,
+                updated_at: None,
+            },
+            resolved: Arc::new(Resolved {
+                id: id.to_owned(),
+                config: ImageConfig {
+                    created: created.to_owned(),
+                    ..ImageConfig::default()
+                },
+                size: 10,
+                index_size: 0,
+                unpacked: 5,
+                manifest: oci::Descriptor::default(),
+            }),
+        }
+    }
+
+    fn list(entries: &[Entry], query: &str) -> Vec<ImageSummary> {
+        let options = ListOptions::from_query(
+            &crate::query::Query::parse(Some(query)),
+            crate::version::MAX_VERSION,
+            std::time::SystemTime::now(),
+        )
+        .expect("valid");
+        ContainerdImages::summaries(&select(entries.to_vec(), &options, &Bounds::default()))
+    }
+
+    #[test]
+    fn lists_only_the_matching_names_of_an_image() {
+        const D2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        let entries = [
+            entry(
+                "docker.io/library/busybox:latest",
+                D1,
+                "2024-01-01T00:00:00Z",
+            ),
+            entry("docker.io/library/repo:v1", D1, "2024-01-01T00:00:00Z"),
+            entry("docker.io/library/repo:v2", D1, "2024-01-01T00:00:00Z"),
+            entry("docker.io/library/other:latest", D2, "2025-01-01T00:00:00Z"),
+            entry(
+                &format!("{DANGLING_PREFIX}{D2}"),
+                D2,
+                "2025-01-01T00:00:00Z",
+            ),
+        ];
+        let all = list(&entries, "");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, D2, "newest first");
+        assert_eq!(all[1].repo_tags, ["busybox:latest", "repo:v1", "repo:v2"]);
+
+        // `docker images -q repo`: one image, with only the repository's tags.
+        let repo = list(&entries, "filters=%7B%22reference%22%3A%5B%22repo%22%5D%7D");
+        assert_eq!(repo.len(), 1);
+        assert_eq!(repo[0].id, D1);
+        assert_eq!(repo[0].repo_tags, ["repo:v1", "repo:v2"]);
+        assert_eq!(repo[0].repo_digests, [format!("repo@{D1}")]);
+
+        let v1 = list(
+            &entries,
+            "filters=%7B%22reference%22%3A%5B%22repo%3Av1%22%5D%7D",
+        );
+        assert_eq!(v1[0].repo_tags, ["repo:v1"]);
+
+        let none = list(
+            &entries,
+            "filters=%7B%22reference%22%3A%5B%22repo%3Av3%22%5D%7D",
+        );
+        assert!(none.is_empty());
+
+        // The dangling record lists the image without names.
+        let dangling = list(&entries, "filters=%7B%22dangling%22%3A%5B%22true%22%5D%7D");
+        assert_eq!(dangling.len(), 1);
+        assert_eq!(dangling[0].id, D2);
+        assert!(dangling[0].repo_tags.is_empty() && dangling[0].repo_digests.is_empty());
+        let named = list(&entries, "filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D");
+        assert_eq!(named.len(), 2);
+        assert_eq!(named[0].repo_tags, ["other:latest"]);
     }
 
     #[test]

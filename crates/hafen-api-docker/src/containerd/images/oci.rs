@@ -131,6 +131,22 @@ pub(crate) fn unix_seconds(time: &str) -> Option<i64> {
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
 }
 
+/// Nanoseconds since the Unix epoch of an RFC 3339 time, with its fraction (up to nine digits);
+/// `None` where [`unix_seconds`] has none.
+pub(crate) fn unix_nanos(time: &str) -> Option<i128> {
+    let seconds = unix_seconds(time)?;
+    let (_, clock) = time.split_once(['T', 't', ' '])?;
+    let nanos = clock.split_once('.').map_or(0, |(_, fraction)| {
+        let digits: String = fraction
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .take(9)
+            .collect();
+        format!("{digits:0<9}").parse::<i128>().unwrap_or(0)
+    });
+    Some(i128::from(seconds) * 1_000_000_000 + nanos)
+}
+
 /// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's `days_from_civil`).
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
@@ -151,6 +167,7 @@ pub(crate) fn fuzz(data: &[u8]) {
     if let Ok(config) = serde_json::from_slice::<ImageConfig>(data) {
         let _ = config.labels();
         let _ = unix_seconds(&config.created);
+        let _ = unix_nanos(&config.created);
     }
     if let Ok(time) = std::str::from_utf8(data) {
         let _ = unix_seconds(time);
@@ -236,6 +253,27 @@ mod tests {
         assert_eq!(unix_seconds(""), None);
         assert_eq!(unix_seconds("2024-13-01T00:00:00Z"), None);
         assert_eq!(unix_seconds("yesterday"), None);
+    }
+
+    #[test]
+    fn nanoseconds_keep_the_fraction() {
+        assert_eq!(
+            unix_nanos("2023-11-14T22:13:20.123456789Z"),
+            Some(1_700_000_000_123_456_789)
+        );
+        assert_eq!(
+            unix_nanos("2023-11-15T00:13:20.5+02:00"),
+            Some(1_700_000_000_500_000_000)
+        );
+        assert_eq!(
+            unix_nanos("2023-11-14T22:13:20.1234567891Z"),
+            Some(1_700_000_000_123_456_789)
+        );
+        assert_eq!(
+            unix_nanos("2023-11-14T22:13:20Z"),
+            Some(1_700_000_000_000_000_000)
+        );
+        assert_eq!(unix_nanos(""), None);
     }
 
     #[test]

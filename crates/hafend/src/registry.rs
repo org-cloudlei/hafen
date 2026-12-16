@@ -9,8 +9,8 @@
 
 use hafen_api_docker::ImageStore;
 use hafen_api_docker::images::{
-    Archive, DeleteItem, ImageError, ImageInspect, ImageSummary, ImportRequest, LoginRequest,
-    PullRequest, PullStream, Reference, SaveRequest, SaveStream,
+    Archive, DeleteItem, ImageError, ImageInspect, ImageSummary, ImportRequest, ListOptions,
+    LoginRequest, PullRequest, PullStream, Reference, SaveRequest, SaveStream,
 };
 use tokio::sync::mpsc;
 
@@ -78,8 +78,8 @@ impl<I: ImageStore + Clone, U: Uplink> ImageStore for RegistryGate<I, U> {
         receiver
     }
 
-    async fn list(&self) -> Result<Vec<ImageSummary>, ImageError> {
-        self.images.list().await
+    async fn list(&self, options: ListOptions) -> Result<Vec<ImageSummary>, ImageError> {
+        self.images.list(options).await
     }
 
     async fn inspect(&self, name: &str) -> Result<ImageInspect, ImageError> {
@@ -154,7 +154,7 @@ mod tests {
             self.log("pull");
             answered("pulled")
         }
-        async fn list(&self) -> Result<Vec<ImageSummary>, ImageError> {
+        async fn list(&self, _: ListOptions) -> Result<Vec<ImageSummary>, ImageError> {
             self.log("list");
             Ok(Vec::new())
         }
@@ -224,7 +224,7 @@ mod tests {
         });
         tokio::task::yield_now().await;
         // Local requests do not wait.
-        gate.list().await.expect("list");
+        gate.list(ListOptions::default()).await.expect("list");
         let mut load = gate.load(mpsc::channel(1).1);
         let loaded = load.recv().await.expect("load message").expect("loaded");
         assert_eq!(loaded.status, "loaded");

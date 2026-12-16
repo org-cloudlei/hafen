@@ -13,6 +13,7 @@ pub(crate) mod api;
 pub mod archive;
 pub mod auth;
 pub mod import;
+pub mod list;
 pub mod login;
 pub mod progress;
 pub mod reference;
@@ -28,6 +29,7 @@ use tokio::sync::mpsc;
 
 pub use self::auth::{AuthConfig, Credentials};
 pub use self::import::{ImportRequest, ImportSource};
+pub use self::list::ListOptions;
 pub use self::login::{LoginRequest, LoginResponse};
 pub use self::progress::{JsonMessage, PullProgress, TransferEvent};
 pub use self::reference::{Reference, ReferenceError};
@@ -201,8 +203,12 @@ pub trait ImageStore: Send + Sync + 'static {
     /// answers `404` for an unknown repository before streaming anything).
     fn pull(&self, request: PullRequest) -> PullStream;
 
-    /// All images, one entry per image id.
-    fn list(&self) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send;
+    /// The images the options' filters select, one entry per image id, newest first, with the
+    /// names of the matching records ([`list`]).
+    fn list(
+        &self,
+        options: ListOptions,
+    ) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send;
 
     /// One image by name, id or id prefix.
     fn inspect(&self, name: &str) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send;
@@ -272,7 +278,10 @@ impl ImageStore for NoImageStore {
         failed_stream()
     }
 
-    fn list(&self) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send {
+    fn list(
+        &self,
+        _options: ListOptions,
+    ) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send {
         std::future::ready(Ok(Vec::new()))
     }
 
