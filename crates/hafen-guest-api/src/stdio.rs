@@ -3,7 +3,9 @@
 //!
 //! Every chunk is an 8-byte header followed by its data. The header has the layout of Docker's
 //! stdcopy: the stream ([`STDIN`], [`STDOUT`] or [`STDERR`]), three zero bytes and the data length
-//! as a big-endian `u32`. An empty [`STDIN`] chunk closes the process's stdin.
+//! as a big-endian `u32`. An empty [`STDIN`] chunk closes the process's stdin. An empty [`STDOUT`]
+//! chunk ends the output, if the host asked for it (`StdioOpen.end_of_output`); the host then
+//! closes the connection.
 
 /// Size of a chunk header.
 pub const HEADER_LEN: usize = 8;

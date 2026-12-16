@@ -803,6 +803,148 @@ async fn exec_start_upgrades_and_closes_stdin_at_eof() {
     assert_eq!(h.exec_inspect(&exec_id).await["ExitCode"], 0);
 }
 
+/// Demultiplexes `bytes` into the stdout and stderr payloads.
+fn split_streams(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (frames, rest) = stdcopy::demultiplex(bytes);
+    assert!(rest.is_empty(), "a partial frame of {} bytes", rest.len());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    for (stream, data) in frames {
+        match stream {
+            1 => stdout.extend_from_slice(&data),
+            2 => stderr.extend_from_slice(&data),
+            other => panic!("frame on stream {other}"),
+        }
+    }
+    (stdout, stderr)
+}
+
+/// Sends `POST /containers/{id}/wait?condition=…` now, as the Docker CLI does before the start;
+/// the returned task completes with the exit code.
+fn wait_in_background(h: &Harness, id: &str, condition: &str) -> tokio::task::JoinHandle<i64> {
+    let api = Arc::clone(&h.api);
+    let request = ApiRequest::new(
+        Method::POST,
+        &format!("/v1.47/containers/{id}/wait?condition={condition}"),
+    );
+    tokio::spawn(async move {
+        let response = api.handle(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body_bytes(response).await).expect("JSON body");
+        body["StatusCode"].as_i64().expect("StatusCode")
+    })
+}
+
+/// #55, Moby's `TestRunSlowStdoutConsumer`: `docker run --rm` whose client reads slowly gets
+/// every byte of stdout and stderr, then the end of the stream, the exit code and the removal.
+/// The process exits long before the client has read its output, and the client keeps reading
+/// past the exit monitor's drain timeout.
+#[tokio::test]
+async fn a_slow_client_of_docker_run_rm_gets_all_output_and_the_exit_code() {
+    const OUT: usize = 4_096_000;
+    const ERR: usize = 100_000;
+    let served = served();
+    let h = &served.harness;
+    let id = h
+        .create(json!({
+            "Image": "alpine",
+            "Cmd": ["flood", OUT.to_string(), ERR.to_string(), "3"],
+            "HostConfig": {"AutoRemove": true},
+        }))
+        .await;
+    let (mut stream, head) = hijack(
+        &served.socket,
+        &format!("/v1.47/containers/{id}/attach?stream=1&stdout=1&stderr=1"),
+        "",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 101 UPGRADED\r\n"), "{head}");
+    let removed = wait_in_background(h, &id, "removed");
+    h.start(&id).await;
+
+    // Moby's `ConsumeWithSpeed`, a bit slower: 10,000 bytes at a time with a pause.
+    let started = tokio::time::Instant::now();
+    let mut received = Vec::new();
+    let mut buf = vec![0; 10_000];
+    loop {
+        let n = tokio::time::timeout(TIMEOUT, stream.read(&mut buf))
+            .await
+            .expect("more output or its end")
+            .expect("read");
+        if n == 0 {
+            break;
+        }
+        received.extend_from_slice(&buf[..n]);
+        tokio::time::sleep(Duration::from_millis(6)).await;
+    }
+    let (stdout, stderr) = split_streams(&received);
+    assert_eq!(stdout.len(), OUT);
+    assert_eq!(stderr.len(), ERR);
+    assert!(
+        stdout == containers::fake::flood(0, 0, OUT),
+        "byte-exact stdout"
+    );
+    assert!(
+        stderr == containers::fake::flood(1, 0, ERR),
+        "byte-exact stderr"
+    );
+    assert!(
+        started.elapsed() > containers::DRAIN_TIMEOUT,
+        "the client read past the drain timeout ({:?})",
+        started.elapsed()
+    );
+    let code = tokio::time::timeout(TIMEOUT, removed)
+        .await
+        .expect("the container is removed")
+        .expect("wait");
+    assert_eq!(code, 3);
+    let (status, _) = h
+        .json(ApiRequest::new(
+            Method::GET,
+            &format!("/containers/{id}/json"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A client that stops reading and leaves holds up the container only while it is attached: the
+/// process then finishes, its whole output is logged, and the exit is reported.
+#[tokio::test]
+async fn a_client_that_leaves_mid_stream_lets_the_container_finish() {
+    const OUT: usize = 8 << 20;
+    let served = served();
+    let h = &served.harness;
+    let id = h
+        .create(json!({"Image": "alpine", "Cmd": ["flood", OUT.to_string(), "0", "0"]}))
+        .await;
+    let (mut stream, head) = hijack(
+        &served.socket,
+        &format!("/v1.47/containers/{id}/attach?stream=1&stdout=1&stderr=1"),
+        "",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 101 UPGRADED\r\n"), "{head}");
+    let exited = wait_in_background(h, &id, "next-exit");
+    h.start(&id).await;
+    read_until(&mut stream, |read| read.len() >= 100_000).await;
+    // More output than every buffer on the way holds: the process waits for the client.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(state_of(h, &id), "running");
+    drop(stream);
+
+    let code = tokio::time::timeout(TIMEOUT, exited)
+        .await
+        .expect("the container exits once the client is gone")
+        .expect("wait");
+    assert_eq!(code, 0);
+    let (stdout, stderr) = split_streams(&body_bytes(h.logs(&id, "stdout=1&stderr=1").await).await);
+    assert_eq!(stderr, b"");
+    assert_eq!(stdout.len(), OUT);
+    assert!(
+        stdout == containers::fake::flood(0, 0, OUT),
+        "the whole output is logged"
+    );
+}
+
 #[tokio::test]
 async fn restarts_get_fresh_streams_and_append_to_the_same_log() {
     let h = harness();

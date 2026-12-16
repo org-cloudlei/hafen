@@ -5,8 +5,11 @@
 //! connection to `STDIO_PORT` per process instead: `hafen-init` creates the FIFOs under
 //! [`DIR`], answers with their paths (`StdioReady`), and from then on relays bytes between the
 //! FIFOs and the connection as chunks (`hafen_guest_api::stdio`). When the process side has closed
-//! every output FIFO, the connection is closed; when the host closes it, the session ends. The
-//! FIFOs are removed either way.
+//! every output FIFO, the connection is closed, or, if the host asked for it
+//! (`StdioOpen.end_of_output`), an empty stdout chunk marks the end and the session waits for the
+//! host to close the connection: the host has then read all output before the vsock connection
+//! goes away, whatever the transport does with data still in flight when one end closes. When the
+//! host closes the connection, the session ends. The FIFOs are removed either way.
 //!
 //! Each session runs on its own small thread, which sleeps in `poll(2)` over the connection and
 //! the FIFOs: no CPU while idle, no timers. All descriptors are non-blocking. The output FIFOs are
@@ -255,6 +258,7 @@ pub(crate) fn session(mut socket: UnixStream, dir: &Path) -> io::Result<()> {
     debug!(
         stdin = open.stdin,
         terminal = open.terminal,
+        end_of_output = open.end_of_output,
         "stdio session ready"
     );
     Relay {
@@ -266,6 +270,11 @@ pub(crate) fn session(mut socket: UnixStream, dir: &Path) -> io::Result<()> {
         to_process: Vec::new(),
         close_stdin: false,
         decoder: ChunkDecoder::new(),
+        end: if open.end_of_output {
+            End::Marker
+        } else {
+            End::Close
+        },
     }
     .run()
 }
@@ -282,6 +291,18 @@ struct Relay {
     /// The host closed stdin: close the FIFO once `to_process` is written.
     close_stdin: bool,
     decoder: ChunkDecoder,
+    end: End,
+}
+
+/// How a session ends once the process side closed every output FIFO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Close the connection once the output is sent (hosts that do not ask for a marker).
+    Close,
+    /// Send the end-of-output marker once the output is sent.
+    Marker,
+    /// The marker is queued: wait for the host to close the connection.
+    MarkerSent,
 }
 
 /// What a session's `poll` waits for, by index.
@@ -299,7 +320,11 @@ impl Relay {
         loop {
             let outputs_open = self.outputs.iter().any(|(_, fifo)| fifo.is_some());
             if !outputs_open && self.pending_output() == 0 {
-                return Ok(());
+                match self.end {
+                    End::Close => return Ok(()),
+                    End::Marker => self.end_output(),
+                    End::MarkerSent => {}
+                }
             }
             let mut ready = [PollFlags::empty(); 4];
             {
@@ -355,6 +380,15 @@ impl Relay {
                 self.stdin = None;
             }
         }
+    }
+
+    /// Queues the end-of-output marker. The process side is done, as before a session without
+    /// the marker ended: input for it is dropped from now on.
+    fn end_output(&mut self) {
+        chunks::encode(STDOUT, b"", &mut self.to_host);
+        self.end = End::MarkerSent;
+        self.stdin = None;
+        self.to_process.clear();
     }
 
     /// Reads from the host. `false` once the host has closed the connection.
@@ -456,6 +490,7 @@ mod tests {
         let open = StdioOpen {
             stdin: true,
             terminal: false,
+            end_of_output: false,
         };
         host.write_all(&encode_frame(&open).expect("encode"))
             .expect("send StdioOpen");
@@ -513,6 +548,7 @@ mod tests {
         let open = StdioOpen {
             stdin: false,
             terminal: true,
+            end_of_output: false,
         };
         host.write_all(&encode_frame(&open).expect("encode"))
             .expect("send StdioOpen");
@@ -521,5 +557,282 @@ mod tests {
         drop(host);
         session.join().expect("thread").expect("session");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Sends `open` on `host` and reads the `StdioReady` answer.
+    fn host_handshake(host: &mut UnixStream, open: StdioOpen) -> StdioReady {
+        host.write_all(&encode_frame(&open).expect("encode"))
+            .expect("send StdioOpen");
+        let mut decoder = FrameDecoder::new();
+        loop {
+            let mut buf = [0; 512];
+            let n = host.read(&mut buf).expect("read StdioReady");
+            assert!(n > 0, "closed before StdioReady");
+            decoder.push(&buf[..n]);
+            if let Some(ready) = decoder.next_frame::<StdioReady>().expect("decode") {
+                assert_eq!(decoder.buffered(), 0, "nothing but StdioReady yet");
+                assert_eq!(ready.error, "");
+                return ready;
+            }
+        }
+    }
+
+    /// The shim's side of a process: writes `stdout` and `stderr` to the FIFOs, then closes them.
+    fn shim_writes(ready: &StdioReady, stdout: Vec<u8>, stderr: Vec<u8>) -> thread::JoinHandle<()> {
+        let open = |path: &str| {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open an output FIFO")
+        };
+        let (mut out, mut err) = (open(&ready.stdout), open(&ready.stderr));
+        thread::spawn(move || {
+            let err_writer = thread::spawn(move || err.write_all(&stderr).expect("write stderr"));
+            out.write_all(&stdout).expect("write stdout");
+            err_writer.join().expect("stderr writer");
+        })
+    }
+
+    fn pattern(len: usize, seed: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| u8::try_from((i + seed) % 251).expect("< 251"))
+            .collect()
+    }
+
+    /// Output chunks decoded from `bytes`: payload per stream, and whether the end marker (an
+    /// empty stdout chunk) came last.
+    fn decode_output(bytes: &[u8]) -> (Vec<u8>, Vec<u8>, bool) {
+        let mut decoder = ChunkDecoder::new();
+        decoder.push(bytes);
+        let (mut stdout, mut stderr, mut ended) = (Vec::new(), Vec::new(), false);
+        while let Some((stream, data)) = decoder.next_chunk().expect("valid chunks") {
+            assert!(!ended, "output after the end marker");
+            match stream {
+                STDOUT if data.is_empty() => ended = true,
+                STDOUT => stdout.extend_from_slice(&data),
+                STDERR => {
+                    assert!(!data.is_empty(), "the guest sends no empty stderr chunks");
+                    stderr.extend_from_slice(&data);
+                }
+                other => panic!("chunk on stream {other}"),
+            }
+        }
+        (stdout, stderr, ended)
+    }
+
+    /// #55: with `end_of_output`, a slowly reading host gets all output and the end marker, and
+    /// the session keeps the connection until the host closes it.
+    #[test]
+    fn marks_the_end_of_the_output_and_waits_for_the_host_to_close() {
+        let dir = std::env::temp_dir().join(format!("hafen-stdio-end-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (mut host, guest) = UnixStream::pair().expect("pair");
+        let session_dir = dir.clone();
+        let session = thread::spawn(move || session(guest, &session_dir));
+        let open = StdioOpen {
+            stdin: true,
+            terminal: false,
+            end_of_output: true,
+        };
+        let ready = host_handshake(&mut host, open);
+        let (stdout, stderr) = (pattern(1 << 20, 0), pattern(100_000, 7));
+        let shim = shim_writes(&ready, stdout.clone(), stderr.clone());
+
+        let mut received = Vec::new();
+        let mut buf = vec![0; 16 << 10];
+        loop {
+            let n = host.read(&mut buf).expect("read output");
+            assert_ne!(
+                n, 0,
+                "the guest closed the connection before the end marker"
+            );
+            received.extend_from_slice(&buf[..n]);
+            if decode_output(&received).2 {
+                break;
+            }
+            // A slow client.
+            thread::sleep(Duration::from_micros(200));
+        }
+        shim.join().expect("shim");
+        let (got_stdout, got_stderr, _) = decode_output(&received);
+        assert_eq!(got_stdout.len(), stdout.len());
+        assert!(got_stdout == stdout, "byte-exact stdout");
+        assert!(got_stderr == stderr, "byte-exact stderr");
+
+        // Input after the end goes nowhere; the session still waits for the host.
+        let mut input = Vec::new();
+        chunks::encode(STDIN, b"late", &mut input);
+        host.write_all(&input).expect("late input");
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !session.is_finished(),
+            "the guest must not close the connection itself"
+        );
+        drop(host);
+        session.join().expect("thread").expect("session");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A transport between the session and the host that, like a vsock connection whose guest
+    /// end closes while output is still buffered for the host, drops that output. Everything the
+    /// session writes is held until the test releases it.
+    struct LossyClose {
+        state: std::sync::Mutex<LossyState>,
+        changed: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct LossyState {
+        held: Vec<u8>,
+        guest_closed: bool,
+        released: bool,
+    }
+
+    impl LossyClose {
+        /// Connects `guest` (the session's end) and returns the host's end.
+        fn connect(guest: &UnixStream) -> (Arc<Self>, UnixStream) {
+            let (host, host_proxy) = UnixStream::pair().expect("pair");
+            let lossy = Arc::new(Self {
+                state: std::sync::Mutex::new(LossyState {
+                    released: true,
+                    ..LossyState::default()
+                }),
+                changed: std::sync::Condvar::new(),
+            });
+            let (mut from_guest, mut to_guest) = (
+                guest.try_clone().expect("clone"),
+                guest.try_clone().expect("clone"),
+            );
+            let (mut from_host, mut to_host) = (
+                host_proxy.try_clone().expect("clone"),
+                host_proxy.try_clone().expect("clone"),
+            );
+            let up = Arc::clone(&lossy);
+            thread::spawn(move || {
+                let mut buf = vec![0; 64 << 10];
+                loop {
+                    let n = from_guest.read(&mut buf).unwrap_or(0);
+                    let mut state = up.state.lock().expect("lock");
+                    if n == 0 {
+                        state.guest_closed = true;
+                    } else {
+                        state.held.extend_from_slice(&buf[..n]);
+                    }
+                    up.changed.notify_all();
+                    if n == 0 {
+                        return;
+                    }
+                }
+            });
+            thread::spawn(move || {
+                let mut buf = vec![0; 64 << 10];
+                loop {
+                    match from_host.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if to_guest.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = to_guest.shutdown(std::net::Shutdown::Both);
+            });
+            let forward = Arc::clone(&lossy);
+            thread::spawn(move || {
+                loop {
+                    let mut state = forward.state.lock().expect("lock");
+                    while !(state.released && (state.guest_closed || !state.held.is_empty())) {
+                        state = forward.changed.wait(state).expect("wait");
+                    }
+                    if state.guest_closed {
+                        // The guest end is gone: what was not delivered yet is lost.
+                        state.held.clear();
+                        drop(state);
+                        let _ = to_host.shutdown(std::net::Shutdown::Write);
+                        return;
+                    }
+                    let data = std::mem::take(&mut state.held);
+                    drop(state);
+                    if to_host.write_all(&data).is_err() {
+                        return;
+                    }
+                }
+            });
+            (lossy, host)
+        }
+
+        fn hold(&self) {
+            self.state.lock().expect("lock").released = false;
+        }
+
+        fn release(&self) {
+            self.state.lock().expect("lock").released = true;
+            self.changed.notify_all();
+        }
+
+        /// Waits until the guest closed its end or the held output ends with the end marker.
+        fn wait_for_end(&self) {
+            let mut state = self.state.lock().expect("lock");
+            while !state.guest_closed && !decode_output(&state.held).2 {
+                state = self.changed.wait(state).expect("wait");
+            }
+        }
+    }
+
+    /// Runs a process writing `stdout` through [`LossyClose`]: what the host receives.
+    fn through_a_lossy_close(end_of_output: bool, stdout: &[u8]) -> (Vec<u8>, bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "hafen-stdio-lossy-{}-{end_of_output}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let (guest_proxy, guest) = UnixStream::pair().expect("pair");
+        let session_dir = dir.clone();
+        let session = thread::spawn(move || session(guest, &session_dir));
+        let (lossy, mut host) = LossyClose::connect(&guest_proxy);
+        let open = StdioOpen {
+            stdin: false,
+            terminal: false,
+            end_of_output,
+        };
+        let ready = host_handshake(&mut host, open);
+        lossy.hold();
+        shim_writes(&ready, stdout.to_vec(), Vec::new())
+            .join()
+            .expect("shim");
+        lossy.wait_for_end();
+        lossy.release();
+        let mut received = Vec::new();
+        let mut buf = vec![0; 64 << 10];
+        loop {
+            let n = host.read(&mut buf).expect("read");
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+            if decode_output(&received).2 {
+                // The host has everything: it closes the connection.
+                break;
+            }
+        }
+        drop(host);
+        session.join().expect("thread").expect("session");
+        let _ = fs::remove_dir_all(&dir);
+        let (got, _, ended) = decode_output(&received);
+        (got, ended)
+    }
+
+    /// #55: a guest that closes the connection right after its output leaves the output in
+    /// flight to the transport; with the end marker nothing is lost.
+    #[test]
+    fn the_end_marker_survives_a_transport_that_drops_output_on_close() {
+        let stdout = pattern(256 << 10, 3);
+        let (got, ended) = through_a_lossy_close(false, &stdout);
+        assert!(!ended);
+        assert!(got.len() < stdout.len(), "the old way loses output here");
+        let (got, ended) = through_a_lossy_close(true, &stdout);
+        assert!(ended, "the end marker arrives");
+        assert!(got == stdout, "byte-exact output");
     }
 }
