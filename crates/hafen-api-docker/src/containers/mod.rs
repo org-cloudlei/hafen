@@ -966,12 +966,16 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let invalid = |error: config::ConfigError| Error::InvalidParameter(error.to_string());
         health::validate(&config).map_err(Error::InvalidParameter)?;
         host_config.validate_and_default().map_err(invalid)?;
-        validate::host_config(&host_config).map_err(Error::InvalidParameter)?;
+        validate::create(&config, &host_config).map_err(Error::InvalidParameter)?;
         validate::adapt(&mut host_config);
         let (log_config, log_warning) =
             LogConfig::resolve(&mut host_config.extra).map_err(Error::InvalidParameter)?;
         let requested = mounts::parse(&host_config).map_err(Error::InvalidParameter)?;
         let name = requested_name(name)?;
+        self.check_links(&host_config)?;
+        if config.image.is_empty() && config.cmd.is_none() && config.entrypoint.is_none() {
+            return Err(invalid(config::ConfigError::NoCommand));
+        }
         if config.image.is_empty() {
             return Err(Error::InvalidParameter(
                 "config.Image cannot be empty".to_owned(),
@@ -1052,6 +1056,46 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         };
         self.register(record, state, net, streams);
         Ok((id, warnings))
+    }
+
+    /// Moby's `registerLinks` checks at create: every link names an existing container (an
+    /// invalid parameter otherwise) that does not use the host network. Hafen does not wire up
+    /// legacy links; user-defined networks resolve names.
+    fn check_links(&self, host: &HostConfig) -> Result<(), Error> {
+        let mode = host.network_mode.as_str();
+        let user_defined = !matches!(mode, "" | "default" | "bridge" | "host" | "none")
+            && !mode.starts_with("container:");
+        if user_defined {
+            return Ok(());
+        }
+        for link in validate::links(host) {
+            let target = validate::link_target(link).map_err(Error::InvalidParameter)?;
+            let mut child = self.get(target).map_err(|error| {
+                Error::InvalidParameter(format!("could not get container for {target}: {error}"))
+            })?;
+            // Through `container:` network modes to the container that owns the namespace.
+            for _ in 0..16 {
+                let Some(owner) = child
+                    .record
+                    .host_config
+                    .network_mode
+                    .strip_prefix("container:")
+                else {
+                    break;
+                };
+                child = self.get(owner).map_err(|error| {
+                    Error::InvalidParameter(format!("could not get container for {owner}: {error}"))
+                })?;
+            }
+            if child.record.host_config.network_mode == "host" {
+                return Err(Error::InvalidParameter(
+                    "conflicting options: host type networking can't be used with links. This \
+                     would result in undefined behavior"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The image a new container is made from, as Moby's create looks it up: the reference

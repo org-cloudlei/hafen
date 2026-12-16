@@ -579,6 +579,17 @@ async fn create_validates_networking() {
         let (got, response) = h.create("", body.clone()).await;
         assert_eq!(got, status, "{body}: {response}");
     }
+    // A link must name an existing container (Moby's `registerLinks`).
+    let (status, response) = h
+        .create("linked", sleep(json!({"HostConfig": {"Links": ["db:db"]}})))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response["message"],
+        "could not get container for db: No such container: db"
+    );
+    let (status, _) = h.create("db", sleep(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED);
     let (status, created) = h
         .create("linked", sleep(json!({"HostConfig": {"Links": ["db:db"]}})))
         .await;

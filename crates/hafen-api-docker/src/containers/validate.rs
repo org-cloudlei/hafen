@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 
-use super::config::HostConfig;
+use super::config::{Config, HostConfig};
 
 /// Moby's `linuxMinMemory`: 6 MiB.
 const MIN_MEMORY: i64 = 6 * 1024 * 1024;
@@ -40,8 +40,131 @@ fn valid_pid_mode(mode: &str) -> bool {
     matches!(mode, "" | "host") || container_mode(mode).is_some_and(|name| !name.is_empty())
 }
 
+fn non_empty_list(host: &HostConfig, field: &str) -> bool {
+    host.extra
+        .get(field)
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+}
+
+/// The links of `--link` (`name[:alias]`).
+pub(super) fn links(host: &HostConfig) -> Vec<&str> {
+    host.extra
+        .get("Links")
+        .and_then(Value::as_array)
+        .map(|links| links.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// `opts.ParseLink`: the container a link names (without a leading `/`).
+pub(super) fn link_target(link: &str) -> Result<&str, String> {
+    let bad = || format!("bad format for links: {link}");
+    let mut parts = link.split(':');
+    let name = parts.next().unwrap_or_default();
+    let alias = parts.next();
+    if name.is_empty() || parts.next().is_some() || alias.is_some_and(str::is_empty) {
+        return Err(bad());
+    }
+    Ok(name.strip_prefix('/').unwrap_or(name))
+}
+
+/// `runconfig.validateNetMode` with `validateNetContainerMode`: what conflicts with sharing
+/// another container's network namespace, the host's UTS namespace or the host network.
+fn network_mode(config: &Config, host: &HostConfig) -> Result<(), String> {
+    let mode = host.network_mode.as_str();
+    if mode == "container" || mode.starts_with("container:") {
+        let conflict = |what: &str| Err(format!("conflicting options: {what}"));
+        if mode.strip_prefix("container:").is_none_or(str::is_empty) {
+            return Err(
+                "invalid network mode: invalid container format container:<name|id>".to_owned(),
+            );
+        }
+        if !config.hostname.is_empty() {
+            return conflict("hostname and the network mode");
+        }
+        if non_empty_list(host, "Links") {
+            return conflict(
+                "container type network can't be used with links. This would result in \
+                 undefined behavior",
+            );
+        }
+        if non_empty_list(host, "Dns") {
+            return conflict("dns and the network mode");
+        }
+        if non_empty_list(host, "ExtraHosts") {
+            return conflict("custom host-to-IP mapping and the network mode");
+        }
+        if !host.port_bindings.is_empty() || host.publish_all_ports {
+            return conflict("port publishing and the container type network mode");
+        }
+        if !config.exposed_ports.is_empty() {
+            return conflict("port exposing and the container type network mode");
+        }
+    }
+    if text(host, "UTSMode") == "host" && !config.hostname.is_empty() {
+        return Err("conflicting options: hostname and the UTS mode".to_owned());
+    }
+    if mode == "host" && non_empty_list(host, "Links") {
+        return Err(
+            "conflicting options: host type networking can't be used with links. This would \
+             result in undefined behavior"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// `strconv.ParseUint(text, 10, 16)` succeeds.
+fn is_port(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) && text.parse::<u16>().is_ok()
+}
+
+/// `nat.ParsePortRangeToInt`: empty, a port, or `start-end` with `start <= end`.
+fn is_port_range(text: &str) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    match text.split_once('-') {
+        None => is_port(text),
+        Some((start, rest)) => {
+            let end = rest.split('-').next().unwrap_or(rest);
+            is_port(start) && is_port(end) && start.parse::<u16>().ok() <= end.parse::<u16>().ok()
+        }
+    }
+}
+
+/// `nat.SplitProtoPort`'s port.
+fn port_of(raw: &str) -> &str {
+    raw.split('/').next().unwrap_or(raw)
+}
+
+/// Moby's `validatePortBindings`: container ports are single ports, host ports ports or ranges.
+fn port_bindings(host: &HostConfig) -> Result<(), String> {
+    let invalid = |text: &str| Err(format!("invalid port specification: {text:?}"));
+    for (port, bindings) in &host.port_bindings {
+        let container_port = port_of(port);
+        if !container_port.is_empty() && !is_port(container_port) {
+            return invalid(container_port);
+        }
+        for binding in bindings.as_array().into_iter().flatten() {
+            let host_port = binding["HostPort"].as_str().unwrap_or_default();
+            if !is_port_range(port_of(host_port)) {
+                return invalid(host_port);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks `config` and `host` as Moby does at create, before the image is looked up; the error
+/// is the message for a `400`.
+pub(super) fn create(config: &Config, host: &HostConfig) -> Result<(), String> {
+    network_mode(config, host)?;
+    host_config(host)
+}
+
 /// Checks `host` as Moby does at create; the error is the message for a `400`.
-pub(super) fn host_config(host: &HostConfig) -> Result<(), String> {
+fn host_config(host: &HostConfig) -> Result<(), String> {
     // `runconfig.validateResources`.
     if host.cpu_shares < 0 {
         return Err(format!(
@@ -50,6 +173,7 @@ pub(super) fn host_config(host: &HostConfig) -> Result<(), String> {
         ));
     }
     // `validateHostConfig`.
+    port_bindings(host)?;
     if let Some(Value::Object(annotations)) = host.extra.get("Annotations")
         && annotations.contains_key("")
     {
@@ -228,6 +352,109 @@ mod tests {
         for (json, message) in cases {
             assert_eq!(check(json.clone()), Err(message.to_owned()), "{json}");
         }
+    }
+
+    #[test]
+    fn rejects_bad_port_bindings_like_moby() {
+        let bindings = |key: &str, host_port: &str| {
+            check(json!({"PortBindings": {key: [{"HostIp": "", "HostPort": host_port}]}}))
+        };
+        assert_eq!(
+            bindings("8080/tcp", "aa80"),
+            Err("invalid port specification: \"aa80\"".to_owned())
+        );
+        assert_eq!(
+            bindings("19039;1230", ""),
+            Err("invalid port specification: \"19039;1230\"".to_owned())
+        );
+        assert_eq!(
+            bindings("80/tcp", "8081-8080"),
+            Err("invalid port specification: \"8081-8080\"".to_owned())
+        );
+        for (key, host_port) in [
+            ("80/tcp", ""),
+            ("80/tcp", "8080"),
+            ("80/udp", "8000-8010"),
+            ("80", "65535"),
+        ] {
+            assert_eq!(bindings(key, host_port), Ok(()), "{key} {host_port}");
+        }
+        assert_eq!(check(json!({"PortBindings": {"80/tcp": [{}]}})), Ok(()));
+    }
+
+    #[test]
+    fn network_mode_conflicts_like_moby() {
+        let config = |json: Value| -> Config { serde_json::from_value(json).expect("config") };
+        let mode =
+            |config_json: Value, host_json: Value| create(&config(config_json), &host(host_json));
+        let shared = |extra: Value| {
+            let mut host = json!({"NetworkMode": "container:web"});
+            if let (Some(host), Some(extra)) = (host.as_object_mut(), extra.as_object()) {
+                host.extend(extra.clone());
+            }
+            host
+        };
+        let conflict = |what: &str| Err(format!("conflicting options: {what}"));
+        assert_eq!(
+            mode(json!({}), json!({"NetworkMode": "container:"})),
+            Err("invalid network mode: invalid container format container:<name|id>".to_owned())
+        );
+        assert_eq!(
+            mode(json!({"Hostname": "h"}), shared(json!({}))),
+            conflict("hostname and the network mode")
+        );
+        assert_eq!(
+            mode(json!({}), shared(json!({"Dns": ["1.1.1.1"]}))),
+            conflict("dns and the network mode")
+        );
+        assert_eq!(
+            mode(json!({}), shared(json!({"ExtraHosts": ["a:1.2.3.4"]}))),
+            conflict("custom host-to-IP mapping and the network mode")
+        );
+        assert_eq!(
+            mode(json!({}), shared(json!({"PublishAllPorts": true}))),
+            conflict("port publishing and the container type network mode")
+        );
+        assert_eq!(
+            mode(json!({"ExposedPorts": {"80/tcp": {}}}), shared(json!({}))),
+            conflict("port exposing and the container type network mode")
+        );
+        assert!(
+            mode(json!({}), shared(json!({"Links": ["a:b"]})))
+                .expect_err("links")
+                .starts_with(
+                    "conflicting options: container type network can't be used with links"
+                )
+        );
+        assert!(
+            mode(json!({}), json!({"NetworkMode": "host", "Links": ["a"]}))
+                .expect_err("links")
+                .starts_with("conflicting options: host type networking can't be used with links")
+        );
+        assert_eq!(
+            mode(json!({"Hostname": "h"}), json!({"UTSMode": "host"})),
+            conflict("hostname and the UTS mode")
+        );
+        assert_eq!(mode(json!({}), shared(json!({}))), Ok(()));
+        assert_eq!(mode(json!({"Hostname": "h"}), json!({})), Ok(()));
+    }
+
+    #[test]
+    fn links_parse_like_moby() {
+        assert_eq!(link_target("db"), Ok("db"));
+        assert_eq!(link_target("/db:alias"), Ok("db"));
+        assert_eq!(
+            link_target("db:"),
+            Err("bad format for links: db:".to_owned())
+        );
+        assert_eq!(
+            link_target(":a"),
+            Err("bad format for links: :a".to_owned())
+        );
+        assert_eq!(
+            link_target("a:b:c"),
+            Err("bad format for links: a:b:c".to_owned())
+        );
     }
 
     #[test]

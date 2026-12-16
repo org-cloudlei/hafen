@@ -426,3 +426,58 @@ async fn sizes_come_from_the_runtime() {
     assert_eq!(inspect["SizeRootFs"], FAKE_RW_SIZE + FAKE_IMAGE_SIZE);
     assert!(h.inspect(&id).await.get("SizeRw").is_none());
 }
+
+/// Moby's `TestCreateLinkToNonExistingContainer` and `TestContainerAPICreateEmptyConfig`, and
+/// the port checks of `TestContainerAPIBadPort` and `TestContainerAPIInvalidPortSyntax`.
+#[tokio::test]
+async fn links_ports_and_empty_configs_are_checked_like_moby() {
+    let h = harness();
+    let (status, body) = h
+        .create(
+            "",
+            &json!({"Image": "busybox", "HostConfig": {"Links": ["no-such-container"]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        message(&body),
+        "could not get container for no-such-container: No such container: no-such-container"
+    );
+
+    let (status, body) = h.create("", &json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(message(&body), "no command specified");
+
+    let (status, body) = h
+        .create(
+            "",
+            &json!({"Image": "busybox", "HostConfig": {
+                "PortBindings": {"8080/tcp": [{"HostIp": "", "HostPort": "aa80"}]}}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(message(&body), "invalid port specification: \"aa80\"");
+
+    let (status, body) = h
+        .create(
+            "",
+            &json!({"Image": "busybox", "HostConfig": {
+                "NetworkMode": "default", "PortBindings": {"19039;1230": [{}]}}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(message(&body).contains("invalid port"), "{body}");
+
+    let (status, body) = h
+        .create(
+            "",
+            &json!({"Image": "busybox", "Hostname": "h",
+                    "HostConfig": {"NetworkMode": "container:web"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        message(&body),
+        "conflicting options: hostname and the network mode"
+    );
+}
