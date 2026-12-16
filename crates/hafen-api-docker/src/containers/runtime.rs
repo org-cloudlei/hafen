@@ -24,6 +24,7 @@
 //! | [`processes`](ContainerRuntime::processes) | `tasks.ListPids` + the guest reads those PIDs' `/proc` entries (`ListProcesses`) |
 //! | [`task_stats`](ContainerRuntime::task_stats) | `tasks.Metrics` (cgroup v2 statistics, `docker stats`) |
 //! | [`guest_stats`](ContainerRuntime::guest_stats) | the guest's `ReadStats` (CPU time, network counters) |
+//! | [`export`](ContainerRuntime::export) | `snapshots.Mounts` + the guest streams the snapshot as a tar (`EXPORT_PORT`) |
 //!
 //! Docker's semantics (names, state, conflicts, stop timeouts) live above it, in
 //! [`Containers`](super::Containers); the runtime keeps no Docker state.
@@ -209,6 +210,16 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
         std::future::ready(Ok(None))
     }
 
+    /// The container's root file system as a tar archive (`docker export`): only its snapshot,
+    /// never volumes or bind mounts, whether or not it runs. Fails before the first chunk if the
+    /// archive cannot be started; once it streams, an `Err` chunk means it broke off. Dropping
+    /// the receiver stops the export and releases what it holds in the guest.
+    fn export(&self, id: &str) -> impl Future<Output = Result<Export, RuntimeError>> + Send {
+        std::future::ready(Err(RuntimeError::Failed(format!(
+            "this runtime cannot export container {id}"
+        ))))
+    }
+
     /// Every container the runtime has, with its task, to reconcile the stored containers with
     /// it ([`Containers::reconcile`](super::Containers::reconcile)).
     fn list(&self) -> impl Future<Output = Result<Vec<RuntimeContainer>, RuntimeError>> + Send {
@@ -217,6 +228,10 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
         )))
     }
 }
+
+/// A tar archive coming from the runtime ([`ContainerRuntime::export`]): its chunks in order,
+/// as fast as the receiver takes them; the channel closes after the last one.
+pub type Export = mpsc::Receiver<Result<Bytes, RuntimeError>>;
 
 /// A container as the runtime has it.
 #[derive(Debug, Clone, PartialEq, Eq)]

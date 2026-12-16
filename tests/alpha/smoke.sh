@@ -236,6 +236,18 @@ check_logs() {
     expect 0 docker wait hfa-log
     expect "last-$nonce" docker logs hfa-log
 }
+check_export() { # docker export | docker import: the image runs; the volume stays out of the archive
+    docker run --name hfa-export -v hfa-data:/data "$image" \
+        sh -c "echo export-$nonce > /exported && ln -s exported /link"
+    docker export hfa-export >"$run_dir/export.tar"
+    tar -tf "$run_dir/export.tar" | grep -qx exported || { echo "/exported not in the archive"; return 1; }
+    ! tar -tf "$run_dir/export.tar" | grep -q '^data/.' || { echo "volume content in the archive"; return 1; }
+    rm -f "$run_dir/export.tar"
+    docker export hfa-export | docker import - "hfa-exported:$nonce"
+    expect "export-$nonce" docker run --rm "hfa-exported:$nonce" cat /link
+    docker rm hfa-export
+    docker rmi "hfa-exported:$nonce"
+}
 check_egress() {
     docker run --rm "$image" wget -q -O /dev/null http://deb.debian.org/debian/
 }
@@ -275,8 +287,8 @@ check_stop() {
     [[ ! -e $work/docker.sock && ! -e $work/hafend.sock ]] || { echo "sockets left behind"; return 1; }
 }
 
-for name in boot api pull run network port dns bind_write volume exec logs egress restart recovery \
-    cleanup stop; do
+for name in boot api pull run network port dns bind_write volume exec logs export egress restart \
+    recovery cleanup stop; do
     [[ -z $failed ]] || break
     [[ $name == egress && $egress == 0 ]] && continue
     step "$name"

@@ -61,6 +61,16 @@ pub const DOCKER_SOCKET: &str = "/run/docker.sock";
 /// calls containerd has no API for (listing tags).
 pub const REGISTRY_PORT: u32 = 1028;
 
+/// vsock port on which `hafen-init` streams a container's root file system as a tar archive
+/// (`docker export`): the host sends `ExportOpen` on a new connection, the guest answers
+/// `ExportReady` and sends the archive in `ExportChunk` frames (`control.proto`). Port 1031 is
+/// kept free for `docker cp`'s archives.
+pub const EXPORT_PORT: u32 = 1032;
+
+/// Largest `ExportChunk.data`: small enough that a frame stays far below [`MAX_FRAME_LEN`], large
+/// enough for few frames per megabyte.
+pub const EXPORT_CHUNK_LEN: usize = 64 << 10;
+
 /// Directory in the guest where `hafen-init` bind-mounts the network namespace of every sandbox
 /// (`ConfigureSandbox`) as `<dir>/<container id>`; containers join it by this path.
 pub const NETNS_DIR: &str = "/run/hafen/netns";

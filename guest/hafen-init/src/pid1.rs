@@ -46,7 +46,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use hafen_guest_api::v1::{GuestMessage, HostMessage, Request, host_message, request};
 use hafen_guest_api::{
-    CONTAINERD_PORT, CONTROL_PORT, FrameDecoder, REGISTRY_PORT, STDIO_PORT, encode_frame,
+    CONTAINERD_PORT, CONTROL_PORT, EXPORT_PORT, FrameDecoder, REGISTRY_PORT, STDIO_PORT,
+    encode_frame,
 };
 use nix::errno::Errno;
 use nix::libc::{VMADDR_CID_ANY, VMADDR_CID_HOST};
@@ -71,6 +72,7 @@ use crate::boot::BootOptions;
 use crate::bridge::Networking;
 use crate::control::{self, GuestInfo, INIT_VERSION, parse_proc_uptime};
 use crate::copyup;
+use crate::export;
 use crate::mounts::{DATA_MOUNT_POINT, DEV_SYMLINKS, MOUNTS, Mount, unmount_order};
 use crate::netdev::LinuxNet;
 use crate::netlink::NftFirewall;
@@ -100,6 +102,10 @@ const MAX_STDIO_SESSIONS: usize = 1024;
 
 /// Most registry connections (`REGISTRY_PORT`) open at a time; the host opens one per request.
 const MAX_REGISTRY_SESSIONS: usize = 16;
+
+/// Most container exports (`EXPORT_PORT`) running at a time; each holds a read-only mount of a
+/// root file system and a thread.
+const MAX_EXPORT_SESSIONS: usize = 8;
 
 /// How long to wait for processes to die after SIGKILL before powering off anyway (processes
 /// stuck in uninterruptible sleep never die).
@@ -171,6 +177,11 @@ fn run() -> Result<PowerAction> {
         .inspect(|_| info!(port = REGISTRY_PORT, "connecting the host to registries"))
         .inspect_err(|error| error!(%error, port = REGISTRY_PORT, "cannot listen on vsock"))
         .ok();
+    // Without it, containers run but `docker export` fails.
+    let export_listener = listen_vsock(EXPORT_PORT)
+        .inspect(|_| info!(port = EXPORT_PORT, "exporting container root file systems"))
+        .inspect_err(|error| error!(%error, port = EXPORT_PORT, "cannot listen on vsock"))
+        .ok();
 
     let docker = docker::DockerSocket::bind()
         .inspect_err(|error| error!(%error, "cannot listen for Docker API clients"))
@@ -183,6 +194,7 @@ fn run() -> Result<PowerAction> {
         registry_listener,
         docker,
     )?;
+    init.export_listener = export_listener;
     init.containerd.start();
     let plan = match boot
         .selftest_disk
@@ -291,6 +303,10 @@ struct Init {
     /// it could not be created or a shutdown has started.
     registry_listener: Option<OwnedFd>,
     registry: registry::Sessions,
+    /// vsock listener for container exports from the host ([`crate::export`]); `None` if it
+    /// could not be created or a shutdown has started.
+    export_listener: Option<OwnedFd>,
+    export: export::Sessions,
     docker: Option<docker::DockerSocket>,
     connections: Vec<Connection>,
     /// Published ports; applied to `nf_tables` on every change.
@@ -324,6 +340,8 @@ impl Init {
             stdio: Sessions::new(MAX_STDIO_SESSIONS),
             registry_listener,
             registry: registry::Sessions::new(MAX_REGISTRY_SESSIONS),
+            export_listener: None,
+            export: export::Sessions::new(MAX_EXPORT_SESSIONS),
             connections: Vec::new(),
             ports: PortForwarding::new(NftFirewall::new()),
             shares: Shares::new(Virtiofs),
@@ -362,6 +380,10 @@ impl Init {
                 fds.push(PollFd::new(registry.as_fd(), PollFlags::POLLIN));
                 fds.len() - 1
             });
+            let export = self.export_listener.as_ref().map(|export| {
+                fds.push(PollFd::new(export.as_fd(), PollFlags::POLLIN));
+                fds.len() - 1
+            });
             let docker = self.docker.as_ref().map(|socket| {
                 fds.push(PollFd::new(socket.listener(), PollFlags::POLLIN));
                 fds.len() - 1
@@ -398,6 +420,9 @@ impl Init {
             }
             if registry.is_some_and(|index| ready[index]) {
                 self.accept_registry_connections();
+            }
+            if export.is_some_and(|index| ready[index]) {
+                self.accept_export_connections();
             }
             if docker.is_some_and(|index| ready[index])
                 && let Some(socket) = &mut self.docker
@@ -595,12 +620,44 @@ impl Init {
         }
     }
 
+    /// Accepts export connections; each gets its own thread. Only the host may open them: a
+    /// container must not read other containers' root file systems through `hafen-init`.
+    fn accept_export_connections(&mut self) {
+        let Some(listener) = &self.export_listener else {
+            return;
+        };
+        loop {
+            match accept4(listener.as_fd(), SockFlag::SOCK_CLOEXEC) {
+                Ok(fd) => {
+                    let peer = getpeername::<VsockAddr>(fd.as_raw_fd()).map(|addr| addr.cid());
+                    if peer != Ok(VMADDR_CID_HOST) {
+                        warn!(
+                            ?peer,
+                            "refusing an export connection that is not from the host"
+                        );
+                        continue;
+                    }
+                    if let Err(error) = self.export.spawn(fd) {
+                        warn!(%error, "dropping an export connection");
+                    }
+                }
+                Err(Errno::EAGAIN) => return,
+                Err(Errno::EINTR | Errno::ECONNABORTED) => {}
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    return;
+                }
+            }
+        }
+    }
+
     fn stop_processes(mut self, plan: ShutdownPlan) -> Result<()> {
         let start = Instant::now();
         self.listener = None;
         self.containerd_listener = None;
         self.stdio_listener = None;
         self.registry_listener = None;
+        self.export_listener = None;
         self.docker = None;
         // Finish writes before stopping containerd and unmounting the data disk.
         for connection in self.connections.drain(..) {

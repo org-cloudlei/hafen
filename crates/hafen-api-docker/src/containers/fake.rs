@@ -37,6 +37,10 @@
 //!
 //! Volumes live in memory, each with a directory `/volumes/NAME`; a copy-up copies from a path
 //! with files ([`FakeRuntime::set_file`]) into an empty volume and fills it.
+//!
+//! An export is a tar of those files, sent in 512-byte chunks through a channel of one, so it
+//! waits for its reader like the guest's; [`FakeRuntime::exports_open`] counts the unfinished ones
+//! and [`FakeRuntime::fail_export`] breaks the next one off after its first chunk.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -50,8 +54,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::platform::Platform;
 use super::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, ImageConfig, LayerSize, Output,
-    OutputStream, ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
+    ContainerRuntime, CreateRequest, ExecProcess, Exit, Export, Image, ImageConfig, LayerSize,
+    Output, OutputStream, ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
 };
 use super::signal::SIGKILL;
 use super::stats::{
@@ -152,6 +156,10 @@ struct Inner {
     guest_rounds: Vec<Vec<NetworkTarget>>,
     /// What `guest_stats` does: report (`Ok(true)`), report nothing (`Ok(false)`), or fail.
     guest_stats: Option<Result<bool, String>>,
+    /// Exports whose producer still runs.
+    exports_open: Arc<AtomicU32>,
+    /// The error the next export breaks off with after its first chunk, once.
+    fail_export: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -261,6 +269,57 @@ impl FakeRuntime {
             uptime: std::time::Duration::from_secs(60),
             memory_total: 1 << 30,
         })
+    }
+
+    /// Exports whose archive has not been read to its end nor dropped.
+    pub(crate) fn exports_open(&self) -> u32 {
+        self.inner().exports_open.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next export break off with `message` after its first chunk.
+    pub(crate) fn fail_export(&self, message: &str) {
+        self.inner().fail_export = Some(message.to_owned());
+    }
+
+    fn export_now(&self, id: &str) -> Result<Export, RuntimeError> {
+        let mut inner = self.inner();
+        if !inner.created.contains_key(id) {
+            return Err(RuntimeError::NotFound(format!("container {id} not found")));
+        }
+        let mut files: Vec<(&String, &Vec<u8>)> = inner.files.iter().collect();
+        files.sort();
+        let mut archive = Vec::new();
+        for (path, content) in files {
+            let entry = crate::images::archive::file(path.trim_start_matches('/'), content)
+                .map_err(|error| RuntimeError::Failed(error.to_string()))?;
+            archive.extend(entry);
+        }
+        archive.extend_from_slice(&crate::images::archive::trailer());
+        let fail = inner.fail_export.take();
+        let open = Arc::clone(&inner.exports_open);
+        open.fetch_add(1, Ordering::SeqCst);
+        let (sender, receiver) = mpsc::channel(1);
+        tokio::spawn(async move {
+            for (i, chunk) in archive.chunks(512).enumerate() {
+                if i == 1
+                    && let Some(message) = &fail
+                {
+                    let _ = sender
+                        .send(Err(RuntimeError::Failed(message.clone())))
+                        .await;
+                    break;
+                }
+                if sender
+                    .send(Ok(Bytes::copy_from_slice(chunk)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            open.fetch_sub(1, Ordering::SeqCst);
+        });
+        Ok(receiver)
     }
 
     /// How many times container `id` was started.
@@ -981,6 +1040,10 @@ impl ContainerRuntime for FakeRuntime {
             })),
         };
         std::future::ready(result)
+    }
+
+    fn export(&self, id: &str) -> impl Future<Output = Result<Export, RuntimeError>> + Send {
+        std::future::ready(self.export_now(id))
     }
 
     fn list(&self) -> impl Future<Output = Result<Vec<RuntimeContainer>, RuntimeError>> + Send {

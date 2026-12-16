@@ -28,6 +28,7 @@ mod commit;
 pub mod config;
 pub mod detach;
 pub mod exec;
+mod export;
 #[cfg(test)]
 pub(crate) mod fake;
 pub mod health;
@@ -364,6 +365,8 @@ pub(crate) struct Container {
     pub(crate) streams: Arc<Streams>,
     /// Networks and, while running, the sandbox. Changed under `ops`.
     net: Mutex<NetState>,
+    /// Exports streaming right now ([`export`]); a removal waits for them.
+    exports: watch::Sender<usize>,
 }
 
 impl Container {
@@ -664,6 +667,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     freeze: tokio::sync::Mutex::new(()),
                     streams,
                     net: Mutex::new(net),
+                    exports: watch::Sender::new(0),
                 }),
             );
         }
@@ -1187,6 +1191,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             freeze: tokio::sync::Mutex::new(()),
             streams,
             net: Mutex::new(net),
+            exports: watch::Sender::new(0),
         });
         self.index().by_id.insert(id.clone(), container);
         tracing::info!(container = %id, "created");
@@ -1811,6 +1816,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         remove_volumes: bool,
     ) -> Result<(), Error> {
         self.update_state(container, |state| state.status = Status::Removing);
+        container.exports_ended().await;
         match self.runtime.remove(container.id()).await {
             Ok(()) | Err(RuntimeError::NotFound(_)) => {}
             Err(error) => {
