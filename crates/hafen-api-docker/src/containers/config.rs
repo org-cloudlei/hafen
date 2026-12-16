@@ -226,7 +226,7 @@ pub enum ConfigError {
     NegativeRetryCount,
     #[error("can't create 'AutoRemove' container with restart policy")]
     AutoRemoveWithRestart,
-    #[error("No command specified")]
+    #[error("no command specified")]
     NoCommand,
     #[error("invalid environment variable: {0}")]
     InvalidEnv(String),
