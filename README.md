@@ -41,8 +41,8 @@ Docker Desktop will be measured in Phase 0 and published only after that.*
 
 Hafen runs Linux containers on Apple Silicon Macs. The engine and desktop app are ready
 for local development testing. Create containers with the Docker CLI, then use the app
-to start, stop and restart them or follow their logs. Compose and image builds are still
-planned. See [project status](./docs/src/content/docs/start/status.md) for supported
+to start, stop and restart them or follow their logs. Image builds through BuildKit are new;
+Compose is still planned. See [project status](./docs/src/content/docs/start/status.md) for supported
 commands, the [Docker compatibility dashboard](https://org-cloudlei.github.io/hafen/compatibility/moby/)
 for test results and [PLAN.md](./PLAN.md) for the roadmap.
 

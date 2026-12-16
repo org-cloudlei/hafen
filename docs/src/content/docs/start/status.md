@@ -40,6 +40,14 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
   `health` filter and `health_status` events. This is the status Compose's `depends_on` with
   `condition: service_healthy` waits for; Docker Compose itself (including `watch`, profiles
   and builds) has not been verified against Hafen yet.
+- Image builds (new, the Mac run is pending): `docker build` and `docker buildx build` with
+  buildx's `default` builder run on BuildKit inside the VM, and built images land in the same
+  image store as pulled ones. This covers the build cache, which survives restarts on the data
+  disk, `docker builder prune`, `docker buildx prune`, cancelling with Ctrl-C and the legacy
+  `DOCKER_BUILDKIT=0` output. Multi-platform builds (`--platform linux/arm64,linux/amd64`) work
+  when the other platforms' steps don't run there, for example through
+  `FROM --platform=$BUILDPLATFORM`. `RUN` steps for amd64 need emulation, which is not
+  available yet.
 - [Networking](../../reference/networking/): the default `bridge` network and user-defined
   networks (`docker network create`, `ls`, `inspect`, `rm`, `prune`, `connect`, `disconnect`),
   where containers reach each other by name through the embedded DNS server; `host`, `none`
