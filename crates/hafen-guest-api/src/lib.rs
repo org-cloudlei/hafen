@@ -61,6 +61,11 @@ pub const DOCKER_SOCKET: &str = "/run/docker.sock";
 /// calls containerd has no API for (listing tags).
 pub const REGISTRY_PORT: u32 = 1028;
 
+/// vsock port on which `hafen-init` forwards every connection from the host, byte for byte, to
+/// `buildkitd`'s gRPC socket (`/run/buildkit/buildkitd.sock`), starting `buildkitd` on the first
+/// one. The host speaks `BuildKit`'s own API over it (`hafen-buildkit`).
+pub const BUILDKIT_PORT: u32 = 1029;
+
 /// Directory in the guest where `hafen-init` bind-mounts the network namespace of every sandbox
 /// (`ConfigureSandbox`) as `<dir>/<container id>`; containers join it by this path.
 pub const NETNS_DIR: &str = "/run/hafen/netns";

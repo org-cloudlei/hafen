@@ -76,16 +76,21 @@ tar -xzf "$(fetch "https://github.com/containerd/containerd/releases/download/v$
 # shellcheck source=youki.sh
 . "$ROOTFS/scripts/youki.sh"
 youki=$(build_youki)
+# buildkitd only: the official static arm64 release, pinned the same way (#52).
+mkdir -p "$releases/buildkit"
+tar -xzf "$(fetch "https://github.com/moby/buildkit/releases/download/v$BUILDKIT_VERSION/buildkit-v$BUILDKIT_VERSION.linux-arm64.tar.gz" "$BUILDKIT_SHA256")" \
+    -C "$releases/buildkit" bin/buildkitd
 
 # 3. The tree. Read-only at run time: every mount point hafen-init uses must already exist
 # (guest/hafen-init/src/mounts.rs; /dev/pts, /dev/shm and /sys/fs/cgroup live inside other
-# mounts, /run/containerd and /var/lib/containerd inside /run and /var/lib). /dev/console is
+# mounts, /run/containerd, /run/buildkit, /var/lib/containerd and /var/lib/buildkit inside /run
+# and /var/lib). /dev/console is
 # opened by the kernel for PID 1 before devtmpfs is mounted.
 tree="$BUILD/rootfs"
 mkdir -p "$tree"
 cd "$tree"
-mkdir -m 0755 dev proc sys run sbin usr usr/bin etc etc/containerd etc/ssl etc/ssl/certs var \
-    var/lib
+mkdir -m 0755 dev proc sys run sbin usr usr/bin etc etc/buildkit etc/containerd etc/ssl \
+    etc/ssl/certs var var/lib
 mkdir -m 1777 tmp
 # Mount point of the default virtiofs share: macOS's /Users at the same path (hafend --share).
 mkdir -m 0755 Users
@@ -101,6 +106,9 @@ install -m 0755 "$releases/containerd/bin/containerd-shim-runc-v2" \
 install -m 0755 "$youki" usr/bin/youki
 ln -s youki usr/bin/runc
 install -m 0644 "$ROOTFS/files/etc/containerd/config.toml" etc/containerd/config.toml
+# buildkitd with its containerd worker (#52), started by hafen-init on demand.
+install -m 0755 "$releases/buildkit/bin/buildkitd" usr/bin/buildkitd
+install -m 0644 "$ROOTFS/files/etc/buildkit/buildkitd.toml" etc/buildkit/buildkitd.toml
 # Networking (hafen-init configures the uplink by DHCP): the resolver configuration is written
 # at run time into the tmpfs on /run, the root stays read-only. containerd (Go) reads
 # /etc/hosts, /etc/resolv.conf and the CA bundle for registry pulls over HTTPS.

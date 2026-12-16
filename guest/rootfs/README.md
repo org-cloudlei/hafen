@@ -1,7 +1,8 @@
 # Guest root file system
 
 The root file system of the Hafen VM (PLAN.md 6 and 7.3): a read-only **erofs** image with
-`hafen-init`, containerd and youki (ADR-005/006) and nothing they do not need, built
+`hafen-init`, containerd, youki and `buildkitd` (ADR-005/006, #52) and nothing they do not
+need, built
 reproducibly in Docker.
 
 ```sh
@@ -76,7 +77,8 @@ does not belong on it:
 - `/run`, `/tmp`, `/dev/shm`: tmpfs (mounted by `hafen-init`). containerd's state
   (`/run/containerd`) and youki's live here.
 - Container data (`/var/lib`, with containerd's root `/var/lib/containerd`: content store,
-  overlayfs snapshots; later volumes and the BuildKit cache): see "Writable state" below.
+  overlayfs snapshots; volumes; `buildkitd`'s root `/var/lib/buildkit` with the build cache):
+  see "Writable state" below.
 
 VZ only boots a kernel plus an optional initrd; it has no boot loader for a disk. Booting
 straight from the erofs disk keeps the initrd slot empty, so there is no `switch_root` step in
@@ -173,6 +175,8 @@ output):
 | `/usr/bin/containerd-shim-runc-v2` | The shim containerd starts per container; it drives the OCI runtime and stays the container's parent. Same release |
 | `/usr/bin/youki` | The OCI runtime (ADR-006). Built from the official 0.8.0 source as upstream builds its static aarch64 musl release, plus two patches (see below) |
 | `/usr/bin/runc` → `youki` | The runc v2 shim runs `runc` from `PATH`. The link makes youki the runtime for every client without per-client options, and there is no other runtime in the image (ADR-006: one runtime path) |
+| `/usr/bin/buildkitd` | BuildKit's daemon (#52): `docker build`, `docker buildx` and Compose builds through the Docker API's `/grpc`, `/session` and `/build`. Started by `hafen-init` on the host's first connection to `BUILDKIT_PORT`, then supervised like containerd. Official static arm64 release; only this binary of it, see "BuildKit" below |
+| `/etc/buildkit/buildkitd.toml` | `buildkitd`'s configuration (`files/etc/buildkit/buildkitd.toml`): the containerd worker in namespace `moby`, root on the data disk, the socket `hafen-init` relays to |
 | `/etc/containerd/config.toml` | containerd's configuration (`files/etc/containerd/config.toml`): defaults plus the plugins Hafen does not use switched off (CRI, other snapshotters, NRI, tracing) |
 | `/Users` (empty) | Mount point of `hafend`'s default virtiofs share. A project such as `/Users/me/app` can also be shared on its own. The guest uses a tmpfs on the empty directory to create the mount point without exposing the parent on the Mac (#43). |
 | `/etc/resolv.conf` → `/run/resolv.conf` | The resolver configuration for containerd's image pulls (Go's resolver reads it). `hafen-init` writes `/run/resolv.conf` from the DHCP lease (option 6, the NAT gateway under VZ); the link keeps the root read-only |
@@ -180,7 +184,7 @@ output):
 | `/etc/ssl/certs/ca-certificates.crt` | The Mozilla roots enabled by Debian's `ca-certificates` package in the pinned snapshot. Both containerd and `hafen-init`'s registry connections (`REGISTRY_PORT`, rustls) use this bundle to verify HTTPS connections to registries. |
 
 **No shell or other tools.** `hafen-init` does everything with system calls and starts only
-containerd, so a shell, busybox or coreutils would only add size and attack surface. `ctr` (the
+containerd and, on demand, `buildkitd`, so a shell, busybox or coreutils would only add size and attack surface. `ctr` (the
 containerd CLI, 21 MiB) is not in the image either: nothing in the guest calls it, and the host
 will talk to containerd's API (#37/#38). Each later addition gets a row in the table above with
 its reason. No DHCP client or `ip` tool either: `hafen-init` configures the uplink itself
@@ -192,6 +196,7 @@ published ports use nfnetlink directly instead of `nft` (#21).
 | | Version | License | Source | Verified by |
 |---|---|---|---|---|
 | containerd, containerd-shim-runc-v2 | 2.4.3 | Apache-2.0 | `containerd-static-2.4.3-linux-arm64.tar.gz` from the GitHub release | SHA-256 from the release's `.sha256sum` file, pinned in `rootfs.env` |
+| buildkitd | 0.35.2 | Apache-2.0 | `buildkit-v0.35.2.linux-arm64.tar.gz` from the GitHub release; only `bin/buildkitd` is extracted | SHA-256 of the archive as published with the release (GitHub's asset digest), pinned in `rootfs.env` |
 | youki | 0.8.0 (commit `696ed8c`) + `youki/sigpipe.patch` and `youki/exec-seccomp.patch` | Apache-2.0 (both patches too) | GitHub's archive of the `v0.8.0` tag; its Rust dependencies from youki's `Cargo.lock` (`--locked`), libbpf from the `libbpf-sys` crate | SHA-256 of the archive and the commit in its pax header, pinned in `rootfs.env`; crates by the lock file's checksums |
 | libseccomp (linked into youki) | 2.6.0 | LGPL-2.1-only | `libseccomp-2.6.0.tar.gz` from the GitHub release | SHA-256 from the release's `.SHA256SUM` file, pinned in `rootfs.env` |
 | libelf of elfutils (linked into youki, for libbpf) | 0.193 | LGPL-3.0-or-later or GPL-2.0-or-later | `elfutils-0.193.tar.bz2` from sourceware.org | SHA-256 of the tarball (its SHA-512 matches the release's `sha512.sum`), pinned in `rootfs.env` |
@@ -253,6 +258,41 @@ empty for most of the grace period (inotify on `cgroup.events`), `cgroup.kill` f
 then SIGTERM to containerd and the shims, and power-off. `GetInfo` on the control channel
 reports containerd's state, PID, restart count and last exit.
 
+## BuildKit (#52)
+
+`buildkitd` runs only once something builds: `hafen-init` starts it on the host's first
+connection to `BUILDKIT_PORT` (vsock 1029, from the host's CID only), relays each connection
+byte for byte to `/run/buildkit/buildkitd.sock` (a connection waits up to 30 s while
+`buildkitd` starts) and restarts it with containerd's back-off when it ends. It runs in the
+`/system` cgroup like containerd. At shutdown its build containers stop with the other
+containers, then it gets SIGTERM.
+
+Its only worker is the containerd worker, in containerd's `moby` namespace with the
+`overlayfs` snapshotter: built images are unpacked straight into the store the Docker API
+serves (no export, no `docker load`), and build containers run through the runc v2 shim and
+youki like every container (ADR-006). The OCI worker is off. The build cache and build history
+live in `/var/lib/buildkit` on the data disk, so they survive VM and daemon restarts. Garbage
+collection uses buildkitd's default limits, which depend on the disk's size. `docker builder prune`
+(`POST /build/prune`) clears the cache on request.
+
+**What the release brings that the image leaves out.** The release archive also has
+`buildkit-runc`, CNI plugins, QEMU user-mode emulators (`buildkit-qemu-*`, GPL-2.0) and
+`buildctl`. Only `buildkitd` is extracted. youki remains the only OCI runtime. Nothing in the guest
+calls `buildctl` (the host speaks BuildKit's API directly). Without the CNI plugins (and the
+`iptables` binary their masquerading needs), build steps share the guest's network namespace
+(`networkMode = "host"`): they reach registries and the internet through the guest's uplink,
+and, as with Docker's default build network, other containers' addresses. Mounts are their own
+(no Docker or containerd socket, no virtiofs share, no host credentials), and the containerd
+worker gives them containerd's default seccomp profile.
+
+**Platforms.** buildkitd advertises `linux/arm64` and every emulator registered with
+`binfmt_misc` when it starts; there is none yet. Multi-platform builds work as far as they need
+no foreign code at build time: `COPY`, `ADD` and cross-compiling `FROM --platform=$BUILDPLATFORM`
+stages produce real `linux/amd64` (or any other) images and indexes. A `RUN` step on a foreign
+platform fails with `exec format error`. Emulation (Rosetta for Linux or QEMU through
+`binfmt_misc`) is #53. Register it before `buildkitd` starts, and buildkitd detects it without a
+configuration change.
+
 ## Self-test: containers without a network (#44)
 
 `cargo xtask rootfs` also builds images for tests next to the rootfs, and the tests use the data
@@ -292,13 +332,13 @@ Two drivers boot it:
 
 | Path | Purpose |
 |---|---|
-| `rootfs.env` | Fixed build time (`SOURCE_DATE_EPOCH`), file system UUIDs, CA bundle checksum, containerd and youki versions with their SHA-256, youki's commit, and the versions and SHA-256 of the C libraries youki links |
+| `rootfs.env` | Fixed build time (`SOURCE_DATE_EPOCH`), file system UUIDs, CA bundle checksum, containerd, BuildKit and youki versions with their SHA-256, youki's commit, and the versions and SHA-256 of the C libraries youki links |
 | `Dockerfile` | Build environment: `rust` image pinned by digest (same Rust as `rust-toolchain.toml`); erofs-utils, curl, ca-certificates (the image's CA bundle), musl-tools (`musl-gcc` for the C part of ring, the crypto under `hafen-init`'s rustls, and for youki's C libraries), youki's build tools, and for the test images busybox-static and e2fsprogs, from a fixed snapshot.debian.org date |
-| `scripts/build.sh` | The build (runs in the container): compile `hafen-init`, fetch and verify containerd, build youki (`scripts/youki.sh`), stage the tree, `mkfs.erofs`, `fsck.erofs`; then the test images |
+| `scripts/build.sh` | The build (runs in the container): compile `hafen-init`, fetch and verify containerd and BuildKit, build youki (`scripts/youki.sh`), stage the tree, `mkfs.erofs`, `fsck.erofs`; then the test images |
 | `scripts/youki.sh` | Builds youki and the C libraries it links from their pinned sources (sourced by `build.sh`) |
 | `youki/sigpipe.patch` | Restore the default signal action for container processes |
 | `youki/exec-seccomp.patch` | Retain the container's seccomp profile for exec processes |
-| `files/` | Files copied into the image as they are (`/etc/containerd/config.toml`, `/etc/hosts`) |
+| `files/` | Files copied into the image as they are (`/etc/containerd/config.toml`, `/etc/buildkit/buildkitd.toml`, `/etc/hosts`) |
 | `selftest/run` | The container self-test script (on `selftest.erofs` only) |
 | `scripts/oci-image.sh` | Builds the self-test's OCI image reproducibly |
 
@@ -310,7 +350,7 @@ The same inputs give a bit-for-bit identical `rootfs.erofs`:
   toolchain, always into a fresh target directory, with the same source, cargo home and target
   paths in every build, so embedded paths match.
 - Build image pinned by digest; erofs-utils (and the test images' busybox and e2fsprogs) from
-  a fixed Debian snapshot; containerd and youki pinned by version and SHA-256.
+  a fixed Debian snapshot; containerd, BuildKit and youki pinned by version and SHA-256.
 - Some container engines add local certificates to the builder's live trust store. The build
   runs `update-ca-certificates` in a fresh directory with empty local certificate and hook
   directories. This keeps the builder's trust store intact. The build verifies the staged
@@ -352,6 +392,7 @@ Built with Rust 1.100.1 and erofs-utils 1.8.6 on an Apple Silicon Mac with OrbSt
 | `/etc/ssl/certs/ca-certificates.crt`, uncompressed | 217 KiB (222 073 bytes, 148 roots) |
 | `containerd`, uncompressed | 35.6 MiB (37 365 800 bytes) |
 | `containerd-shim-runc-v2`, uncompressed | 7.7 MiB (8 061 088 bytes) |
+| `buildkitd`, uncompressed | 72.1 MiB (75 653 961 bytes); not yet in the `rootfs.erofs` size above, which predates #52 |
 | `youki`, uncompressed | 7.0 MiB (7 291 528 bytes) built from source; the release binary had 7.0 MiB (7 291 448 bytes) |
 | `selftest.erofs` (tests only) | 13.7 MiB (14 319 616 bytes) |
 | `selftest.tar` (tests only) | 2.1 MiB |
@@ -380,4 +421,8 @@ xtask bench-vm` on a Mac measures the effect of starting containerd on the cold 
    check its license; drop the source build once both patches are obsolete,
    see above), then `cargo xtask qemu-test` (or `vm-test` on the Mac). The C libraries youki
    links follow what upstream's release links; update them with their published checksums.
-4. `cargo xtask rootfs --verify`, then update the reference hash and the numbers above.
+4. BuildKit: update `BUILDKIT_VERSION` and `BUILDKIT_SHA256` in `rootfs.env` (the release
+   asset's published SHA-256) together with `crates/hafen-buildkit/proto` (same tag), check the
+   release notes for changes to the containerd worker's configuration, then run the build
+   exercise (`tests/build/buildx.sh`) on the Mac.
+5. `cargo xtask rootfs --verify`, then update the reference hash and the numbers above.

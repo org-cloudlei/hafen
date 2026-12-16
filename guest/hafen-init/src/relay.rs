@@ -120,6 +120,31 @@ impl Relays {
     }
 }
 
+/// Connects to the Unix socket `path` of a service that may still be starting: while the socket
+/// does not exist or refuses connections, tries again every `interval` until `timeout` passes.
+/// Runs on a relay's thread only, and only while the service starts (`buildkitd` on demand).
+pub fn connect_when_ready(
+    path: &std::path::Path,
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+) -> io::Result<UnixStream> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match UnixStream::connect(path) {
+            Ok(stream) => return Ok(stream),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) && std::time::Instant::now() < deadline =>
+            {
+                thread::sleep(interval);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Copies `from` → `to` until `from` ends, then half-closes `to`. On an error both sockets are
 /// shut down completely, which also ends the opposite direction.
 fn pipe(name: &str, mut from: UnixStream, mut to: UnixStream) {
@@ -212,6 +237,32 @@ mod tests {
         host.read_to_end(&mut rest).expect("EOF");
         assert_eq!(rest, b"");
         wait_for_idle(&relays);
+    }
+
+    #[test]
+    fn waits_for_a_starting_service() {
+        let dir = std::env::temp_dir().join(format!("hafen-relay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("s.sock");
+        let _ = std::fs::remove_file(&path);
+        let missing = connect_when_ready(&path, Duration::ZERO, Duration::from_millis(1));
+        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+
+        let listen_at = path.clone();
+        let server = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let listener = std::os::unix::net::UnixListener::bind(&listen_at).expect("bind");
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream.write_all(b"up").expect("write");
+        });
+        let mut stream =
+            connect_when_ready(&path, Duration::from_secs(5), Duration::from_millis(5))
+                .expect("connects once the service listens");
+        let mut buf = [0; 2];
+        stream.read_exact(&mut buf).expect("read");
+        assert_eq!(&buf, b"up");
+        server.join().expect("server");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
