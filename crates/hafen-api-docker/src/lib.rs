@@ -7,7 +7,7 @@
 //! remove, update of the restart policy, which it applies: [`containers::restart`]), the standard
 //! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]), their statistics
 //! (`docker stats`, [`containers::stats`]), images
-//! ([`images`]), volumes ([`volumes`]: named, anonymous, bind mounts of shared Mac paths,
+//! ([`images`], including [`images::commit`]), volumes ([`volumes`]: named, anonymous, bind mounts of shared Mac paths,
 //! tmpfs) and the event stream (`/events`, [`events`]). Everything else is a Docker-style `404`.
 //!
 //! Containers are kept in a [`ContainerStore`] (in `hafend` the SQLite database of
@@ -198,6 +198,8 @@ enum Endpoint<'a> {
     NetworkPrune,
     Network(&'a str),
     NetworkAction(&'a str, &'a str),
+    /// `POST /commit?container=…` (`docker commit`).
+    Commit,
 }
 
 impl<'a> Endpoint<'a> {
@@ -208,6 +210,7 @@ impl<'a> Endpoint<'a> {
             ["version"] => Self::Version,
             ["info"] => Self::Info,
             ["events"] => Self::Events,
+            ["commit"] => Self::Commit,
             ["containers", "create"] => Self::ContainerCreate,
             ["containers", "json"] => Self::ContainerList,
             ["containers", id] if !id.is_empty() => Self::Container(id),
@@ -256,7 +259,8 @@ impl<'a> Endpoint<'a> {
             | Self::Exec(..)
             | Self::NetworkCreate
             | Self::NetworkPrune
-            | Self::NetworkAction(..) => &[Method::POST],
+            | Self::NetworkAction(..)
+            | Self::Commit => &[Method::POST],
             Self::Container(_) => &[Method::DELETE],
             Self::Network(_) => &[Method::GET, Method::DELETE],
         }
@@ -457,6 +461,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             Endpoint::Version => return json_response(StatusCode::OK, &self.version()),
             Endpoint::Info => return json_response(StatusCode::OK, &self.info(SystemTime::now())),
             Endpoint::Events => return events::handle(self.events(), &query),
+            Endpoint::Commit => return self.commit(request, &query).await,
             Endpoint::ContainerCreate => self.create_container(request, &query).await,
             Endpoint::ContainerList => self
                 .containers
@@ -541,6 +546,42 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             StatusCode::CREATED,
             &json!({"Id": id, "Warnings": warnings}),
         ))
+    }
+
+    /// `POST /commit`: the container's changes as a new image (`docker commit`, see
+    /// [`images::commit`]).
+    async fn commit(&self, request: &ApiRequest, query: &Query) -> ApiResponse {
+        let image_error =
+            |error: &images::ImageError| error_response(error.status(), error.to_string());
+        let options = match images::CommitOptions::parse(
+            query.pairs(),
+            request.content_type.as_deref(),
+            &request.body,
+        ) {
+            Ok(options) => options,
+            Err(error) => return image_error(&error),
+        };
+        let committed = self
+            .containers
+            .commit(
+                &options.container,
+                &options.comment,
+                &options.image_ref(),
+                |source| async {
+                    let request = options.request(source)?;
+                    let id = self.images.commit(request.clone()).await?;
+                    for event in images::commit::events(&id, &request) {
+                        self.events().publish(event);
+                    }
+                    Ok::<_, images::ImageError>(id)
+                },
+            )
+            .await;
+        match committed {
+            Ok(id) => json_response(StatusCode::CREATED, &json!({"Id": id})),
+            Err(containers::CommitError::Container(error)) => container_error(&error),
+            Err(containers::CommitError::Image(error)) => image_error(&error),
+        }
     }
 
     async fn network_action(

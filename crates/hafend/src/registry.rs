@@ -3,14 +3,15 @@
 //! `/run/resolv.conf`, and fail with a lookup on `[::1]:53` (Go's resolver then keeps that
 //! configuration for seconds). Only these two requests wait, and only until the uplink has an
 //! address ([`GuestNetwork::wait_for_uplink`], bounded); everything local (`load`, `save`, `tag`,
-//! `import`, listing, running containers from local images) never does. A `docker import` from a
+//! `import`, `commit`, listing, running containers from local images) never does. A `docker import` from a
 //! URL does not wait either: `hafend` downloads it on the Mac (`curl`), and only the layer goes
 //! into the guest.
 
 use hafen_api_docker::ImageStore;
 use hafen_api_docker::images::{
-    Archive, DeleteItem, ImageError, ImageInspect, ImageSummary, ImportRequest, InspectOptions,
-    ListOptions, LoginRequest, PullRequest, PullStream, Reference, SaveRequest, SaveStream,
+    Archive, CommitRequest, DeleteItem, ImageError, ImageInspect, ImageSummary, ImportRequest,
+    InspectOptions, ListOptions, LoginRequest, PullRequest, PullStream, Reference, SaveRequest,
+    SaveStream,
 };
 use tokio::sync::mpsc;
 
@@ -108,6 +109,10 @@ impl<I: ImageStore + Clone, U: Uplink> ImageStore for RegistryGate<I, U> {
 
     fn import(&self, request: ImportRequest) -> PullStream {
         self.images.import(request)
+    }
+
+    async fn commit(&self, request: CommitRequest) -> Result<String, ImageError> {
+        self.images.commit(request).await
     }
 
     async fn login(&self, request: LoginRequest) -> Result<(), ImageError> {

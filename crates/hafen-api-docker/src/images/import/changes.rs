@@ -114,6 +114,9 @@ pub struct ContainerConfig {
     pub healthcheck: Option<Healthcheck>,
     #[serde(rename = "OnBuild", skip_serializing_if = "Vec::is_empty")]
     pub on_build: Vec<String>,
+    /// Set by no change (`SHELL` is not one); `docker commit` keeps the container's.
+    #[serde(rename = "Shell", skip_serializing_if = "Vec::is_empty")]
+    pub shell: Vec<String>,
 }
 
 /// One instruction: its lowercase name and its arguments (trimmed).
@@ -125,6 +128,12 @@ struct Instruction<'a> {
 
 /// Applies `changes` to an empty config, as `docker import` does. The error is Moby's text.
 pub fn apply(changes: &[String]) -> Result<ContainerConfig, String> {
+    apply_to(ContainerConfig::default(), changes)
+}
+
+/// Applies `changes` to `config`, as `docker commit` does with the container's config: `ENV`
+/// replaces a variable in place and expands `$VAR` from the variables `config` has already.
+pub fn apply_to(config: ContainerConfig, changes: &[String]) -> Result<ContainerConfig, String> {
     if changes.len() > MAX_CHANGES || changes.iter().map(String::len).sum::<usize>() > MAX_BYTES {
         return Err("too many changes".to_owned());
     }
@@ -149,7 +158,10 @@ pub fn apply(changes: &[String]) -> Result<ContainerConfig, String> {
     {
         return Err(format!("{} is not a valid change command", invalid.name));
     }
-    let mut state = State::default();
+    let mut state = State {
+        config,
+        cmd_set: false,
+    };
     for instruction in &instructions {
         state.dispatch(instruction)?;
     }
@@ -980,5 +992,33 @@ mod tests {
     fn too_many_changes_are_refused() {
         let many = vec!["ENV A=1".to_owned(); MAX_CHANGES + 1];
         assert!(apply(&many).is_err());
+    }
+
+    #[test]
+    fn changes_apply_on_top_of_a_config() {
+        let base = ContainerConfig {
+            env: vec!["PATH=/usr/bin:/bin".to_owned(), "HOME=/root".to_owned()],
+            cmd: vec!["sh".to_owned()],
+            working_dir: "/srv".to_owned(),
+            ..ContainerConfig::default()
+        };
+        let lines = |lines: &[&str]| lines.iter().map(|&l| l.to_owned()).collect::<Vec<_>>();
+        // `ENV PATH` replaces the variable where it is (TestCommitChange's order), `$PATH`
+        // expands from the config (TestCommitInheritsEnv), `WORKDIR` is relative to its own.
+        let config = apply_to(
+            base.clone(),
+            &lines(&["ENV PATH=/opt/bin:$PATH", "ENV DEBUG true", "WORKDIR app"]),
+        )
+        .expect("valid");
+        assert_eq!(
+            config.env,
+            ["PATH=/opt/bin:/usr/bin:/bin", "HOME=/root", "DEBUG=true"]
+        );
+        assert_eq!(config.working_dir, "/srv/app");
+        assert_eq!(config.cmd, ["sh"]);
+        // An ENTRYPOINT without a CMD among the changes drops the config's CMD, as in Moby.
+        let config = apply_to(base.clone(), &lines(&["ENTRYPOINT [\"top\"]"])).expect("valid");
+        assert_eq!(config.cmd.len(), 0, "{:?}", config.cmd);
+        assert_eq!(apply_to(base.clone(), &[]), Ok(base));
     }
 }

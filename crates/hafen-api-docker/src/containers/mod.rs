@@ -24,6 +24,7 @@
 //! task frozen in the guest; probes are suspended, and `kill`, `stop` and `rm -f` thaw it after
 //! the signal, as Moby's `killWithSignal` does.
 
+mod commit;
 pub mod config;
 pub mod detach;
 pub mod exec;
@@ -50,6 +51,7 @@ pub mod user;
 mod validate;
 mod views;
 
+pub use commit::CommitError;
 pub use views::Summary;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

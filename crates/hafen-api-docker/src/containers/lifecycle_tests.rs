@@ -131,6 +131,7 @@ async fn invalid_bodies_are_rejected_with_moby_messages() {
         body["Id"].as_str().expect("Id").to_owned()
     };
     for target in [
+        "/commit".to_owned(),
         "/containers/create".to_owned(),
         "/containers/foobar/exec".to_owned(),
         "/containers/foobar/update".to_owned(),

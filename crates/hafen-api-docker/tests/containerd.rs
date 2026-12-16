@@ -9,7 +9,8 @@
 //! virtiofs share (`/Users`, as `hafend` shares it) and tmpfs mounts. Containers get networks
 //! from the guest as in `hafend` (bridges, embedded DNS, published ports by guest DNAT; the Mac
 //! reaches them at the guest's address, `hafend`'s `localhost` forwarder is not part of this
-//! test). Finally `docker import` of the self-test image's root file system ([`imports`]).
+//! test). Finally `docker import` of the self-test image's root file system ([`imports`]) and
+//! `docker commit` of running, paused and stopped containers ([`commits`]).
 //!
 //! Opt-in: needs a kernel, the rootfs with its self-test image and the virtualization
 //! entitlement, so it is `#[ignore]`d. Run it with `cargo xtask vm-test` (after
@@ -349,6 +350,8 @@ impl NetworkDriver for Net {
     }
 }
 
+#[path = "containerd/commits.rs"]
+mod commits;
 #[path = "containerd/health.rs"]
 mod health;
 #[path = "containerd/imports.rs"]
@@ -1566,6 +1569,7 @@ async fn runs_docker_containers_on_containerd() {
     volumes(&api).await;
     networking(&api, &Net(Arc::clone(&vm))).await;
     imports::imports(&api, &tar).await;
+    commits::commits(&api, &containerd).await;
 
     nothing_left(&api, &containerd).await;
 

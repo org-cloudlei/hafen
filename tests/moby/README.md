@@ -159,7 +159,6 @@ These tests of the container area stay in the suite and are expected to fail for
   `--network container:` resolved at create (`TestContainerAPICreateOtherNetworkModes`) and
   `network connect` conflicts (`TestContainerWithConflictingNoneNetwork`) belong to the network
   area.
-- The `/commit` subtests of `TestContainerInvalidJSON` need `docker commit`.
 
 ## Curating
 
