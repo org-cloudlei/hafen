@@ -61,12 +61,15 @@ test('the December Mac comparison matches the same 978 cases, even if reordered'
   assert.ok(lost.some(t => t.name.endsWith('/TestPsByOrder')));
 });
 
-test('the comparison rejects different platforms, cases, skipped tests or setup', () => {
+test('the comparison rejects different platforms, cases, skips, blocked tests or setup', () => {
   const before = parseResults(baseline, 'baseline');
   const after = parseResults(integration, 'integration');
-  const changed = patch => ({ ...after, tests: [{ ...after.tests[0], ...patch }, ...after.tests.slice(1)] });
+  const index = after.tests.findIndex(test => test.status === 'pass');
+  assert.notEqual(index, -1);
+  const changed = patch => ({ ...after, tests: after.tests.with(index, { ...after.tests[index], ...patch }) });
   assert.throws(() => compareTests(before, { ...after, engine: { ...after.engine, arch: 'amd64' } }), /platform/);
   assert.throws(() => compareTests(before, { ...after, setup: { stubbed: [], blocked: [] } }), /setup/);
   assert.throws(() => compareTests(before, changed({ name: 'TestAnother' })), /selection/);
   assert.throws(() => compareTests(before, changed({ status: 'skip' })), /skips/);
+  assert.throws(() => compareTests(before, changed({ status: 'blocked' })), /blocked/);
 });
