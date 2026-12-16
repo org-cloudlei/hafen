@@ -1,0 +1,109 @@
+# Docker Compose's end-to-end tests (docker/compose v2.40.3, pkg/e2e) for `cargo xtask compose`.
+# See tests/compose/README.md.
+#
+#   area  <file or test>  <area>              the area of every test in a file (`x_test.go`), or of
+#                                             one test (overrides its file's area)
+#   needs <file or test>  <dependency> <why>  the test cannot pass before Hafen has <dependency>
+#
+# Every test of the package runs: there are no exclusions. A `needs` line only labels a test, so
+# the report can tell a failure that waits for a missing engine feature from a defect in an
+# endpoint Hafen already serves. A test with `needs` that passes still counts as a pass, and one
+# that fails still counts as a failure.
+#
+# Dependencies (missing in Hafen, owned by other work):
+#   build    image builds: BuildKit/buildx, `docker build`, `compose build`, `up --build` (#52)
+#   archive  PUT/GET/HEAD /containers/{id}/archive (`docker cp`; Compose also uses it for watch
+#            `sync`, for secrets and configs from `environment:` or `content:`, and in `bridge`)
+#   commit   POST /commit
+#   export   GET /containers/{id}/export
+#   pause    POST /containers/{id}/pause and /unpause
+#   top      GET /containers/{id}/top
+#   stats    GET /containers/{id}/stats (no test of v2.40.3 calls it)
+#
+# `cargo xtask compose list` checks this file against the pinned source: every line must match a
+# test or file, and every file needs an area.
+
+area  bridge_test.go                  bridge
+area  build_test.go                   build
+area  cancel_test.go                  build
+area  cascade_test.go                 lifecycle
+area  commit_test.go                  commit
+area  compose_environment_test.go     config
+area  compose_exec_test.go            exec
+area  compose_run_build_once_test.go  run
+area  compose_run_test.go             run
+area  compose_test.go                 lifecycle
+area  compose_up_test.go              lifecycle
+area  config_test.go                  config
+area  configs_test.go                 secrets
+area  container_name_test.go          lifecycle
+area  cp_test.go                      cp
+area  env_file_test.go                config
+area  exec_test.go                    exec
+area  export_test.go                  export
+area  healthcheck_test.go             health
+area  hooks_test.go                   hooks
+area  ipc_test.go                     lifecycle
+area  logs_test.go                    logs
+area  model_test.go                   model
+area  networks_test.go                networks
+area  noDeps_test.go                  dependencies
+area  orphans_test.go                 lifecycle
+area  pause_test.go                   pause
+area  profiles_test.go                profiles
+area  providers_test.go               dependencies
+area  ps_test.go                      lifecycle
+area  publish_test.go                 publish
+area  pull_test.go                    images
+area  recreate_no_deps_test.go        dependencies
+area  restart_test.go                 lifecycle
+area  scale_test.go                   scale
+area  secrets_test.go                 secrets
+area  start_stop_test.go              lifecycle
+area  up_test.go                      lifecycle
+area  volumes_test.go                 volumes
+area  wait_test.go                    lifecycle
+area  watch_test.go                   watch
+
+# Tests elsewhere that are about health checks, dependencies or profiles.
+area  TestUpWait                      health
+area  TestUpServiceUnhealthy          health
+area  TestUpDependenciesNotStopped    dependencies
+area  TestUpWithBuildDependencies     dependencies
+area  TestUpWithDependencyExit        dependencies
+area  TestUpWithDependencyNotRequired dependencies
+area  TestStartStopWithDependencies   dependencies
+area  TestRestartWithDependencies     dependencies
+area  TestStopWithDependenciesAttached dependencies
+area  TestUpProfile                   profiles
+area  TestRestartWithProfiles         profiles
+
+# --- build (#52) ------------------------------------------------------------------------------
+needs build_test.go                   build    builds images
+needs cancel_test.go                  build    cancels a running build
+needs watch_test.go                   build    every watched service of the fixtures has a `build:` section
+needs TestEnvPriority                 build    `up --build`
+needs TestCommentsInEnvFile           build    `up --build`
+needs TestUnsetEnv                    build    `compose build`
+needs TestRunBuildOnce                build    `run --build`
+needs TestLocalComposeRun             build    `run` of a service with a `build:` section
+needs TestScaleDownNoRecreate         build    `compose build --build-arg`
+needs TestUpWithBuildDependencies     build    builds an image another service depends on
+needs TestLocalComposeVolume          build    its services build `nginx-build`
+
+# --- archive (docker cp) ----------------------------------------------------------------------
+needs TestCopy                        archive  `compose cp`
+needs TestWatch                       archive  watch `sync` and `sync+restart`
+needs TestWatchExec                   archive  watch `sync+exec` with `initial_sync`
+needs TestWatchIncludes               archive  watch `sync`
+needs TestCheckWarningXInitialSyn     archive  watch `sync+exec` with `x-initialSync`
+needs TestConfigFromEnv               archive  configs from `environment:` and `content:` are copied in
+needs TestSecretFromEnv               archive  secrets from `environment:` are copied in
+needs TestSecretFromInclude           archive  secrets from `environment:` are copied in
+needs TestConvertAndTransformList     archive  `compose bridge` copies the transformer's output out
+
+# --- commit, export, pause, top ---------------------------------------------------------------
+needs commit_test.go                  commit   `compose commit`
+needs export_test.go                  export   `compose export`
+needs pause_test.go                   pause    `compose pause`/`unpause`
+needs TestLocalComposeUp              top      its `top` subtest runs `compose top`
