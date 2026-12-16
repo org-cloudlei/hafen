@@ -19,6 +19,10 @@
 //!
 //! Health checks ([`health`]): a container whose check runs probes gets a monitor task per run,
 //! started after the start and ended by the run's end; the exit monitor marks the check stopped.
+//!
+//! Pause ([`pause`]): a paused container stays `running` with `State.Paused` (Moby's model), its
+//! task frozen in the guest; probes are suspended, and `kill`, `stop` and `rm -f` thaw it after
+//! the signal, as Moby's `killWithSignal` does.
 
 pub mod config;
 pub mod detach;
@@ -29,6 +33,9 @@ pub mod health;
 pub mod logs;
 pub mod names;
 mod network;
+mod network_events;
+mod pause;
+pub mod platform;
 pub mod restart;
 pub mod runtime;
 pub mod seccomp;
@@ -38,7 +45,9 @@ pub mod spec;
 pub mod stats;
 pub mod stdio;
 pub mod store;
+pub mod top;
 pub mod user;
+mod validate;
 mod views;
 
 pub use views::Summary;
@@ -57,9 +66,11 @@ use self::config::{Command, Config, CreateBody, HostConfig, RestartPolicy, Updat
 use self::exec::{Exec, ExecConfig, ExecState};
 use self::logs::{Driver, LogConfig};
 use self::network::NetState;
+use self::platform::Platform;
 use self::restart::{ExitInfo, Pending, Policy, RestartManager};
 use self::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Output, ProcessIo, RuntimeError, Stdio, TaskState,
+    ContainerRuntime, CreateRequest, ExecProcess, Image, Output, ProcessIo, RuntimeError, Stdio,
+    TaskState,
 };
 use self::stdio::{LogState, Streams};
 use self::store::{ContainerStore, MemoryStore, Stores};
@@ -93,6 +104,9 @@ pub enum Error {
     NoSuchExec(String),
     #[error("network {0} not found")]
     NoSuchNetwork(String),
+    /// `404 Not Found` with its own message.
+    #[error("{0}")]
+    NotFound(String),
     /// `403 Forbidden`.
     #[error("{0}")]
     Forbidden(String),
@@ -207,6 +221,10 @@ const EXIT_UNKNOWN: i64 = 128;
 
 /// The changing part of a container, published to waiters.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of Moby's container state (`OOMKilled`, `Paused`, ...)"
+)]
 pub(crate) struct State {
     status: Status,
     pid: u32,
@@ -232,6 +250,10 @@ pub(crate) struct State {
     restart: RestartManager,
     /// The health check's state; only containers whose check runs probes have one, once started.
     health: Option<health::Health>,
+    /// The running task is frozen (`docker pause`); only while `status` is `Running`.
+    paused: bool,
+    /// Pauses so far, so a health check monitor notices a pause it did not see happen.
+    pauses: u64,
 }
 
 impl State {
@@ -252,6 +274,8 @@ impl State {
             manually_stopped: false,
             restart: RestartManager::default(),
             health: None,
+            paused: false,
+            pauses: 0,
         }
     }
 
@@ -332,6 +356,9 @@ pub(crate) struct Container {
     state: watch::Sender<State>,
     /// Serializes lifecycle operations.
     ops: tokio::sync::Mutex<()>,
+    /// Serializes freezing and thawing the task with signals to it, which do not take `ops`
+    /// (`kill`): a signal never races a pause ([`pause`]).
+    freeze: tokio::sync::Mutex<()>,
     pub(crate) streams: Arc<Streams>,
     /// Networks and, while running, the sandbox. Changed under `ops`.
     net: Mutex<NetState>,
@@ -425,7 +452,9 @@ pub struct WaitResult {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     pub total: u64,
+    /// Running (or restarting), not paused.
     pub running: u64,
+    pub paused: u64,
     pub stopped: u64,
 }
 
@@ -544,7 +573,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         events: EventBus,
     ) -> Self {
         let runtime = Arc::new(runtime);
-        let volumes = Volumes::new(Arc::clone(&runtime));
+        let volumes = Volumes::new(Arc::clone(&runtime), events.clone());
         for container in index.by_id.values() {
             volumes.adopt(container.id(), &container.record.mounts);
         }
@@ -607,6 +636,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 Status::Created | Status::Exited | Status::Dead => false,
             };
             state.pid = 0;
+            // A frozen task is lost like any other.
+            state.paused = false;
             if lost {
                 tracing::info!(container = %record.id, status = state.status.as_str(), "the container's task was lost with the daemon");
                 if let Err(error) = store::state_document(&state, &net)
@@ -628,6 +659,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     record,
                     state: watch::Sender::new(state),
                     ops: tokio::sync::Mutex::new(()),
+                    freeze: tokio::sync::Mutex::new(()),
                     streams,
                     net: Mutex::new(net),
                 }),
@@ -894,12 +926,21 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     #[must_use]
     pub fn counts(&self) -> Counts {
         let all = self.all();
-        let running = all.iter().filter(|c| c.state.borrow().active()).count();
+        let (mut running, mut paused) = (0, 0);
+        for container in &all {
+            let state = container.state.borrow();
+            if state.paused {
+                paused += 1;
+            } else if state.active() {
+                running += 1;
+            }
+        }
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         Counts {
             total: count(all.len()),
             running: count(running),
-            stopped: count(all.len() - running),
+            paused: count(paused),
+            stopped: count(all.len() - running - paused),
         }
     }
 
@@ -953,6 +994,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         name: Option<&str>,
         body: CreateBody,
         kernel: Option<&str>,
+        platform: Option<&Platform>,
     ) -> Result<(String, Vec<String>), Error> {
         let CreateBody {
             mut config,
@@ -962,25 +1004,30 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let invalid = |error: config::ConfigError| Error::InvalidParameter(error.to_string());
         health::validate(&config).map_err(Error::InvalidParameter)?;
         host_config.validate_and_default().map_err(invalid)?;
+        validate::create(&config, &host_config).map_err(Error::InvalidParameter)?;
+        validate::adapt(&mut host_config);
         let (log_config, log_warning) =
             LogConfig::resolve(&mut host_config.extra).map_err(Error::InvalidParameter)?;
         let requested = mounts::parse(&host_config).map_err(Error::InvalidParameter)?;
         let name = requested_name(name)?;
+        self.check_links(&host_config)?;
+        if config.image.is_empty() && config.cmd.is_none() && config.entrypoint.is_none() {
+            return Err(invalid(config::ConfigError::NoCommand));
+        }
         if config.image.is_empty() {
             return Err(Error::InvalidParameter(
                 "config.Image cannot be empty".to_owned(),
             ));
         }
 
-        let image = self
-            .runtime
-            .image(&config.image)
-            .await?
-            .ok_or_else(|| Error::NoSuchImage(familiar_reference(&config.image)))?;
+        let (image, platform_warning) = self.image_for_create(&config.image, platform).await?;
         let command = config.merge_image(&image.config).map_err(invalid)?;
         health::merge_image(&mut config, &image.config).map_err(Error::InvalidParameter)?;
         let id = names::random_id().map_err(|e| internal(&e))?;
-        let mut warnings = warnings(&host_config, self.driver.paths(&id).is_some());
+        let mut warnings: Vec<String> = platform_warning
+            .into_iter()
+            .chain(warnings(&host_config, self.driver.paths(&id).is_some()))
+            .collect();
         let net = self.prepare_network(
             &id,
             &mut config,
@@ -1049,6 +1096,80 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         Ok((id, warnings))
     }
 
+    /// Moby's `registerLinks` checks at create: every link names an existing container (an
+    /// invalid parameter otherwise) that does not use the host network. Hafen does not wire up
+    /// legacy links; user-defined networks resolve names.
+    fn check_links(&self, host: &HostConfig) -> Result<(), Error> {
+        let mode = host.network_mode.as_str();
+        let user_defined = !matches!(mode, "" | "default" | "bridge" | "host" | "none")
+            && !mode.starts_with("container:");
+        if user_defined {
+            return Ok(());
+        }
+        for link in validate::links(host) {
+            let target = validate::link_target(link).map_err(Error::InvalidParameter)?;
+            let mut child = self.get(target).map_err(|error| {
+                Error::InvalidParameter(format!("could not get container for {target}: {error}"))
+            })?;
+            // Through `container:` network modes to the container that owns the namespace.
+            for _ in 0..16 {
+                let Some(owner) = child
+                    .record
+                    .host_config
+                    .network_mode
+                    .strip_prefix("container:")
+                else {
+                    break;
+                };
+                child = self.get(owner).map_err(|error| {
+                    Error::InvalidParameter(format!("could not get container for {owner}: {error}"))
+                })?;
+            }
+            if child.record.host_config.network_mode == "host" {
+                return Err(Error::InvalidParameter(
+                    "conflicting options: host type networking can't be used with links. This \
+                     would result in undefined behavior"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The image a new container is made from, as Moby's create looks it up: the reference
+    /// checked against Docker's grammar, then the image for `platform` (strictly) or, without
+    /// one, any platform it has, with a warning if the host cannot run that one.
+    async fn image_for_create(
+        &self,
+        reference: &str,
+        platform: Option<&Platform>,
+    ) -> Result<(Image, Option<String>), Error> {
+        // `reference.ParseAnyReference`: an ID (prefix) or a valid name.
+        if crate::containerd::reference::id_prefix(reference).is_none()
+            && let Err(error) = crate::images::Reference::parse(reference)
+        {
+            return Err(Error::InvalidParameter(error.to_string()));
+        }
+        let image = match self.runtime.image_for_platform(reference, platform).await {
+            Ok(Some(image)) => image,
+            Ok(None) => return Err(Error::NoSuchImage(familiar_reference(reference))),
+            Err(RuntimeError::NotFound(message)) => return Err(Error::NotFound(message)),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(wanted) = platform else {
+            let warning = platform::mismatch_warning(&image.platform);
+            return Ok((image, warning));
+        };
+        if !wanted.matches_strictly(&image.platform) {
+            return Err(Error::NotFound(format!(
+                "image with reference {} was found but does not provide the specified platform \
+                 ({wanted})",
+                familiar_reference(reference)
+            )));
+        }
+        Ok((image, None))
+    }
+
     /// Adds a new container: stores it, publishes `create` and indexes it (its name is
     /// reserved already).
     fn register(&self, record: Record, state: State, net: NetState, streams: Arc<Streams>) {
@@ -1061,6 +1182,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             record,
             state: watch::Sender::new(state),
             ops: tokio::sync::Mutex::new(()),
+            freeze: tokio::sync::Mutex::new(()),
             streams,
             net: Mutex::new(net),
         });
@@ -1107,6 +1229,12 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let state = container.state();
         if state.removed {
             return Err(Error::NoSuchContainer(reference.to_owned()));
+        }
+        // Paused first: a paused container is running, too (Moby's `validateState`).
+        if state.paused {
+            return Err(Error::Conflict(
+                "cannot start a paused container, try unpause instead".to_owned(),
+            ));
         }
         match state.status {
             Status::Running | Status::Restarting => Err(Error::NotModified),
@@ -1243,6 +1371,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     }
                 });
                 tracing::info!(container = %container.id(), pid, "started");
+                self.volumes
+                    .mounted(container.id(), &container.record.mounts);
                 self.emit(&container.record, "start", &[]);
                 tokio::spawn(Arc::clone(self).monitor(Arc::clone(container), drained));
                 if let Some(check) = check {
@@ -1329,10 +1459,12 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             tracing::warn!(container = %id, %error, "could not delete the exited task");
         }
         self.teardown_network(&container).await;
+        self.volumes.unmounted(&id, &container.record.mounts);
         let mut pending = None;
         self.update_state(&container, |state| {
             state.pid = 0;
             state.exits += 1;
+            state.paused = false;
             health::monitor::on_stop(state);
             match &exit {
                 Ok(exit) => {
@@ -1521,13 +1653,20 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
 
     /// An exit can arrive before or during the signal RPC. In either case the monitor
     /// already has the outcome. Never emit a kill event for an undelivered signal.
+    /// A paused container is thawed after a signal that ends it, so the signal arrives
+    /// ([`Self::thaw_after_signal`]).
     async fn signal_task(&self, container: &Container, signal: i32) -> Result<(), RuntimeError> {
         if container.state.borrow().live_since.is_none() {
             return Ok(());
         }
+        let _freeze = container.freeze.lock().await;
         match self.runtime.kill(container.id(), signal).await {
             Ok(()) => {
+                let thawed = self.thaw_after_signal(container, signal).await;
                 self.emit_kill(&container.record, signal);
+                if thawed {
+                    self.resumed(container);
+                }
                 Ok(())
             }
             Err(_) if container.state.borrow().live_since.is_none() => Ok(()),
@@ -1565,16 +1704,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         }
         // As Moby: `SIGKILL` or the stop signal cancels restarts (any signal if the container has
         // no stop signal of its own); every kill counts as a manual stop for `unless-stopped`.
-        let stop_signal = container
-            .record
-            .config
-            .stop_signal
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|s| signal::parse(s).ok());
-        container.stopped_by_hand(
-            signal == signal::SIGKILL || stop_signal.is_none_or(|stop| stop == signal),
-        );
+        container.stopped_by_hand(container.record.exits_on(signal));
         self.persist(&container);
         if state.status == Status::Restarting {
             // No process to signal.
@@ -1636,6 +1766,13 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             return Err(Error::NoSuchContainer(reference.to_owned()));
         }
         if state.active() {
+            if !force && state.paused {
+                return Err(Error::Conflict(format!(
+                    "cannot remove container \"{}\": container is paused and must be unpaused \
+                     first",
+                    container.record.name.get()
+                )));
+            }
             if !force {
                 let what = if state.running() {
                     "running"
@@ -1885,8 +2022,30 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         })
     }
 
-    /// `GET /containers/{id}/json`.
-    pub fn inspect(&self, reference: &str, size: bool) -> Result<Value, Error> {
+    /// `GET /containers/{id}/json`; `size` adds `SizeRw` and `SizeRootFs` from the runtime.
+    pub async fn inspect(&self, reference: &str, size: bool) -> Result<Value, Error> {
+        let mut body = self.inspect_now(reference, size)?;
+        if size && let Some(id) = body["Id"].as_str().map(str::to_owned) {
+            self.add_layer_size(&id, &mut body).await;
+        }
+        Ok(body)
+    }
+
+    /// Writes the container's sizes into its inspect or list entry; zero if the runtime cannot
+    /// tell (a container it lost), as an entry must not fail the whole list.
+    async fn add_layer_size(&self, id: &str, body: &mut Value) {
+        let size = match self.runtime.layer_size(id).await {
+            Ok(size) => size.unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(container = %id, %error, "cannot measure the container's size");
+                runtime::LayerSize::default()
+            }
+        };
+        body["SizeRw"] = size.rw.into();
+        body["SizeRootFs"] = size.root_fs.into();
+    }
+
+    fn inspect_now(&self, reference: &str, size: bool) -> Result<Value, Error> {
         let container = self.get(reference)?;
         let mut exec_ids: Vec<String> = self
             .execs()
@@ -1909,7 +2068,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     }
 
     /// `GET /containers/json`, shaped for the request's API `version`.
-    pub fn list(&self, query: &Query, version: ApiVersion) -> Result<Vec<Value>, Error> {
+    pub async fn list(&self, query: &Query, version: ApiVersion) -> Result<Vec<Value>, Error> {
         let filters = query.filters().map_err(Error::InvalidParameter)?;
         let limit = query
             .int("limit")
@@ -1926,7 +2085,16 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         };
         options.before = self.filter_container(&options.filters, "before")?;
         options.since = self.filter_container(&options.filters, "since")?;
-        views::list(&self.snapshot(), options, SystemTime::now())
+        let size = options.size;
+        let mut list = views::list(&self.snapshot(), options, SystemTime::now())?;
+        if size {
+            for entry in &mut list {
+                if let Some(id) = entry["Id"].as_str().map(str::to_owned) {
+                    self.add_layer_size(&id, entry).await;
+                }
+            }
+        }
+        Ok(list)
     }
 
     /// The container list of Hafen's own API: what `GET /containers/json` (with `all`, without
@@ -1957,12 +2125,19 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         stdin: bool,
     ) -> Result<Attachment, Error> {
         let container = self.get(reference)?;
+        if container.state.borrow().paused {
+            return Err(Error::Conflict(format!(
+                "container {reference} is paused, unpause the container before attach"
+            )));
+        }
         let config = &container.record.config;
         let replay = if logs {
             Self::read_log(&container)?
         } else {
             Vec::new()
         };
+        // Moby publishes it once the log is replayed, before streaming.
+        self.emit(&container.record, "attach", &[]);
         Ok(Attachment {
             tty: config.tty,
             replay,
@@ -2026,7 +2201,13 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         self.runtime
             .resize(container.id(), None, width, height)
             .await
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        self.emit(
+            &container.record,
+            "resize",
+            &[("height", height.to_string()), ("width", width.to_string())],
+        );
+        Ok(())
     }
 
     /// `POST /containers/{id}/exec`: returns the new exec instance's ID.
@@ -2043,6 +2224,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 "container {} is not running",
                 container.id()
             )));
+        }
+        if container.state.borrow().paused {
+            return Err(Error::Conflict(pause::exec_paused(reference)));
         }
         if config.cmd.as_ref().is_none_or(Vec::is_empty) {
             return Err(Error::InvalidParameter(
@@ -2133,6 +2317,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let container = self.get(&exec.container_id).map_err(|e| e.to_string())?;
         if !container.state().running() {
             return Err(format!("container {} is not running", container.id()));
+        }
+        if container.state.borrow().paused {
+            return Err(pause::exec_paused(container.id()));
         }
         let record = &container.record;
         let config = &exec.config;
@@ -2257,7 +2444,13 @@ fn familiar_reference(reference: &str) -> String {
 }
 
 #[cfg(test)]
+mod event_tests;
+#[cfg(test)]
 mod health_tests;
+#[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
+mod pause_tests;
 #[cfg(test)]
 mod state_tests;
 #[cfg(test)]

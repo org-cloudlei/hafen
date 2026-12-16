@@ -8,8 +8,9 @@
 //!
 //! [`GuestLink`] is how the handle finds the VM: the supervisor ([`crate::vm`]) attaches the VM
 //! when it is running and detaches it when it stops. It also serves the Docker API's other
-//! guest needs ([`Guest`]): reading files from container root file systems and copying image
-//! content into new volumes (one control connection per request), and connecting containers'
+//! guest needs ([`Guest`]): reading files from container root file systems, copying image
+//! content into new volumes and reading container processes for `docker top` (one control
+//! connection per request), and connecting containers'
 //! standard streams ([`STDIO_PORT`], one connection per process).
 
 use std::io;
@@ -23,8 +24,8 @@ use hafen_containerd::Containerd;
 use hafen_containerd::types::Mount;
 use hafen_guest_api::client::{ClientError, ControlClient, GuestErrorCode};
 use hafen_guest_api::v1::{
-    GetInfoResponse, ReadStatsResponse, RootfsMount, ServiceState, ServiceStatus, StatsTarget,
-    WorkdirState,
+    GetInfoResponse, ListProcessesResponse, ReadStatsResponse, RootfsMount, ServiceState,
+    ServiceStatus, StatsTarget, WorkdirState,
 };
 use hafen_guest_api::{
     CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, REGISTRY_PORT, STDIO_PORT,
@@ -138,6 +139,10 @@ impl hafen_api_docker::registry::Dialer for GuestLink {
 /// How long reading root file system files may take, handshake included.
 const READ_FILES_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long reading the `/proc` entries of one batch of container processes (`docker top`) may
+/// take, handshake included.
+const LIST_PROCESSES_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long reading the guest's statistics may take (`docker stats`, once a second while a
 /// client watches): a few small `/proc` reads.
 const READ_STATS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -231,6 +236,19 @@ impl Guest for GuestLink {
                 }
                 Err(error) => Err(format!("the guest cannot create it: {error}")),
             }
+        })
+        .await
+    }
+
+    async fn list_processes(&self, pids: Vec<u32>) -> Result<ListProcessesResponse, String> {
+        self.control(LIST_PROCESSES_TIMEOUT, move |client| {
+            client.list_processes(pids).map_err(|error| match error {
+                ClientError::Guest(error) if error.code == GuestErrorCode::Unsupported => {
+                    "the guest is older than docker top; update it (cargo xtask install-vm)"
+                        .to_owned()
+                }
+                error => format!("the guest cannot read them: {error}"),
+            })
         })
         .await
     }
