@@ -16,6 +16,7 @@ pub mod import;
 pub mod login;
 pub mod progress;
 pub mod reference;
+pub mod save;
 pub mod types;
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,6 +31,7 @@ pub use self::import::{ImportRequest, ImportSource};
 pub use self::login::{LoginRequest, LoginResponse};
 pub use self::progress::{JsonMessage, PullProgress, TransferEvent};
 pub use self::reference::{Reference, ReferenceError};
+pub use self::save::SaveRequest;
 pub use self::types::{
     DeleteItem, ImageInspect, ImageSummary, ManifestImageData, ManifestSize, ManifestSummary,
     OciDescriptor, OciPlatform, UnpackedSize,
@@ -224,12 +226,13 @@ pub trait ImageStore: Send + Sync + 'static {
     /// the import succeeded or failed, so an `Err` first becomes an HTTP error.
     fn load(&self, archive: Archive) -> PullStream;
 
-    /// Exports the images `names` name (references, ids or id prefixes) as one `docker save`
-    /// tar ([`archive`]). Unknown names and missing content fail before the first byte; an
-    /// `Err` in the stream means the archive broke off.
+    /// Exports the images the request's names select ([`save`]: references, ids or id
+    /// prefixes) as one `docker save` tar ([`archive`]), only the requested platform's manifest
+    /// if it names one. Unknown names, a missing platform and missing content fail before the
+    /// first byte; an `Err` in the stream means the archive broke off.
     fn save(
         &self,
-        names: Vec<String>,
+        request: SaveRequest,
     ) -> impl Future<Output = Result<SaveStream, ImageError>> + Send;
 
     /// Checks credentials with the registry (`docker login`): `Ok` if it accepts them,
@@ -299,9 +302,10 @@ impl ImageStore for NoImageStore {
 
     fn save(
         &self,
-        names: Vec<String>,
+        request: SaveRequest,
     ) -> impl Future<Output = Result<SaveStream, ImageError>> + Send {
-        std::future::ready(Err(names
+        std::future::ready(Err(request
+            .names
             .first()
             .map_or_else(no_images, |name| ImageError::no_such_image(name))))
     }
