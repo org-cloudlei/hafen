@@ -173,7 +173,7 @@ output):
 | `/var/lib` | Mount point of the writable data file system (data disk or tmpfs, see above); `/var` itself stays read-only |
 | `/usr/bin/containerd` | containerd (ADR-005): image store, snapshots, container lifecycle. Started and restarted by `hafen-init`. Official static arm64 release |
 | `/usr/bin/containerd-shim-runc-v2` | The shim containerd starts per container; it drives the OCI runtime and stays the container's parent. Same release |
-| `/usr/bin/youki` | The OCI runtime (ADR-006). Built from the official 0.8.0 source as upstream builds its static aarch64 musl release, plus two patches (see below) |
+| `/usr/bin/youki` | The OCI runtime (ADR-006). Built from the official 0.8.0 source as upstream builds its static aarch64 musl release, plus three patches (see below) |
 | `/usr/bin/runc` → `youki` | The runc v2 shim runs `runc` from `PATH`. The link makes youki the runtime for every client without per-client options, and there is no other runtime in the image (ADR-006: one runtime path) |
 | `/usr/bin/buildkitd` | BuildKit's daemon (#52): `docker build`, `docker buildx` and Compose builds through the Docker API's `/grpc`, `/session` and `/build`. Started by `hafen-init` on the host's first connection to `BUILDKIT_PORT`, then supervised like containerd. Official static arm64 release; only this binary of it, see "BuildKit" below |
 | `/etc/buildkit/buildkitd.toml` | `buildkitd`'s configuration (`files/etc/buildkit/buildkitd.toml`): the containerd worker in namespace `moby`, root on the data disk, the socket `hafen-init` relays to |
@@ -197,7 +197,7 @@ published ports use nfnetlink directly instead of `nft` (#21).
 |---|---|---|---|---|
 | containerd, containerd-shim-runc-v2 | 2.4.3 | Apache-2.0 | `containerd-static-2.4.3-linux-arm64.tar.gz` from the GitHub release | SHA-256 from the release's `.sha256sum` file, pinned in `rootfs.env` |
 | buildkitd | 0.35.2 | Apache-2.0 | `buildkit-v0.35.2.linux-arm64.tar.gz` from the GitHub release; only `bin/buildkitd` is extracted | SHA-256 of the archive as published with the release (GitHub's asset digest), pinned in `rootfs.env` |
-| youki | 0.8.0 (commit `696ed8c`) + `youki/sigpipe.patch` and `youki/exec-seccomp.patch` | Apache-2.0 (both patches too) | GitHub's archive of the `v0.8.0` tag; its Rust dependencies from youki's `Cargo.lock` (`--locked`), libbpf from the `libbpf-sys` crate | SHA-256 of the archive and the commit in its pax header, pinned in `rootfs.env`; crates by the lock file's checksums |
+| youki | 0.8.0 (commit `696ed8c`) + `youki/sigpipe.patch`, `youki/exec-seccomp.patch` and `youki/paused-signal.patch` | Apache-2.0 (including patches) | GitHub's archive of the `v0.8.0` tag; its Rust dependencies from youki's `Cargo.lock` (`--locked`), libbpf from the `libbpf-sys` crate | SHA-256 of the archive and the commit in its pax header, pinned in `rootfs.env`; crates by the lock file's checksums |
 | libseccomp (linked into youki) | 2.6.0 | LGPL-2.1-only | `libseccomp-2.6.0.tar.gz` from the GitHub release | SHA-256 from the release's `.SHA256SUM` file, pinned in `rootfs.env` |
 | libelf of elfutils (linked into youki, for libbpf) | 0.193 | LGPL-3.0-or-later or GPL-2.0-or-later | `elfutils-0.193.tar.bz2` from sourceware.org | SHA-256 of the tarball (its SHA-512 matches the release's `sha512.sum`), pinned in `rootfs.env` |
 | zlib (linked into youki, for libelf and libbpf) | 1.3.1 | Zlib | `zlib-1.3.1.tar.gz` from zlib.net | SHA-256 published by zlib.net, pinned in `rootfs.env` |
@@ -230,14 +230,21 @@ The signed VM test checks the default filter, an unconfined container and a cust
 with and without privileged mode. Moby's `TestSeccomp` checks the same behavior through
 the Docker API.
 
+**Signals while paused.** After a signal to the init process, youki 0.8.0 saves the state as
+`Stopped` even if the cgroup is still frozen. Its next status check reports the live process as
+`Running` and refuses to resume it. `youki/paused-signal.patch` preserves `Paused` so that a stop
+can deliver its pending signal after thawing. A dead process is still detected on refresh.
+The VM exercise in `crates/hafen-api-docker/tests/containerd/pause.rs` checks both a normal
+stop and a notification followed by an explicit resume.
+
 The C libraries come from their release tarballs, built for musl with Debian's `musl-gcc`
 (only libelf of elfutils: its tools need argp, fts and obstack, which musl lacks). Upstream's
 open pull request youki-dev/youki#3760 resets every signal at the same place. Remove each patch when
-a release handles its case. Once a release both restores the signal and retains the
-seccomp profile on exec, go back to the release binary (`youki-<version>-aarch64-musl.tar.gz` with its
+a release handles its case. Once a release also preserves the paused state,
+restores SIGPIPE and retains seccomp on exec, return to the release binary (`youki-<version>-aarch64-musl.tar.gz` with its
 SHA-256 in `rootfs.env`, as before #36), drop `scripts/youki.sh`, `youki/` and the build
 packages it needs (`musl-tools`, `make`, `patch`, `gperf`, `pkg-config`, `bzip2`), and keep the
-signal and seccomp regression tests.
+signal, pause and seccomp regression tests.
 
 Official release binaries otherwise, instead of building from source: their checksums are published (for
 containerd), they are what upstream tests, and the build stays fast. A build from source with
@@ -338,6 +345,7 @@ Two drivers boot it:
 | `scripts/youki.sh` | Builds youki and the C libraries it links from their pinned sources (sourced by `build.sh`) |
 | `youki/sigpipe.patch` | Restore the default signal action for container processes |
 | `youki/exec-seccomp.patch` | Retain the container's seccomp profile for exec processes |
+| `youki/paused-signal.patch` | Preserve a frozen container’s paused state when signaling its init process |
 | `files/` | Files copied into the image as they are (`/etc/containerd/config.toml`, `/etc/buildkit/buildkitd.toml`, `/etc/hosts`) |
 | `selftest/run` | The container self-test script (on `selftest.erofs` only) |
 | `scripts/oci-image.sh` | Builds the self-test's OCI image reproducibly |
@@ -383,16 +391,26 @@ Built with Rust 1.100.1 and erofs-utils 1.8.6 on an Apple Silicon Mac with OrbSt
 73214bfbf76e43aefaddd5e44baa15181b987de68dd8ffc9e5a7b193cbe2497e  data.ext4
 ```
 
+The single-job integration build on 2026-12-16 includes BuildKit 0.35.2, the paused
+signal fix for youki and support for process lists, stats, file archives and exports.
+These are the files used for the Mac integration exercises. The two-build comparison
+above applies to the earlier revision.
+
+```
+944f50bde5d3a4f5c78506cd69c8921f232262640a6be7033fbb788643312581  rootfs.erofs
+73214bfbf76e43aefaddd5e44baa15181b987de68dd8ffc9e5a7b193cbe2497e  data.ext4
+```
+
 ## Numbers
 
 | Metric | Value |
 |---|---|
-| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 29.0 MiB (30 441 472 bytes), 29.0 MiB (30 408 704 bytes) with the youki release binary (before #36), 28.2 MiB (29 548 544 bytes) before #129, 28.0 MiB (29 351 936 bytes) before #42, 28.0 MiB (29 335 552 bytes) before #41, 28.0 MiB (29 323 264 bytes) before #113, 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
-| `hafen-init` in it, uncompressed | 3.41 MiB (3 574 264 bytes; rustls and ring for registry connections, #129); 2.19 MiB (2 294 704 bytes) before #129, 1.88 MiB (1 967 816 bytes) before #42 |
+| `rootfs.erofs` (LZ4HC, 4 KiB blocks) | 71.2 MiB (74 706 944 bytes) with BuildKit, 29.0 MiB (30 441 472 bytes) before #52, 29.0 MiB (30 408 704 bytes) with the youki release binary (before #36), 28.2 MiB (29 548 544 bytes) before #129, 28.0 MiB (29 351 936 bytes) before #42, 28.0 MiB (29 335 552 bytes) before #41, 28.0 MiB (29 323 264 bytes) before #113, 27.9 MiB (29 302 784 bytes) before the stdio relay, 27.7 MiB (29 036 544 bytes) before the uplink, 900 KiB (921 600 bytes) before #44 |
+| `hafen-init` in it, uncompressed | 3.72 MiB (3 900 960 bytes) in the integration build, 3.41 MiB (3 574 264 bytes; rustls and ring for registry connections, #129); 2.19 MiB (2 294 704 bytes) before #129, 1.88 MiB (1 967 816 bytes) before #42 |
 | `/etc/ssl/certs/ca-certificates.crt`, uncompressed | 217 KiB (222 073 bytes, 148 roots) |
 | `containerd`, uncompressed | 35.6 MiB (37 365 800 bytes) |
 | `containerd-shim-runc-v2`, uncompressed | 7.7 MiB (8 061 088 bytes) |
-| `buildkitd`, uncompressed | 72.1 MiB (75 653 961 bytes); not yet in the `rootfs.erofs` size above, which predates #52 |
+| `buildkitd`, uncompressed | 72.1 MiB (75 653 961 bytes) |
 | `youki`, uncompressed | 7.0 MiB (7 291 528 bytes) built from source; the release binary had 7.0 MiB (7 291 448 bytes) |
 | `selftest.erofs` (tests only) | 13.7 MiB (14 319 616 bytes) |
 | `selftest.tar` (tests only) | 2.1 MiB |
@@ -418,7 +436,7 @@ xtask bench-vm` on a Mac measures the effect of starting containerd on the cold 
    from the isolated bundle produced by `scripts/build.sh`.
 3. containerd, youki: update the version and SHA-256 in `rootfs.env` (containerd: the release's
    `.sha256sum` file; youki: `sha256sum` of the tag's source archive and the tag's commit, and
-   check its license; drop the source build once both patches are obsolete,
+   check its license; drop the source build once all patches are obsolete,
    see above), then `cargo xtask qemu-test` (or `vm-test` on the Mac). The C libraries youki
    links follow what upstream's release links; update them with their published checksums.
 4. BuildKit: update `BUILDKIT_VERSION` and `BUILDKIT_SHA256` in `rootfs.env` (the release

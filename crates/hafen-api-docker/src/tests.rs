@@ -314,3 +314,33 @@ async fn info_warns_when_the_vm_is_not_running() {
             .contains(&json!("com.hafen.vm.state=failed"))
     );
 }
+
+#[tokio::test]
+async fn image_list_filters_are_checked_before_the_store() {
+    let api = api(running());
+    let response = handle(&api, Method::GET, "/v1.51/images/json?all=1").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await, json!([]));
+    for (filters, message) in [
+        ("%7B%22FOO%22%3A%5B%22123%22%5D%7D", "invalid filter 'FOO'"),
+        (
+            "%7B%22dangling%22%3A%5B%22invalid%22%5D%7D",
+            "invalid filter 'dangling=[invalid]'",
+        ),
+    ] {
+        let path = format!("/v1.51/images/json?filters={filters}");
+        let response = handle(&api, Method::GET, &path).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(json_body(response).await, json!({ "message": message }));
+    }
+}
+
+#[tokio::test]
+async fn removing_a_blank_image_name_is_refused() {
+    let response = handle(&api(running()), Method::DELETE, "/v1.51/images/%20").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(response).await,
+        json!({"message": "image name cannot be blank"})
+    );
+}

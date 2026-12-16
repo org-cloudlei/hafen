@@ -12,6 +12,9 @@ discovery and the result format) lives next to the code, in
 Sources for any third-party figures are listed in
 [bench/sources.md](https://github.com/org-cloudlei/hafen/blob/main/bench/sources.md).
 
+See [Mac measurements](../mac-results/) for the recorded VM, app, network and
+file-sharing results, including the conditions of each run.
+
 ## Quick start
 
 ```sh

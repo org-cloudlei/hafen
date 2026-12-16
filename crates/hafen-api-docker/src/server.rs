@@ -84,6 +84,7 @@ async fn handle<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver>
         parts.uri.query().map(str::to_owned),
     );
     if crate::images::is_upload(&parts.method, &path)
+        || crate::archive::is_upload(&parts.method, &path)
         || crate::builds::is_upload(&parts.method, &path)
     {
         let request = ApiRequest {

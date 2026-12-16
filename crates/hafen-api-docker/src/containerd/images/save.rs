@@ -235,16 +235,16 @@ struct Candidate {
 /// An entry of an index, as far as choosing a platform needs it.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct IndexChild {
-    media_type: String,
-    digest: String,
-    size: i64,
-    platform: Option<serde_json::Value>,
-    annotations: BTreeMap<String, String>,
+pub(super) struct IndexChild {
+    pub(super) media_type: String,
+    pub(super) digest: String,
+    pub(super) size: i64,
+    pub(super) platform: Option<serde_json::Value>,
+    pub(super) annotations: BTreeMap<String, String>,
 }
 
 /// The entries of `blob` if it is an index (by media type, or by shape when that is empty).
-fn index_children(media_type: &str, blob: &[u8]) -> Option<Vec<IndexChild>> {
+pub(super) fn index_children(media_type: &str, blob: &[u8]) -> Option<Vec<IndexChild>> {
     #[derive(Deserialize)]
     struct Raw {
         #[serde(default, rename = "mediaType")]
@@ -447,7 +447,7 @@ async fn manifest_platform(
 }
 
 /// The size of a blob in the store; `NotFound` if it is missing.
-async fn blob_size(containerd: &Containerd, digest: &str) -> Result<u64, Status> {
+pub(super) async fn blob_size(containerd: &Containerd, digest: &str) -> Result<u64, Status> {
     let info = containerd
         .retry(|c| {
             let digest = digest.to_owned();

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::config::{Config, HostConfig};
+use super::network_events::NetworkRef;
 use super::spec::SpecNetwork;
 use super::{Container, Containers, Error, Record, names};
 use crate::containers::runtime::ContainerRuntime;
@@ -431,13 +432,58 @@ fn gateway_interface(interfaces: &[Interface]) -> Option<usize> {
     interfaces.iter().position(|i| !i.endpoint.internal)
 }
 
-/// The first free `ethN`.
-fn next_interface_name(interfaces: &[Interface]) -> String {
-    // One of the first `len + 1` names is free.
-    (0..=interfaces.len())
+/// Moby's endpoint option for the interface's name inside the container (Compose's
+/// `interface_name`); without it the interface gets the first free `ethN`.
+const IFNAME_OPTION: &str = "com.docker.network.endpoint.ifname";
+
+/// The interface name an endpoint asks for in its `DriverOpts`, if any.
+fn requested_interface_name(attachment: &Attachment) -> Option<&str> {
+    attachment
+        .driver_opts
+        .get(IFNAME_OPTION)
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+/// Whether Linux accepts `name` for a container's interface: 1 to 15 bytes (`IFNAMSIZ` - 1) of
+/// `[A-Za-z0-9_.-]`, not `.`, `..` or the loopback's `lo` (the guest checks the same).
+fn valid_interface_name(name: &str) -> bool {
+    (1..16).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && !matches!(name, "." | ".." | "lo")
+}
+
+/// The name of the interface for `attachment`, next to `interfaces`: the requested one, or the
+/// first `ethN` that neither an interface nor a requested name in `reserved` uses (as Moby's
+/// `generateIfaceName`).
+fn interface_name(
+    attachment: &Attachment,
+    interfaces: &[Interface],
+    reserved: &[&str],
+) -> Result<String, Error> {
+    let taken = |name: &str| interfaces.iter().any(|i| i.name == name);
+    if let Some(name) = requested_interface_name(attachment) {
+        if !valid_interface_name(name) {
+            return Err(Error::InvalidParameter(format!(
+                "invalid interface name {name:?} in {IFNAME_OPTION} of network {}",
+                attachment.network_name
+            )));
+        }
+        if taken(name) {
+            return Err(Error::InvalidParameter(format!(
+                "interface name {name} of network {} is already used in the container",
+                attachment.network_name
+            )));
+        }
+        return Ok(name.to_owned());
+    }
+    // One of the first `len + reserved + 1` names is free.
+    Ok((0..=interfaces.len() + reserved.len())
         .map(|n| format!("eth{n}"))
-        .find(|name| !interfaces.iter().any(|i| &i.name == name))
-        .unwrap_or_default()
+        .find(|name| !taken(name) && !reserved.contains(&name.as_str()))
+        .unwrap_or_default())
 }
 
 fn driver_error(error: &NetworkError) -> Error {
@@ -491,7 +537,20 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let record = &container.record;
         let mut interfaces = Vec::new();
         if state.mode == Mode::Bridge {
+            // Requested names first, so a generated `ethN` never takes one of them.
+            let reserved: Vec<&str> = state
+                .attachments
+                .iter()
+                .filter_map(requested_interface_name)
+                .collect();
             for attachment in &state.attachments {
+                let name = match interface_name(attachment, &interfaces, &reserved) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        self.release(&record.id, &interfaces);
+                        return Err(error);
+                    }
+                };
                 match self.networks.allocate(
                     &attachment.network_id,
                     &record.id,
@@ -506,8 +565,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                             dns_names(record, &attachment.aliases)
                         };
                         interfaces.push(Interface {
-                            name: next_interface_name(&interfaces),
                             endpoint,
+                            name,
                             dns_names,
                         });
                     }
@@ -529,7 +588,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         };
         match self.apply(record, &state, &mut active, &uplink, true).await {
             Ok(()) => {
+                let networks = self.run_networks(&state, &active);
                 container.net_mut().active = Some(active);
+                self.publish_connections(&record.id, &networks, true);
                 Ok(())
             }
             Err(error) => {
@@ -607,6 +668,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             return;
         };
         let id = container.id();
+        let networks = self.run_networks(&container.net_state(), &active);
         if !active.ports.is_empty()
             && let Err(error) = self.driver.unpublish(id).await
         {
@@ -616,6 +678,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             tracing::warn!(container = %id, %error, "cannot remove the sandbox");
         }
         self.release(id, &active.interfaces);
+        self.publish_connections(id, &networks, false);
     }
 
     /// Gives a running container's interfaces the DNS names of its current name (after
@@ -707,7 +770,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let attachment = parse_endpoint(&network, settings)?;
         let mut next = state.clone();
         next.attachments.push(attachment.clone());
+        let running = state.active.is_some();
         if let Some(mut active) = state.active.clone() {
+            let name = interface_name(&attachment, &active.interfaces, &[])?;
             let endpoint = self.networks.allocate(
                 &network.id,
                 container.id(),
@@ -721,8 +786,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 dns_names(&container.record, &attachment.aliases)
             };
             let interface = Interface {
-                name: next_interface_name(&active.interfaces),
                 endpoint,
+                name,
                 dns_names,
             };
             active.interfaces.push(interface.clone());
@@ -739,6 +804,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         *container.net_mut() = next;
         self.persist(&container);
         tracing::info!(container = %container.id(), network = %network.name, "connected");
+        if running {
+            self.publish_connections(container.id(), &[NetworkRef::from(&network)], true);
+        }
         Ok(())
     }
 
@@ -764,6 +832,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         }
         let mut next = state.clone();
         next.attachments.retain(|a| a.network_id != network.id);
+        let running = state.active.is_some();
         if let Some(mut active) = state.active.clone() {
             let removed: Vec<Interface> = active
                 .interfaces
@@ -783,6 +852,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         *container.net_mut() = next;
         self.persist(&container);
         tracing::info!(container = %container.id(), network = %network.name, "disconnected");
+        if running {
+            self.publish_connections(container.id(), &[NetworkRef::from(&network)], false);
+        }
         Ok(())
     }
 
@@ -860,6 +932,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             // The bridge goes with the VM, or with the next change.
             tracing::debug!(network = %network.name, %error, "cannot remove the bridge now");
         }
+        self.network_destroyed(&network);
         Ok(())
     }
 }

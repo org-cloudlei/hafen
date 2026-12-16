@@ -35,6 +35,14 @@ The command signs `hafend` locally and opens `target/Hafen.app`. A running daemo
 Closing the app leaves the engine running. Ctrl-C in the terminal that started the engine
 shuts it down. Its [data disk](../../reference/storage/) persists across launches.
 
+### Updating an existing checkout
+
+When guest code or the guest image changes, stop the development daemon and run
+`cargo xtask rootfs` before the next `cargo xtask dev`. This is required for BuildKit,
+file copying and container stats on older checkouts. An independently installed
+daemon uses [installed guest files](../../reference/storage/) and needs
+`cargo xtask install-vm` followed by a restart. Keep your persistent data disk.
+
 ## Run a container
 
 In another terminal, try a short command and a web server. The examples select Hafen
@@ -99,12 +107,11 @@ Setting `DOCKER_HOST` for one command leaves your docker contexts alone. Details
 ## Benchmark installed engines: `hafen bench`
 
 `hafen bench` measures container engines that are already installed on your Mac, such as
-Docker Desktop, OrbStack or Colima, through their Docker Engine API. Hafen itself is not a
-measurable engine yet.
+Docker Desktop, OrbStack or Colima, through their Docker Engine API. Select Hafen explicitly by passing its socket.
 
 ```sh
 cargo run -p hafen-cli -- bench --list   # engines found and available scenarios
-cargo run -p hafen-cli -- bench          # every reachable engine, every scenario
+cargo run -p hafen-cli -- bench --engine "hafen=unix://$HOME/.hafen/run/docker.sock"
 ```
 
 Engines that are not installed or not running are skipped. Options, exit codes and the

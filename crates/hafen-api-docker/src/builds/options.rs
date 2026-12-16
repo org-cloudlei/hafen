@@ -259,7 +259,14 @@ impl BuildOptions {
         if self.no_cache {
             attrs.insert("no-cache".to_owned(), String::new());
         }
-        let resolve = if self.pull { "pull" } else { "default" };
+        // Moby's classic builder uses PullOptionPreferLocal for FROM without --pull.
+        // BuildKit's default mode checks the registry first, which can resolve a different
+        // image from the one already tagged in the engine (including offline test images).
+        let resolve = match (self.pull, self.output()) {
+            (true, _) => "pull",
+            (false, Output::Classic) => "local",
+            (false, Output::Buildkit) => "default",
+        };
         attrs.insert("image-resolve-mode".to_owned(), resolve.to_owned());
         if !self.platform.is_empty() {
             Platform::parse(&self.platform)

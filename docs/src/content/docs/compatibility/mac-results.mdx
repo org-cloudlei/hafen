@@ -1,0 +1,88 @@
+---
+title: Engine comparison on Apple Silicon
+description: Which Moby tests changed between the baseline and the combined Docker API and BuildKit work on 16 December 2026.
+---
+
+import MobyComparison from '../../../components/MobyComparison.astro';
+
+**545 of 728 applicable cases passed**, up from 406 on the same Mac. The pass rate rose
+from 55.8% to 74.9% (+19.1 percentage points). Images gained 37 passes and containers
+gained 73. Volumes lost one net pass. The Phase 2 target is **over 90%**
+([#55](https://github.com/org-cloudlei/hafen/issues/55)).
+
+:::note[Integration measurement · 16 December 2026]
+The second run used the combined working tree for PRs #187–197 before the final
+corrections and merges. The [published Moby dashboard](../moby/) tracks runs
+from clean checkouts separately. This comparison does not certify the final revision.
+:::
+
+## Results by area
+
+Both runs selected 978 tests. The same 250 were skipped and none were blocked.
+Of the remaining 728, **172 went from failing to passing** and **33 went from passing
+to failing**. Another 373 passed twice and 150 failed twice. The signed difference
+in the last column counts tests.
+
+<MobyComparison />
+
+## What changed for users
+
+- **Containers.** The combined engine passed the pause and stop tests, including
+  stopping a frozen task. The CLI exercise also delivered a signal while paused,
+  resumed the task and observed the expected exit code. The two
+  [lifecycle cases tracked in #38](https://github.com/org-cloudlei/hafen/issues/38),
+  `TestContainerList_Annotations` and `TestCreateVolumesFromNonExistingContainer`,
+  already passed in the baseline and stayed green.
+- **Images.** `TestSaveOCI` and `TestSavePlatform` passed in both runs. The integration
+  exercise saved and reloaded a BusyBox index with a single local platform. Private
+  registry authentication and rejection of incorrect credentials have evidence.
+  Successful sign-in to Docker Hub with a test account remains open in
+  [#122](https://github.com/org-cloudlei/hafen/issues/122).
+- **Builds.** All eight steps of the separate
+  [BuildKit exercise](https://github.com/org-cloudlei/hafen/blob/main/tests/build/buildx.sh)
+  passed with Docker CLI 29.8.2 and buildx v0.37.2. The exported image included
+  `linux/arm64` and `linux/amd64`, two builds produced the same digest, and a
+  separate restart reused the cache on disk. Build stages ran on arm64.
+  Executing amd64 instructions is tracked in
+  [#53](https://github.com/org-cloudlei/hafen/issues/53).
+- **Compose.** Both local exercises passed with Compose v2.40.3 and preloaded BusyBox,
+  including health checks, dependency order, profiles, scaling and watch restart and
+  sync. The [full upstream suite](https://github.com/org-cloudlei/hafen/tree/main/tests/compose)
+  has a separate acceptance criterion in [#51](https://github.com/org-cloudlei/hafen/issues/51).
+
+The Moby run still recorded **183 failures**. Several new failures occurred after
+`busybox:latest` disappeared from the local image store. Pull messages appeared in
+command output and some tag operations failed. Those failures stay in the totals.
+Other gaps include image removal, build-related events and host paths outside
+the VM's shares. The run duration includes registry traffic and cannot serve as a
+performance benchmark.
+
+## Reproducing the comparison
+
+Both runs used the [local M5 Pro](https://github.com/org-cloudlei/hafen/blob/main/bench/hardware.md),
+Moby v28.5.2, Go 1.24.9, the Docker runner and a Linux arm64 guest with Engine API
+1.51. The setup proxy returned an empty list for `GET /plugins` only. Both runs
+used the same exclusions, including the dedicated build suite. Build and Compose
+exercises are separate from the Moby counts.
+
+| 16 December, UTC | Source | Pass | Fail | Skip |
+|---|---|---:|---:|---:|
+| 09:18 | `bb0cecd`, same Git tree as [`6ff9dec`](https://github.com/org-cloudlei/hafen/commit/6ff9decaf78bb9bf8aaaa9b1e6b05cc7889fe428) | 406 | 322 | 250 |
+| 13:57 | `6ff9dec-dirty`, combined working tree | 545 | 183 | 250 |
+
+The [two result files](https://github.com/org-cloudlei/hafen/tree/main/docs/src/data/engine-2026-12-16)
+retain every test name, outcome and duration. Diagnostic messages are omitted to
+keep local paths and command output private. The comparison pairs each package and
+test name, checks the platform and selection, and counts skipped cases separately.
+
+Use a **disposable** Hafen daemon with private sockets, state and disk. The suite
+removes images, containers, networks and volumes. Follow the
+[runner instructions](https://github.com/org-cloudlei/hafen/blob/main/tests/moby/README.md)
+and pass its socket explicitly.
+
+```sh
+cargo xtask moby run --docker-host "unix://${TEST_DOCKER_SOCKET:?Set the disposable socket path}"
+```
+
+For startup, file sharing, memory and throughput, see the
+[Mac performance measurements](../../benchmarks/mac-results/).

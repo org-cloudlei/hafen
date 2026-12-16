@@ -30,6 +30,8 @@ prost.workspace = true
 prost-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# `docker commit`: chain IDs of committed layers (`containerd/images/commit.rs`).
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 # Status and request metadata of containerd calls; already a dependency of hafen-containerd.

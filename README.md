@@ -2,48 +2,32 @@
 
 [![CI](https://github.com/org-cloudlei/hafen/actions/workflows/ci.yml/badge.svg)](https://github.com/org-cloudlei/hafen/actions/workflows/ci.yml) [![CodeQL](https://github.com/org-cloudlei/hafen/actions/workflows/codeql.yml/badge.svg)](https://github.com/org-cloudlei/hafen/actions/workflows/codeql.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/org-cloudlei/hafen/badge)](https://scorecard.dev/viewer/?uri=github.com/org-cloudlei/hafen) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
 
-> The fastest and most beautiful way to run containers and Kubernetes on the Mac.
-> Open source and free, including for companies. Linux and Windows will follow.
+**Hafen** is an open-source container engine, CLI and native desktop app for Apple
+Silicon Macs. It uses Rust, [GPUI](https://gpui.rs) and Apple's Virtualization.framework.
+Hafen is licensed under Apache-2.0 and is free for commercial use.
 
-**Hafen** is an open-source container platform for developers. It replaces
-Docker Desktop and OrbStack with an engine, a CLI and a fast desktop app,
-written entirely in Rust (app built with [GPUI](https://gpui.rs)).
+## Measured on Apple Silicon
 
-## Why Hafen?
+| Workload | Baseline | Comparison | Scope |
+|---|---:|---:|---|
+| Moby v28.5.2 | 406 / 728 passed | 545 / 728 passed | Combined work on PRs #187–197 before final fixes, 16 December 2026 |
+| Published port upload | 20.58 Gbit/s | 79.21 Gbit/s | Guest IP before and after the bridge MTU change, median across three boots |
+| `npm ci`, 394 packages | 1.57 s on the Mac | 7.85 s on a bind mount | A named volume for `node_modules` took 2.21 s |
 
-| | Hafen (v1.0 target) | Kiri¹ | OrbStack | Docker Desktop |
-|---|---|---|---|---|
-| Open source | ✅ Apache-2.0 | ✅ | ❌ | ❌ |
-| Free for companies too | ✅ | ✅ | ❌ | ❌ |
-| macOS / Windows / Linux | ✅ / planned / planned | ✅ / ✅ / ✅ | ✅ / ❌ / ❌ | ✅ / ✅ / ✅ |
-| Port throughput (macOS) | **≥ 40 Gbit/s** | user-space proxy | – | – |
-| `docker run` via the API, p50 (macOS) | **≤ 5 ms** (stretch: ≤ 1.5 ms) | 2.55 ms | – | – |
-| Idle RAM (daemon) | **≤ 15 MB** | ~15 MB | – | – |
-| Local domains with HTTPS | ✅ | ✅ | ✅ | ❌ |
-| MCP server for AI agents | ✅ | – | – | – |
-| GPU in containers (macOS) | planned (after v1.0) | ❌ | ❌ | ❌ |
-| Desktop app | Rust/GPUI | native | native (Mac only) | Electron |
-| Reproducible public benchmarks | ✅ CI | self-reported | – | – |
-
-*All Hafen figures are targets, see [PLAN.md](./PLAN.md).*
-*¹ Vendor figures, not yet re-measured with the Hafen harness. Figures for OrbStack and
-Docker Desktop will be measured in Phase 0 and published only after that.*
-
-## Core ideas
-
-- **Compatible first, then fast:** Docker CLI, Compose, buildx, kubectl, Dev Containers and Testcontainers work unchanged. Optimizations land only if the conformance tests stay green.
-- **Measure, don't claim:** public, reproducible benchmarks in CI and conformance tests against the Moby and OCI test suites.
-- **Fast:** minimal VM, custom init process in Rust, port forwarding without a user-space proxy.
-- **Beautiful:** a fast, GPU-rendered desktop app, plus a first-class CLI.
-- **Focus:** macOS (Apple Silicon) done really well first, then Linux and Windows.
+The [engine comparison](https://org-cloudlei.github.io/hafen/compatibility/mac-results/)
+includes 172 new passes and 33 new failures. The
+[performance measurements](https://org-cloudlei.github.io/hafen/benchmarks/mac-results/)
+come from earlier builds on the development Mac. See [PLAN.md](./PLAN.md) for v1.0 targets
+and [bench/sources.md](./bench/sources.md) for the scope of external comparisons.
 
 ## Status
 
 Hafen runs Linux containers on Apple Silicon Macs. The engine and desktop app are ready
 for local development testing. Create containers with the Docker CLI, then use the app
-to start, stop and restart them or follow their logs. Image builds through BuildKit are new;
-Compose is still planned. See [project status](./docs/src/content/docs/start/status.md) for supported
-commands, the [Docker compatibility dashboard](https://org-cloudlei.github.io/hafen/compatibility/moby/)
+to start, stop and restart them or follow their logs. BuildKit runs in the VM.
+Local Compose exercises cover health checks, profiles, scaling, watch restarts and file sync.
+Full Compose compatibility is still in progress. See
+[project status](./docs/src/content/docs/start/status.md) for supported commands, the [Docker compatibility dashboard](https://org-cloudlei.github.io/hafen/compatibility/moby/)
 for test results and [PLAN.md](./PLAN.md) for the roadmap.
 
 ## Try it locally
@@ -56,7 +40,11 @@ repository root, run:
 cargo xtask dev
 ```
 
-This opens `target/Hafen.app` and starts a signed `hafend` if needed. In a second terminal,
+If you already have guest files from an earlier checkout, stop your development daemon and
+rebuild them with `cargo xtask rootfs` before `cargo xtask dev`. This includes the new BuildKit
+daemon and the guest support for copying files and reporting stats.
+
+The command opens `target/Hafen.app` and starts a signed `hafend` if needed. In a second terminal,
 run a container on Hafen without changing your Docker context:
 
 ```sh

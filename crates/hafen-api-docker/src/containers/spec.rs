@@ -207,6 +207,9 @@ pub fn build(input: &SpecInput<'_>) -> Result<Value, SpecError> {
                 "permitted": capabilities,
             },
             "noNewPrivileges": security.no_new_privileges,
+            // Moby's `WithOOMScore`: always set, 0 unless `--oom-score-adj` asks otherwise
+            // (validated to [-1000, 1000] at create).
+            "oomScoreAdj": host.extra.get("OomScoreAdj").and_then(Value::as_i64).unwrap_or(0),
         },
         "root": {"path": "rootfs", "readonly": host.readonly_rootfs},
         "hostname": hostname,
@@ -514,6 +517,16 @@ mod tests {
     }
 
     #[test]
+    fn the_oom_score_adjustment_reaches_the_process() {
+        let mut host = HostConfig::default();
+        host.extra.insert("OomScoreAdj".to_owned(), json!(642));
+        assert_eq!(
+            spec(&Config::default(), &host)["process"]["oomScoreAdj"],
+            642
+        );
+    }
+
+    #[test]
     fn defaults_match_docker() {
         let config = Config {
             env: vec!["PATH=/bin".to_owned()],
@@ -523,6 +536,7 @@ mod tests {
         assert_eq!(spec["hostname"], "4f2c1a3b5d6e");
         assert_eq!(spec["process"]["args"], json!(["sleep", "60"]));
         assert_eq!(spec["process"]["cwd"], "/");
+        assert_eq!(spec["process"]["oomScoreAdj"], 0);
         assert_eq!(spec["process"]["user"], json!({"uid": 0, "gid": 0}));
         assert_eq!(
             spec["process"]["env"],

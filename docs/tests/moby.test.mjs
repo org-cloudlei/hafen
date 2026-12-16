@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applicable, comparableRun, parseResults, passRate } from '../src/lib/moby.ts';
+import baseline from '../src/data/engine-2026-12-16/baseline.json' with { type: 'json' };
+import integration from '../src/data/engine-2026-12-16/integration.json' with { type: 'json' };
+import { applicable, comparableRun, compareTests, parseResults, passRate } from '../src/lib/moby.ts';
 
 test('the chart label and rate use the same denominator, including blocked cases', () => {
   const counts = { pass: 6, fail: 1, blocked: 1, skip: 2, total: 10 };
@@ -44,4 +46,27 @@ test('a repeated result or an omitted area cannot distort the chart', () => {
   assert.throws(() => parseResults({ ...data, areas }, 'run'), /missing or duplicate area/);
   const duplicate = [...data.areas, data.areas[0]];
   assert.throws(() => parseResults({ ...data, areas: duplicate }, 'run'), /missing or duplicate area/);
+});
+
+test('the December Mac comparison matches the same 978 cases, even if reordered', () => {
+  const before = parseResults(baseline, 'baseline');
+  const after = parseResults(integration, 'integration');
+  const { gained, lost } = compareTests(before, { ...after, tests: after.tests.toReversed() });
+  assert.deepEqual([before.totals.total, applicable(before.totals), before.totals.pass], [978, 728, 406]);
+  assert.deepEqual([after.totals.total, applicable(after.totals), after.totals.pass], [978, 728, 545]);
+  assert.equal(gained.length, 172);
+  assert.equal(lost.length, 33);
+  assert.equal(gained.length - lost.length, after.totals.pass - before.totals.pass);
+  assert.ok(gained.some(t => t.name === 'TestCopyToContainerCopyUIDGID'));
+  assert.ok(lost.some(t => t.name.endsWith('/TestPsByOrder')));
+});
+
+test('the comparison rejects different platforms, cases, skipped tests or setup', () => {
+  const before = parseResults(baseline, 'baseline');
+  const after = parseResults(integration, 'integration');
+  const changed = patch => ({ ...after, tests: [{ ...after.tests[0], ...patch }, ...after.tests.slice(1)] });
+  assert.throws(() => compareTests(before, { ...after, engine: { ...after.engine, arch: 'amd64' } }), /platform/);
+  assert.throws(() => compareTests(before, { ...after, setup: { stubbed: [], blocked: [] } }), /setup/);
+  assert.throws(() => compareTests(before, changed({ name: 'TestAnother' })), /selection/);
+  assert.throws(() => compareTests(before, changed({ status: 'skip' })), /skips/);
 });

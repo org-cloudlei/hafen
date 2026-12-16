@@ -249,3 +249,30 @@ export function formatRate(rate: number | null): string {
 export function engineLabel(e: Engine): string {
   return e.name.includes(e.version) ? e.name : `${e.name} ${e.version}`;
 }
+
+/** Pair two complete runs by test identity. Changes to the selection would skew the delta. */
+export function compareTests(before: Results, after: Results) {
+  if (
+    before.moby.commit !== after.moby.commit || before.engine.api_version !== after.engine.api_version ||
+    before.engine.os !== after.engine.os || before.engine.arch !== after.engine.arch ||
+    before.runner !== after.runner || before.go !== after.go ||
+    JSON.stringify(before.setup) !== JSON.stringify(after.setup) ||
+    JSON.stringify(before.excluded) !== JSON.stringify(after.excluded)
+  ) {
+    throw new Error('Moby comparison requires the same suite, platform and setup');
+  }
+  const key = (t: TestResult) => JSON.stringify([t.package, t.name]);
+  const previous = new Map(before.tests.map(t => [key(t), t]));
+  if (previous.size !== after.tests.length) throw new Error('Moby test selection changed');
+  const gained: TestResult[] = [];
+  const lost: TestResult[] = [];
+  for (const test of after.tests) {
+    const old = previous.get(key(test));
+    if (!old || old.area !== test.area) throw new Error(`Moby selection changed for ${test.name}`);
+    if (old.status === test.status) continue;
+    if (old.status === 'pass' && test.status === 'fail') lost.push(test);
+    else if (old.status === 'fail' && test.status === 'pass') gained.push(test);
+    else throw new Error(`Moby skips or blocked cases changed for ${test.name}`);
+  }
+  return { gained, lost };
+}

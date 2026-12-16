@@ -2,7 +2,7 @@
 # Build exercise (#52) through the real `docker` CLI and `docker buildx` against a running
 # hafend: BuildKit in the guest behind the Docker API's /grpc, /session and /build.
 #
-#   tests/build/buildx.sh [--docker-host unix:///path/to/docker.sock] [--base-image <oci.tar>]
+#   tests/build/buildx.sh --docker-host unix:///path/to/docker.sock [--base-image <oci.tar>]
 #                         [--base-name <name>] [--no-run] [--keep]
 #
 # Checks, in order:
@@ -25,9 +25,9 @@
 #      (POST /build/prune) report what they reclaimed; the engine published image `create`/`tag`
 #      and `builder` `prune` events.
 #
-# The engine defaults to hafend's Docker socket ($HOME/.hafen/run/docker.sock). DOCKER_HOST is
-# set for this process only and every buildx call names the `default` builder: no docker
-# context, buildx builder or other engine is read or changed. Nothing is pulled: the base image
+# Choose a disposable Hafen socket. Both prune commands delete the engine's entire build cache.
+# DOCKER_HOST is set for this process only and every buildx call names the `default` builder.
+# No context or builder is selected globally. Nothing is pulled: the base image
 # is loaded from --base-image (default: target/rootfs/selftest.tar from `cargo xtask rootfs`,
 # named hafen.test/selftest:1; any OCI or `docker save` tar with a busybox works with
 # --base-name). Images are named hafen-e2e-build-<pid>/… and removed at the end (--keep keeps
@@ -38,7 +38,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-docker_host=unix://$HOME/.hafen/run/docker.sock
+docker_host=
 base_image=$root/target/rootfs/selftest.tar
 base_name=hafen.test/selftest:1
 run=1
@@ -59,8 +59,11 @@ say() { echo "build: $*" >&2; }
 fail() { say "FAILED: $*"; exit 1; }
 command -v docker >/dev/null || { say "setup: no docker CLI on PATH"; exit 2; }
 command -v python3 >/dev/null || { say "setup: no python3 on PATH"; exit 2; }
+[[ $docker_host == unix:///* ]] || { say "setup: pass --docker-host for a disposable Hafen socket (prunes all build cache)"; exit 2; }
+unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH BUILDX_BUILDER BUILDKIT_HOST
 export DOCKER_HOST=$docker_host
-docker version >/dev/null 2>&1 || { say "setup: no engine at $DOCKER_HOST"; exit 2; }
+name=$(docker version --format '{{.Server.Platform.Name}}') || { say "setup: no engine at $DOCKER_HOST"; exit 2; }
+[[ $name == Hafen* ]] || { say "setup: refusing to prune a non-Hafen engine at $DOCKER_HOST"; exit 2; }
 docker buildx version >/dev/null 2>&1 || { say "setup: no docker buildx plugin"; exit 2; }
 [[ -f $base_image ]] || { say "setup: no base image $base_image (cargo xtask rootfs)"; exit 2; }
 
@@ -71,7 +74,6 @@ cleanup() {
     if [[ $keep == 0 ]]; then
         docker image ls --format '{{.Repository}}:{{.Tag}}' | grep "^$prefix/" |
             xargs docker image rm --force >/dev/null 2>&1 || true
-        docker builder prune --all --force >/dev/null 2>&1 || true
     fi
     rm -rf "$work"
 }

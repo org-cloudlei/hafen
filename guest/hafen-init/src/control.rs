@@ -10,20 +10,22 @@ use hafen_guest_api::PROTOCOL_VERSION;
 use hafen_guest_api::v1::{
     self, AddPortMappingsRequest, AddPortMappingsResponse, CopyUpRequest, CopyUpResponse,
     DataDiskStatus, Error, ErrorCode, GetInfoResponse, GuestMessage, Hello, HostMessage, IpFamily,
-    ListPortMappingsResponse, MakeWorkdirRequest, MakeWorkdirResponse, MountSharesResponse,
-    NotifyFileChangesResponse, PingResponse, PortProtocol, ReadRootfsFilesRequest,
-    ReadRootfsFilesResponse, RemovePortMappingsRequest, RemovePortMappingsResponse, Response,
-    RootfsFile, ServiceStatus, ShutdownResponse, UplinkStatus, WorkdirState, guest_message,
-    host_message, request, response,
+    ListPortMappingsResponse, ListProcessesRequest, ListProcessesResponse, MakeWorkdirRequest,
+    MakeWorkdirResponse, MountSharesResponse, NotifyFileChangesResponse, PingResponse,
+    PortProtocol, ReadRootfsFilesRequest, ReadRootfsFilesResponse, RemovePortMappingsRequest,
+    RemovePortMappingsResponse, Response, RootfsFile, ServiceStatus, ShutdownResponse,
+    UplinkStatus, WorkdirState, guest_message, host_message, request, response,
 };
 
 use crate::bridge::{NetError, NetSystem, Networking};
 use crate::copyup;
 use crate::network::Lease;
 use crate::ports::{self, Family, Firewall, PortError, PortForwarding, Protocol, Selector};
+use crate::procs;
 use crate::rootfs::{self, ReadError};
 use crate::shares::{Mounter, ShareError, Shares};
 use crate::shutdown::ShutdownPlan;
+use crate::stats;
 use crate::workdir;
 
 /// Version of `hafen-init`, reported in `Hello` and `GetInfo`.
@@ -86,24 +88,7 @@ pub fn handle(
     let id = request.id;
     let (kind, shutdown) = match request.kind {
         Some(request::Kind::Ping(_)) => (response::Kind::Ping(PingResponse {}), None),
-        Some(request::Kind::GetInfo(_)) => {
-            let info = info();
-            let uptime_ms = u64::try_from(info.uptime.as_millis()).unwrap_or(u64::MAX);
-            (
-                response::Kind::GetInfo(GetInfoResponse {
-                    init_version: INIT_VERSION.to_owned(),
-                    kernel_release: info.kernel_release,
-                    uptime_ms,
-                    containerd: Some(info.containerd),
-                    data_disk: Some(info.data_disk),
-                    uplink: info
-                        .uplink
-                        .as_ref()
-                        .map(|lease| Box::new(uplink_status(lease))),
-                }),
-                None,
-            )
-        }
+        Some(request::Kind::GetInfo(_)) => (get_info_kind(info()), None),
         Some(request::Kind::Shutdown(shutdown)) => (
             response::Kind::Shutdown(ShutdownResponse {}),
             Some(ShutdownPlan::from_request(&shutdown)),
@@ -137,11 +122,15 @@ pub fn handle(
         ),
         Some(request::Kind::ReadRootfsFiles(read)) => (read_rootfs_files(&read, read_rootfs), None),
         Some(request::Kind::CopyUp(copy)) => (copy_up_kind(&copy, copy_up), None),
-        // The event loop answers it itself (`make_workdir_kind`), before it calls `handle`.
-        Some(request::Kind::MakeWorkdir(_)) => (
+        // The event loop answers these before it calls `handle`.
+        Some(
+            kind @ (request::Kind::MakeWorkdir(_)
+            | request::Kind::ListProcesses(_)
+            | request::Kind::ReadStats(_)),
+        ) => (
             error(
                 ErrorCode::Internal,
-                "MakeWorkdir reached the generic handler",
+                &format!("{} reached the generic handler", kind_name(&kind)),
             ),
             None,
         ),
@@ -183,6 +172,30 @@ pub fn handle(
     })
 }
 
+fn get_info_kind(info: GuestInfo) -> response::Kind {
+    response::Kind::GetInfo(GetInfoResponse {
+        init_version: INIT_VERSION.to_owned(),
+        kernel_release: info.kernel_release,
+        uptime_ms: u64::try_from(info.uptime.as_millis()).unwrap_or(u64::MAX),
+        containerd: Some(info.containerd),
+        data_disk: Some(info.data_disk),
+        uplink: info
+            .uplink
+            .as_ref()
+            .map(|lease| Box::new(uplink_status(lease))),
+    })
+}
+
+/// The request names of the kinds the event loop answers itself.
+fn kind_name(kind: &request::Kind) -> &'static str {
+    match kind {
+        request::Kind::MakeWorkdir(_) => "MakeWorkdir",
+        request::Kind::ListProcesses(_) => "ListProcesses",
+        request::Kind::ReadStats(_) => "ReadStats",
+        _ => "request",
+    }
+}
+
 pub(crate) fn reply(id: u64, kind: response::Kind) -> GuestMessage {
     GuestMessage {
         message: Some(guest_message::Message::Response(Response {
@@ -220,6 +233,33 @@ pub(crate) fn copy_up_kind(
     match copy(&plan) {
         Ok(copied) => response::Kind::CopyUp(CopyUpResponse { copied }),
         Err(failed) => error(ErrorCode::Internal, &failed.to_string()),
+    }
+}
+
+/// Answers a `ListProcesses` request: checks it and calls `list` with the PIDs
+/// (`procs::list` on `/proc` in the guest).
+pub fn list_processes_kind(
+    request: &ListProcessesRequest,
+    list: impl FnOnce(&[u32]) -> ListProcessesResponse,
+) -> response::Kind {
+    match procs::plan(request) {
+        Ok(pids) => response::Kind::ListProcesses(list(&pids)),
+        Err(message) => error(ErrorCode::Invalid, &message),
+    }
+}
+
+/// Answers a `ReadStats` request: checks it and reads the files with `read_file`
+/// ([`stats::read_proc_file`] in the guest).
+pub fn read_stats_kind(
+    request: &v1::ReadStatsRequest,
+    read_file: impl FnMut(&str) -> std::io::Result<Option<String>>,
+) -> response::Kind {
+    if let Err(message) = stats::check(request) {
+        return error(ErrorCode::Invalid, &message);
+    }
+    match stats::answer(request, read_file) {
+        Ok(answer) => response::Kind::ReadStats(answer),
+        Err(message) => error(ErrorCode::Internal, &message),
     }
 }
 
@@ -844,6 +884,31 @@ mod tests {
             Err(ReadError::System("mount failed: EBUSY".into()))
         });
         assert_eq!(error_code(&failed), ErrorCode::Internal);
+    }
+
+    #[test]
+    fn lists_processes_through_the_reader() {
+        let kind = list_processes_kind(
+            &ListProcessesRequest {
+                pids: vec![7, 3, 7],
+            },
+            |pids| {
+                assert_eq!(pids, [7, 3]);
+                ListProcessesResponse {
+                    uptime_ms: 1,
+                    ..ListProcessesResponse::default()
+                }
+            },
+        );
+        let response::Kind::ListProcesses(response) = kind else {
+            panic!("expected ListProcesses, got {kind:?}");
+        };
+        assert_eq!(response.uptime_ms, 1);
+        let never = |_: &[u32]| -> ListProcessesResponse {
+            panic!("an invalid request must not reach the reader")
+        };
+        let zero = list_processes_kind(&ListProcessesRequest { pids: vec![0] }, never);
+        assert_eq!(error_code(&zero), ErrorCode::Invalid);
     }
 
     fn copy_request(path: &str) -> HostMessage {

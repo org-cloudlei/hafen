@@ -2,6 +2,7 @@
 //!
 //! Everything CI does can be run locally with the same commands.
 
+mod compose;
 mod cpio;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod dev;
@@ -56,6 +57,10 @@ Commands:
                 against a Docker-compatible engine, by default the running hafend; results as
                 JSON + Markdown, --publish updates the docs dashboard;
                 `cargo xtask moby help` lists the options, see tests/moby/README.md
+  compose <list|build|run> [options]
+                Docker Compose's own E2E tests (pinned release, every test of pkg/e2e, areas and
+                missing dependencies in tests/compose/e2e.txt) against an explicitly named, empty
+                engine; `cargo xtask compose help` lists the options, see tests/compose/README.md
   sign [--release]
                 Ad-hoc sign hafend with entitlements (required for Virtualization.framework)
   initramfs [--init <path>]
@@ -102,6 +107,7 @@ fn main() -> ExitCode {
         Some("install-vm") => install::install_vm(&args[1..]),
         Some("qemu-test") => qemu::qemu_test(&args[1..]),
         Some("moby") => moby::main(&args[1..]),
+        Some("compose") => compose::main(&args[1..]),
         Some("sign") => sign(args.iter().any(|a| a == "--release")),
         Some(
             command @ ("initramfs" | "vm-test" | "bench-vm" | "bench-net" | "bench-fs"

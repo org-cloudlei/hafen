@@ -299,7 +299,27 @@ fn outputs_select_the_exporter() {
         untagged.exporters[0].attrs.get("name").map(String::as_str),
         Some("")
     );
-    assert_eq!(untagged.frontend_attrs["image-resolve-mode"], "default");
+    assert_eq!(untagged.frontend_attrs["image-resolve-mode"], "local");
+}
+
+#[test]
+fn the_classic_builder_prefers_local_images_unless_pull_is_requested() {
+    for (query, expected) in [
+        ("", "local"),
+        ("version=1&pull=0", "local"),
+        ("version=2", "default"),
+        ("version=1&pull=1", "pull"),
+        ("version=2&pull=1", "pull"),
+    ] {
+        let request = parse(query)
+            .unwrap()
+            .solve(String::new(), String::new(), None)
+            .unwrap();
+        assert_eq!(
+            request.frontend_attrs["image-resolve-mode"], expected,
+            "{query}"
+        );
+    }
 }
 
 #[test]

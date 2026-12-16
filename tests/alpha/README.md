@@ -46,6 +46,7 @@ problem (missing files, wrong host, build failure). `--help` lists the options.
 | `volume` | data written to a named volume is read by another container |
 | `exec` | `docker exec` in the running server |
 | `logs` | `docker wait` and `docker logs` of a finished container |
+| `export` | `docker export` of a finished container lists its file but not its volume's; `docker export \| docker import -` gives an image that runs |
 | `egress` | a container fetches a page from the internet (skip with `--no-egress`) |
 | `restart` | `hafend` stops in order (sockets removed) and starts again |
 | `recovery` | after the restart: containers listed, the `unless-stopped` server running again and serving on its port, volume and log content kept |
@@ -58,7 +59,7 @@ problem (missing files, wrong host, build failure). `--help` lists the options.
   fresh clone of the template, sparse, 8 GiB) and console log in a new `/tmp/hfa.XXXXXX`
   directory, removed at the end, also after a failure or Ctrl-C. Your `~/.hafen` state and
   `~/.hafen/vm/data.img` are never opened.
-- The `docker` CLI gets `DOCKER_HOST` and an empty `DOCKER_CONFIG` for the script only: your
+- The `docker` CLI gets `DOCKER_HOST` and a private `DOCKER_CONFIG` with a placeholder auth entry for the script only: your
   docker contexts, `~/.docker/config.json`, credential helpers and other engines are neither read
   nor changed. Do not run `docker context use` for Hafen.
 - Kept in the checkout (`target/alpha/`, ignored by git): `history.jsonl` (one summary line per
@@ -93,8 +94,9 @@ export DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock
 
 Good daily checks are the things you normally do: run a database or service with a published
 port, a dev server on a bind-mounted project with a file watcher, `docker logs -f`, `docker exec
--it`, restarting the daemon or the Mac in between. Not there yet (do not file bugs for these):
-Compose, `docker build`, `docker cp`, `docker stats`, `docker push`, amd64 images, IPv6,
+-it`, restarting the daemon or the Mac in between. Try `docker build`, `docker stats --no-stream`, `docker cp` and the
+[Compose exercises](../compose/README.md) with disposable projects. Record any differences
+from Docker. Known gaps include `docker push`, running amd64 code, IPv6 and
 `*.hafen.test` domains ([project status](../../docs/src/content/docs/start/status.md)).
 
 ## Recording a day
@@ -131,6 +133,7 @@ credentials; check before posting anything from real projects).
 | `port`, `dns`, `network` | container networking (#42): `hafend` log around `publish`, `forward` |
 | `bind_write`, `volume` | shares and volumes (#41): `share mounted` in `console.log`, `Mounts denied` |
 | `exec`, `logs`, `run` | containers and streams (#38, #39) |
+| `export` | `docker export` (#55): `export` lines in `hafend-1.log` and `console.log`; a guest older than the daemon (`cargo xtask install-vm`) |
 | `restart`, `recovery`, `stop` | state database, reconciliation and restart policies (#120): `start at boot failed`, `containers reconciled` in `hafend-2.log` |
 | `cleanup` | something was left behind: which object, and whether `docker rm -f` reports an error |
 

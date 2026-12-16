@@ -16,6 +16,7 @@
 
 use prost::Message;
 
+pub mod archive;
 #[cfg(all(feature = "client", unix))]
 pub mod client;
 pub mod stdio;
@@ -61,6 +62,20 @@ pub const DOCKER_SOCKET: &str = "/run/docker.sock";
 /// calls containerd has no API for (listing tags).
 pub const REGISTRY_PORT: u32 = 1028;
 
+/// vsock port on which `hafen-init` streams a container's root file system as a tar archive
+/// (`docker export`): the host sends `ExportOpen` on a new connection, the guest answers
+/// `ExportReady` and sends the archive in `ExportChunk` frames (`control.proto`). Port 1031 is
+/// kept free for `docker cp`'s archives.
+pub const EXPORT_PORT: u32 = 1032;
+
+/// Largest `ExportChunk.data`: small enough that a frame stays far below [`MAX_FRAME_LEN`], large
+/// enough for few frames per megabyte.
+pub const EXPORT_CHUNK_LEN: usize = 64 << 10;
+
+/// vsock port on which `hafen-init` serves container file system archives (`docker cp`): one
+/// operation per connection, `ArchiveRequest` first (see `archive.proto` and [`archive`]).
+pub const ARCHIVE_PORT: u32 = 1031;
+
 /// vsock port on which `hafen-init` forwards every connection from the host, byte for byte, to
 /// `buildkitd`'s gRPC socket (`/run/buildkit/buildkitd.sock`), starting `buildkitd` on the first
 /// one. The host speaks `BuildKit`'s own API over it (`hafen-buildkit`).
@@ -102,6 +117,14 @@ pub const MAX_ROOTFS_FILES: usize = 8;
 /// Largest file `ReadRootfsFiles` returns; together with [`MAX_ROOTFS_FILES`] the response stays
 /// below [`MAX_FRAME_LEN`].
 pub const MAX_ROOTFS_FILE_LEN: usize = 96 << 10;
+
+/// Most PIDs one `ListProcesses` request may name. With [`MAX_PROCESS_ARGS_LEN`] the response
+/// stays below [`MAX_FRAME_LEN`], even for processes with thousands of one-byte arguments.
+pub const MAX_LIST_PROCESSES: usize = 64;
+
+/// Most bytes of a process's command line (`/proc/<pid>/cmdline`, the NUL separators included)
+/// that `ListProcesses` returns.
+pub const MAX_PROCESS_ARGS_LEN: usize = 4096;
 
 /// Errors while encoding or decoding frames.
 #[derive(Debug, thiserror::Error)]
@@ -243,6 +266,50 @@ mod tests {
             decoder.next_frame::<HostMessage>().expect("decode"),
             Some(HostMessage::default())
         );
+    }
+
+    #[test]
+    fn largest_process_list_fits_in_a_frame() {
+        use super::v1::{GuestProcess, ListProcessesResponse, Response, response};
+        // The worst case: every command line made of one-byte arguments (each with its NUL),
+        // all numbers at their widest.
+        let process = GuestProcess {
+            pid: u32::MAX,
+            ppid: u32::MAX,
+            pgid: u32::MAX,
+            sid: u32::MAX,
+            tty: u32::MAX,
+            tpgid: i32::MIN,
+            state: "R".to_owned(),
+            flags: u32::MAX,
+            user_time_ms: u64::MAX,
+            system_time_ms: u64::MAX,
+            start_time_ms: u64::MAX,
+            priority: i32::MIN,
+            nice: i32::MIN,
+            threads: u32::MAX,
+            virtual_bytes: u64::MAX,
+            resident_bytes: u64::MAX,
+            processor: i32::MIN,
+            uid: u32::MAX,
+            euid: u32::MAX,
+            gid: u32::MAX,
+            egid: u32::MAX,
+            comm: "\u{fffd}".repeat(15),
+            args: vec!["\u{fffd}".to_owned(); MAX_PROCESS_ARGS_LEN / 2],
+            args_truncated: true,
+        };
+        let message = GuestMessage {
+            message: Some(guest_message::Message::Response(Response {
+                id: u64::MAX,
+                kind: Some(response::Kind::ListProcesses(ListProcessesResponse {
+                    processes: vec![process; MAX_LIST_PROCESSES],
+                    uptime_ms: u64::MAX,
+                    memory_total_bytes: u64::MAX,
+                })),
+            })),
+        };
+        assert!(encode_frame(&message).is_ok(), "{}", message.encoded_len());
     }
 
     #[test]

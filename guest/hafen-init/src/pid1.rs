@@ -41,14 +41,15 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::panic;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use hafen_guest_api::v1::{GuestMessage, HostMessage, Request, host_message, request};
 use hafen_guest_api::{
-    BUILDKIT_PORT, CONTAINERD_PORT, CONTROL_PORT, FrameDecoder, REGISTRY_PORT, STDIO_PORT,
-    encode_frame,
+    ARCHIVE_PORT, BUILDKIT_PORT, CONTAINERD_PORT, CONTROL_PORT, EXPORT_PORT, FrameDecoder,
+    REGISTRY_PORT, STDIO_PORT, encode_frame,
 };
 use nix::errno::Errno;
 use nix::libc::{VMADDR_CID_ANY, VMADDR_CID_HOST};
@@ -69,20 +70,24 @@ use tracing_subscriber::fmt::time::Uptime;
 
 use hafen_guest_api::v1::ServiceStatus;
 
+use crate::archive;
 use crate::boot::BootOptions;
 use crate::bridge::Networking;
 use crate::control::{self, GuestInfo, INIT_VERSION, parse_proc_uptime};
 use crate::copyup;
+use crate::export;
 use crate::mounts::{DATA_MOUNT_POINT, DEV_SYMLINKS, MOUNTS, Mount, unmount_order};
 use crate::netdev::LinuxNet;
 use crate::netlink::NftFirewall;
 use crate::ports::PortForwarding;
+use crate::procs;
 use crate::registry;
 use crate::relay::Relays;
 use crate::rootfs;
 use crate::service;
 use crate::shares::{Mounter, Share, Shares};
 use crate::shutdown::{PowerAction, ShutdownPlan};
+use crate::stats;
 use crate::stdio::Sessions;
 use crate::supervisor::{self, Supervised};
 use crate::workdir;
@@ -100,6 +105,14 @@ const MAX_STDIO_SESSIONS: usize = 1024;
 
 /// Most registry connections (`REGISTRY_PORT`) open at a time; the host opens one per request.
 const MAX_REGISTRY_SESSIONS: usize = 16;
+
+/// Most container exports (`EXPORT_PORT`) running at a time; each holds a read-only mount of a
+/// root file system and a thread.
+const MAX_EXPORT_SESSIONS: usize = 8;
+
+/// Most `docker cp` operations (`ARCHIVE_PORT`) at a time; each holds a thread and a mount
+/// namespace while it streams.
+const MAX_ARCHIVE_SESSIONS: usize = 16;
 
 /// Most connections to `buildkitd` at a time: `hafend` keeps one, and every `docker buildx`
 /// client (`/grpc`) and session (`/session`, a build's own) adds one while it runs.
@@ -181,6 +194,11 @@ fn run() -> Result<PowerAction> {
         .inspect(|_| info!(port = REGISTRY_PORT, "connecting the host to registries"))
         .inspect_err(|error| error!(%error, port = REGISTRY_PORT, "cannot listen on vsock"))
         .ok();
+    // Without it, containers run but `docker export` fails.
+    let export_listener = listen_vsock(EXPORT_PORT)
+        .inspect(|_| info!(port = EXPORT_PORT, "exporting container root file systems"))
+        .inspect_err(|error| error!(%error, port = EXPORT_PORT, "cannot listen on vsock"))
+        .ok();
 
     // Without it, everything but builds works.
     let buildkit_listener = listen_vsock(BUILDKIT_PORT)
@@ -199,6 +217,12 @@ fn run() -> Result<PowerAction> {
         registry_listener,
         docker,
     )?;
+    init.export_listener = export_listener;
+    // Without it, everything but `docker cp` works.
+    init.archive_listener = listen_vsock(ARCHIVE_PORT)
+        .inspect(|_| info!(port = ARCHIVE_PORT, "serving container archives"))
+        .inspect_err(|error| error!(%error, port = ARCHIVE_PORT, "cannot listen on vsock"))
+        .ok();
     init.buildkit_listener = buildkit_listener;
     init.containerd.start();
     let plan = match boot
@@ -308,6 +332,14 @@ struct Init {
     /// it could not be created or a shutdown has started.
     registry_listener: Option<OwnedFd>,
     registry: registry::Sessions,
+    /// vsock listener for container exports from the host ([`crate::export`]); `None` if it
+    /// could not be created or a shutdown has started.
+    export_listener: Option<OwnedFd>,
+    export: export::Sessions,
+    /// vsock listener for `docker cp` from the host ([`crate::archive`]); `None` if it could
+    /// not be created or a shutdown has started.
+    archive_listener: Option<OwnedFd>,
+    archive: archive::Sessions,
     /// vsock listener forwarded to `buildkitd`'s socket; `None` if it could not be created or a
     /// shutdown has started.
     buildkit_listener: Option<OwnedFd>,
@@ -348,6 +380,10 @@ impl Init {
             stdio: Sessions::new(MAX_STDIO_SESSIONS),
             registry_listener,
             registry: registry::Sessions::new(MAX_REGISTRY_SESSIONS),
+            export_listener: None,
+            export: export::Sessions::new(MAX_EXPORT_SESSIONS),
+            archive_listener: None,
+            archive: archive::Sessions::new(MAX_ARCHIVE_SESSIONS),
             buildkit_listener: None,
             buildkit_relays: Relays::new("buildkit", MAX_BUILDKIT_RELAYS),
             buildkitd: Supervised::buildkitd().context("cannot create the restart timer")?,
@@ -387,6 +423,14 @@ impl Init {
             });
             let registry = self.registry_listener.as_ref().map(|registry| {
                 fds.push(PollFd::new(registry.as_fd(), PollFlags::POLLIN));
+                fds.len() - 1
+            });
+            let export = self.export_listener.as_ref().map(|export| {
+                fds.push(PollFd::new(export.as_fd(), PollFlags::POLLIN));
+                fds.len() - 1
+            });
+            let archive = self.archive_listener.as_ref().map(|archive| {
+                fds.push(PollFd::new(archive.as_fd(), PollFlags::POLLIN));
                 fds.len() - 1
             });
             let docker = self.docker.as_ref().map(|socket| {
@@ -434,6 +478,12 @@ impl Init {
             }
             if registry.is_some_and(|index| ready[index]) {
                 self.accept_registry_connections();
+            }
+            if export.is_some_and(|index| ready[index]) {
+                self.accept_export_connections();
+            }
+            if archive.is_some_and(|index| ready[index]) {
+                self.accept_archive_connections();
             }
             if buildkit.is_some_and(|index| ready[index]) {
                 self.accept_buildkit_connections();
@@ -634,6 +684,68 @@ impl Init {
         }
     }
 
+    /// Accepts export connections; each gets its own thread. Only the host may open them: a
+    /// container must not read other containers' root file systems through `hafen-init`.
+    fn accept_export_connections(&mut self) {
+        let Some(listener) = &self.export_listener else {
+            return;
+        };
+        loop {
+            match accept4(listener.as_fd(), SockFlag::SOCK_CLOEXEC) {
+                Ok(fd) => {
+                    let peer = getpeername::<VsockAddr>(fd.as_raw_fd()).map(|addr| addr.cid());
+                    if peer != Ok(VMADDR_CID_HOST) {
+                        warn!(
+                            ?peer,
+                            "refusing an export connection that is not from the host"
+                        );
+                        continue;
+                    }
+                    if let Err(error) = self.export.spawn(fd) {
+                        warn!(%error, "dropping an export connection");
+                    }
+                }
+                Err(Errno::EAGAIN) => return,
+                Err(Errno::EINTR | Errno::ECONNABORTED) => {}
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Accepts `docker cp` connections; each gets its own thread. Only the host may open them,
+    /// like registry connections: they reach every container's files.
+    fn accept_archive_connections(&mut self) {
+        let Some(listener) = &self.archive_listener else {
+            return;
+        };
+        loop {
+            match accept4(listener.as_fd(), SockFlag::SOCK_CLOEXEC) {
+                Ok(fd) => {
+                    let peer = getpeername::<VsockAddr>(fd.as_raw_fd()).map(|addr| addr.cid());
+                    if peer != Ok(VMADDR_CID_HOST) {
+                        warn!(
+                            ?peer,
+                            "refusing an archive connection that is not from the host"
+                        );
+                        continue;
+                    }
+                    if let Err(error) = self.archive.spawn(fd) {
+                        warn!(%error, "dropping an archive connection");
+                    }
+                }
+                Err(Errno::EAGAIN) => return,
+                Err(Errno::EINTR | Errno::ECONNABORTED) => {}
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    return;
+                }
+            }
+        }
+    }
+
     /// Accepts connections to `buildkitd` (from the host only, like registry connections),
     /// starts it on the first one and relays each to its socket; a relay waits, bounded, while
     /// `buildkitd` starts. Without `buildkitd` in the guest the connection is closed.
@@ -684,6 +796,8 @@ impl Init {
         self.containerd_listener = None;
         self.stdio_listener = None;
         self.registry_listener = None;
+        self.export_listener = None;
+        self.archive_listener = None;
         self.buildkit_listener = None;
         self.docker = None;
         // Finish writes before stopping containerd and unmounting the data disk.
@@ -792,6 +906,27 @@ fn serve_connection(
         {
             // A few directories in a freshly mounted overlay: answered in place.
             let kind = control::make_workdir_kind(request, workdir::make);
+            connection.send(&control::reply(*id, kind))?;
+            continue;
+        }
+        if let Some(host_message::Message::Request(Request {
+            id,
+            kind: Some(request::Kind::ListProcesses(request)),
+        })) = &message.message
+        {
+            // A few small `/proc` files per PID, at most `MAX_LIST_PROCESSES`: answered in place.
+            let kind =
+                control::list_processes_kind(request, |pids| procs::list(Path::new("/proc"), pids));
+            connection.send(&control::reply(*id, kind))?;
+            continue;
+        }
+        if let Some(host_message::Message::Request(Request {
+            id,
+            kind: Some(request::Kind::ReadStats(request)),
+        })) = &message.message
+        {
+            // A few small `/proc` reads: answered in place.
+            let kind = control::read_stats_kind(request, stats::read_proc_file);
             connection.send(&control::reply(*id, kind))?;
             continue;
         }

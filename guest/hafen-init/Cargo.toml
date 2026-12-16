@@ -17,7 +17,7 @@ tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
-nix = { workspace = true, features = ["fs", "inotify", "mount", "poll", "process", "reboot", "sched", "signal", "socket", "net", "time"] }
+nix = { workspace = true, features = ["dir", "fs", "inotify", "mount", "poll", "process", "reboot", "sched", "signal", "socket", "net", "time", "user"] }
 tracing-subscriber.workspace = true
 rustls.workspace = true
 
