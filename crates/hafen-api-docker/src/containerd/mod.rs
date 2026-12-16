@@ -16,7 +16,11 @@
 //!
 //! Volumes are snapshots without a parent ([`volumes`]); `hafen-init` copies image content into
 //! new ones (`CopyUp`).
+//!
+//! `docker export` streams the container's snapshot as a tar archive from `hafen-init`'s
+//! `EXPORT_PORT` ([`Guest::connect_export`], [`export`]).
 
+pub mod export;
 pub mod image;
 pub mod images;
 pub mod reference;
@@ -50,8 +54,8 @@ use tonic::{Code, Request, Status};
 
 use self::image::SNAPSHOTTER;
 use crate::containers::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, RuntimeContainer, RuntimeError,
-    Started, Stdio, TaskState,
+    ContainerRuntime, CreateRequest, ExecProcess, Exit, Export, Image, RuntimeContainer,
+    RuntimeError, Started, Stdio, TaskState,
 };
 use crate::containers::spec;
 use crate::containers::user::ProcessUser;
@@ -84,6 +88,14 @@ pub trait Guest: Send + Sync + 'static {
     /// A new connection to `hafen-init`'s `STDIO_PORT`, for one process's standard streams. The
     /// error text is shown to the client.
     fn connect_stdio(&self) -> impl Future<Output = Result<tokio::net::UnixStream, String>> + Send;
+
+    /// A new connection to `hafen-init`'s `EXPORT_PORT`, for one container export ([`export`]).
+    /// The error text is shown to the client.
+    fn connect_export(
+        &self,
+    ) -> impl Future<Output = Result<tokio::net::UnixStream, String>> + Send {
+        std::future::ready(Err("this guest cannot export root file systems".to_owned()))
+    }
 
     /// Copies directory `path` of the root file system that `mounts` make up into the guest
     /// directory `target` if that is empty (`hafen-init`'s `CopyUp`). Returns whether it copied.
@@ -732,6 +744,16 @@ impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
         stdio: Stdio,
     ) -> Result<Started, RuntimeError> {
         self.start_task(id, user, stdio).await
+    }
+
+    async fn export(&self, id: &str) -> Result<Export, RuntimeError> {
+        let mounts = self.mounts(id).await?;
+        let stream = self
+            .guest
+            .connect_export()
+            .await
+            .map_err(RuntimeError::Failed)?;
+        export::open(stream, export::rootfs_mounts(mounts)).await
     }
 
     async fn exec(

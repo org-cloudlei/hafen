@@ -574,3 +574,46 @@ message RegistryDialed {
   // Set if the guest could not connect or the TLS handshake failed.
   string error = 1;
 }
+
+// --- Container export (`EXPORT_PORT`) ------------------------------------------------------------
+//
+// Not part of the control channel: every connection to `EXPORT_PORT` streams one container's root
+// file system as a tar archive (`docker export`). The host sends `ExportOpen` as the first frame
+// (length-prefixed like control messages); the guest mounts the root file system read-only in a
+// private directory (only the snapshot: never volumes, bind mounts or shares) and answers with
+// `ExportReady`. Then it sends `ExportChunk` frames with the archive's bytes, as fast as the host
+// reads them, and one last `ExportChunk` with `end` set. The host may close the connection at any
+// time; the guest then stops and unmounts the root file system.
+//
+// The archive is what Moby's `docker export` writes: every entry below the root (the root itself
+// is not an entry), depth first in byte order of the names, directories with a trailing `/`,
+// regular files, hard links to the first path of a file, symbolic links, devices and FIFOs
+// (sockets are skipped), modes with setuid/setgid/sticky bits, numeric owners without names,
+// modification times in whole seconds, `security.capability` as a PAX `SCHILY.xattr.` record. USTAR
+// headers, with a PAX header for what USTAR cannot hold. Symbolic links are never followed and
+// nothing below another mount is read.
+
+message ExportOpen {
+  // The root file system, as in `ReadRootfsFilesRequest`: exactly one overlay or bind mount.
+  repeated RootfsMount mounts = 1;
+}
+
+message ExportReady {
+  // Set if the guest cannot export (invalid mounts, mount failure, too many exports); the
+  // connection closes after this frame.
+  string error = 1;
+}
+
+message ExportChunk {
+  oneof kind {
+    // The next bytes of the archive, at most `EXPORT_CHUNK_LEN`.
+    bytes data = 1;
+    // The archive is complete (or broke off, see `ExportEnd.error`); nothing follows.
+    ExportEnd end = 2;
+  }
+}
+
+message ExportEnd {
+  // Set if the archive broke off: it is incomplete and must not be used.
+  string error = 1;
+}

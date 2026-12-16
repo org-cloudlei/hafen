@@ -9,8 +9,9 @@
 //! [`GuestLink`] is how the handle finds the VM: the supervisor ([`crate::vm`]) attaches the VM
 //! when it is running and detaches it when it stops. It also serves the Docker API's other
 //! guest needs ([`Guest`]): reading files from container root file systems and copying image
-//! content into new volumes (one control connection per request), and connecting containers'
-//! standard streams ([`STDIO_PORT`], one connection per process).
+//! content into new volumes (one control connection per request), connecting containers'
+//! standard streams ([`STDIO_PORT`], one connection per process) and streaming their root file
+//! systems for `docker export` ([`EXPORT_PORT`], one connection per export).
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -26,7 +27,8 @@ use hafen_guest_api::v1::{
     GetInfoResponse, RootfsMount, ServiceState, ServiceStatus, WorkdirState,
 };
 use hafen_guest_api::{
-    CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, REGISTRY_PORT, STDIO_PORT,
+    CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, EXPORT_PORT, REGISTRY_PORT,
+    STDIO_PORT,
 };
 use hafen_vmm::{VmmError, VsockStream};
 use tokio::net::UnixStream;
@@ -234,6 +236,15 @@ impl Guest for GuestLink {
         self.dial(STDIO_PORT, "the stdio relay")
             .await
             .map_err(|error| error.to_string())
+    }
+
+    async fn connect_export(&self) -> Result<UnixStream, String> {
+        self.dial(EXPORT_PORT, "the export stream")
+            .await
+            .map_err(|error| {
+                // A guest from before `docker export` does not listen on the port.
+                format!("{error} (if the guest is older than this hafend: cargo xtask install-vm)")
+            })
     }
 }
 

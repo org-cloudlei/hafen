@@ -9,7 +9,9 @@
 //! virtiofs share (`/Users`, as `hafend` shares it) and tmpfs mounts. Containers get networks
 //! from the guest as in `hafend` (bridges, embedded DNS, published ports by guest DNAT; the Mac
 //! reaches them at the guest's address, `hafend`'s `localhost` forwarder is not part of this
-//! test). Finally `docker import` of the self-test image's root file system ([`imports`]).
+//! test). Finally `docker import` of the self-test image's root file system ([`imports`]) and
+//! `docker export` of containers in every state, round-tripped through `docker import`
+//! ([`exports`]).
 //!
 //! Opt-in: needs a kernel, the rootfs with its self-test image and the virtualization
 //! entitlement, so it is `#[ignore]`d. Run it with `cargo xtask vm-test` (after
@@ -48,7 +50,7 @@ use hafen_guest_api::v1::{
     BridgeNetwork, Endpoint, PortMapping, PortProtocol, RootfsMount, Sandbox, Share,
     ShutdownAction, WorkdirState,
 };
-use hafen_guest_api::{CONTROL_PORT, STDIO_PORT, container_file_path, netns_path};
+use hafen_guest_api::{CONTROL_PORT, EXPORT_PORT, STDIO_PORT, container_file_path, netns_path};
 use hafen_vmm::vz::{VzHypervisor, VzVm};
 use hafen_vmm::{
     BootConfig, ConsoleOutput, GuestRoot, Hypervisor, KernelCmdline, Network, SharedDirectory,
@@ -174,8 +176,19 @@ impl Guest for TestGuest {
     }
 
     async fn connect_stdio(&self) -> Result<tokio::net::UnixStream, String> {
+        self.connect(STDIO_PORT).await
+    }
+
+    async fn connect_export(&self) -> Result<tokio::net::UnixStream, String> {
+        self.connect(EXPORT_PORT).await
+    }
+}
+
+impl TestGuest {
+    /// A new connection to `port` in the guest.
+    async fn connect(&self, port: u32) -> Result<tokio::net::UnixStream, String> {
         let vm = Arc::clone(&self.0);
-        let stream = tokio::task::spawn_blocking(move || vm.connect_vsock(STDIO_PORT))
+        let stream = tokio::task::spawn_blocking(move || vm.connect_vsock(port))
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
@@ -319,6 +332,8 @@ impl NetworkDriver for Net {
     }
 }
 
+#[path = "containerd/exports.rs"]
+mod exports;
 #[path = "containerd/health.rs"]
 mod health;
 #[path = "containerd/imports.rs"]
@@ -1285,6 +1300,10 @@ async fn restart_policies(api: &TestApi) {
 
 #[tokio::test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one boot of the VM, then every area's checks in order"
+)]
 async fn runs_docker_containers_on_containerd() {
     let console = env::temp_dir().join(format!("hafen-containerd-{}.log", std::process::id()));
     let config = vm_config(&console);
@@ -1362,6 +1381,7 @@ async fn runs_docker_containers_on_containerd() {
     volumes(&api).await;
     networking(&api, &Net(Arc::clone(&vm))).await;
     imports::imports(&api, &tar).await;
+    exports::exports(&api).await;
 
     // Nothing left behind in containerd.
     let (_, list) = call(&api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;

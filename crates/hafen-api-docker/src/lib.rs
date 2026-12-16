@@ -188,6 +188,8 @@ enum Endpoint<'a> {
     ContainerStream(&'a str, &'a str),
     /// `/exec/{id}/start`, `/exec/{id}/resize`, `/exec/{id}/json`.
     Exec(&'a str, &'a str),
+    /// `GET /containers/{id}/export`.
+    ContainerExport(&'a str),
     NetworkList,
     NetworkCreate,
     NetworkPrune,
@@ -217,6 +219,7 @@ impl<'a> Endpoint<'a> {
                 id,
                 action @ ("attach" | "logs" | "resize" | "exec"),
             ] if !id.is_empty() => Self::ContainerStream(id, action),
+            ["containers", id, "export"] if !id.is_empty() => Self::ContainerExport(id),
             ["exec", id, action @ ("start" | "resize" | "json")] if !id.is_empty() => {
                 Self::Exec(id, action)
             }
@@ -241,6 +244,7 @@ impl<'a> Endpoint<'a> {
             | Self::ContainerInspect(_)
             | Self::NetworkList
             | Self::ContainerStream(_, "logs")
+            | Self::ContainerExport(_)
             | Self::Exec(_, "json") => &[Method::GET],
             Self::ContainerCreate
             | Self::ContainerAction(..)
@@ -448,6 +452,14 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             Endpoint::ContainerStream(id, "resize") => self.resize(id, &query).await,
             Endpoint::ContainerStream(id, _) => self.exec_create(request, id),
             Endpoint::Exec(id, action) => self.exec_action(request, id, action, &query).await,
+            Endpoint::ContainerExport(id) => self.containers.export(id).await.map(|body| {
+                let mut response = Response::new(body);
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-tar"),
+                );
+                response
+            }),
             Endpoint::NetworkList => query
                 .filters()
                 .map_err(containers::Error::InvalidParameter)
