@@ -422,6 +422,18 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
                 .insert(header::ALLOW, header_value(&allow.join(", ")));
             return response;
         }
+        self.dispatch(request, endpoint, requested.unwrap_or(MAX_VERSION))
+            .await
+    }
+
+    /// The method and API version have already been checked by `route`.
+    async fn dispatch(
+        &self,
+        request: &ApiRequest,
+        endpoint: Endpoint<'_>,
+        version: version::ApiVersion,
+    ) -> ApiResponse {
+        let method = &request.method;
         let query = Query::parse(request.query.as_deref());
         let result = match endpoint {
             Endpoint::Ping => return ping(method),
@@ -431,7 +443,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             Endpoint::ContainerCreate => self.create_container(request, &query).await,
             Endpoint::ContainerList => self
                 .containers
-                .list(&query, requested.unwrap_or(MAX_VERSION))
+                .list(&query, version)
                 .await
                 .map(|list| json_response(StatusCode::OK, &list)),
             Endpoint::ContainerInspect(id) => self
@@ -470,12 +482,12 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
                 .await
                 .map(|()| no_content()),
             Endpoint::NetworkCreate => json_body(request)
-                .and_then(|body| self.containers.networks().create(body))
+                .and_then(|body| self.containers.create_network(body))
                 .map(|id| json_response(StatusCode::CREATED, &json!({"Id": id, "Warning": ""}))),
             Endpoint::NetworkPrune => query
                 .filters()
                 .map_err(containers::Error::InvalidParameter)
-                .and_then(|filters| self.containers.networks().prune(&filters))
+                .and_then(|filters| self.containers.prune_networks(&filters))
                 .map(|names| json_response(StatusCode::OK, &json!({"NetworksDeleted": names}))),
             Endpoint::NetworkAction(id, action) => self.network_action(id, action, request).await,
         };
