@@ -334,3 +334,13 @@ async fn image_list_filters_are_checked_before_the_store() {
         assert_eq!(json_body(response).await, json!({ "message": message }));
     }
 }
+
+#[tokio::test]
+async fn removing_a_blank_image_name_is_refused() {
+    let response = handle(&api(running()), Method::DELETE, "/v1.51/images/%20").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(response).await,
+        json!({"message": "image name cannot be blank"})
+    );
+}

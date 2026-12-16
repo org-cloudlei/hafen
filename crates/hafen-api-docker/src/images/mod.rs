@@ -426,6 +426,61 @@ impl<'a> Route<'a> {
     }
 }
 
+impl<'a> Route<'a> {
+    /// The image name in the path, if the endpoint has one.
+    #[must_use]
+    pub fn name(&self) -> Option<&'a str> {
+        match *self {
+            Self::Save(name) => name,
+            Self::Inspect(name) | Self::Remove(name) | Self::Tag(name) => Some(name),
+            Self::Auth | Self::Create | Self::Load | Self::List => None,
+        }
+    }
+
+    /// The same endpoint with `name` as its image name (if it has one).
+    #[must_use]
+    pub fn with_name<'b>(self, name: Option<&'b str>) -> Route<'b>
+    where
+        'a: 'b,
+    {
+        match (self, name) {
+            (Self::Save(_), name) => Route::Save(name),
+            (Self::Inspect(_), Some(name)) => Route::Inspect(name),
+            (Self::Remove(_), Some(name)) => Route::Remove(name),
+            (Self::Tag(_), Some(name)) => Route::Tag(name),
+            (route, _) => route,
+        }
+    }
+}
+
+/// An image name from the request path, percent-decoded as Moby's router decodes path variables
+/// (clients escape what is not allowed in a path, `docker rmi " "` sends `%20`). Invalid escapes
+/// are kept as they are.
+#[must_use]
+pub fn path_name(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('%') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        match (bytes[i], bytes.get(i + 1), bytes.get(i + 2)) {
+            (b'%', Some(&high), Some(&low)) if hex(high).is_some() && hex(low).is_some() => {
+                let value = hex(high).unwrap_or(0) << 4 | hex(low).unwrap_or(0);
+                out.push(u8::try_from(value).unwrap_or(b'?'));
+                i += 3;
+            }
+            (byte, _, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// `POST /images/{name}/tag?repo=…&tag=…`: the new name.
 pub fn tag_target(query: &[(String, String)]) -> Result<Reference, ImageError> {
     let get = |key: &str| {
@@ -435,6 +490,11 @@ pub fn tag_target(query: &[(String, String)]) -> Result<Reference, ImageError> {
             .map_or("", |(_, v)| v.as_str())
     };
     let repo = Reference::parse(get("repo"))?;
+    if repo.familiar_name() == "sha256" {
+        return Err(ImageError::InvalidArgument(
+            "refusing to create an ambiguous tag using digest algorithm as name".into(),
+        ));
+    }
     if repo.digest().is_some() {
         return Err(ImageError::InvalidArgument(
             "refusing to create a tag with a digest reference".into(),

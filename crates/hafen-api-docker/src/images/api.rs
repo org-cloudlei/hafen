@@ -71,6 +71,8 @@ pub(crate) async fn handle<I: ImageStore>(
     request: &ApiRequest,
     events: &EventBus,
 ) -> ApiResponse {
+    let name = route.name().map(super::path_name);
+    let route = route.with_name(name.as_deref());
     let query = Query::parse(request.query.as_deref());
     let version = crate::version::split_path(&request.path)
         .0
@@ -133,6 +135,9 @@ pub(crate) async fn handle<I: ImageStore>(
             .inspect(name)
             .await
             .map(|image| json_response(StatusCode::OK, &image)),
+        Route::Remove(name) if name.trim().is_empty() => Err(ImageError::InvalidArgument(
+            "image name cannot be blank".into(),
+        )),
         Route::Remove(name) => {
             let image = identify(store, name).await;
             store.remove(name, query.bool("force")).await.map(|items| {

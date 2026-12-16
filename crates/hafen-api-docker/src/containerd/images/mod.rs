@@ -234,6 +234,17 @@ fn select(entries: Vec<Entry>, options: &ListOptions, bounds: &Bounds) -> Vec<En
         .collect()
 }
 
+/// The named records of `entries` in repository `repository` (`docker.io/library/alpine`).
+fn same_repository<'a>(entries: &'a [Entry], repository: &str) -> Vec<&'a Entry> {
+    entries
+        .iter()
+        .filter(|entry| {
+            !entry.name().starts_with(DANGLING_PREFIX)
+                && Reference::parse(entry.name()).is_ok_and(|r| r.name() == repository)
+        })
+        .collect()
+}
+
 /// Docker's short id: 12 hex digits.
 fn short_id(id: &str) -> &str {
     let hex = id.strip_prefix("sha256:").unwrap_or(id);
@@ -650,10 +661,60 @@ impl ContainerdImages {
     }
 
     async fn remove_image(&self, name: &str, force: bool) -> Result<Vec<DeleteItem>, ImageError> {
+        if let Some(removed) = self.remove_by_digest(name, force).await? {
+            return Ok(removed);
+        }
         let (found, by_id) = self.find(name).await?;
         let id = found[0].resolved.id.clone();
         let all = self.same_id(&id).await?;
-        let short = short_id(&id);
+        self.remove_records(name, &id, found.iter().collect(), &all, by_id, force)
+            .await
+    }
+
+    /// `docker rmi repo@sha256:…` without a record of that name, as Moby's `getSameReferences`
+    /// resolves it: every record of the repository whose target is the digest. Removes only
+    /// those names if the image has others, the image otherwise. `None`: not such a reference.
+    async fn remove_by_digest(
+        &self,
+        name: &str,
+        force: bool,
+    ) -> Result<Option<Vec<DeleteItem>>, ImageError> {
+        let Ok(reference) = Reference::parse(name) else {
+            return Ok(None);
+        };
+        let Some(digest) = reference.digest() else {
+            return Ok(None);
+        };
+        if self
+            .get(&reference.to_string())
+            .await
+            .map_err(|s| image_error(&s))?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let all = self.same_id(digest).await?;
+        let same = same_repository(&all, &reference.name());
+        if same.is_empty() {
+            return Err(ImageError::no_such_image(name));
+        }
+        self.remove_records(name, digest, same, &all, false, force)
+            .await
+            .map(Some)
+    }
+
+    /// Removes `targets`, records of the image `id` whose records are `all`: the image with it
+    /// if they are all of them, only those names otherwise.
+    async fn remove_records(
+        &self,
+        name: &str,
+        id: &str,
+        found: Vec<&Entry>,
+        all: &[Entry],
+        by_id: bool,
+        force: bool,
+    ) -> Result<Vec<DeleteItem>, ImageError> {
+        let short = short_id(id);
         // By name: only that record. By id: all of them (with force if there are several).
         let targets: Vec<&Entry> = if by_id {
             if all.len() > 1 && !force {
@@ -663,12 +724,12 @@ impl ContainerdImages {
             }
             all.iter().collect()
         } else {
-            found.iter().collect()
+            found
         };
         let last = targets.len() == all.len();
         if last && !force {
             let users = self
-                .containers_using(&all)
+                .containers_using(all)
                 .await
                 .map_err(|s| image_error(&s))?;
             if let Some(container) = users.first() {
@@ -693,13 +754,18 @@ impl ContainerdImages {
                 .await
                 .map_err(|s| image_error(&s))?;
             let (tags, digests) = repo_names([(entry.name(), entry.target_digest())]);
-            items.extend(tags.into_iter().map(DeleteItem::Untagged));
+            if last || !tags.is_empty() {
+                items.extend(tags.into_iter().map(DeleteItem::Untagged));
+            } else if let Ok(reference) = Reference::parse(entry.name()) {
+                // A pinned name (`repo@sha256:…`) of an image that keeps others.
+                items.push(DeleteItem::Untagged(reference.familiar()));
+            }
             if last {
                 items.extend(digests.into_iter().map(DeleteItem::Untagged));
             }
         }
         if last {
-            items.push(DeleteItem::Deleted(id));
+            items.push(DeleteItem::Deleted(id.to_owned()));
         }
         Ok(items)
     }
@@ -916,6 +982,38 @@ mod tests {
         let named = list(&entries, "filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D");
         assert_eq!(named.len(), 2);
         assert_eq!(named[0].repo_tags, ["other:latest"]);
+    }
+
+    #[test]
+    fn a_digest_selects_the_repository_records_of_the_image() {
+        let entries = [
+            entry("docker.io/library/busybox:latest", D1, ""),
+            entry("docker.io/library/test-remove-by-digest:latest", D1, ""),
+            entry(
+                &format!("docker.io/library/test-remove-by-digest@{D1}"),
+                D1,
+                "",
+            ),
+            entry(&format!("{DANGLING_PREFIX}{D1}"), D1, ""),
+        ];
+        let names = |repository: &str| -> Vec<&str> {
+            same_repository(&entries, repository)
+                .into_iter()
+                .map(Entry::name)
+                .collect()
+        };
+        assert_eq!(
+            names("docker.io/library/test-remove-by-digest"),
+            [
+                "docker.io/library/test-remove-by-digest:latest".to_owned(),
+                format!("docker.io/library/test-remove-by-digest@{D1}")
+            ]
+        );
+        assert_eq!(
+            names("docker.io/library/busybox"),
+            ["docker.io/library/busybox:latest"]
+        );
+        assert!(names("docker.io/library/other").is_empty());
     }
 
     #[test]
