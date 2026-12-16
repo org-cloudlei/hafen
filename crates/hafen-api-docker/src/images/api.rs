@@ -4,6 +4,7 @@
 //! name the image by its ID (both actor and `name`).
 
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use hafen_core::events::{Event, EventBus, EventType};
 use hyper::body::Bytes;
@@ -11,8 +12,9 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Response, StatusCode};
 
 use super::{
-    DeleteItem, ImageError, ImageStore, ImportRequest, JsonMessage, LoginRequest, LoginResponse,
-    PullRequest, PullStream, REGISTRY_AUTH_HEADER, Route, SaveRequest, SaveStream, tag_target,
+    DeleteItem, ImageError, ImageStore, ImportRequest, InspectOptions, JsonMessage, ListOptions,
+    LoginRequest, LoginResponse, PullRequest, PullStream, REGISTRY_AUTH_HEADER, Route, SaveRequest,
+    SaveStream, tag_target,
 };
 use crate::query::Query;
 use crate::{ApiRequest, ApiResponse, body, error_response, json_response};
@@ -49,7 +51,7 @@ async fn identify<I: ImageStore>(
     store: &I,
     name: &str,
 ) -> Option<(String, BTreeMap<String, String>)> {
-    let image = store.inspect(name).await.ok()?;
+    let image = store.inspect(name, InspectOptions::default()).await.ok()?;
     let labels = image
         .config
         .get("Labels")
@@ -70,7 +72,12 @@ pub(crate) async fn handle<I: ImageStore>(
     request: &ApiRequest,
     events: &EventBus,
 ) -> ApiResponse {
+    let name = route.name().map(super::path_name);
+    let route = route.with_name(name.as_deref());
     let query = Query::parse(request.query.as_deref());
+    let version = crate::version::split_path(&request.path)
+        .0
+        .unwrap_or(crate::version::MAX_VERSION);
     let result = match route {
         Route::Auth => match LoginRequest::from_body(&request.body) {
             Ok(login) => store
@@ -79,24 +86,10 @@ pub(crate) async fn handle<I: ImageStore>(
                 .map(|()| json_response(StatusCode::OK, &LoginResponse::succeeded())),
             Err(error) => Err(error),
         },
-        Route::Save(name) => {
-            let version = crate::version::split_path(&request.path)
-                .0
-                .unwrap_or(crate::version::MAX_VERSION);
-            match SaveRequest::new(name, query.pairs(), version) {
-                Ok(save) => {
-                    let names = save.names.clone();
-                    match store.save(save).await {
-                        Ok(chunks) => {
-                            publish_saved(store, events, &names).await;
-                            Ok(tar_response(chunks))
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(error) => Err(error),
-            }
-        }
+        Route::Save(name) => match SaveRequest::new(name, query.pairs(), version) {
+            Ok(save) => save_archive(store, save, events).await,
+            Err(error) => Err(error),
+        },
         // Moby pulls when `fromImage` is set and imports otherwise.
         Route::Create if query.get("fromImage").is_none_or(str::is_empty) => {
             let upload = request.upload.as_ref().and_then(super::Upload::take);
@@ -132,14 +125,23 @@ pub(crate) async fn handle<I: ImageStore>(
                 "the request has no archive".into(),
             )),
         },
-        Route::List => store
-            .list()
-            .await
-            .map(|list| json_response(StatusCode::OK, &list)),
-        Route::Inspect(name) => store
-            .inspect(name)
-            .await
-            .map(|image| json_response(StatusCode::OK, &image)),
+        Route::List => match ListOptions::from_query(&query, version, SystemTime::now()) {
+            Ok(options) => store
+                .list(options.clone())
+                .await
+                .map(|list| json_response(StatusCode::OK, &options.shape(list))),
+            Err(error) => Err(error),
+        },
+        Route::Inspect(name) => match InspectOptions::from_query(&query, version) {
+            Ok(options) => store
+                .inspect(name, options)
+                .await
+                .map(|image| json_response(StatusCode::OK, &super::inspect::shape(image, version))),
+            Err(error) => Err(error),
+        },
+        Route::Remove(name) if name.trim().is_empty() => Err(ImageError::InvalidArgument(
+            "image name cannot be blank".into(),
+        )),
         Route::Remove(name) => {
             let image = identify(store, name).await;
             store.remove(name, query.bool("force")).await.map(|items| {
@@ -167,6 +169,17 @@ pub(crate) async fn handle<I: ImageStore>(
         },
     };
     result.unwrap_or_else(|error| image_error(&error))
+}
+
+async fn save_archive<I: ImageStore>(
+    store: &I,
+    save: SaveRequest,
+    events: &EventBus,
+) -> Result<ApiResponse, ImageError> {
+    let names = save.names.clone();
+    let chunks = store.save(save).await?;
+    publish_saved(store, events, &names).await;
+    Ok(tar_response(chunks))
 }
 
 /// A saved archive as a streamed `200` (`application/x-tar`). A failure while streaming aborts

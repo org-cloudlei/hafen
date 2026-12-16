@@ -6,7 +6,11 @@
 //! importer grants a window (`WindowUpdate`) and the client sends at most that many bytes as
 //! `Data` before it waits for the next grant; closing the stream ends the tar.
 
+mod partial;
+
+use crate::containerd::leased;
 use crate::images::{Archive, ImageError, JsonMessage, Platform, PullStream, Reference};
+use hafen_containerd::services::leases::v1::DeleteRequest as DeleteLease;
 use hafen_containerd::services::transfer::v1::{TransferOptions, TransferRequest};
 use hafen_containerd::types::transfer::{
     Data, ImageImportStream, ImageReference, ImageStore, Progress, UnpackConfiguration,
@@ -15,7 +19,7 @@ use hafen_containerd::types::transfer::{
 use hafen_containerd::{Stream, from_any, stream_id, to_any};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tonic::codegen::Bytes;
 
@@ -52,7 +56,11 @@ pub(super) fn start(images: ContainerdImages, archive: Archive) -> PullStream {
 /// The next chunk is taken before waiting for a window, so the end of the archive closes the
 /// stream without another grant: containerd grants only while its importer reads, and the importer
 /// stops at the tar's end-of-archive marker (#133).
-async fn send_archive(mut stream: Stream, mut archive: Archive) -> Result<(), String> {
+async fn send_archive(
+    mut stream: Stream,
+    mut archive: Archive,
+    mut capture: partial::Capture,
+) -> Result<(), String> {
     let mut window: usize = 0;
     let mut pending: Option<Bytes> = None;
     loop {
@@ -82,6 +90,7 @@ async fn send_archive(mut stream: Stream, mut archive: Archive) -> Result<(), St
         if !chunk.is_empty() {
             pending = Some(chunk);
         }
+        capture.observe(&piece);
         if stream
             .sender
             .send(to_any(&Data {
@@ -167,6 +176,45 @@ fn import_destination() -> ImageStore {
 }
 
 async fn run(images: &ContainerdImages, archive: Archive) -> Result<Vec<JsonMessage>, ImageError> {
+    // Keep ingested content alive between the two transfer calls for a partial OCI index.
+    let lease = super::import::create_lease(&images.containerd).await?;
+    let (sender, mut index) = oneshot::channel();
+    let mut result = transfer(images, archive, &lease, import_destination(), Some(sender)).await;
+    if matches!(result, Err(ImageError::NotFound(_)))
+        && let Ok(index) = index.try_recv()
+        && let Some(platforms) = partial::platforms(&images.containerd, &index).await
+        && let Some(tar) = partial::metadata(&index)
+    {
+        let destination = ImageStore {
+            platforms,
+            ..import_destination()
+        };
+        let (sender, replay) = mpsc::channel(1);
+        let _ = sender.try_send(Ok(Bytes::from(tar)));
+        drop(sender);
+        result = transfer(images, replay, &lease, destination, None).await;
+    }
+    if let Err(status) = images
+        .containerd
+        .leases()
+        .delete(DeleteLease {
+            id: lease.clone(),
+            sync: false,
+        })
+        .await
+    {
+        tracing::warn!(lease, %status, "could not delete the load's lease");
+    }
+    result
+}
+
+async fn transfer(
+    images: &ContainerdImages,
+    archive: Archive,
+    lease: &str,
+    destination: ImageStore,
+    index: Option<oneshot::Sender<Vec<u8>>>,
+) -> Result<Vec<JsonMessage>, ImageError> {
     let containerd = &images.containerd;
     let data_id = stream_id("import");
     let data = containerd
@@ -185,15 +233,15 @@ async fn run(images: &ContainerdImages, archive: Archive) -> Result<Vec<JsonMess
             media_type: String::new(),
             force_compress: false,
         })),
-        destination: Some(to_any(&import_destination())),
+        destination: Some(to_any(&destination)),
         options: Some(TransferOptions {
             progress_stream: progress_id,
         }),
     };
 
     let mut client = containerd.transfer();
-    let transfer = client.transfer(request);
-    let upload = tokio::spawn(send_archive(data, archive));
+    let transfer = client.transfer(leased(lease, request));
+    let upload = tokio::spawn(send_archive(data, archive, partial::Capture::new(index)));
     tokio::pin!(transfer);
     let mut saved: Saved = Vec::new();
     let mut record = |any: &hafen_containerd::Any| {

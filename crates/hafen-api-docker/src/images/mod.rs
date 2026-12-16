@@ -13,6 +13,8 @@ pub(crate) mod api;
 pub mod archive;
 pub mod auth;
 pub mod import;
+pub mod inspect;
+pub mod list;
 pub mod login;
 pub mod progress;
 pub mod reference;
@@ -28,6 +30,8 @@ use tokio::sync::mpsc;
 
 pub use self::auth::{AuthConfig, Credentials};
 pub use self::import::{ImportRequest, ImportSource};
+pub use self::inspect::InspectOptions;
+pub use self::list::ListOptions;
 pub use self::login::{LoginRequest, LoginResponse};
 pub use self::progress::{JsonMessage, PullProgress, TransferEvent};
 pub use self::reference::{Reference, ReferenceError};
@@ -201,11 +205,20 @@ pub trait ImageStore: Send + Sync + 'static {
     /// answers `404` for an unknown repository before streaming anything).
     fn pull(&self, request: PullRequest) -> PullStream;
 
-    /// All images, one entry per image id.
-    fn list(&self) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send;
+    /// The images the options' filters select, one entry per image id, newest first, with the
+    /// names of the matching records ([`list`]).
+    fn list(
+        &self,
+        options: ListOptions,
+    ) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send;
 
-    /// One image by name, id or id prefix.
-    fn inspect(&self, name: &str) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send;
+    /// One image by name, id or id prefix: for the guest's platform, or the one the options
+    /// request (the store answers [`ImageError::NotFound`] if the image does not provide it).
+    fn inspect(
+        &self,
+        name: &str,
+        options: InspectOptions,
+    ) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send;
 
     /// Removes a name, or an image by id (with all its names if `force`).
     fn remove(
@@ -272,11 +285,18 @@ impl ImageStore for NoImageStore {
         failed_stream()
     }
 
-    fn list(&self) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send {
+    fn list(
+        &self,
+        _options: ListOptions,
+    ) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send {
         std::future::ready(Ok(Vec::new()))
     }
 
-    fn inspect(&self, name: &str) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send {
+    fn inspect(
+        &self,
+        name: &str,
+        _options: InspectOptions,
+    ) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send {
         std::future::ready(Err(ImageError::no_such_image(name)))
     }
 
@@ -417,6 +437,61 @@ impl<'a> Route<'a> {
     }
 }
 
+impl<'a> Route<'a> {
+    /// The image name in the path, if the endpoint has one.
+    #[must_use]
+    pub fn name(&self) -> Option<&'a str> {
+        match *self {
+            Self::Save(name) => name,
+            Self::Inspect(name) | Self::Remove(name) | Self::Tag(name) => Some(name),
+            Self::Auth | Self::Create | Self::Load | Self::List => None,
+        }
+    }
+
+    /// The same endpoint with `name` as its image name (if it has one).
+    #[must_use]
+    pub fn with_name<'b>(self, name: Option<&'b str>) -> Route<'b>
+    where
+        'a: 'b,
+    {
+        match (self, name) {
+            (Self::Save(_), name) => Route::Save(name),
+            (Self::Inspect(_), Some(name)) => Route::Inspect(name),
+            (Self::Remove(_), Some(name)) => Route::Remove(name),
+            (Self::Tag(_), Some(name)) => Route::Tag(name),
+            (route, _) => route,
+        }
+    }
+}
+
+/// An image name from the request path, percent-decoded as Moby's router decodes path variables
+/// (clients escape what is not allowed in a path, `docker rmi " "` sends `%20`). Invalid escapes
+/// are kept as they are.
+#[must_use]
+pub fn path_name(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('%') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        match (bytes[i], bytes.get(i + 1), bytes.get(i + 2)) {
+            (b'%', Some(&high), Some(&low)) if hex(high).is_some() && hex(low).is_some() => {
+                let value = hex(high).unwrap_or(0) << 4 | hex(low).unwrap_or(0);
+                out.push(u8::try_from(value).unwrap_or(b'?'));
+                i += 3;
+            }
+            (byte, _, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// `POST /images/{name}/tag?repo=…&tag=…`: the new name.
 pub fn tag_target(query: &[(String, String)]) -> Result<Reference, ImageError> {
     let get = |key: &str| {
@@ -426,6 +501,11 @@ pub fn tag_target(query: &[(String, String)]) -> Result<Reference, ImageError> {
             .map_or("", |(_, v)| v.as_str())
     };
     let repo = Reference::parse(get("repo"))?;
+    if repo.familiar_name() == "sha256" {
+        return Err(ImageError::InvalidArgument(
+            "refusing to create an ambiguous tag using digest algorithm as name".into(),
+        ));
+    }
     if repo.digest().is_some() {
         return Err(ImageError::InvalidArgument(
             "refusing to create a tag with a digest reference".into(),

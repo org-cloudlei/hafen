@@ -103,7 +103,7 @@ async fn run(
     result
 }
 
-async fn create_lease(containerd: &Containerd) -> Result<String, ImageError> {
+pub(super) async fn create_lease(containerd: &Containerd) -> Result<String, ImageError> {
     let expires = crate::time::rfc3339_nanos(SystemTime::now() + LEASE_LIFETIME);
     containerd
         .leases()

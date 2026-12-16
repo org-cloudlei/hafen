@@ -382,15 +382,19 @@ fn parse_manifest(media_type: &str, blob: &[u8]) -> Result<Manifest, String> {
     }
 }
 
-/// The entry for `linux/arm64` (variant `v8` or none) of an index.
+/// The entry for `linux/arm64` of an index, with the platform normalized as containerd does
+/// (`aarch64`, variant `v8` or none).
 fn select_platform(entries: &[IndexEntry]) -> Option<(String, String)> {
+    let guest = crate::images::Platform::guest();
     entries
         .iter()
         .find(|entry| {
             entry.platform.as_ref().is_some_and(|p| {
-                p.os == OS
-                    && p.architecture == ARCHITECTURE
-                    && matches!(p.variant.as_str(), "" | "v8")
+                guest.matches(&crate::images::Platform {
+                    os: p.os.clone(),
+                    architecture: p.architecture.clone(),
+                    variant: p.variant.clone(),
+                })
             })
         })
         .map(|entry| (entry.media_type.clone(), entry.digest.clone()))
@@ -531,6 +535,22 @@ mod tests {
         };
         assert_eq!(image.platform(), OciPlatform::new("linux", "arm", "v7"));
         assert_eq!(image.to_image().expect("image").platform, image.platform());
+    }
+
+    #[test]
+    fn picks_aarch64_as_arm64() {
+        // Moby's test images name the platform as `docker info` reports the architecture.
+        let index = br#"{"manifests": [
+            {"digest": "sha256:win", "platform": {"architecture": "amd64", "os": "windows"}},
+            {"digest": "sha256:native", "platform": {"architecture": "aarch64", "os": "linux"}}
+        ]}"#;
+        let Ok(Manifest::Index(entries)) = parse_manifest("", index) else {
+            panic!("an index");
+        };
+        assert_eq!(
+            select_platform(&entries).map(|(_, digest)| digest),
+            Some("sha256:native".to_owned())
+        );
     }
 
     #[test]
