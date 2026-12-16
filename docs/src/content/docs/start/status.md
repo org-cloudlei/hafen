@@ -21,9 +21,11 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
   against `hafend`, and so do the image commands: `docker login`, `docker pull` (Docker Hub and
   private registries, including `docker pull --all-tags`), `docker save`, `docker load`,
   `docker import` (a root file system tarball from a file, stdin or a URL in plain, gzip, zstd,
-  xz or bzip2 format, with `--change` and `--message`), `docker images` (with Docker's sizes),
-  `docker image inspect`, `docker tag`
-  and `docker rmi`. The container commands work as well:
+  xz or bzip2 format, with `--change` and `--message`), `docker images` (with Docker's sizes,
+  `REPOSITORY[:TAG]` patterns and the `reference`, `dangling`, `label`, `before`, `since` and
+  `until` filters), `docker image inspect` (also `--platform`), `docker tag` and `docker rmi`
+  (also by `REPOSITORY@DIGEST`). An `until` time without a time zone is read as UTC, not as the
+  Mac's local time. The container commands work as well:
   `docker run` (also `-it` with a terminal and `-d`, and `--restart` with every restart policy),
   `docker start -a`, `docker stop`, `docker kill`, `docker restart`, `docker wait`,
   `docker inspect`, `docker ps`, `docker rm`, `docker rename`, `docker update --restart`,
