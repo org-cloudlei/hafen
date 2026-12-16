@@ -212,6 +212,8 @@ mod load {
     use std::time::Duration;
 
     use hafen_api_docker::containerd::images::ContainerdImages;
+    use hafen_containerd::services::leases::v1 as leases;
+    use hafen_containerd::services::leases::v1::leases_server::{Leases, LeasesServer};
     use hafen_containerd::services::streaming::v1::StreamInit;
     use hafen_containerd::services::streaming::v1::streaming_server::{Streaming, StreamingServer};
     use hafen_containerd::services::transfer::v1::TransferRequest;
@@ -315,11 +317,66 @@ mod load {
     }
 
     #[tonic::async_trait]
+    impl Leases for Fake {
+        async fn create(
+            &self,
+            _: Request<leases::CreateRequest>,
+        ) -> Result<Response<leases::CreateResponse>, Status> {
+            Ok(Response::new(leases::CreateResponse {
+                lease: Some(leases::Lease {
+                    id: "load-lease".to_owned(),
+                    ..leases::Lease::default()
+                }),
+            }))
+        }
+
+        async fn delete(
+            &self,
+            request: Request<leases::DeleteRequest>,
+        ) -> Result<Response<()>, Status> {
+            assert_eq!(request.into_inner().id, "load-lease");
+            Ok(Response::new(()))
+        }
+
+        async fn list(
+            &self,
+            _: Request<leases::ListRequest>,
+        ) -> Result<Response<leases::ListResponse>, Status> {
+            Err(Status::unimplemented("list"))
+        }
+        async fn add_resource(
+            &self,
+            _: Request<leases::AddResourceRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("add_resource"))
+        }
+        async fn delete_resource(
+            &self,
+            _: Request<leases::DeleteResourceRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("delete_resource"))
+        }
+        async fn list_resources(
+            &self,
+            _: Request<leases::ListResourcesRequest>,
+        ) -> Result<Response<leases::ListResourcesResponse>, Status> {
+            Err(Status::unimplemented("list_resources"))
+        }
+    }
+
+    #[tonic::async_trait]
     impl Transfer for Fake {
         async fn transfer(
             &self,
             request: Request<TransferRequest>,
         ) -> Result<Response<()>, Status> {
+            assert_eq!(
+                request
+                    .metadata()
+                    .get("containerd-lease")
+                    .expect("load lease"),
+                "load-lease"
+            );
             let request = request.into_inner();
             let source = request
                 .source
@@ -394,6 +451,7 @@ mod load {
         let listener = UnixListener::bind(&containerd_socket).expect("bind containerd");
         tokio::spawn(
             tonic::transport::Server::builder()
+                .add_service(LeasesServer::new(fake.clone()))
                 .add_service(StreamingServer::new(fake.clone()))
                 .add_service(TransferServer::new(fake))
                 .serve_with_incoming(UnixListenerStream::new(listener)),

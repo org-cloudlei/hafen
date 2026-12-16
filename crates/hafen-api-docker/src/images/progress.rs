@@ -38,6 +38,10 @@ pub struct JsonMessage {
     pub error_detail: Option<ErrorDetail>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// The image ID (target digest) a `Loaded image` message is about, for its `load` event;
+    /// never sent.
+    #[serde(skip)]
+    pub image_id: String,
 }
 
 /// Bytes done of a layer; empty (`{}`) for steps without a size.
