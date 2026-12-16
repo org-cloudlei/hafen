@@ -398,3 +398,31 @@ async fn a_cancelled_forced_removal_completes() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// `docker ps -s` and `docker inspect -s` report the runtime's sizes (Moby's
+/// `TestPsListContainersSize`); without `size` they are absent.
+#[tokio::test]
+async fn sizes_come_from_the_runtime() {
+    use super::fake::{FAKE_IMAGE_SIZE, FAKE_RW_SIZE};
+    let h = harness();
+    let id = h.run("web", &["sleep", "60"]).await;
+    let (_, list) = h
+        .call(ApiRequest::new(Method::GET, "/containers/json?size=1"))
+        .await;
+    assert_eq!(list[0]["SizeRw"], FAKE_RW_SIZE);
+    assert_eq!(list[0]["SizeRootFs"], FAKE_RW_SIZE + FAKE_IMAGE_SIZE);
+    let (_, list) = h
+        .call(ApiRequest::new(Method::GET, "/containers/json"))
+        .await;
+    assert!(list[0].get("SizeRw").is_none(), "{list}");
+
+    let (_, inspect) = h
+        .call(ApiRequest::new(
+            Method::GET,
+            &format!("/containers/{id}/json?size=1"),
+        ))
+        .await;
+    assert_eq!(inspect["SizeRw"], FAKE_RW_SIZE);
+    assert_eq!(inspect["SizeRootFs"], FAKE_RW_SIZE + FAKE_IMAGE_SIZE);
+    assert!(h.inspect(&id).await.get("SizeRw").is_none());
+}

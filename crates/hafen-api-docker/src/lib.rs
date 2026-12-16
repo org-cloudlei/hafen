@@ -432,10 +432,12 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             Endpoint::ContainerList => self
                 .containers
                 .list(&query, requested.unwrap_or(MAX_VERSION))
+                .await
                 .map(|list| json_response(StatusCode::OK, &list)),
             Endpoint::ContainerInspect(id) => self
                 .containers
                 .inspect(id, query.bool("size"))
+                .await
                 .map(|body| json_response(StatusCode::OK, &body)),
             Endpoint::Container(id) => {
                 let containers = Arc::clone(&self.containers);

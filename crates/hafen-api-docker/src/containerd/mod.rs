@@ -20,6 +20,7 @@
 pub mod image;
 pub mod images;
 pub mod reference;
+mod size;
 pub mod stdio;
 mod volumes;
 
@@ -51,8 +52,8 @@ use tonic::{Code, Request, Status};
 use self::image::SNAPSHOTTER;
 use crate::containers::platform::Platform;
 use crate::containers::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, RuntimeContainer, RuntimeError,
-    Started, Stdio, TaskState,
+    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, LayerSize, RuntimeContainer,
+    RuntimeError, Started, Stdio, TaskState,
 };
 use crate::containers::spec;
 use crate::containers::user::ProcessUser;
@@ -758,6 +759,12 @@ impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
 
     async fn create(&self, request: CreateRequest) -> Result<(), RuntimeError> {
         self.create_container(request).await
+    }
+
+    async fn layer_size(&self, id: &str) -> Result<Option<LayerSize>, RuntimeError> {
+        size::layer_size(&self.containerd, id)
+            .await
+            .map_err(|status| failed(&status))
     }
 
     async fn read_files(

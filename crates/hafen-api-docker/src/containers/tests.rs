@@ -981,8 +981,8 @@ async fn list_entries_have_the_moby_shape() {
             "HostConfig": {"NetworkMode": "bridge"},
             "NetworkSettings": {"Networks": {}},
             "Mounts": [],
-            "SizeRw": 0,
-            "SizeRootFs": 0,
+            "SizeRw": super::fake::FAKE_RW_SIZE,
+            "SizeRootFs": super::fake::FAKE_RW_SIZE + super::fake::FAKE_IMAGE_SIZE,
         })
     );
     h.post("/containers/web/stop").await;

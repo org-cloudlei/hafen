@@ -6,6 +6,7 @@
 //! | Operation | containerd |
 //! |---|---|
 //! | [`image`](ContainerRuntime::image) | `images.Get` + the image config from the content store |
+//! | [`layer_size`](ContainerRuntime::layer_size) | `snapshots.Usage` of the container's snapshot and its parents |
 //! | [`create`](ContainerRuntime::create) | `snapshots.Prepare` (from the image's chain ID) + `containers.Create` |
 //! | [`read_files`](ContainerRuntime::read_files) | `snapshots.Mounts` + the guest reads the files (`ReadRootfsFiles`) |
 //! | [`start`](ContainerRuntime::start) | the user into the spec (`containers.Update`), stdio FIFOs in the guest, `tasks.Create` (rootfs mounts of the snapshot) + `tasks.Start` |
@@ -59,6 +60,16 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<Image>, RuntimeError>> + Send {
         let _ = platform;
         self.image(reference)
+    }
+
+    /// The disk usage of the container's writable layer and of its whole root file system
+    /// (Moby's `GetContainerLayerSize`). `None` if the runtime cannot tell; the default.
+    fn layer_size(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<LayerSize>, RuntimeError>> + Send {
+        let _ = id;
+        std::future::ready(Ok(None))
     }
 
     /// Creates the container: its root file system from the image and its OCI spec. Starts
@@ -177,6 +188,15 @@ pub struct Image {
     pub config: ImageConfig,
     /// The platform of the image config (`os`, `architecture`, `variant`).
     pub platform: Platform,
+}
+
+/// The disk usage of a container's root file system, in bytes (`SizeRw`, `SizeRootFs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayerSize {
+    /// The writable layer: what the container changed.
+    pub rw: i64,
+    /// The writable layer and the image's unpacked layers below it.
+    pub root_fs: i64,
 }
 
 /// The runtime defaults an image sets (`config` in the OCI image config, plus Docker's

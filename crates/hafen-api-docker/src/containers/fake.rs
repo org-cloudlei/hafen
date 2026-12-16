@@ -38,14 +38,18 @@ use tokio::sync::{mpsc, watch};
 
 use super::platform::Platform;
 use super::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, ImageConfig, Output, OutputStream,
-    ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
+    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, ImageConfig, LayerSize, Output,
+    OutputStream, ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
 };
 use super::signal::SIGKILL;
 use super::user::ProcessUser;
 use crate::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
 
 /// Image ID of every image the fake knows.
+/// What [`FakeRuntime`] reports as a container's writable layer and its image's size.
+pub(crate) const FAKE_RW_SIZE: i64 = 4096;
+pub(crate) const FAKE_IMAGE_SIZE: i64 = 4_404_019;
+
 pub(crate) const IMAGE_ID: &str =
     "sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
 
@@ -636,6 +640,18 @@ impl ContainerRuntime for FakeRuntime {
         request: CreateRequest,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(self.create_now(request))
+    }
+
+    /// A created container's sizes: [`FAKE_RW_SIZE`] over [`FAKE_IMAGE_SIZE`].
+    fn layer_size(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<LayerSize>, RuntimeError>> + Send {
+        let known = self.inner().created.contains_key(id);
+        std::future::ready(Ok(known.then_some(LayerSize {
+            rw: FAKE_RW_SIZE,
+            root_fs: FAKE_RW_SIZE + FAKE_IMAGE_SIZE,
+        })))
     }
 
     fn read_files(

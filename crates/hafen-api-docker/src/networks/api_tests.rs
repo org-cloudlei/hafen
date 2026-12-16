@@ -782,3 +782,74 @@ async fn rename_updates_dns_names() {
         ["database", "www", short]
     );
 }
+
+/// The names `GET /containers/json` lists with `filters` (JSON), sorted.
+async fn names(h: &Harness, filters: &str) -> Vec<String> {
+    let (status, list) = h.get(&format!("/containers/json?filters={filters}")).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let mut names: Vec<String> = list
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|c| c["Names"][0].as_str().expect("name").to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `docker ps --filter network=…`, `publish=…` and `expose=…`, as Moby's
+/// `TestPsListContainersFilterNetwork` and `TestPsListContainersFilterPorts` use them.
+#[tokio::test]
+async fn the_container_list_filters_by_network_and_ports() {
+    let h = harness();
+    h.run(
+        "random",
+        sleep(json!({"ExposedPorts": {"80/tcp": {}},
+                     "HostConfig": {"PortBindings": {"80/tcp": [{"HostPort": ""}]}}})),
+    )
+    .await;
+    h.run("exposed", sleep(json!({"ExposedPorts": {"8080/tcp": {}}})))
+        .await;
+    h.run(
+        "fixed",
+        sleep(json!({"ExposedPorts": {"90/tcp": {}},
+                     "HostConfig": {"PortBindings": {"90/tcp": [{"HostPort": "1090"}]}}})),
+    )
+    .await;
+    h.run(
+        "isolated",
+        sleep(json!({"HostConfig": {"NetworkMode": "none"}})),
+    )
+    .await;
+    assert!(names(&h, r#"{"publish":["80-8080/udp"]}"#).await.is_empty());
+    assert!(names(&h, r#"{"expose":["8081"]}"#).await.is_empty());
+    assert!(names(&h, r#"{"publish":["80-81"]}"#).await.is_empty());
+    assert_eq!(names(&h, r#"{"expose":["80/tcp"]}"#).await, ["/random"]);
+    assert_eq!(names(&h, r#"{"publish":["1090"]}"#).await, ["/fixed"]);
+    assert_eq!(names(&h, r#"{"expose":["8080/tcp"]}"#).await, ["/exposed"]);
+
+    assert!(
+        names(&h, r#"{"network":["doesnotexist"]}"#)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        names(&h, r#"{"network":["bridge"]}"#).await,
+        ["/exposed", "/fixed", "/random"]
+    );
+    assert_eq!(names(&h, r#"{"network":["none"]}"#).await, ["/isolated"]);
+    assert_eq!(names(&h, r#"{"network":["bridge","none"]}"#).await.len(), 4);
+    let (_, bridge) = h.get("/networks/bridge").await;
+    let id = bridge["Id"].as_str().expect("network ID").to_owned();
+    let by_prefix = format!(r#"{{"network":["{}"]}}"#, &id[..4]);
+    assert_eq!(names(&h, &by_prefix).await.len(), 3);
+
+    let (status, body) = h
+        .get(r#"/containers/json?filters={"publish":["1:80"]}"#)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["message"],
+        "filter for 'publish' should not contain ':': 1:80"
+    );
+}

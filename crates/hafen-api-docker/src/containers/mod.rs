@@ -1924,8 +1924,30 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         })
     }
 
-    /// `GET /containers/{id}/json`.
-    pub fn inspect(&self, reference: &str, size: bool) -> Result<Value, Error> {
+    /// `GET /containers/{id}/json`; `size` adds `SizeRw` and `SizeRootFs` from the runtime.
+    pub async fn inspect(&self, reference: &str, size: bool) -> Result<Value, Error> {
+        let mut body = self.inspect_now(reference, size)?;
+        if size && let Some(id) = body["Id"].as_str().map(str::to_owned) {
+            self.add_layer_size(&id, &mut body).await;
+        }
+        Ok(body)
+    }
+
+    /// Writes the container's sizes into its inspect or list entry; zero if the runtime cannot
+    /// tell (a container it lost), as an entry must not fail the whole list.
+    async fn add_layer_size(&self, id: &str, body: &mut Value) {
+        let size = match self.runtime.layer_size(id).await {
+            Ok(size) => size.unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(container = %id, %error, "cannot measure the container's size");
+                runtime::LayerSize::default()
+            }
+        };
+        body["SizeRw"] = size.rw.into();
+        body["SizeRootFs"] = size.root_fs.into();
+    }
+
+    fn inspect_now(&self, reference: &str, size: bool) -> Result<Value, Error> {
         let container = self.get(reference)?;
         let mut exec_ids: Vec<String> = self
             .execs()
@@ -1948,7 +1970,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     }
 
     /// `GET /containers/json`, shaped for the request's API `version`.
-    pub fn list(&self, query: &Query, version: ApiVersion) -> Result<Vec<Value>, Error> {
+    pub async fn list(&self, query: &Query, version: ApiVersion) -> Result<Vec<Value>, Error> {
         let filters = query.filters().map_err(Error::InvalidParameter)?;
         let limit = query
             .int("limit")
@@ -1965,7 +1987,16 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         };
         options.before = self.filter_container(&options.filters, "before")?;
         options.since = self.filter_container(&options.filters, "since")?;
-        views::list(&self.snapshot(), options, SystemTime::now())
+        let size = options.size;
+        let mut list = views::list(&self.snapshot(), options, SystemTime::now())?;
+        if size {
+            for entry in &mut list {
+                if let Some(id) = entry["Id"].as_str().map(str::to_owned) {
+                    self.add_layer_size(&id, entry).await;
+                }
+            }
+        }
+        Ok(list)
     }
 
     /// The container list of Hafen's own API: what `GET /containers/json` (with `all`, without
