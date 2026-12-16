@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use super::*;
@@ -25,7 +26,7 @@ fn filters(json: &str) -> String {
         if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
             out.push(char::from(byte));
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out
@@ -383,6 +384,7 @@ fn summary() -> ImageSummary {
                 content: 1,
             },
             kind: "image".into(),
+            attestation_data: None,
             image_data: Some(ManifestImageData {
                 platform,
                 containers: Vec::new(),

@@ -9,8 +9,8 @@
 
 use hafen_api_docker::ImageStore;
 use hafen_api_docker::images::{
-    Archive, DeleteItem, ImageError, ImageInspect, ImageSummary, ImportRequest, ListOptions,
-    LoginRequest, PullRequest, PullStream, Reference, SaveRequest, SaveStream,
+    Archive, DeleteItem, ImageError, ImageInspect, ImageSummary, ImportRequest, InspectOptions,
+    ListOptions, LoginRequest, PullRequest, PullStream, Reference, SaveRequest, SaveStream,
 };
 use tokio::sync::mpsc;
 
@@ -82,8 +82,12 @@ impl<I: ImageStore + Clone, U: Uplink> ImageStore for RegistryGate<I, U> {
         self.images.list(options).await
     }
 
-    async fn inspect(&self, name: &str) -> Result<ImageInspect, ImageError> {
-        self.images.inspect(name).await
+    async fn inspect(
+        &self,
+        name: &str,
+        options: InspectOptions,
+    ) -> Result<ImageInspect, ImageError> {
+        self.images.inspect(name, options).await
     }
 
     async fn remove(&self, name: &str, force: bool) -> Result<Vec<DeleteItem>, ImageError> {
@@ -158,7 +162,7 @@ mod tests {
             self.log("list");
             Ok(Vec::new())
         }
-        async fn inspect(&self, _: &str) -> Result<ImageInspect, ImageError> {
+        async fn inspect(&self, _: &str, _: InspectOptions) -> Result<ImageInspect, ImageError> {
             Err(ImageError::NotFound(String::new()))
         }
         async fn remove(&self, _: &str, _: bool) -> Result<Vec<DeleteItem>, ImageError> {

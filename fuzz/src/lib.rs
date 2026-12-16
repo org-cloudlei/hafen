@@ -18,8 +18,8 @@ use hafen_api_docker::containers::runtime::{
 use hafen_api_docker::containers::user::ProcessUser;
 use hafen_api_docker::images::{
     Archive, Credentials, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary,
-    JsonMessage, ListOptions, LoginRequest, PullProgress, PullRequest, PullStream, Reference,
-    SaveRequest, SaveStream, TransferEvent,
+    InspectOptions, JsonMessage, ListOptions, LoginRequest, PullProgress, PullRequest, PullStream,
+    Reference, SaveRequest, SaveStream, TransferEvent,
 };
 use hafen_api_docker::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
 use hafen_api_docker::{ApiRequest, Engine, SystemState, Upload};
@@ -575,7 +575,11 @@ impl ImageStore for FuzzImages {
         std::future::ready(Ok(Vec::new()))
     }
 
-    fn inspect(&self, name: &str) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send {
+    fn inspect(
+        &self,
+        name: &str,
+        _options: InspectOptions,
+    ) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send {
         std::future::ready(Err(ImageError::no_such_image(name)))
     }
 

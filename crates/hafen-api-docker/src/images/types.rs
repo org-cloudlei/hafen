@@ -68,6 +68,16 @@ pub struct ManifestSummary {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_data: Option<ManifestImageData>,
+    /// For an attestation: the manifest it is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attestation_data: Option<AttestationProperties>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AttestationProperties {
+    /// The digest of the manifest the attestation is about.
+    #[serde(rename = "For")]
+    pub for_: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -101,6 +111,13 @@ pub struct ImageInspect {
     pub id: String,
     pub repo_tags: Vec<String>,
     pub repo_digests: Vec<String>,
+    /// What the image's name points at (its index or manifest), or the manifest of a requested
+    /// platform; API 1.48.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub descriptor: Option<OciDescriptor>,
+    /// The manifests of the image, with `manifests=1` (API 1.48).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifests: Option<Vec<ManifestSummary>>,
     pub parent: String,
     pub comment: String,
     /// RFC 3339, as in the image configuration (empty if it has none).

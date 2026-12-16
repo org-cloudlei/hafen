@@ -26,6 +26,7 @@ mod all_tags;
 mod import;
 mod load;
 mod login;
+mod manifests;
 mod oci;
 #[cfg(fuzzing)]
 pub(crate) use self::oci::fuzz as fuzz_oci;
@@ -39,9 +40,9 @@ use crate::images::list::{Bounds, Candidate, UnixNanos};
 use crate::images::types::{GraphDriver, ImageMetadata, RootFs};
 use crate::images::{
     Archive, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary, ImportRequest,
-    ListOptions, LoginRequest, ManifestImageData, ManifestSize, ManifestSummary, OciDescriptor,
-    OciPlatform, Platform, PullRequest, PullStream, Reference, SaveRequest, SaveStream,
-    UnpackedSize,
+    InspectOptions, ListOptions, LoginRequest, ManifestImageData, ManifestSize, ManifestSummary,
+    OciDescriptor, OciPlatform, Platform, PullRequest, PullStream, Reference, SaveRequest,
+    SaveStream, UnpackedSize,
 };
 use crate::registry::Dialer;
 use hafen_containerd::Containerd;
@@ -201,6 +202,7 @@ fn manifest_summary(resolved: &Resolved) -> ManifestSummary {
             content: resolved.size,
         },
         kind: "image".to_owned(),
+        attestation_data: None,
         image_data: Some(ManifestImageData {
             platform,
             containers: Vec::new(),
@@ -243,6 +245,49 @@ fn same_repository<'a>(entries: &'a [Entry], repository: &str) -> Vec<&'a Entry>
                 && Reference::parse(entry.name()).is_ok_and(|r| r.name() == repository)
         })
         .collect()
+}
+
+/// The descriptor of a record's target, in the API's shape.
+fn target_descriptor(target: &hafen_containerd::types::Descriptor) -> OciDescriptor {
+    OciDescriptor {
+        media_type: target.media_type.clone(),
+        digest: target.digest.clone(),
+        size: target.size,
+        platform: None,
+    }
+}
+
+/// The fields of an inspect response that come from the image configuration.
+fn apply_config(inspect: &mut ImageInspect, config: &ImageConfig) {
+    config.comment().clone_into(&mut inspect.comment);
+    inspect.created.clone_from(&config.created);
+    inspect.docker_version.clone_from(&config.docker_version);
+    inspect.author.clone_from(&config.author);
+    inspect.config = config
+        .config
+        .clone()
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    inspect.architecture.clone_from(&config.architecture);
+    inspect.variant.clone_from(&config.variant);
+    inspect.os.clone_from(&config.os);
+    inspect.os_version.clone_from(&config.os_version);
+    inspect.root_fs = RootFs {
+        kind: if config.rootfs.kind.is_empty() {
+            "layers".to_owned()
+        } else {
+            config.rootfs.kind.clone()
+        },
+        layers: config.rootfs.diff_ids.clone(),
+    };
+}
+
+/// The unpacked size of a reached manifest: the guest's is unpacked, others are not.
+fn unpacked_of(resolved: &Resolved, reached: &manifests::Reached) -> i64 {
+    if reached.digest == resolved.manifest.digest {
+        resolved.unpacked
+    } else {
+        0
+    }
 }
 
 /// Docker's short id: 12 hex digits.
@@ -578,16 +623,7 @@ impl ContainerdImages {
                     shared_size: -1,
                     labels: resolved.config.labels(),
                     containers: -1,
-                    descriptor: entries[0]
-                        .image
-                        .target
-                        .as_ref()
-                        .map(|target| OciDescriptor {
-                            media_type: target.media_type.clone(),
-                            digest: target.digest.clone(),
-                            size: target.size,
-                            platform: None,
-                        }),
+                    descriptor: entries[0].image.target.as_ref().map(target_descriptor),
                     manifests: Some(vec![manifest_summary(resolved)]),
                 }
             })
@@ -599,43 +635,85 @@ impl ContainerdImages {
 
     fn inspect_entries(entries: &[Entry]) -> ImageInspect {
         let resolved = &entries[0].resolved;
-        let config = &resolved.config;
         let (repo_tags, repo_digests) =
             repo_names(entries.iter().map(|e| (e.name(), e.target_digest())));
-        ImageInspect {
+        let mut inspect = ImageInspect {
             id: resolved.id.clone(),
             repo_tags,
             repo_digests,
+            descriptor: entries[0].image.target.as_ref().map(target_descriptor),
+            manifests: None,
             parent: String::new(),
-            comment: config.comment().to_owned(),
-            created: config.created.clone(),
-            docker_version: config.docker_version.clone(),
-            author: config.author.clone(),
-            config: config
-                .config
-                .clone()
-                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
-            architecture: config.architecture.clone(),
-            variant: config.variant.clone(),
-            os: config.os.clone(),
-            os_version: config.os_version.clone(),
+            comment: String::new(),
+            created: String::new(),
+            docker_version: String::new(),
+            author: String::new(),
+            config: serde_json::Value::Object(serde_json::Map::new()),
+            architecture: String::new(),
+            variant: String::new(),
+            os: String::new(),
+            os_version: String::new(),
             size: resolved.size + resolved.index_size,
             graph_driver: GraphDriver {
                 name: SNAPSHOTTER.to_owned(),
                 data: BTreeMap::new(),
             },
             root_fs: RootFs {
-                kind: if config.rootfs.kind.is_empty() {
-                    "layers".to_owned()
-                } else {
-                    config.rootfs.kind.clone()
-                },
-                layers: config.rootfs.diff_ids.clone(),
+                kind: String::new(),
+                layers: Vec::new(),
             },
             metadata: ImageMetadata {
                 last_tag_time: String::new(),
             },
+        };
+        apply_config(&mut inspect, &resolved.config);
+        inspect
+    }
+
+    /// `docker image inspect` with its options: the guest's platform, or the requested one's
+    /// manifest (its ID, descriptor, configuration and size, as Moby's inspect reports it), and
+    /// every manifest with `manifests`.
+    async fn inspect_image(
+        &self,
+        name: &str,
+        options: &InspectOptions,
+    ) -> Result<ImageInspect, ImageError> {
+        let found = self.source(name).await?;
+        let all = self.same_id(&found[0].resolved.id).await?;
+        let mut inspect = Self::inspect_entries(if all.is_empty() { &found } else { &all });
+        if !options.manifests && options.platform.is_none() {
+            return Ok(inspect);
         }
+        let record = &found[0];
+        let target = record
+            .image
+            .target
+            .as_ref()
+            .ok_or_else(|| ImageError::Internal(format!("image {name} has no target")))?;
+        let reached = manifests::walk(&self.containerd, target).await?;
+        if let Some(platform) = &options.platform {
+            let chosen = manifests::choose(&reached, platform).ok_or_else(|| {
+                ImageError::NotFound(format!(
+                    "image with reference {name} was found but does not provide the specified platform ({})",
+                    platform.format()
+                ))
+            })?;
+            inspect.id.clone_from(&chosen.digest);
+            inspect.descriptor = Some(chosen.descriptor());
+            inspect.size = chosen.content_size;
+            if let Some(config) = &chosen.config {
+                apply_config(&mut inspect, config);
+            }
+        }
+        if options.manifests {
+            inspect.manifests = Some(
+                reached
+                    .iter()
+                    .map(|r| manifests::summary(r, unpacked_of(&record.resolved, r)))
+                    .collect(),
+            );
+        }
+        Ok(inspect)
     }
 
     /// When the images `names` refer to were created (`before`, `since`): an unknown name fails
@@ -834,17 +912,33 @@ impl ImageStore for ContainerdImages {
             since: self.created_of(&options.since).await?,
         };
         let selected = select(entries, &options, &bounds);
-        Ok(Self::summaries(&selected))
+        let mut summaries = Self::summaries(&selected);
+        if options.manifests {
+            for summary in &mut summaries {
+                let Some(entry) = selected.iter().find(|e| e.resolved.id == summary.id) else {
+                    continue;
+                };
+                let Some(target) = entry.image.target.as_ref() else {
+                    continue;
+                };
+                let reached = manifests::walk(&self.containerd, target).await?;
+                summary.manifests = Some(
+                    reached
+                        .iter()
+                        .map(|r| manifests::summary(r, unpacked_of(&entry.resolved, r)))
+                        .collect(),
+                );
+            }
+        }
+        Ok(summaries)
     }
 
-    async fn inspect(&self, name: &str) -> Result<ImageInspect, ImageError> {
-        let found = self.source(name).await?;
-        let all = self.same_id(&found[0].resolved.id).await?;
-        Ok(Self::inspect_entries(if all.is_empty() {
-            &found
-        } else {
-            &all
-        }))
+    async fn inspect(
+        &self,
+        name: &str,
+        options: InspectOptions,
+    ) -> Result<ImageInspect, ImageError> {
+        self.inspect_image(name, &options).await
     }
 
     async fn remove(&self, name: &str, force: bool) -> Result<Vec<DeleteItem>, ImageError> {
@@ -972,7 +1066,7 @@ mod tests {
             &entries,
             "filters=%7B%22reference%22%3A%5B%22repo%3Av3%22%5D%7D",
         );
-        assert!(none.is_empty());
+        assert_eq!(none.len(), 0);
 
         // The dangling record lists the image without names.
         let dangling = list(&entries, "filters=%7B%22dangling%22%3A%5B%22true%22%5D%7D");
@@ -1013,7 +1107,7 @@ mod tests {
             names("docker.io/library/busybox"),
             ["docker.io/library/busybox:latest"]
         );
-        assert!(names("docker.io/library/other").is_empty());
+        assert_eq!(names("docker.io/library/other"), [] as [&str; 0]);
     }
 
     #[test]

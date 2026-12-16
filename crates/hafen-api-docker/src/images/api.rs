@@ -11,9 +11,9 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Response, StatusCode};
 
 use super::{
-    DeleteItem, ImageError, ImageStore, ImportRequest, JsonMessage, ListOptions, LoginRequest,
-    LoginResponse, PullRequest, PullStream, REGISTRY_AUTH_HEADER, Route, SaveRequest, SaveStream,
-    tag_target,
+    DeleteItem, ImageError, ImageStore, ImportRequest, InspectOptions, JsonMessage, ListOptions,
+    LoginRequest, LoginResponse, PullRequest, PullStream, REGISTRY_AUTH_HEADER, Route, SaveRequest,
+    SaveStream, tag_target,
 };
 use crate::query::Query;
 use crate::{ApiRequest, ApiResponse, body, error_response, json_response};
@@ -50,7 +50,7 @@ async fn identify<I: ImageStore>(
     store: &I,
     name: &str,
 ) -> Option<(String, BTreeMap<String, String>)> {
-    let image = store.inspect(name).await.ok()?;
+    let image = store.inspect(name, InspectOptions::default()).await.ok()?;
     let labels = image
         .config
         .get("Labels")
@@ -131,10 +131,13 @@ pub(crate) async fn handle<I: ImageStore>(
                 .map(|list| json_response(StatusCode::OK, &options.shape(list))),
             Err(error) => Err(error),
         },
-        Route::Inspect(name) => store
-            .inspect(name)
-            .await
-            .map(|image| json_response(StatusCode::OK, &image)),
+        Route::Inspect(name) => match InspectOptions::from_query(&query, version) {
+            Ok(options) => store
+                .inspect(name, options)
+                .await
+                .map(|image| json_response(StatusCode::OK, &super::inspect::shape(image, version))),
+            Err(error) => Err(error),
+        },
         Route::Remove(name) if name.trim().is_empty() => Err(ImageError::InvalidArgument(
             "image name cannot be blank".into(),
         )),

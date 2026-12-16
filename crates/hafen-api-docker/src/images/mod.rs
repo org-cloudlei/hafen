@@ -13,6 +13,7 @@ pub(crate) mod api;
 pub mod archive;
 pub mod auth;
 pub mod import;
+pub mod inspect;
 pub mod list;
 pub mod login;
 pub mod progress;
@@ -29,6 +30,7 @@ use tokio::sync::mpsc;
 
 pub use self::auth::{AuthConfig, Credentials};
 pub use self::import::{ImportRequest, ImportSource};
+pub use self::inspect::InspectOptions;
 pub use self::list::ListOptions;
 pub use self::login::{LoginRequest, LoginResponse};
 pub use self::progress::{JsonMessage, PullProgress, TransferEvent};
@@ -210,8 +212,13 @@ pub trait ImageStore: Send + Sync + 'static {
         options: ListOptions,
     ) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send;
 
-    /// One image by name, id or id prefix.
-    fn inspect(&self, name: &str) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send;
+    /// One image by name, id or id prefix: for the guest's platform, or the one the options
+    /// request (the store answers [`ImageError::NotFound`] if the image does not provide it).
+    fn inspect(
+        &self,
+        name: &str,
+        options: InspectOptions,
+    ) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send;
 
     /// Removes a name, or an image by id (with all its names if `force`).
     fn remove(
@@ -285,7 +292,11 @@ impl ImageStore for NoImageStore {
         std::future::ready(Ok(Vec::new()))
     }
 
-    fn inspect(&self, name: &str) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send {
+    fn inspect(
+        &self,
+        name: &str,
+        _options: InspectOptions,
+    ) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send {
         std::future::ready(Err(ImageError::no_such_image(name)))
     }
 
