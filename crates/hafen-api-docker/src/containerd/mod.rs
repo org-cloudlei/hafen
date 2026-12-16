@@ -14,6 +14,9 @@
 //! their paths go into `tasks.Create`/`tasks.Exec`. containerd's streaming service is not
 //! involved: the shim only speaks FIFOs (or log binaries) to its clients.
 //!
+//! `docker top` lists the PIDs containerd reports for the task and lets the guest read exactly
+//! those from `/proc` (`ListProcesses`, [`top`]).
+//!
 //! Volumes are snapshots without a parent ([`volumes`]); `hafen-init` copies image content into
 //! new ones (`CopyUp`).
 
@@ -21,6 +24,7 @@ pub mod image;
 pub mod images;
 pub mod reference;
 pub mod stdio;
+mod top;
 mod volumes;
 
 use std::collections::HashMap;
@@ -54,6 +58,7 @@ use crate::containers::runtime::{
     Started, Stdio, TaskState,
 };
 use crate::containers::spec;
+use crate::containers::top::ProcessTable;
 use crate::containers::user::ProcessUser;
 
 /// The shim every container runs under.
@@ -103,6 +108,18 @@ pub trait Guest: Send + Sync + 'static {
         mounts: Vec<Mount>,
         path: String,
     ) -> impl Future<Output = Result<Workdir, String>> + Send;
+
+    /// What the guest's `/proc` says about the processes `pids` (at most
+    /// [`MAX_LIST_PROCESSES`](hafen_guest_api::MAX_LIST_PROCESSES); `hafen-init`'s
+    /// `ListProcesses`). PIDs that exited are left out. The error text is shown to the client.
+    fn list_processes(
+        &self,
+        pids: Vec<u32>,
+    ) -> impl Future<Output = Result<hafen_guest_api::v1::ListProcessesResponse, String>> + Send
+    {
+        let _ = pids;
+        std::future::ready(Err("this guest link cannot list processes".to_owned()))
+    }
 }
 
 /// What [`Guest::make_workdir`] found.
@@ -868,6 +885,10 @@ impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
             }
         }
         Ok(())
+    }
+
+    async fn processes(&self, id: &str) -> Result<ProcessTable, RuntimeError> {
+        top::processes(&self.containerd, &self.guest, id).await
     }
 
     async fn list(&self) -> Result<Vec<RuntimeContainer>, RuntimeError> {

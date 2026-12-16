@@ -404,6 +404,17 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         if let Some(route) = volumes::api::Route::parse(&request.method, path) {
             return volumes::api::handle(self.containers.volumes(), route, request).await;
         }
+        if let Some(id) = containers::top::route(&request.method, path) {
+            let query = Query::parse(request.query.as_deref());
+            return self
+                .containers
+                .top(id, query.get("ps_args"))
+                .await
+                .map_or_else(
+                    |error| container_error(&error),
+                    |top| json_response(StatusCode::OK, &top),
+                );
+        }
         let Some(endpoint) = Endpoint::parse(path) else {
             return error_response(StatusCode::NOT_FOUND, "page not found".to_owned());
         };

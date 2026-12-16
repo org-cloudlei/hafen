@@ -173,6 +173,18 @@ impl Guest for TestGuest {
         .await
     }
 
+    async fn list_processes(
+        &self,
+        pids: Vec<u32>,
+    ) -> Result<hafen_guest_api::v1::ListProcessesResponse, String> {
+        self.control(move |client| {
+            client
+                .list_processes(pids)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
     async fn connect_stdio(&self) -> Result<tokio::net::UnixStream, String> {
         let vm = Arc::clone(&self.0);
         let stream = tokio::task::spawn_blocking(move || vm.connect_vsock(STDIO_PORT))
@@ -778,6 +790,147 @@ async fn lifecycle(api: &TestApi) {
 
 /// The Docker CLI uses a missing image response to decide whether to pull it. A pinned
 /// image is already present if its repository and target digest match a local tag.
+/// `docker top`: the container's processes from containerd's PIDs and the guest's `/proc`,
+/// nothing of the guest's own.
+async fn processes(api: &TestApi) {
+    let top = |name: &'static str, args: &'static str| async move {
+        let target = if args.is_empty() {
+            format!("/v1.51/containers/{name}/top")
+        } else {
+            format!(
+                "/v1.51/containers/{name}/top?ps_args={}",
+                args.replace(' ', "%20")
+            )
+        };
+        call(api, ApiRequest::new(Method::GET, &target)).await
+    };
+    let commands = |body: &Value, column: usize| -> Vec<String> {
+        body["Processes"]
+            .as_array()
+            .expect("Processes")
+            .iter()
+            .map(|row| row[column].as_str().expect("column").to_owned())
+            .collect()
+    };
+    create(
+        api,
+        "top",
+        json!({"Cmd": ["/bin/sh", "-c", "sleep 61 & top -b -d 30 >/dev/null && true"], "User": "65534"}),
+    )
+    .await;
+    let (status, body) = post(api, "/containers/top/start").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // The shell forks both children right away (`&& true` keeps it from exec'ing the last);
+    // give them a moment to exec.
+    let mut body = Value::Null;
+    for _ in 0..50 {
+        let (status, listed) = top("top", "").await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        body = listed;
+        let cmds = commands(&body, 7);
+        if cmds.iter().any(|c| c == "sleep 61") && cmds.iter().any(|c| c.starts_with("top -b")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        body["Titles"],
+        json!(["UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"])
+    );
+    let rows = body["Processes"].as_array().expect("Processes").clone();
+    assert_eq!(rows.len(), 3, "{body}");
+    let shell = rows
+        .iter()
+        .find(|row| row[7] == "/bin/sh -c sleep 61 & top -b -d 30 >/dev/null && true")
+        .unwrap_or_else(|| panic!("no shell in {body}"));
+    for row in &rows {
+        assert_eq!(row[0], "65534", "{body}");
+        assert_eq!(row[5], "?", "{body}");
+        if row != shell {
+            assert_eq!(row[2], shell[1], "children of the shell: {body}");
+        }
+    }
+    // Moby's TestContainerAPITop: `aux --sort=comm`, the command in the last of 11 columns.
+    let (status, body) = top("top", "aux --sort=comm").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["Titles"].as_array().map(Vec::len), Some(11), "{body}");
+    assert_eq!(
+        commands(&body, 10),
+        [
+            "/bin/sh -c sleep 61 & top -b -d 30 >/dev/null && true",
+            "sleep 61",
+            "top -b -d 30"
+        ]
+    );
+    // TestTopMultipleArgs.
+    let (status, body) = top("top", "-o pid,user,comm").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["Titles"], json!(["PID", "USER", "COMMAND"]));
+    assert_eq!(commands(&body, 2), ["sh", "sleep", "top"]);
+    // An exec'd process belongs to the container, too.
+    let (status, created) = call(
+        api,
+        ApiRequest::new(Method::POST, "/containers/top/exec")
+            .json(&json!({"Cmd": ["sleep", "62"], "User": "0"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let exec_id = created["Id"].as_str().expect("Id");
+    let (status, body) = call(
+        api,
+        ApiRequest::new(Method::POST, &format!("/exec/{exec_id}/start"))
+            .json(&json!({"Detach": true})),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let mut listed = Vec::new();
+    for _ in 0..50 {
+        let (_, body) = top("top", "-o pid,user,args").await;
+        listed = commands(&body, 2);
+        if listed.iter().any(|c| c == "sleep 62") {
+            let root = body["Processes"]
+                .as_array()
+                .expect("Processes")
+                .iter()
+                .find(|row| row[2] == "sleep 62")
+                .map(|row| row[1].clone());
+            assert_eq!(root, Some(json!("root")), "{body}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(listed.iter().any(|c| c == "sleep 62"), "{listed:?}");
+    assert!(
+        !listed
+            .iter()
+            .any(|c| c.contains("containerd") || c.contains("hafen-init") || c.contains("youki")),
+        "guest processes leaked: {listed:?}"
+    );
+    let (status, body) = top("top", "-L").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+    // TestTopPrivileged.
+    create(
+        api,
+        "top-privileged",
+        json!({"Cmd": ["top", "-b", "-d", "30"], "HostConfig": {"Privileged": true}}),
+    )
+    .await;
+    let (status, body) = post(api, "/containers/top-privileged/start").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = top("top-privileged", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(commands(&body, 7), ["top -b -d 30"]);
+
+    for name in ["top", "top-privileged"] {
+        let (status, body) = post(api, &format!("/containers/{name}/kill")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (status, body) = top(name, "").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        remove(api, name).await;
+    }
+}
+
 async fn image_lookups(api: &TestApi) {
     let (status, body) = call(
         api,
@@ -1348,6 +1501,7 @@ async fn runs_docker_containers_on_containerd() {
 
     image_lookups(&api).await;
     lifecycle(&api).await;
+    processes(&api).await;
     spec_and_exit_codes(&api).await;
     failed_starts(&api).await;
     working_dirs(&api).await;

@@ -16,6 +16,10 @@
 //! - `check NAME` (exec only): what [`FakeRuntime::set_check`] set for `NAME` (default: exit 0
 //!   without output), as `emit`. Health check probes use it.
 //!
+//! `processes` (`docker top`) reports the init process of a running task (its command line as
+//! the arguments), or what [`FakeRuntime::set_processes`] set; [`FakeRuntime::hold_processes`]
+//! makes it wait until notified.
+//!
 //! [`FakeRuntime::exit`] ends a process as if it exited on its own, [`FakeRuntime::lose`] as if
 //! the VM stopped.
 //!
@@ -41,6 +45,7 @@ use super::runtime::{
     ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
 };
 use super::signal::SIGKILL;
+use super::top::ProcessTable;
 use super::user::ProcessUser;
 use crate::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
 
@@ -111,6 +116,12 @@ struct Inner {
     checks: HashMap<String, (i64, String)>,
     /// Signals sent to exec'd processes: exec ID, signal.
     exec_kills: Vec<(String, i32)>,
+    /// The init process's PID of each container's last start.
+    pids: HashMap<String, u32>,
+    /// What `processes` reports instead of the init process.
+    processes: HashMap<String, ProcessTable>,
+    /// `processes` waits for this before it answers.
+    processes_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -172,6 +183,54 @@ impl FakeRuntime {
             .output
             .clone()
             .expect("running task with output")
+    }
+
+    /// Makes `processes` report `table` for container `id` while it has a running task.
+    pub(crate) fn set_processes(&self, id: &str, table: ProcessTable) {
+        self.inner().processes.insert(id.to_owned(), table);
+    }
+
+    /// Makes every later `processes` call wait until the returned handle is notified.
+    pub(crate) fn hold_processes(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.inner().processes_gate = Some(Arc::clone(&gate));
+        gate
+    }
+
+    fn processes_now(&self, id: &str) -> Result<ProcessTable, RuntimeError> {
+        let inner = self.inner();
+        if !inner
+            .tasks
+            .get(id)
+            .is_some_and(|task| task.exit.borrow().is_none())
+        {
+            return Err(RuntimeError::NotFound(format!("no running task for {id}")));
+        }
+        if let Some(table) = inner.processes.get(id) {
+            return Ok(table.clone());
+        }
+        let args: Vec<String> = inner.created[id].spec["process"]["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .map(|arg| arg.as_str().expect("string").to_owned())
+            .collect();
+        let pid = inner.pids.get(id).copied().unwrap_or(1);
+        Ok(ProcessTable {
+            processes: vec![hafen_guest_api::v1::GuestProcess {
+                pid,
+                sid: pid,
+                pgid: pid,
+                tpgid: -1,
+                state: "S".to_owned(),
+                threads: 1,
+                comm: args.first().cloned().unwrap_or_default(),
+                args,
+                ..hafen_guest_api::v1::GuestProcess::default()
+            }],
+            uptime: std::time::Duration::from_secs(60),
+            memory_total: 1 << 30,
+        })
     }
 
     /// How many times container `id` was started.
@@ -506,10 +565,9 @@ impl FakeRuntime {
         *inner.starts.entry(id.to_owned()).or_default() += 1;
         inner.tasks.insert(id.to_owned(), task);
         inner.next_pid += 1;
-        Ok(Started {
-            pid: 1000 + inner.next_pid,
-            io,
-        })
+        let pid = 1000 + inner.next_pid;
+        inner.pids.insert(id.to_owned(), pid);
+        Ok(Started { pid, io })
     }
 
     fn exec_now(
@@ -673,6 +731,14 @@ impl ContainerRuntime for FakeRuntime {
 
     fn kill(&self, id: &str, signal: i32) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(self.kill_now(id, signal))
+    }
+
+    async fn processes(&self, id: &str) -> Result<ProcessTable, RuntimeError> {
+        let gate = self.inner().processes_gate.clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        self.processes_now(id)
     }
 
     fn kill_exec(

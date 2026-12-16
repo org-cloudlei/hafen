@@ -29,7 +29,9 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
   `docker inspect`, `docker ps`, `docker rm`, `docker rename`, `docker update --restart`,
   `docker logs` (with `-f`, `--since`, `--until`, `--tail` and `-t`), `docker exec` (also `-it`,
   `-u`, `-e`, `-w`) and `docker attach` with the detach keys (`ctrl-p ctrl-q`). Container logs
-  are kept in Docker's `json-file` format under `~/.hafen/containers`.
+  are kept in Docker's `json-file` format under `~/.hafen/containers`. `docker top` lists a
+  running container's processes and takes the usual `ps` options (`aux`, `-o pid,user,args`,
+  `--sort`).
   [Volumes, bind mounts and tmpfs mounts](../../reference/file-sharing/#volumes-bind-mounts-and-tmpfs)
   work too: `-v`, `--mount`, `--tmpfs`, `--volumes-from` and `docker volume create`, `ls`,
   `inspect`, `rm` and `prune`. Trusted containers can also mount
