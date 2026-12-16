@@ -129,15 +129,19 @@ async fn finish_upload(
     }
 }
 
-/// What `docker load` prints for a stored image name.
+/// What `docker load` prints for a stored image name, carrying the image's ID (`target`) for
+/// the `load` event.
 fn loaded_message(name: &str, target: &str) -> JsonMessage {
-    if name.starts_with(DANGLING_PREFIX) {
-        return JsonMessage::stream(format!("Loaded image ID: {target}"));
-    }
-    match Reference::parse(name) {
-        Ok(reference) => JsonMessage::stream(format!("Loaded image: {}", reference.familiar())),
-        Err(_) => JsonMessage::stream(format!("Loaded image: {name}")),
-    }
+    let mut message = if name.starts_with(DANGLING_PREFIX) {
+        JsonMessage::stream(format!("Loaded image ID: {target}"))
+    } else {
+        match Reference::parse(name) {
+            Ok(reference) => JsonMessage::stream(format!("Loaded image: {}", reference.familiar())),
+            Err(_) => JsonMessage::stream(format!("Loaded image: {name}")),
+        }
+    };
+    target.clone_into(&mut message.image_id);
+    message
 }
 
 /// Where an imported archive goes: every platform it carries is stored, like Moby's containerd
@@ -323,6 +327,12 @@ mod tests {
         assert_eq!(
             loaded_message("moby-dangling@sha256:t", "sha256:t").stream,
             "Loaded image ID: sha256:t\n"
+        );
+        let named = loaded_message("docker.io/library/alpine:3", "sha256:t");
+        assert_eq!(named.image_id, "sha256:t");
+        assert!(
+            !String::from_utf8_lossy(&named.to_line()).contains("image_id"),
+            "never sent"
         );
     }
 }

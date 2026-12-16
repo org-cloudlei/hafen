@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::config::{Config, HostConfig};
+use super::network_events::NetworkRef;
 use super::spec::SpecNetwork;
 use super::{Container, Containers, Error, Record, names};
 use crate::containers::runtime::ContainerRuntime;
@@ -529,7 +530,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         };
         match self.apply(record, &state, &mut active, &uplink, true).await {
             Ok(()) => {
+                let networks = self.run_networks(&state, &active);
                 container.net_mut().active = Some(active);
+                self.publish_connections(&record.id, &networks, true);
                 Ok(())
             }
             Err(error) => {
@@ -607,6 +610,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             return;
         };
         let id = container.id();
+        let networks = self.run_networks(&container.net_state(), &active);
         if !active.ports.is_empty()
             && let Err(error) = self.driver.unpublish(id).await
         {
@@ -616,6 +620,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             tracing::warn!(container = %id, %error, "cannot remove the sandbox");
         }
         self.release(id, &active.interfaces);
+        self.publish_connections(id, &networks, false);
     }
 
     /// Gives a running container's interfaces the DNS names of its current name (after
@@ -707,6 +712,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let attachment = parse_endpoint(&network, settings)?;
         let mut next = state.clone();
         next.attachments.push(attachment.clone());
+        let running = state.active.is_some();
         if let Some(mut active) = state.active.clone() {
             let endpoint = self.networks.allocate(
                 &network.id,
@@ -739,6 +745,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         *container.net_mut() = next;
         self.persist(&container);
         tracing::info!(container = %container.id(), network = %network.name, "connected");
+        if running {
+            self.publish_connections(container.id(), &[NetworkRef::from(&network)], true);
+        }
         Ok(())
     }
 
@@ -764,6 +773,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         }
         let mut next = state.clone();
         next.attachments.retain(|a| a.network_id != network.id);
+        let running = state.active.is_some();
         if let Some(mut active) = state.active.clone() {
             let removed: Vec<Interface> = active
                 .interfaces
@@ -783,6 +793,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         *container.net_mut() = next;
         self.persist(&container);
         tracing::info!(container = %container.id(), network = %network.name, "disconnected");
+        if running {
+            self.publish_connections(container.id(), &[NetworkRef::from(&network)], false);
+        }
         Ok(())
     }
 
@@ -860,6 +873,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             // The bridge goes with the VM, or with the next change.
             tracing::debug!(network = %network.name, %error, "cannot remove the bridge now");
         }
+        self.network_destroyed(&network);
         Ok(())
     }
 }
