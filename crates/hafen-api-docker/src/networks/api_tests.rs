@@ -782,3 +782,117 @@ async fn rename_updates_dns_names() {
         ["database", "www", short]
     );
 }
+
+/// Interfaces as `(network, interface)` of a container's sandbox.
+fn interfaces(h: &Harness, id: &str) -> Vec<(String, String)> {
+    let sandbox = h.net.sandbox(id).expect("sandbox");
+    sandbox
+        .endpoints
+        .iter()
+        .map(|e| (e.network_name.clone(), e.interface.clone()))
+        .collect()
+}
+
+/// `com.docker.network.endpoint.ifname` (Compose's `interface_name`) names the interface in
+/// the container, as in Moby's `TestEndpointWithCustomIfname` and Compose's `TestInterfaceName`.
+#[tokio::test]
+async fn endpoints_name_their_interfaces() {
+    let ifname = "com.docker.network.endpoint.ifname";
+    let h = harness();
+    let id = h
+        .run(
+            "custom",
+            sleep(json!({"NetworkingConfig": {"EndpointsConfig": {
+                "bridge": {"DriverOpts": {ifname: "foobar"}},
+            }}})),
+        )
+        .await;
+    assert_eq!(interfaces(&h, &id), [("bridge".into(), "foobar".into())]);
+    let inspect = h.inspect("custom").await;
+    assert_eq!(
+        inspect["NetworkSettings"]["Networks"]["bridge"]["DriverOpts"],
+        json!({ifname: "foobar"})
+    );
+
+    // A generated name never takes a requested one, whatever the order.
+    h.network("n", json!({})).await;
+    let id = h
+        .run(
+            "two",
+            sleep(json!({
+                "HostConfig": {"NetworkMode": "bridge"},
+                "NetworkingConfig": {"EndpointsConfig": {
+                    "bridge": {},
+                    "n": {"DriverOpts": {ifname: "eth0"}},
+                }},
+            })),
+        )
+        .await;
+    let mut names = interfaces(&h, &id);
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            ("bridge".into(), "eth1".into()),
+            ("n".into(), "eth0".into())
+        ]
+    );
+
+    // Connected while running: the name must be free in the container.
+    h.network("m", json!({})).await;
+    let (status, body) = h
+        .post(
+            "/networks/m/connect",
+            &json!({"Container": "two", "EndpointConfig": {"DriverOpts": {ifname: "eth1"}}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["message"],
+        "interface name eth1 of network m is already used in the container"
+    );
+    let (status, body) = h
+        .post(
+            "/networks/m/connect",
+            &json!({"Container": "two", "EndpointConfig": {"DriverOpts": {ifname: "backend"}}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(interfaces(&h, &id).contains(&("m".into(), "backend".into())));
+
+    // Like Moby, create takes any name; the start refuses one Linux does not accept and
+    // leaves nothing behind.
+    for bad in ["lo", "a/b", "sixteen-chars-xx", "with space"] {
+        let (status, created) = h
+            .create(
+                "bad",
+                sleep(json!({"NetworkingConfig": {"EndpointsConfig": {
+                    "bridge": {"DriverOpts": {ifname: bad}},
+                }}})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let bad_id = created["Id"].as_str().expect("Id").to_owned();
+        let (status, body) = h.start("bad").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .expect("message")
+                .starts_with(&format!("invalid interface name {bad:?}")),
+            "{body}"
+        );
+        assert!(h.net.sandbox(&bad_id).is_none());
+        assert!(!h.runtime.has_task(&bad_id));
+        let (status, _) = h
+            .call(ApiRequest::new(Method::DELETE, "/containers/bad"))
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (_, bridge) = h.get("/networks/bridge").await;
+    assert_eq!(
+        bridge["Containers"].as_object().expect("Containers").len(),
+        2,
+        "only custom and two hold addresses: {bridge}"
+    );
+}
