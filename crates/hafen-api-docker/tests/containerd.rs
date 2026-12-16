@@ -3,7 +3,7 @@
 //! with [`ContainerdRuntime`]: create, start, inspect, list, stop (SIGTERM, then SIGKILL),
 //! kill, wait, restart, rm, and checks Docker's isolation and spec defaults by exit codes, users
 //! resolved from the image's `/etc/passwd` and `/etc/group` (read by `hafen-init`), OOM kills and
-//! restart policies. The standard streams go through the API served on a socket, as the docker
+//! restart policies, pause and unpause on the cgroup freezer ([`pause`]). The standard streams go through the API served on a socket, as the docker
 //! CLI uses them: attach (multiplexed and with a terminal, upgraded), logs after the exit, exec
 //! with stdin and exit code, terminal size and detach keys. Then volumes, bind mounts of a
 //! virtiofs share (`/Users`, as `hafend` shares it) and tmpfs mounts. Containers get networks
@@ -323,6 +323,8 @@ impl NetworkDriver for Net {
 mod health;
 #[path = "containerd/imports.rs"]
 mod imports;
+#[path = "containerd/pause.rs"]
+mod pause;
 
 type TestApi = Api<Running, ContainerdRuntime<TestGuest>, ContainerdImages, Net>;
 
@@ -774,6 +776,8 @@ async fn lifecycle(api: &TestApi) {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = call(api, ApiRequest::new(Method::DELETE, "/containers/sleeper")).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+
+    pause::pause_and_unpause(api).await;
 }
 
 /// The Docker CLI uses a missing image response to decide whether to pull it. A pinned

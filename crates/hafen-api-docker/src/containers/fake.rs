@@ -19,6 +19,9 @@
 //! [`FakeRuntime::exit`] ends a process as if it exited on its own, [`FakeRuntime::lose`] as if
 //! the VM stopped.
 //!
+//! A paused task behaves as under the cgroup v2 freezer: `SIGKILL` ends it at once, other signals
+//! wait until it is resumed, and nothing can be exec'd in it.
+//!
 //! Exec'd processes understand the same commands. Image `checked` has a `HEALTHCHECK` running
 //! `check image` every 2 s with 2 retries. Every container sees the same root file system
 //! files ([`FakeRuntime::set_file`]).
@@ -82,6 +85,10 @@ struct Task {
     ignores_term: bool,
     /// Keeps the output open while a process without output runs.
     output: Option<mpsc::Sender<Output>>,
+    /// Frozen (`pause`).
+    paused: bool,
+    /// Signals that arrived while frozen, delivered at `resume`.
+    pending: Vec<i32>,
 }
 
 #[derive(Debug, Default)]
@@ -116,6 +123,10 @@ struct Inner {
     checks: HashMap<String, (i64, String)>,
     /// Signals sent to exec'd processes: exec ID, signal.
     exec_kills: Vec<(String, i32)>,
+    /// `pause` (true) and `resume` (false) calls: container, call.
+    freezes: Vec<(String, bool)>,
+    /// The error the next `pause` or `resume` of a container fails with, once.
+    fail_freeze: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -202,6 +213,8 @@ impl FakeRuntime {
                 exit: Arc::new(watch::Sender::new(None)),
                 ignores_term: false,
                 output: None,
+                paused: false,
+                pending: Vec::new(),
             };
             finish(&mut task, code);
             inner.tasks.insert(request.id.clone(), task);
@@ -248,6 +261,23 @@ impl FakeRuntime {
         self.inner().exec_kills.clone()
     }
 
+    /// Whether the task of `id` is frozen.
+    pub(crate) fn is_paused(&self, id: &str) -> bool {
+        self.inner().tasks.get(id).is_some_and(|task| task.paused)
+    }
+
+    /// `pause` (true) and `resume` (false) calls so far: container, call.
+    pub(crate) fn freezes(&self) -> Vec<(String, bool)> {
+        self.inner().freezes.clone()
+    }
+
+    /// Makes the next `pause` or `resume` of container `id` fail with `message`, once.
+    pub(crate) fn fail_next_freeze(&self, id: &str, message: &str) {
+        self.inner()
+            .fail_freeze
+            .insert(id.to_owned(), message.to_owned());
+    }
+
     /// Terminal resizes so far: container, exec, width, height.
     pub(crate) fn resizes(&self) -> Vec<(String, Option<String>, u32, u32)> {
         self.inner().resizes.clone()
@@ -256,6 +286,15 @@ impl FakeRuntime {
 
 fn finish(task: &mut Task, code: i64) {
     end(task, code, false);
+}
+
+/// Delivers `signal` to a task's process: a frozen one only takes `SIGKILL` at once.
+fn deliver(task: &mut Task, signal: i32) {
+    if task.paused && signal != SIGKILL {
+        task.pending.push(signal);
+    } else if signal == SIGKILL || !task.ignores_term {
+        finish(task, 128 + i64::from(signal));
+    }
 }
 
 fn end(task: &mut Task, code: i64, oom_killed: bool) {
@@ -386,6 +425,8 @@ fn spawn(args: &[String], stdio: Stdio) -> Result<(Task, ProcessIo), RuntimeErro
         exit: Arc::new(watch::Sender::new(None)),
         ignores_term: args[0] == "ignore-term",
         output: Some(output),
+        paused: false,
+        pending: Vec::new(),
     };
     if args[0] == "flood" {
         spawn_flood(args, stream, &mut task);
@@ -542,12 +583,15 @@ impl FakeRuntime {
         stdio: Stdio,
     ) -> Result<Started, RuntimeError> {
         let mut inner = self.inner();
-        if !inner
+        let Some(task) = inner
             .tasks
             .get(id)
-            .is_some_and(|task| task.exit.borrow().is_none())
-        {
+            .filter(|task| task.exit.borrow().is_none())
+        else {
             return Err(RuntimeError::NotFound(format!("no running task for {id}")));
+        };
+        if task.paused {
+            return Err(RuntimeError::Failed(format!("task {id} is paused")));
         }
         let args = if process.args.first().is_some_and(|arg| arg == "check") {
             let name = process.args.get(1).cloned().unwrap_or_default();
@@ -589,8 +633,26 @@ impl FakeRuntime {
             .get_mut(id)
             .filter(|task| task.exit.borrow().is_none())
             .ok_or_else(|| RuntimeError::NotFound(format!("no running task for {id}")))?;
-        if signal == SIGKILL || !task.ignores_term {
-            finish(task, 128 + i64::from(signal));
+        deliver(task, signal);
+        Ok(())
+    }
+
+    fn freeze_now(&self, id: &str, pause: bool) -> Result<(), RuntimeError> {
+        let mut inner = self.inner();
+        inner.freezes.push((id.to_owned(), pause));
+        if let Some(message) = inner.fail_freeze.remove(id) {
+            return Err(RuntimeError::Failed(message));
+        }
+        let task = inner
+            .tasks
+            .get_mut(id)
+            .filter(|task| task.exit.borrow().is_none())
+            .ok_or_else(|| RuntimeError::NotFound(format!("no running task for {id}")))?;
+        task.paused = pause;
+        if !pause {
+            for signal in std::mem::take(&mut task.pending) {
+                deliver(task, signal);
+            }
         }
         Ok(())
     }
@@ -716,6 +778,14 @@ impl ContainerRuntime for FakeRuntime {
         signal: i32,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(self.kill_exec_now(exec_id, signal))
+    }
+
+    fn pause(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(self.freeze_now(id, true))
+    }
+
+    fn resume(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(self.freeze_now(id, false))
     }
 
     async fn wait(&self, id: &str) -> Result<Exit, RuntimeError> {

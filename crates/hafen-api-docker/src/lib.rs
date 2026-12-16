@@ -212,7 +212,8 @@ impl<'a> Endpoint<'a> {
             [
                 "containers",
                 id,
-                action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update" | "rename"),
+                action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update" | "rename"
+                | "pause" | "unpause"),
             ] if !id.is_empty() => Self::ContainerAction(id, action),
             [
                 "containers",
@@ -587,6 +588,8 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             "kill" => {
                 to_completion(async move { containers.kill(&id, signal.as_deref()).await }).await?;
             }
+            "pause" => to_completion(async move { containers.pause(&id).await }).await?,
+            "unpause" => to_completion(async move { containers.unpause(&id).await }).await?,
             "rename" => {
                 // The old name stays reserved during the guest DNS update.
                 let name = query.get("name").unwrap_or_default().to_owned();
@@ -698,7 +701,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             id: String::new(),
             containers: counts.total,
             containers_running: counts.running,
-            containers_paused: 0,
+            containers_paused: counts.paused,
             containers_stopped: counts.stopped,
             images: 0,
             driver: String::new(),
