@@ -10,7 +10,7 @@
 use hafen_api_docker::ImageStore;
 use hafen_api_docker::images::{
     Archive, DeleteItem, ImageError, ImageInspect, ImageSummary, ImportRequest, LoginRequest,
-    PullRequest, PullStream, Reference, SaveStream,
+    PullRequest, PullStream, Reference, SaveRequest, SaveStream,
 };
 use tokio::sync::mpsc;
 
@@ -98,8 +98,8 @@ impl<I: ImageStore + Clone, U: Uplink> ImageStore for RegistryGate<I, U> {
         self.images.load(archive)
     }
 
-    async fn save(&self, names: Vec<String>) -> Result<SaveStream, ImageError> {
-        self.images.save(names).await
+    async fn save(&self, request: SaveRequest) -> Result<SaveStream, ImageError> {
+        self.images.save(request).await
     }
 
     fn import(&self, request: ImportRequest) -> PullStream {
@@ -171,7 +171,7 @@ mod tests {
             self.log("load");
             answered("loaded")
         }
-        async fn save(&self, _: Vec<String>) -> Result<SaveStream, ImageError> {
+        async fn save(&self, _: SaveRequest) -> Result<SaveStream, ImageError> {
             Err(ImageError::NotFound(String::new()))
         }
         async fn login(&self, _: LoginRequest) -> Result<(), ImageError> {

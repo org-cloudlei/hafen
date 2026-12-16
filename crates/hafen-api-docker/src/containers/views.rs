@@ -6,10 +6,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use super::network::{self, NetState};
-use super::{Error, Record, State, Status};
+use super::{Error, Record, State, Status, health};
 use crate::networks::driver::SandboxPaths;
 use crate::query::Filters;
 use crate::time::{GO_ZERO_TIME, rfc3339_nanos};
+use crate::version::ApiVersion;
 
 /// The storage driver containers report (containerd's snapshotter).
 const DRIVER: &str = "overlayfs";
@@ -32,7 +33,10 @@ pub(super) fn status_text(state: &State, now: SystemTime) -> String {
         )
     };
     match state.status {
-        Status::Running => format!("Up {}", since(state.started_at)),
+        Status::Running => match &state.health {
+            Some(health) => format!("Up {} ({})", since(state.started_at), health.display()),
+            None => format!("Up {}", since(state.started_at)),
+        },
         Status::Restarting => format!(
             "Restarting ({}) {} ago",
             state.exit_code,
@@ -134,6 +138,9 @@ pub(super) fn inspect(
         "Config": record.config,
         "NetworkSettings": network::settings(record, net, paths, state.running()),
     });
+    if let Some(health) = &state.health {
+        body["State"]["Health"] = health.api();
+    }
     // `docker update` may have changed it since the container was created.
     body["HostConfig"]["RestartPolicy"] = json!(state.restart_policy);
     if size {
@@ -155,7 +162,13 @@ pub(super) struct ListOptions {
     pub before: Option<String>,
     /// ID of the `since` container.
     pub since: Option<String>,
+    /// The request's API version (shapes the entries).
+    pub version: ApiVersion,
 }
+
+/// The first API version whose list entries carry `HostConfig.Annotations` (Moby clears them
+/// for older requests).
+const LIST_ANNOTATIONS_SINCE: ApiVersion = ApiVersion::new(1, 46);
 
 const FILTERS: &[&str] = &[
     "ancestor", "before", "exited", "health", "id", "is-task", "label", "name", "since", "status",
@@ -209,6 +222,11 @@ pub(super) fn list(
                 .map_err(|_| Error::InvalidParameter(format!("invalid filter 'exited={value}'")))?,
         );
     }
+    for value in filters.values("health") {
+        if !health::FILTER_VALUES.contains(&value.as_str()) {
+            return Err(Error::InvalidParameter(health::invalid_filter(value)));
+        }
+    }
     for value in filters.values("is-task") {
         if value != "true" && value != "false" {
             return Err(Error::InvalidParameter(format!(
@@ -235,7 +253,7 @@ pub(super) fn list(
         if !matches_filters(record, state, filters, &exited) {
             continue;
         }
-        out.push(summary(record, state, net, options.size, now));
+        out.push(summary(record, state, net, &options, now));
         if options.limit > 0 && out.len() >= usize::try_from(options.limit).unwrap_or(usize::MAX) {
             break;
         }
@@ -255,7 +273,9 @@ fn matches_filters(record: &Record, state: &State, filters: &Filters, exited: &[
         && any("status", &|v| v == status(state))
         && all("label", &|v| label_matches(v, &record.config.labels))
         && any("ancestor", &|v| ancestor_matches(v, record))
-        && any("health", &|v| v == "none")
+        && any("health", &|v| {
+            v == health::filter_value(state.health.as_ref())
+        })
         && any("is-task", &|v| v == "false")
         && any("volume", &|v| {
             record
@@ -316,7 +336,13 @@ fn mounts(record: &Record) -> Vec<Value> {
 }
 
 /// One entry of `GET /containers/json`.
-fn summary(record: &Record, state: &State, net: &NetState, size: bool, now: SystemTime) -> Value {
+fn summary(
+    record: &Record,
+    state: &State,
+    net: &NetState,
+    options: &ListOptions,
+    now: SystemTime,
+) -> Value {
     let (networks, ports) = network::summary(record, net, state.running());
     let created = record
         .created
@@ -338,7 +364,14 @@ fn summary(record: &Record, state: &State, net: &NetState, size: bool, now: Syst
         "NetworkSettings": {"Networks": networks},
         "Mounts": mounts(record),
     });
-    if size {
+    // `HostConfig.Annotations` is `omitempty` in Moby's summary and cleared below API 1.46.
+    if options.version >= LIST_ANNOTATIONS_SINCE
+        && let Some(annotations) = record.host_config.extra.get("Annotations")
+        && annotations.as_object().is_some_and(|map| !map.is_empty())
+    {
+        body["HostConfig"]["Annotations"] = annotations.clone();
+    }
+    if options.size {
         body["SizeRw"] = json!(0);
         body["SizeRootFs"] = json!(0);
     }

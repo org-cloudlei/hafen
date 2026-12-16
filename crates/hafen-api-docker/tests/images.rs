@@ -1,7 +1,8 @@
 //! The image endpoints on containerd in a real VM: boots the rootfs with the NAT network, then
 //! drives [`Api::handle`] with [`ContainerdImages`]: `docker load` of the self-test image,
-//! list (with unpacked sizes), inspect (by name and id prefix), `docker save` → `rmi` → `load`
-//! round trip, tag, the `rmi` conflicts (several names, a container using it) and removal; then
+//! list (with unpacked sizes), inspect (by name and id prefix), `docker save` by digest, id,
+//! tag, repository and platform, `docker save` → `rmi` → `load` round trip, tag, the `rmi`
+//! conflicts (several names, a container using it) and removal; then
 //! `docker pull --all-tags` from a registry this test serves on the host (Basic auth, paginated
 //! tag list, over the guest's `REGISTRY_PORT` relay and containerd); then `docker pull` and
 //! `docker pull --all-tags` from Docker Hub and a `docker login` there with wrong credentials
@@ -250,6 +251,7 @@ async fn local_images(api: &TestApi, tar: Vec<u8>) {
     assert_ne!(layers.len(), 0, "{inspect}");
 
     pinned_images(api, &id).await;
+    save_selections(api, &id).await;
     save_round_trip(api, &id).await;
 
     // A second name; the image is then found by an id prefix with both names.
@@ -326,6 +328,155 @@ fn tar_entries(tar: &[u8]) -> (Vec<String>, Value) {
         at += 512 + size.div_ceil(512) * 512;
     }
     (names, manifest)
+}
+
+/// `GET target`: the status and the whole body (a tar, or an error as JSON).
+async fn save(api: &TestApi, target: &str) -> (StatusCode, Vec<u8>) {
+    let response = api.handle(ApiRequest::new(Method::GET, target)).await;
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("complete archive")
+        .to_bytes()
+        .to_vec();
+    (status, body)
+}
+
+/// The `index.json` of a saved archive.
+fn saved_index(tar: &[u8]) -> Value {
+    let files = tar_files(tar);
+    serde_json::from_slice(files.get("index.json").expect("index.json")).expect("index.json")
+}
+
+/// How names select images, as Moby's `TestSaveOCI` and `TestSavePlatform` check it: a
+/// digested reference and an id save the image without a name ([`save_repository`],
+/// [`save_platform`] for the rest).
+async fn save_selections(api: &TestApi, id: &str) {
+    let (status, inspect) = call(api, Method::GET, &format!("/images/{IMAGE}/json")).await;
+    assert_eq!(status, StatusCode::OK, "{inspect}");
+    let digested = inspect["RepoDigests"][0]
+        .as_str()
+        .expect("a repository digest")
+        .to_owned();
+    for name in [digested.as_str(), id] {
+        let (status, tar) = save(api, &format!("/v1.51/images/get?names={name}")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{name}: {}",
+            String::from_utf8_lossy(&tar)
+        );
+        let index = saved_index(&tar);
+        let manifests = index["manifests"].as_array().expect("manifests");
+        assert_eq!(manifests.len(), 1, "{name}: {index}");
+        assert_eq!(manifests[0]["digest"], id, "{name}: {index}");
+        assert!(manifests[0].get("annotations").is_none(), "{name}: {index}");
+        let (_, manifest) = tar_entries(&tar);
+        assert_eq!(manifest[0]["RepoTags"], Value::Null, "{name}: {manifest}");
+    }
+
+    save_repository(api).await;
+    save_platform(api).await;
+}
+
+/// The repository's name saves every tag, a tag only itself.
+async fn save_repository(api: &TestApi) {
+    let (status, body) = call(
+        api,
+        Method::POST,
+        &format!("/images/{IMAGE}/tag?repo=hafen.test/selftest&tag=2"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, tar) = save(api, "/v1.51/images/get?names=hafen.test/selftest").await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&tar));
+    let index = saved_index(&tar);
+    let mut tags: Vec<&str> = index["manifests"]
+        .as_array()
+        .expect("manifests")
+        .iter()
+        .map(|m| {
+            m["annotations"]["org.opencontainers.image.ref.name"]
+                .as_str()
+                .expect("tag")
+        })
+        .collect();
+    tags.sort_unstable();
+    assert_eq!(tags, ["1", "2"], "{index}");
+    let (_, manifest) = tar_entries(&tar);
+    assert_eq!(
+        manifest[0]["RepoTags"],
+        json!(["hafen.test/selftest:1", "hafen.test/selftest:2"]),
+        "{manifest}"
+    );
+    let (status, tar) = save(api, &format!("/v1.51/images/{IMAGE}/get")).await;
+    assert_eq!(status, StatusCode::OK);
+    let index = saved_index(&tar);
+    assert_eq!(
+        index["manifests"][0]["annotations"],
+        json!({
+            "io.containerd.image.name": "hafen.test/selftest:1",
+            "org.opencontainers.image.ref.name": "1",
+        }),
+        "{index}"
+    );
+    assert_eq!(
+        index["manifests"].as_array().map(Vec::len),
+        Some(1),
+        "{index}"
+    );
+    let (status, body) = call(api, Method::DELETE, "/images/hafen.test/selftest:2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = save(api, "/v1.51/images/get?names=hafen.test/no-such-repository").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// One platform saves that platform's manifest; a missing one is a 404, two are a 400.
+async fn save_platform(api: &TestApi) {
+    // Platforms are JSON, URL-encoded as the Go client sends them.
+    let arm64 = "%7B%22architecture%22%3A%22arm64%22%2C%22os%22%3A%22linux%22%7D";
+    let amd64 = "%7B%22architecture%22%3A%22amd64%22%2C%22os%22%3A%22linux%22%7D";
+    let (status, tar) = save(
+        api,
+        &format!("/v1.51/images/get?names={IMAGE}&platform={arm64}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&tar));
+    let index = saved_index(&tar);
+    let media_type = index["manifests"][0]["mediaType"].as_str().expect("type");
+    assert!(
+        !media_type.contains("index") && !media_type.contains("list"),
+        "the platform's manifest, not the index: {index}"
+    );
+    let (names, manifest) = tar_entries(&tar);
+    assert_eq!(manifest[0]["RepoTags"], json!([IMAGE]), "{manifest}");
+    for layer in manifest[0]["Layers"].as_array().expect("layers") {
+        assert!(names.contains(&layer.as_str().expect("path").to_owned()));
+    }
+    let (status, body) = save(
+        api,
+        &format!("/v1.51/images/get?names={IMAGE}&platform={amd64}"),
+    )
+    .await;
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        body.contains("does not provide the specified platform (linux/amd64)"),
+        "{body}"
+    );
+    let (status, body) = save(
+        api,
+        &format!("/v1.51/images/get?names={IMAGE}&platform={amd64}&platform={arm64}"),
+    )
+    .await;
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("multiple platform parameters not supported"),
+        "{body}"
+    );
 }
 
 /// `docker save` → `docker rmi` → `docker load` gives back the same image.

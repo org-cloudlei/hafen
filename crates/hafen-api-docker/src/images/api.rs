@@ -11,7 +11,7 @@ use hyper::{Response, StatusCode};
 
 use super::{
     DeleteItem, ImageError, ImageStore, ImportRequest, JsonMessage, LoginRequest, LoginResponse,
-    PullRequest, PullStream, REGISTRY_AUTH_HEADER, Route, SaveStream, tag_target,
+    PullRequest, PullStream, REGISTRY_AUTH_HEADER, Route, SaveRequest, SaveStream, tag_target,
 };
 use crate::query::Query;
 use crate::{ApiRequest, ApiResponse, body, error_response, json_response};
@@ -79,19 +79,12 @@ pub(crate) async fn handle<I: ImageStore>(
             Err(error) => Err(error),
         },
         Route::Save(name) => {
-            let names: Vec<String> = match name {
-                Some(name) => vec![name.to_owned()],
-                None => query
-                    .pairs()
-                    .iter()
-                    .filter(|(key, value)| key == "names" && !value.is_empty())
-                    .map(|(_, value)| value.clone())
-                    .collect(),
-            };
-            if names.is_empty() {
-                Err(ImageError::InvalidArgument("no images to save".into()))
-            } else {
-                store.save(names).await.map(tar_response)
+            let version = crate::version::split_path(&request.path)
+                .0
+                .unwrap_or(crate::version::MAX_VERSION);
+            match SaveRequest::new(name, query.pairs(), version) {
+                Ok(save) => store.save(save).await.map(tar_response),
+                Err(error) => Err(error),
             }
         }
         // Moby pulls when `fromImage` is set and imports otherwise.

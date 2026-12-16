@@ -1,0 +1,50 @@
+# Compose project of tests/compose/healthchecks.sh: health checks and `depends_on` conditions
+# against Hafen's engine. Only a pinned busybox from Docker Hub, nothing to build.
+#
+# Default services: `db` becomes healthy after about 2 s, `web` waits for it
+# (`condition: service_healthy`), `nocheck` disables its check. The `failing` profile adds `broken`,
+# whose check never passes, and `blocked`, which waits for it and must never start.
+
+x-base: &base
+  image: busybox:1.37.0
+  # busybox `sleep` as PID 1 ignores SIGTERM; kill at once so `down` does not wait 10 s each.
+  stop_signal: SIGKILL
+  command: ["sleep", "3600"]
+
+services:
+  db:
+    <<: *base
+    command: ["sh", "-c", "sleep 2; touch /tmp/ready; exec sleep 3600"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 20s
+      start_interval: 500ms
+
+  web:
+    <<: *base
+    depends_on:
+      db:
+        condition: service_healthy
+
+  nocheck:
+    <<: *base
+    healthcheck:
+      disable: true
+
+  broken:
+    <<: *base
+    profiles: [failing]
+    healthcheck:
+      test: ["CMD-SHELL", "echo not ready; exit 1"]
+      interval: 500ms
+      retries: 2
+
+  blocked:
+    <<: *base
+    profiles: [failing]
+    depends_on:
+      broken:
+        condition: service_healthy

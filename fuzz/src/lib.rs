@@ -18,8 +18,8 @@ use hafen_api_docker::containers::runtime::{
 use hafen_api_docker::containers::user::ProcessUser;
 use hafen_api_docker::images::{
     Archive, Credentials, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary,
-    JsonMessage, LoginRequest, PullProgress, PullRequest, PullStream, Reference, SaveStream,
-    TransferEvent,
+    JsonMessage, LoginRequest, PullProgress, PullRequest, PullStream, Reference, SaveRequest,
+    SaveStream, TransferEvent,
 };
 use hafen_api_docker::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
 use hafen_api_docker::{ApiRequest, Engine, SystemState, Upload};
@@ -605,11 +605,11 @@ impl ImageStore for FuzzImages {
 
     fn save(
         &self,
-        names: Vec<String>,
+        request: SaveRequest,
     ) -> impl Future<Output = Result<SaveStream, ImageError>> + Send {
         // `missing` is unknown, as in `FuzzRuntime`; everything else saves as an empty archive
         // (a tar's end-of-archive marker).
-        let result = if let Some(name) = names.iter().find(|name| *name == "missing") {
+        let result = if let Some(name) = request.names.iter().find(|name| *name == "missing") {
             Err(ImageError::no_such_image(name))
         } else {
             let (sender, receiver) = mpsc::channel(2);
