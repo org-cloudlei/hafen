@@ -3,8 +3,7 @@
 //! Fetches a pinned Compose release, builds its plugin binary and the E2E test binary with a
 //! pinned Go toolchain, downloads the pinned docker CLI and buildx (SHA-256 checked), and runs
 //! every test of the package against the engine named by `--docker-host`. Each test gets an area
-//! and the missing engine features it needs from `tests/compose/e2e.txt`, so the report separates
-//! failures that wait for a missing dependency from defects in what the engine serves. Results go
+//! and a list of the engine features it exercises from `tests/compose/e2e.txt`. Results go
 //! to `target/compose/runs/<date>/`. Details: `tests/compose/README.md`.
 //!
 //! Compose's tests are client code: unlike Moby's, they build and run natively on the Mac, and
@@ -94,7 +93,7 @@ const HELP: &str = "\
 cargo xtask compose <command> [options]
 
 Commands:
-  list   Show every test of Compose's pkg/e2e with its area and missing dependencies, and check
+  list   Show every test of Compose's pkg/e2e with its area and dependencies, and check
          tests/compose/e2e.txt against the pinned source. Needs no engine.
   build  Fetch the pinned Compose source, docker CLI and buildx; build the Compose plugin, the
          example provider and the E2E test binary.
@@ -493,9 +492,9 @@ fn list(options: &Options) -> Result {
             test.area, test.test.name, test.test.file
         );
     }
-    let blocked_by_deps = selected.iter().filter(|t| !t.needs.is_empty()).count();
+    let with_dependencies = selected.iter().filter(|t| !t.needs.is_empty()).count();
     println!(
-        "\n{} of {} tests selected; {blocked_by_deps} need a dependency Hafen lacks",
+        "\n{} of {} tests selected, {with_dependencies} with a listed dependency",
         selected.len(),
         all.len()
     );
@@ -554,7 +553,9 @@ fn isolated(program: &Path, dirs: &Dirs, home: &Path) -> Command {
         home,
         &dirs.bin,
         &dirs.tmp(),
-        "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        // The pinned CLI and fixtures need only system tools. In particular, keep the
+        // host's docker-credential-osxkeychain out of the CLI's discovery path.
+        "/usr/bin:/bin:/usr/sbin:/sbin",
         &inherited,
     ));
     command
@@ -686,6 +687,10 @@ fn run(options: &Options) -> Result {
         .clone()
         .unwrap_or_else(|| dirs.base.join("runs").join(date.replace(':', "-")));
     create_dir(&out)?;
+    // The test binary changes into the Compose tree. HOME must still refer to the
+    // isolated directory when the caller supplied a relative --out.
+    let out =
+        fs::canonicalize(&out).map_err(|e| format!("cannot resolve {}: {e}", out.display()))?;
     let tmp = dirs.tmp();
     if tmp.exists() {
         fs::remove_dir_all(&tmp).map_err(|e| format!("cannot remove {}: {e}", tmp.display()))?;

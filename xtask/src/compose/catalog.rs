@@ -1,5 +1,5 @@
-//! `tests/compose/e2e.txt`: the area of each Compose E2E test and the engine features it needs
-//! that Hafen does not have yet, checked against the tests found in the pinned source.
+//! `tests/compose/e2e.txt`: the area of each Compose E2E test and its engine dependencies,
+//! checked against the tests found in the pinned source.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::Result;
 
-/// Engine features some tests need that Hafen does not serve yet, with what they stand for.
+/// Engine features tracked by the catalog, with their corresponding API operations.
 pub(crate) const DEPENDENCIES: [(&str, &str); 7] = [
     ("build", "image builds (BuildKit/buildx, #52)"),
     (

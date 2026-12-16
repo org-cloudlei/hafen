@@ -15,8 +15,8 @@
 //!
 //! `partial` is true when `--area` or `--filter` narrowed the selection: such counts are not the
 //! suite's result. A test with several dependencies counts once under each of them in
-//! `dependencies`; `without_dependency` counts the tests that need nothing Hafen lacks, so their
-//! failures are defects in what Hafen serves.
+//! `dependencies`; `without_dependency` counts tests without a dependency label. These labels
+//! describe coverage. A failure needs the test log to establish its cause.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -255,7 +255,7 @@ fn problem_line(out: &mut String, r: &Record) {
     );
 }
 
-/// The failed and blocked tests, split by whether they need a missing dependency, and the
+/// The failed and blocked tests, split by whether the catalog lists dependencies, and the
 /// skipped ones.
 fn causes(out: &mut String, records: &[Record]) {
     let problems = |needs: bool| -> Vec<&Record> {
@@ -265,25 +265,25 @@ fn causes(out: &mut String, records: &[Record]) {
             .filter(|r| r.test.needs.is_empty() != needs)
             .collect()
     };
-    let defects = problems(false);
-    if !defects.is_empty() {
+    let unlabeled = problems(false);
+    if !unlabeled.is_empty() {
         let _ = writeln!(
             out,
-            "\n## Failed or blocked without a missing dependency ({})\n",
-            defects.len()
+            "\n## Failed or blocked without a listed dependency ({})\n",
+            unlabeled.len()
         );
-        for r in defects {
+        for r in unlabeled {
             problem_line(out, r);
         }
     }
-    let waiting = problems(true);
-    if !waiting.is_empty() {
+    let labeled = problems(true);
+    if !labeled.is_empty() {
         let _ = writeln!(
             out,
-            "\n## Failed or blocked, needing a missing dependency ({})\n",
-            waiting.len()
+            "\n## Failed or blocked with a listed dependency ({})\n",
+            labeled.len()
         );
-        for r in waiting {
+        for r in labeled {
             problem_line(out, r);
         }
     }
@@ -349,9 +349,9 @@ pub(crate) fn markdown(meta: &Meta, records: &[Record]) -> String {
     }
     counts_row(&mut out, "**all**", total);
 
-    out.push_str("\n## By missing dependency\n\n");
+    out.push_str("\n## By engine dependency\n\n");
     out.push_str(
-        "Tests that need an engine feature Hafen does not serve yet (`tests/compose/e2e.txt`). \
+        "Engine features exercised by these tests (`tests/compose/e2e.txt`). \
          A test with several dependencies counts under each.\n\n",
     );
     out.push_str("| Dependency | Pass | Fail | Blocked | Skip | Total |\n");
@@ -359,11 +359,7 @@ pub(crate) fn markdown(meta: &Meta, records: &[Record]) -> String {
     for (dependency, what, c) in by_dependency(records) {
         counts_row(&mut out, &format!("{dependency}: {what}"), c);
     }
-    counts_row(
-        &mut out,
-        "**none** (failures are defects)",
-        without_dependency(records),
-    );
+    counts_row(&mut out, "**none listed**", without_dependency(records));
 
     causes(&mut out, records);
     out
@@ -429,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn separates_dependencies_from_defects() {
+    fn groups_failures_by_dependency_labels() {
         let records = sample();
         let deps = by_dependency(&records);
         let names: Vec<&str> = deps.iter().map(|(d, _, _)| *d).collect();
@@ -473,16 +469,18 @@ mod tests {
         let text = markdown(&meta, &sample());
         assert!(text.contains("**Partial run (filters TestWatch)"));
         assert!(text.contains("2 passed, 2 failed, 1 blocked, 1 skipped of 6 tests"));
-        let defects = text
-            .split("## Failed or blocked without a missing dependency (1)")
+        let unlabeled = text
+            .split("## Failed or blocked without a listed dependency (1)")
             .nth(1)
             .unwrap();
-        let (defects, waiting) = defects
-            .split_once("## Failed or blocked, needing a missing dependency (2)")
+        let (unlabeled, labeled) = unlabeled
+            .split_once("## Failed or blocked with a listed dependency (2)")
             .unwrap();
-        assert!(defects.contains("`TestPs` (lifecycle, fail): ps: wrong \\| status"));
-        assert!(waiting.contains("`TestWatch` (watch, needs build, needs archive, fail)"));
-        assert!(waiting.contains("`TestHang` (lifecycle, needs top, blocked)"));
+        assert!(unlabeled.contains("`TestPs` (lifecycle, fail): ps: wrong \\| status"));
+        assert!(labeled.contains("`TestWatch` (watch, needs build, needs archive, fail)"));
+        assert!(labeled.contains("`TestHang` (lifecycle, needs top, blocked)"));
+        assert!(text.contains("## By engine dependency"));
+        assert!(!text.contains("missing dependency"));
         assert!(text.contains("## Skipped (1)"));
     }
 

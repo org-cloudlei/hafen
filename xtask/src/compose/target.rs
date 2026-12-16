@@ -11,7 +11,7 @@
 //!
 //! The test binary does not inherit the caller's environment. It gets its own `HOME` with one
 //! docker context for that engine (`DOCKER_CONTEXT`), the pinned docker CLI and buildx and
-//! an empty `config.json`, and nothing else: no `DOCKER_HOST`, `DOCKER_CONFIG`, `COMPOSE_*`,
+//! a private `config.json`, and nothing else: no `DOCKER_HOST`, `DOCKER_CONFIG`, `COMPOSE_*`,
 //! credentials or credential helpers of the user.
 //! Compose's test framework passes only `DOCKER_CONTEXT` to the CLI, not `DOCKER_HOST`, and copies
 //! the contexts from `$HOME/.docker/contexts`.
@@ -125,6 +125,14 @@ fn context_meta(host: &str) -> String {
 /// Creates the test binary's `HOME`: the context for `host` and the buildx plugin. Anything left
 /// from an earlier run is replaced.
 pub(crate) fn prepare_home(home: &Path, host: &str, buildx: &Path) -> Result {
+    // --out is caller-selected. Never remove an existing Docker configuration through
+    // a symlink left in the run directory.
+    if home.is_symlink() {
+        return Err(format!(
+            "refusing a symlink for the test home: {}",
+            home.display()
+        ));
+    }
     let docker = home.join(".docker");
     if docker.exists() {
         fs::remove_dir_all(&docker)
@@ -138,8 +146,12 @@ pub(crate) fn prepare_home(home: &Path, host: &str, buildx: &Path) -> Result {
     crate::moby::write(&meta.join("meta.json"), &context_meta(host))?;
     // Compose's framework copies this file into each test's config directory only when it is
     // *missing* (an inverted check in `copyLocalConfig`), so it must exist or every test fails
-    // in `NewCLI`. Empty: no credential helpers, no auths.
-    crate::moby::write(&docker.join("config.json"), "{}\n")?;
+    // in `NewCLI`. An empty auths map lets Docker pick a system credential helper.
+    // The reserved .invalid hostname keeps credentials in the disposable config.
+    crate::moby::write(
+        &docker.join("config.json"),
+        r#"{"auths":{"placeholder.invalid":{}}}"#,
+    )?;
     let plugin = plugins.join("docker-buildx");
     fs::copy(buildx, &plugin).map_err(|e| format!("cannot copy {}: {e}", buildx.display()))?;
     Ok(())
@@ -147,8 +159,8 @@ pub(crate) fn prepare_home(home: &Path, host: &str, buildx: &Path) -> Result {
 
 /// The test binary's complete environment (it starts from an empty one).
 ///
-/// `TMPDIR` is `tmp`: the tests bind-mount directories from `t.TempDir()`, and hafend shares only
-/// `/Users` with the VM by default, so it lies in the checkout, not in `/var/folders`.
+/// Tests bind-mount directories from `t.TempDir()`. Keep `TMPDIR` inside the shared
+/// `target/compose` directory so the guest can see them.
 pub(crate) fn environment(
     home: &Path,
     bin: &Path,
@@ -252,7 +264,7 @@ mod tests {
         assert!(docker.join("cli-plugins/docker-buildx").is_file());
         assert_eq!(
             fs::read_to_string(docker.join("config.json")).unwrap(),
-            "{}\n"
+            r#"{"auths":{"placeholder.invalid":{}}}"#
         );
         let meta = fs::read_to_string(
             docker
@@ -268,6 +280,21 @@ mod tests {
             .and_then(|e| e.get("docker"))
             .map(|d| d.str_or_empty("Host"));
         assert_eq!(host.as_deref(), Some("unix:///tmp/hfc.x/docker.sock"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_test_home_cannot_replace_the_callers_config() {
+        let dir = std::env::temp_dir().join(format!("hafen-compose-link-{}", std::process::id()));
+        let real = dir.join("real");
+        let file = real.join(".docker/config.json");
+        fs::create_dir_all(real.join(".docker")).unwrap();
+        fs::write(&file, "keep").unwrap();
+        let link = dir.join("home");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(prepare_home(&link, "unix:///tmp/hfc.x/docker.sock", &dir.join("buildx")).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
         fs::remove_dir_all(&dir).unwrap();
     }
 

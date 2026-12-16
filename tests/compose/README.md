@@ -9,10 +9,9 @@ calls. This directory checks Hafen's engine through the real `docker compose` CL
 | Short exercises of what Hafen must get right for Compose | `healthchecks.sh`/`.yaml`, `lifecycle.sh`/`.yaml` | each on its own, against any `hafend` |
 | Both on a private, throw-away `hafend` (Mac) | `e2e.sh` | `tests/compose/e2e.sh` |
 
-The acceptance criterion of #51 is the Compose E2E suite green against Hafen. It is not green
-yet: several of its areas need engine features Hafen does not have (see
-[Dependencies](#dependencies)). A run reports exactly what passed, failed, was skipped or
-blocked; skipped tests and partial runs (`--area`, `--filter`) are never counted as passes.
+Issue #51 requires a green run of the full Compose E2E suite against Hafen. Each run reports
+the results by area and [engine dependency](#dependencies). Skips and blocked tests count
+separately. A partial run (`--area`, `--filter`) cannot establish full compatibility.
 
 ## On the Mac: `e2e.sh`
 
@@ -20,15 +19,20 @@ blocked; skipped tests and partial runs (`--area`, `--filter`) are never counted
 tests/compose/e2e.sh                               # exercises, then the whole suite
 tests/compose/e2e.sh --no-exercises -- --area watch,profiles
 tests/compose/e2e.sh --no-suite                    # only the exercises
+tests/compose/e2e.sh --no-suite --load /path/to/busybox.tar
 ```
+
+Both exercises use `busybox:1.37.0`. To test them independently of Docker Hub availability,
+pass a `docker save` archive of that image with `--load`. The script loads it into the
+private daemon. The upstream suite may need additional images or access to registries.
 
 It builds and signs `hafend` (`cargo xtask sign`), runs `cargo xtask compose build`, and starts
 a private `hafend` the way `tests/alpha/smoke.sh` does: own sockets, state database, containers
 directory and data disk in a fresh `/tmp/hfc.XXXXXX`, its own MAC file in `target/compose/`.
 Then it runs both exercises and `cargo xtask compose run` against that daemon's socket, and
 stops it. Nothing of the user's `hafend`, docker contexts or credentials is read or changed. The
-checkout must lie under `/Users` (hafend's default share): the suite bind-mounts its fixtures
-and temporary directories from there. Kernel, rootfs and data template come from `~/.hafen/vm`
+VM sees only the checkout's `target/compose/` directory, where the suite keeps its fixtures and
+temporary directories. Kernel, rootfs and data template come from `~/.hafen/vm`
 (`cargo xtask install-vm`) or `--kernel`/`--rootfs`/`--data-template`.
 
 Exit codes: 0 the exercises passed and the suite ran (a completed run is not a green suite; read
@@ -65,9 +69,10 @@ cargo xtask compose run --docker-host … --filter TestWatch      # partial run
   volumes unless `--allow-nonempty`. The guards run before anything is downloaded or built.
 - **Isolated environment.** The test binary starts from an empty environment: its own `HOME`
   (`target/compose/runs/<date>/home`) with a single docker context for that engine
-  (`DOCKER_CONTEXT`), an empty `config.json` and the pinned buildx; the pinned docker CLI first
-  on `PATH`; `TMPDIR` in `target/compose/tmp` (the tests bind-mount temporary directories, and
-  hafend shares only `/Users`). Compose's framework passes only `DOCKER_CONTEXT` to the CLI, not
+  (`DOCKER_CONTEXT`), a private `config.json` and the pinned buildx. A placeholder
+  entry in `auths` prevents automatic selection of a system credential helper. The pinned
+  docker CLI comes first on `PATH`. The private daemon shares only `target/compose`,
+  including the fixtures and temporary directories in `target/compose/tmp`. Compose's framework passes only `DOCKER_CONTEXT` to the CLI, not
   `DOCKER_HOST`, and copies `$HOME/.docker/contexts`; before the first test the harness checks
   that the CLI in that environment reaches the engine the guards checked.
 - **Results** in `target/compose/runs/<date>/`: `results.json` (per test: file, area, needs,
@@ -91,16 +96,14 @@ instead of setting it.
 | `skip` | The test skipped itself (Compose's own reasons, e.g. `TestComposeModel`). Not a pass. |
 | `blocked` | The test never ran (the binary kept dying, or exited before it). Not a pass. |
 
-The summary then splits the failed and blocked tests by cause: those that need a dependency from
-`e2e.txt` wait for that feature; the others run on endpoints Hafen already serves, so each is a
-defect (or a missing option of an existing endpoint) to triage. The `none` row of the dependency
-table counts exactly those tests.
+The summary groups failed and blocked tests by the engine operations they exercise.
+Check the test log before attributing a failure to an endpoint. The **none listed** row
+counts tests without a dependency label.
 
 ### Dependencies
 
-`e2e.txt` gives every test an area (by file, or by test where the file is too broad) and marks
-the tests that cannot pass before Hafen has a feature owned elsewhere. Marking does not exclude:
-those tests still run and count.
+`e2e.txt` assigns each test an area and lists relevant engine features. These labels help
+locate affected tests across areas. Every test still runs and counts.
 
 | Dependency | Tests | What Compose uses it for |
 |---|---|---|
@@ -128,10 +131,11 @@ Runs the project `healthchecks.yaml` (a pinned busybox from Docker Hub, nothing 
 a running `hafend` (default `unix://$HOME/.hafen/run/docker.sock`; `DOCKER_HOST` is set for the
 script only, no docker context is changed) and checks:
 
-1. `docker compose up --wait`: `db` becomes `healthy`, `web` (`depends_on: db: condition:
-   service_healthy`) starts only after `db`'s first passing probe, `nocheck` (`healthcheck:
-   disable: true`) runs without health state, and services of an inactive profile are not
-   created.
+1. `docker compose up --wait db web` starts `web` only after the first passing probe of
+   `db` (`condition: service_healthy`). The script starts `nocheck` separately and verifies it
+   runs with `Test=["NONE"]` and no health state. Compose v2.40.3 rejects disabled checks in
+   `--wait` because its running-state fallback requires an absent health configuration.
+   Services of an inactive profile must remain absent.
 2. `docker compose --profile failing up --wait` fails because `broken` turns `unhealthy`; its
    probe output is in its health log, and `blocked`, which waits for it, is created but never
    started.

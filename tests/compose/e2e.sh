@@ -3,19 +3,20 @@
 # directory, then Docker Compose's own E2E suite (`cargo xtask compose run`). See README.md.
 #
 #   tests/compose/e2e.sh [--hafend PATH] [--kernel PATH] [--rootfs PATH] [--data-template PATH]
-#                        [--no-exercises] [--no-suite] [-- <cargo xtask compose run options>]
+#                        [--load ARCHIVE] [--no-exercises] [--no-suite] [-- <cargo xtask compose run options>]
 #
 # Isolation: hafend gets its own sockets, state database, containers directory, data disk (a
 # clone of the template) and console log in a fresh /tmp/hfc.XXXXXX directory, and its own MAC
 # file under target/compose/. Nothing of the user's hafend, Docker contexts or credentials is
 # read or changed; the suite reaches this daemon only through the `--docker-host` this script
 # passes. The exercises use the pinned docker CLI and Compose plugin that
-# `cargo xtask compose build` installs, with an empty DOCKER_CONFIG.
+# `cargo xtask compose build` installs, with a private DOCKER_CONFIG.
 #
 # Defaults: hafend = target/debug/hafend, built and signed with `cargo xtask sign`; kernel,
 # rootfs and data template from ~/.hafen/vm (`cargo xtask install-vm`), or HAFEN_KERNEL,
-# HAFEN_ROOTFS, HAFEN_DATA_TEMPLATE. The checkout must lie under /Users (hafend's default share):
-# the suite bind-mounts its fixtures and temporary directories from there.
+# HAFEN_ROOTFS, HAFEN_DATA_TEMPLATE. Only target/compose is shared with the VM for the suite's
+# fixtures and temporary directories. --load preloads a docker save archive (for example
+# busybox:1.37.0 for the two exercises) before starting the checks.
 #
 # Output: the exercises' results, then the suite's summary (also in target/compose/runs/<date>/,
 # with results.json and the test log); hafend's log and the guest console in
@@ -26,6 +27,7 @@
 set -euo pipefail
 
 hafend=
+archive=
 kernel=${HAFEN_KERNEL:-$HOME/.hafen/vm/Image}
 rootfs=${HAFEN_ROOTFS:-$HOME/.hafen/vm/rootfs.erofs}
 template=${HAFEN_DATA_TEMPLATE:-$HOME/.hafen/vm/data.ext4}
@@ -38,10 +40,11 @@ while [[ $# -gt 0 ]]; do
         --kernel) kernel=$2; shift 2 ;;
         --rootfs) rootfs=$2; shift 2 ;;
         --data-template) template=$2; shift 2 ;;
+        --load) archive=$2; shift 2 ;;
         --no-exercises) exercises=0; shift ;;
         --no-suite) suite=0; shift ;;
         --) shift; suite_args=("$@"); break ;;
-        -h | --help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h | --help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -55,10 +58,6 @@ setup_error() { say "setup: $*"; exit 2; }
 for file in "$kernel" "$rootfs" "$template"; do
     [[ -f $file ]] || setup_error "missing $file (cargo xtask install-vm, or --kernel/--rootfs/--data-template)"
 done
-case $repo in
-    /Users/*) ;;
-    *) setup_error "the checkout must lie under /Users: the suite's bind mounts need hafend's default share" ;;
-esac
 if [[ -z $hafend ]]; then
     say "building and signing hafend (cargo xtask sign)"
     cargo xtask sign >&2 || setup_error "cargo xtask sign failed"
@@ -104,6 +103,8 @@ unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 export DOCKER_HOST=unix://$work/docker.sock
 export DOCKER_CONFIG=$work/docker-config
 mkdir -p "$DOCKER_CONFIG/cli-plugins"
+# A completely empty configuration lets Docker discover a system credential helper.
+printf '{"auths":{"placeholder.invalid":{}}}\n' >"$DOCKER_CONFIG/config.json"
 cp target/compose/src/bin/build/docker-compose "$DOCKER_CONFIG/cli-plugins/"
 export PATH=$repo/target/compose/bin/darwin-arm64:$PATH
 export HAFEN_SOCKET=$work/hafend.sock
@@ -111,7 +112,7 @@ export HAFEN_SOCKET=$work/hafend.sock
 say "starting a private hafend in $work"
 HAFEN_LOG=${HAFEN_LOG:-info} NO_COLOR=1 "$hafend" \
     --socket "$work/hafend.sock" --docker-socket "$work/docker.sock" \
-    --state "$work/state/hafen.db" --containers-dir "$work/containers" \
+    --state "$work/state/hafen.db" --containers-dir "$work/containers" --share "$repo/target/compose" \
     --kernel "$kernel" --rootfs "$rootfs" --console-log "$work/console.log" \
     --mac-file "$repo/target/compose/mac-address" --data-disk "$work/data.img" \
     --data-template "$template" --data-size 32G \
@@ -132,6 +133,11 @@ grep -q '"containerd_version": "' <<<"$report" || setup_error "hafend did not be
 [[ $(docker version --format '{{.Server.Platform.Name}}') == Hafen* ]] ||
     setup_error "the docker CLI does not reach the private hafend"
 
+if [[ -n $archive ]]; then
+    say "loading $archive on the private daemon"
+    docker load --input "$archive" || setup_error "cannot load $archive"
+fi
+
 status=0
 if [[ $exercises == 1 ]]; then
     for exercise in healthchecks lifecycle; do
@@ -150,7 +156,7 @@ if [[ $exercises == 1 ]]; then
 fi
 if [[ $suite == 1 ]]; then
     say "Compose E2E suite"
-    cargo xtask compose run --no-build --docker-host "$DOCKER_HOST" ${suite_args[@]+"${suite_args[@]}"} ||
+    cargo xtask compose run --no-build ${suite_args[@]+"${suite_args[@]}"} --docker-host "$DOCKER_HOST" ||
         { say "the suite could not run"; exit 2; }
 fi
 stop_daemon

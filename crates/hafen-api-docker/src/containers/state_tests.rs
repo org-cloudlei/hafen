@@ -124,7 +124,7 @@ async fn containers_and_their_state_survive_a_restart() {
     let web = create(
         &api,
         "web",
-        json!({"Image": "alpine", "Cmd": ["sleep", "60"], "Labels": {"app": "web"}, "HostConfig": {"Memory": 4096}}),
+        json!({"Image": "alpine", "Cmd": ["sleep", "60"], "Labels": {"app": "web"}, "HostConfig": {"Memory": 8_388_608}}),
     )
     .await;
     let job = run(&api, "job", &["sleep", "60"]).await;
@@ -228,6 +228,7 @@ async fn reconcile_cleans_up_exited_tasks_and_reports_strangers() {
         image: super::runtime::Image {
             id: IMAGE_ID.to_owned(),
             config: super::runtime::ImageConfig::default(),
+            platform: super::platform::Platform::host(),
         },
         image_reference: "alpine".to_owned(),
         spec: json!({"process": {"args": ["sleep", "60"]}}),

@@ -171,12 +171,127 @@ pub(super) struct ListOptions {
 const LIST_ANNOTATIONS_SINCE: ApiVersion = ApiVersion::new(1, 46);
 
 const FILTERS: &[&str] = &[
-    "ancestor", "before", "exited", "health", "id", "is-task", "label", "name", "since", "status",
-    "volume",
+    "ancestor", "before", "exited", "expose", "health", "id", "is-task", "label", "name",
+    "network", "publish", "since", "status", "volume",
 ];
 
-/// Filters Moby knows but Hafen cannot answer yet (networks, ports).
-const UNSUPPORTED_FILTERS: &[&str] = &["expose", "isolation", "network", "publish"];
+/// Filters Moby knows but Hafen cannot answer yet (Windows isolation).
+const UNSUPPORTED_FILTERS: &[&str] = &["isolation"];
+
+/// A `publish` or `expose` filter value: a port range of one protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PortRange {
+    start: u16,
+    end: u16,
+    protocol: String,
+}
+
+impl PortRange {
+    /// Moby's `portOp`: `<port>[/<proto>]` or `<start>-<end>[/<proto>]`, `tcp` by default.
+    fn parse(key: &str, value: &str) -> Result<Self, String> {
+        if value.contains(':') {
+            return Err(format!(
+                "filter for '{key}' should not contain ':': {value}"
+            ));
+        }
+        // `nat.SplitProtoPort`.
+        let (port, protocol) = match value.split_once('/') {
+            Some((port, protocol)) if !protocol.is_empty() => (port, protocol),
+            Some((port, _)) => (port, "tcp"),
+            None => (value, "tcp"),
+        };
+        let lookup = |reason: String| format!("error while looking up for {key} {value}: {reason}");
+        // `nat.ParsePortRange`.
+        if port.is_empty() {
+            return Err(lookup("empty string specified for ports".to_owned()));
+        }
+        let number = |text: &str| {
+            text.parse::<u16>().map_err(|error| {
+                let reason = if matches!(error.kind(), std::num::IntErrorKind::PosOverflow) {
+                    "value out of range"
+                } else {
+                    "invalid syntax"
+                };
+                lookup(format!("strconv.ParseUint: parsing {text:?}: {reason}"))
+            })
+        };
+        let (start, end) = match port.split_once('-') {
+            Some((start, end)) => {
+                let end = end.split('-').next().unwrap_or(end);
+                (number(start)?, number(end)?)
+            }
+            None => (number(port)?, number(port)?),
+        };
+        if end < start {
+            return Err(lookup(format!("invalid range specified for port: {port}")));
+        }
+        Ok(Self {
+            start,
+            end,
+            protocol: protocol.to_owned(),
+        })
+    }
+
+    fn contains(&self, port: &Value, protocol: &Value) -> bool {
+        port.as_u64()
+            .is_some_and(|p| (u64::from(self.start)..=u64::from(self.end)).contains(&p))
+            && protocol.as_str() == Some(self.protocol.as_str())
+    }
+}
+
+/// The `publish` and `expose` filters.
+#[derive(Debug, Default)]
+struct PortFilters {
+    publish: Vec<PortRange>,
+    expose: Vec<PortRange>,
+}
+
+impl PortFilters {
+    fn parse(filters: &Filters) -> Result<Self, Error> {
+        let ranges = |key: &str| -> Result<Vec<PortRange>, Error> {
+            filters
+                .values(key)
+                .iter()
+                .map(|value| PortRange::parse(key, value).map_err(Error::InvalidParameter))
+                .collect()
+        };
+        Ok(Self {
+            publish: ranges("publish")?,
+            expose: ranges("expose")?,
+        })
+    }
+
+    /// Moby's `includeContainerInList`: some listed port is published (its public port) or
+    /// exposed (its private port) as a filter asks.
+    fn matches(&self, ports: &[Value]) -> bool {
+        if self.publish.is_empty() && self.expose.is_empty() {
+            return true;
+        }
+        ports.iter().any(|port| {
+            let protocol = &port["Type"];
+            self.publish
+                .iter()
+                .any(|range| range.contains(&port["PublicPort"], protocol))
+                || self
+                    .expose
+                    .iter()
+                    .any(|range| range.contains(&port["PrivatePort"], protocol))
+        })
+    }
+}
+
+/// The `network` filter: a network name the container is attached to, or a prefix of the
+/// network's ID.
+fn network_matches(filter: &str, networks: &Value) -> bool {
+    networks.as_object().is_some_and(|networks| {
+        networks.contains_key(filter)
+            || networks.values().any(|endpoint| {
+                endpoint["NetworkID"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(filter))
+            })
+    })
+}
 
 const STATUSES: &[&str] = &[
     "created",
@@ -235,6 +350,8 @@ pub(super) fn list(
         }
     }
 
+    let ports_filter = PortFilters::parse(filters)?;
+
     let mut before = options.before.clone();
     let mut out = Vec::new();
     for (record, state, net) in containers {
@@ -253,7 +370,19 @@ pub(super) fn list(
         if !matches_filters(record, state, filters, &exited) {
             continue;
         }
-        out.push(summary(record, state, net, &options, now));
+        let (networks, ports) = network::summary(record, net, state.running());
+        let networks_filter = filters.values("network");
+        if !networks_filter.is_empty()
+            && !networks_filter
+                .iter()
+                .any(|filter| network_matches(filter, &networks))
+        {
+            continue;
+        }
+        if !ports_filter.matches(&ports) {
+            continue;
+        }
+        out.push(summary(record, state, (networks, ports), &options, now));
         if options.limit > 0 && out.len() >= usize::try_from(options.limit).unwrap_or(usize::MAX) {
             break;
         }
@@ -339,11 +468,10 @@ fn mounts(record: &Record) -> Vec<Value> {
 fn summary(
     record: &Record,
     state: &State,
-    net: &NetState,
+    (networks, ports): (Value, Vec<Value>),
     options: &ListOptions,
     now: SystemTime,
 ) -> Value {
-    let (networks, ports) = network::summary(record, net, state.running());
     let created = record
         .created
         .duration_since(UNIX_EPOCH)
@@ -450,6 +578,97 @@ mod tests {
         assert!(!pattern_matches("^/web$", "/web2"));
         assert!(pattern_matches("^/we", "/web2"));
         assert!(pattern_matches("b2$", "/web2"));
+    }
+
+    #[test]
+    fn port_filters_parse_like_moby() {
+        let range = |start, end, protocol: &str| PortRange {
+            start,
+            end,
+            protocol: protocol.to_owned(),
+        };
+        assert_eq!(PortRange::parse("publish", "80"), Ok(range(80, 80, "tcp")));
+        assert_eq!(PortRange::parse("expose", "80/"), Ok(range(80, 80, "tcp")));
+        assert_eq!(
+            PortRange::parse("publish", "80-8080/udp"),
+            Ok(range(80, 8080, "udp"))
+        );
+        assert_eq!(
+            PortRange::parse("publish", "1:80"),
+            Err("filter for 'publish' should not contain ':': 1:80".to_owned())
+        );
+        assert_eq!(
+            PortRange::parse("expose", "aa"),
+            Err(
+                "error while looking up for expose aa: strconv.ParseUint: parsing \"aa\": \
+                 invalid syntax"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            PortRange::parse("expose", "70000"),
+            Err(
+                "error while looking up for expose 70000: strconv.ParseUint: parsing \
+                 \"70000\": value out of range"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            PortRange::parse("publish", "81-80"),
+            Err(
+                "error while looking up for publish 81-80: invalid range specified for port: \
+                 81-80"
+                    .to_owned()
+            )
+        );
+        assert!(PortRange::parse("publish", "/udp").is_err());
+    }
+
+    #[test]
+    fn port_filters_match_public_and_private_ports() {
+        // `--publish=80` (a random host port), `--expose=8080`, `-p 1090:90`.
+        let random = [json!({"PrivatePort": 80, "PublicPort": 32768, "Type": "tcp"})];
+        let exposed = [json!({"PrivatePort": 8080, "Type": "tcp"})];
+        let fixed = [json!({"PrivatePort": 90, "PublicPort": 1090, "Type": "tcp"})];
+        let filter = |key: &str, value: &str| {
+            let mut filters = PortFilters::default();
+            let range = PortRange::parse(key, value).expect("valid");
+            if key == "publish" {
+                filters.publish.push(range);
+            } else {
+                filters.expose.push(range);
+            }
+            filters
+        };
+        let matching = |filters: &PortFilters| -> Vec<usize> {
+            [&random[..], &exposed[..], &fixed[..]]
+                .iter()
+                .enumerate()
+                .filter(|(_, ports)| filters.matches(ports))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        assert_eq!(
+            matching(&filter("publish", "80-8080/udp")),
+            Vec::<usize>::new()
+        );
+        assert_eq!(matching(&filter("expose", "8081")), Vec::<usize>::new());
+        assert_eq!(matching(&filter("publish", "80-81")), Vec::<usize>::new());
+        assert_eq!(matching(&filter("expose", "80/tcp")), [0]);
+        assert_eq!(matching(&filter("publish", "1090")), [2]);
+        assert_eq!(matching(&filter("expose", "8080/tcp")), [1]);
+        assert_eq!(matching(&PortFilters::default()), [0, 1, 2]);
+    }
+
+    #[test]
+    fn network_filters_match_names_and_id_prefixes() {
+        let networks = json!({"bridge": {"NetworkID": "abcdef0123"}});
+        assert!(network_matches("bridge", &networks));
+        assert!(network_matches("abcd", &networks));
+        assert!(network_matches("abcdef0123", &networks));
+        assert!(!network_matches("none", &networks));
+        assert!(!network_matches("bcd", &networks));
+        assert!(!network_matches("bridge", &json!({})));
     }
 
     #[test]

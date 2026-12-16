@@ -3,14 +3,12 @@
 #
 #   area  <file or test>  <area>              the area of every test in a file (`x_test.go`), or of
 #                                             one test (overrides its file's area)
-#   needs <file or test>  <dependency> <why>  the test cannot pass before Hafen has <dependency>
+#   needs <file or test>  <dependency> <why>  the test exercises this engine feature
 #
-# Every test of the package runs: there are no exclusions. A `needs` line only labels a test, so
-# the report can tell a failure that waits for a missing engine feature from a defect in an
-# endpoint Hafen already serves. A test with `needs` that passes still counts as a pass, and one
-# that fails still counts as a failure.
+# Every test runs. A `needs` line labels a test for triage. The label alone cannot establish
+# the cause of a failure and never changes the reported outcome.
 #
-# Dependencies (missing in Hafen, owned by other work):
+# Engine dependencies:
 #   build    image builds: BuildKit/buildx, `docker build`, `compose build`, `up --build` (#52)
 #   archive  PUT/GET/HEAD /containers/{id}/archive (`docker cp`; Compose also uses it for watch
 #            `sync`, for secrets and configs from `environment:` or `content:`, and in `bridge`)
