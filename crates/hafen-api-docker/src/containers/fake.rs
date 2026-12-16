@@ -16,12 +16,24 @@
 //! - `check NAME` (exec only): what [`FakeRuntime::set_check`] set for `NAME` (default: exit 0
 //!   without output), as `emit`. Health check probes use it.
 //!
+//! `processes` (`docker top`) reports the init process of a running task (its command line as
+//! the arguments), or what [`FakeRuntime::set_processes`] set; [`FakeRuntime::hold_processes`]
+//! makes it wait until notified.
+//!
 //! [`FakeRuntime::exit`] ends a process as if it exited on its own, [`FakeRuntime::lose`] as if
 //! the VM stopped.
+//!
+//! A paused task behaves as under the cgroup v2 freezer: `SIGKILL` ends it at once, other signals
+//! wait until it is resumed, and nothing can be exec'd in it.
 //!
 //! Exec'd processes understand the same commands. Image `checked` has a `HEALTHCHECK` running
 //! `check image` every 2 s with 2 retries. Every container sees the same root file system
 //! files ([`FakeRuntime::set_file`]).
+//!
+//! Statistics ([`ContainerRuntime::task_stats`], [`ContainerRuntime::guest_stats`]) count up
+//! with every round: round `n` reports `n` ms of CPU time for each running task and `n * 10` ms
+//! for the guest, 2 CPUs, and `rx_bytes` = the target's PID on each interface asked for.
+//! [`FakeRuntime::set_guest_stats`] turns the guest's part off (an older guest) or makes it fail.
 //!
 //! Volumes live in memory, each with a directory `/volumes/NAME`; a copy-up copies from a path
 //! with files ([`FakeRuntime::set_file`]) into an empty volume and fills it.
@@ -31,20 +43,29 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use hyper::body::Bytes;
 use tokio::sync::{mpsc, watch};
 
+use super::platform::Platform;
 use super::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, ImageConfig, Output, OutputStream,
-    ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
+    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, ImageConfig, LayerSize, Output,
+    OutputStream, ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
 };
 use super::signal::SIGKILL;
+use super::stats::{
+    CpuStats, CpuUsage, GuestStats, MemoryStats, NetworkStats, NetworkTarget, PidsStats, TaskStats,
+};
+use super::top::ProcessTable;
 use super::user::ProcessUser;
 use crate::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
 
 /// Image ID of every image the fake knows.
+/// What [`FakeRuntime`] reports as a container's writable layer and its image's size.
+pub(crate) const FAKE_RW_SIZE: i64 = 4096;
+pub(crate) const FAKE_IMAGE_SIZE: i64 = 4_404_019;
+
 pub(crate) const IMAGE_ID: &str =
     "sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
 
@@ -77,6 +98,10 @@ struct Task {
     ignores_term: bool,
     /// Keeps the output open while a process without output runs.
     output: Option<mpsc::Sender<Output>>,
+    /// Frozen (`pause`).
+    paused: bool,
+    /// Signals that arrived while frozen, delivered at `resume`.
+    pending: Vec<i32>,
 }
 
 #[derive(Debug, Default)]
@@ -111,6 +136,22 @@ struct Inner {
     checks: HashMap<String, (i64, String)>,
     /// Signals sent to exec'd processes: exec ID, signal.
     exec_kills: Vec<(String, i32)>,
+    /// `pause` (true) and `resume` (false) calls: container, call.
+    freezes: Vec<(String, bool)>,
+    /// The error the next `pause` or `resume` of a container fails with, once.
+    fail_freeze: HashMap<String, String>,
+    /// The init process's PID of each container's last start.
+    pids: HashMap<String, u32>,
+    /// What `processes` reports instead of the init process.
+    processes: HashMap<String, ProcessTable>,
+    /// `processes` waits for this before it answers.
+    processes_gate: Option<Arc<tokio::sync::Notify>>,
+    /// `task_stats` calls so far, with the IDs each asked for.
+    stats_rounds: Vec<Vec<String>>,
+    /// `guest_stats` calls so far, with their targets.
+    guest_rounds: Vec<Vec<NetworkTarget>>,
+    /// What `guest_stats` does: report (`Ok(true)`), report nothing (`Ok(false)`), or fail.
+    guest_stats: Option<Result<bool, String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -174,9 +215,72 @@ impl FakeRuntime {
             .expect("running task with output")
     }
 
+    /// Makes `processes` report `table` for container `id` while it has a running task.
+    pub(crate) fn set_processes(&self, id: &str, table: ProcessTable) {
+        self.inner().processes.insert(id.to_owned(), table);
+    }
+
+    /// Makes every later `processes` call wait until the returned handle is notified.
+    pub(crate) fn hold_processes(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.inner().processes_gate = Some(Arc::clone(&gate));
+        gate
+    }
+
+    fn processes_now(&self, id: &str) -> Result<ProcessTable, RuntimeError> {
+        let inner = self.inner();
+        if !inner
+            .tasks
+            .get(id)
+            .is_some_and(|task| task.exit.borrow().is_none())
+        {
+            return Err(RuntimeError::NotFound(format!("no running task for {id}")));
+        }
+        if let Some(table) = inner.processes.get(id) {
+            return Ok(table.clone());
+        }
+        let args: Vec<String> = inner.created[id].spec["process"]["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .map(|arg| arg.as_str().expect("string").to_owned())
+            .collect();
+        let pid = inner.pids.get(id).copied().unwrap_or(1);
+        Ok(ProcessTable {
+            processes: vec![hafen_guest_api::v1::GuestProcess {
+                pid,
+                sid: pid,
+                pgid: pid,
+                tpgid: -1,
+                state: "S".to_owned(),
+                threads: 1,
+                comm: args.first().cloned().unwrap_or_default(),
+                args,
+                ..hafen_guest_api::v1::GuestProcess::default()
+            }],
+            uptime: std::time::Duration::from_secs(60),
+            memory_total: 1 << 30,
+        })
+    }
+
     /// How many times container `id` was started.
     pub(crate) fn starts(&self, id: &str) -> usize {
         self.inner().starts.get(id).copied().unwrap_or(0)
+    }
+
+    /// The IDs of every `task_stats` call so far.
+    pub(crate) fn stats_rounds(&self) -> Vec<Vec<String>> {
+        self.inner().stats_rounds.clone()
+    }
+
+    /// The targets of every `guest_stats` call so far.
+    pub(crate) fn guest_rounds(&self) -> Vec<Vec<NetworkTarget>> {
+        self.inner().guest_rounds.clone()
+    }
+
+    /// `Ok(false)`: the guest reports nothing (older than `ReadStats`); `Err`: it fails.
+    pub(crate) fn set_guest_stats(&self, behavior: Result<bool, String>) {
+        self.inner().guest_stats = Some(behavior);
     }
 
     /// Whether volume `name` exists.
@@ -197,6 +301,8 @@ impl FakeRuntime {
                 exit: Arc::new(watch::Sender::new(None)),
                 ignores_term: false,
                 output: None,
+                paused: false,
+                pending: Vec::new(),
             };
             finish(&mut task, code);
             inner.tasks.insert(request.id.clone(), task);
@@ -243,6 +349,23 @@ impl FakeRuntime {
         self.inner().exec_kills.clone()
     }
 
+    /// Whether the task of `id` is frozen.
+    pub(crate) fn is_paused(&self, id: &str) -> bool {
+        self.inner().tasks.get(id).is_some_and(|task| task.paused)
+    }
+
+    /// `pause` (true) and `resume` (false) calls so far: container, call.
+    pub(crate) fn freezes(&self) -> Vec<(String, bool)> {
+        self.inner().freezes.clone()
+    }
+
+    /// Makes the next `pause` or `resume` of container `id` fail with `message`, once.
+    pub(crate) fn fail_next_freeze(&self, id: &str, message: &str) {
+        self.inner()
+            .fail_freeze
+            .insert(id.to_owned(), message.to_owned());
+    }
+
     /// Terminal resizes so far: container, exec, width, height.
     pub(crate) fn resizes(&self) -> Vec<(String, Option<String>, u32, u32)> {
         self.inner().resizes.clone()
@@ -251,6 +374,15 @@ impl FakeRuntime {
 
 fn finish(task: &mut Task, code: i64) {
     end(task, code, false);
+}
+
+/// Delivers `signal` to a task's process: a frozen one only takes `SIGKILL` at once.
+fn deliver(task: &mut Task, signal: i32) {
+    if task.paused && signal != SIGKILL {
+        task.pending.push(signal);
+    } else if signal == SIGKILL || !task.ignores_term {
+        finish(task, 128 + i64::from(signal));
+    }
 }
 
 fn end(task: &mut Task, code: i64, oom_killed: bool) {
@@ -381,6 +513,8 @@ fn spawn(args: &[String], stdio: Stdio) -> Result<(Task, ProcessIo), RuntimeErro
         exit: Arc::new(watch::Sender::new(None)),
         ignores_term: args[0] == "ignore-term",
         output: Some(output),
+        paused: false,
+        pending: Vec::new(),
     };
     if args[0] == "flood" {
         spawn_flood(args, stream, &mut task);
@@ -433,8 +567,20 @@ impl FakeRuntime {
         let known = ["alpine", "alpine:latest", "busybox", "busybox:latest"];
         // `checked`: an image with a `HEALTHCHECK`.
         let checked = reference == "checked";
-        let reference = if checked { "alpine" } else { reference };
-        if !known.contains(&reference) && !IMAGE_ID.starts_with(reference) {
+        // `amd64-only`: an image for another architecture than the host's.
+        let foreign = reference == "amd64-only";
+        let reference = if checked || foreign {
+            "alpine"
+        } else {
+            reference
+        };
+        let id_prefix = reference.strip_prefix("sha256:").unwrap_or(reference);
+        let by_id = IMAGE_ID.starts_with(reference)
+            || (!id_prefix.is_empty()
+                && IMAGE_ID
+                    .trim_start_matches("sha256:")
+                    .starts_with(id_prefix));
+        if !known.contains(&reference) && !by_id {
             return Ok(None);
         }
         Ok(Some(Image {
@@ -453,6 +599,11 @@ impl FakeRuntime {
                     })
                 }),
                 ..ImageConfig::default()
+            },
+            platform: if foreign {
+                Platform::new("linux", "amd64", "")
+            } else {
+                Platform::new("linux", "arm64", "v8")
             },
         }))
     }
@@ -506,10 +657,9 @@ impl FakeRuntime {
         *inner.starts.entry(id.to_owned()).or_default() += 1;
         inner.tasks.insert(id.to_owned(), task);
         inner.next_pid += 1;
-        Ok(Started {
-            pid: 1000 + inner.next_pid,
-            io,
-        })
+        let pid = 1000 + inner.next_pid;
+        inner.pids.insert(id.to_owned(), pid);
+        Ok(Started { pid, io })
     }
 
     fn exec_now(
@@ -520,12 +670,15 @@ impl FakeRuntime {
         stdio: Stdio,
     ) -> Result<Started, RuntimeError> {
         let mut inner = self.inner();
-        if !inner
+        let Some(task) = inner
             .tasks
             .get(id)
-            .is_some_and(|task| task.exit.borrow().is_none())
-        {
+            .filter(|task| task.exit.borrow().is_none())
+        else {
             return Err(RuntimeError::NotFound(format!("no running task for {id}")));
+        };
+        if task.paused {
+            return Err(RuntimeError::Failed(format!("task {id} is paused")));
         }
         let args = if process.args.first().is_some_and(|arg| arg == "check") {
             let name = process.args.get(1).cloned().unwrap_or_default();
@@ -567,8 +720,26 @@ impl FakeRuntime {
             .get_mut(id)
             .filter(|task| task.exit.borrow().is_none())
             .ok_or_else(|| RuntimeError::NotFound(format!("no running task for {id}")))?;
-        if signal == SIGKILL || !task.ignores_term {
-            finish(task, 128 + i64::from(signal));
+        deliver(task, signal);
+        Ok(())
+    }
+
+    fn freeze_now(&self, id: &str, pause: bool) -> Result<(), RuntimeError> {
+        let mut inner = self.inner();
+        inner.freezes.push((id.to_owned(), pause));
+        if let Some(message) = inner.fail_freeze.remove(id) {
+            return Err(RuntimeError::Failed(message));
+        }
+        let task = inner
+            .tasks
+            .get_mut(id)
+            .filter(|task| task.exit.borrow().is_none())
+            .ok_or_else(|| RuntimeError::NotFound(format!("no running task for {id}")))?;
+        task.paused = pause;
+        if !pause {
+            for signal in std::mem::take(&mut task.pending) {
+                deliver(task, signal);
+            }
         }
         Ok(())
     }
@@ -617,6 +788,18 @@ impl ContainerRuntime for FakeRuntime {
         request: CreateRequest,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(self.create_now(request))
+    }
+
+    /// A created container's sizes: [`FAKE_RW_SIZE`] over [`FAKE_IMAGE_SIZE`].
+    fn layer_size(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<LayerSize>, RuntimeError>> + Send {
+        let known = self.inner().created.contains_key(id);
+        std::future::ready(Ok(known.then_some(LayerSize {
+            rw: FAKE_RW_SIZE,
+            root_fs: FAKE_RW_SIZE + FAKE_IMAGE_SIZE,
+        })))
     }
 
     fn read_files(
@@ -675,6 +858,14 @@ impl ContainerRuntime for FakeRuntime {
         std::future::ready(self.kill_now(id, signal))
     }
 
+    async fn processes(&self, id: &str) -> Result<ProcessTable, RuntimeError> {
+        let gate = self.inner().processes_gate.clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        self.processes_now(id)
+    }
+
     fn kill_exec(
         &self,
         _id: &str,
@@ -682,6 +873,14 @@ impl ContainerRuntime for FakeRuntime {
         signal: i32,
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(self.kill_exec_now(exec_id, signal))
+    }
+
+    fn pause(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(self.freeze_now(id, true))
+    }
+
+    fn resume(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(self.freeze_now(id, false))
     }
 
     async fn wait(&self, id: &str) -> Result<Exit, RuntimeError> {
@@ -705,6 +904,83 @@ impl ContainerRuntime for FakeRuntime {
 
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(self.remove_now(id))
+    }
+
+    fn task_stats(
+        &self,
+        ids: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, TaskStats>, RuntimeError>> + Send {
+        let mut inner = self.inner();
+        inner.stats_rounds.push(ids.to_vec());
+        let round = inner.stats_rounds.len() as u64;
+        let stats = ids
+            .iter()
+            .filter(|id| {
+                inner
+                    .tasks
+                    .get(*id)
+                    .is_some_and(|task| task.exit.borrow().is_none())
+            })
+            .map(|id| {
+                let stats = TaskStats {
+                    read: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + round),
+                    pids: PidsStats {
+                        current: 1,
+                        limit: 0,
+                    },
+                    cpu: CpuStats {
+                        cpu_usage: CpuUsage {
+                            total_usage: round * 1_000_000,
+                            ..CpuUsage::default()
+                        },
+                        ..CpuStats::default()
+                    },
+                    memory: MemoryStats {
+                        usage: 4096,
+                        limit: u64::MAX,
+                        stats: BTreeMap::from([("inactive_file".to_owned(), 1024)]),
+                        ..MemoryStats::default()
+                    },
+                    ..TaskStats::default()
+                };
+                (id.clone(), stats)
+            })
+            .collect();
+        std::future::ready(Ok(stats))
+    }
+
+    fn guest_stats(
+        &self,
+        targets: Vec<NetworkTarget>,
+    ) -> impl Future<Output = Result<Option<GuestStats>, RuntimeError>> + Send {
+        let mut inner = self.inner();
+        inner.guest_rounds.push(targets.clone());
+        let round = inner.guest_rounds.len() as u64;
+        let result = match inner.guest_stats.clone().unwrap_or(Ok(true)) {
+            Err(message) => Err(RuntimeError::Failed(message)),
+            Ok(false) => Ok(None),
+            Ok(true) => Ok(Some(GuestStats {
+                system_usage: round * 10_000_000,
+                online_cpus: 2,
+                networks: targets
+                    .iter()
+                    .map(|target| {
+                        target
+                            .interfaces
+                            .iter()
+                            .map(|name| {
+                                let stats = NetworkStats {
+                                    rx_bytes: u64::from(target.pid),
+                                    ..NetworkStats::default()
+                                };
+                                (name.clone(), stats)
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            })),
+        };
+        std::future::ready(result)
     }
 
     fn list(&self) -> impl Future<Output = Result<Vec<RuntimeContainer>, RuntimeError>> + Send {

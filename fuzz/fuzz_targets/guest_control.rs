@@ -14,8 +14,9 @@ use std::net::Ipv4Addr;
 
 use hafen_fuzz::guest::{NoMounter, RenderingFirewall, RenderingNet};
 use hafen_guest_api::v1::{
-    DataDiskState, DataDiskStatus, GuestMessage, HostMessage, Request, Response, RootfsFile,
-    ServiceState, ServiceStatus, guest_message, host_message, request,
+    DataDiskState, DataDiskStatus, GuestMessage, GuestProcess, HostMessage, ListProcessesResponse,
+    Request, Response, RootfsFile, ServiceState, ServiceStatus, guest_message, host_message,
+    request,
 };
 use hafen_guest_api::{FrameDecoder, encode_frame};
 use hafen_init::bridge::Networking;
@@ -93,6 +94,56 @@ fuzz_target!(|data: &[u8]| {
                     })),
                 };
                 encode_frame(&reply).expect("a working directory reply fits in a frame");
+                continue;
+            }
+            // PID 1 answers ListProcesses itself, too; a stand-in for `/proc` reports every PID
+            // with the longest command line it may have.
+            if let Some(host_message::Message::Request(Request {
+                id,
+                kind: Some(request::Kind::ListProcesses(request)),
+            })) = &message.message
+            {
+                let kind = control::list_processes_kind(request, |pids| ListProcessesResponse {
+                    processes: pids
+                        .iter()
+                        .map(|&pid| GuestProcess {
+                            pid,
+                            args: vec![
+                                "\u{fffd}".to_owned();
+                                hafen_guest_api::MAX_PROCESS_ARGS_LEN / 2
+                            ],
+                            ..GuestProcess::default()
+                        })
+                        .collect(),
+                    ..ListProcessesResponse::default()
+                });
+                let reply = GuestMessage {
+                    message: Some(guest_message::Message::Response(Response {
+                        id: *id,
+                        kind: Some(kind),
+                    })),
+                };
+                encode_frame(&reply).expect("a process list fits in a frame");
+                continue;
+            }
+            // PID 1 answers ReadStats before the generic handler, too; the reader stands in
+            // for `/proc`.
+            if let Some(host_message::Message::Request(Request {
+                id,
+                kind: Some(request::Kind::ReadStats(request)),
+            })) = &message.message
+            {
+                let kind = control::read_stats_kind(request, |path| {
+                    Ok((path == "/proc/stat")
+                        .then(|| "cpu  1 2 3 4 5 6 7\ncpu0 1 2 3 4 5 6 7\n".to_owned()))
+                });
+                let reply = GuestMessage {
+                    message: Some(guest_message::Message::Response(Response {
+                        id: *id,
+                        kind: Some(kind),
+                    })),
+                };
+                encode_frame(&reply).expect("a stats reply fits in a frame");
                 continue;
             }
             // `NotifyFileChanges` touches paths in mounted shares (a real `chmod`); with no

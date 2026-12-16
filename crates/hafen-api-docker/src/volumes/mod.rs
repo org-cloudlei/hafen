@@ -5,8 +5,13 @@
 //!
 //! The volumes themselves live in the guest ([`VolumeRuntime`]); which container uses which
 //! volume is kept in memory and rebuilt from the stored containers' mounts at every start.
+//!
+//! Every change publishes Moby's volume event ([`events`]): `create` for a volume that did not
+//! exist, `destroy` for each removed one, `mount`/`unmount` for each run of a container that
+//! uses one, and `prune`.
 
 pub mod api;
+mod events;
 pub mod host;
 pub mod mounts;
 pub mod runtime;
@@ -15,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hafen_core::events::EventBus;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -220,17 +226,19 @@ pub struct Volumes<R> {
     runtime: std::sync::Arc<R>,
     /// Volume name → IDs of the containers that use it.
     refs: Mutex<HashMap<String, BTreeSet<String>>>,
-    /// Serializes creating containers' volumes with removing volumes, so an unused volume
-    /// cannot gain a user while it is removed.
+    /// Serializes creating and removing volumes, so an unused volume cannot gain a user while
+    /// it is removed and a volume's `create` event is published once.
     ops: tokio::sync::Mutex<()>,
+    events: EventBus,
 }
 
 impl<R: VolumeRuntime> Volumes<R> {
-    pub(crate) fn new(runtime: std::sync::Arc<R>) -> Self {
+    pub(crate) fn new(runtime: std::sync::Arc<R>, events: EventBus) -> Self {
         Self {
             runtime,
             refs: Mutex::new(HashMap::new()),
             ops: tokio::sync::Mutex::new(()),
+            events,
         }
     }
 
@@ -248,7 +256,8 @@ impl<R: VolumeRuntime> Volumes<R> {
     }
 
     /// Creates a volume (or returns the existing one), as `docker volume create` and
-    /// `docker run -v name:/path` do.
+    /// `docker run -v name:/path` do; publishes `create` only for a new one, as Moby does. The
+    /// caller holds `ops`.
     async fn ensure(
         &self,
         name: &str,
@@ -275,7 +284,16 @@ impl<R: VolumeRuntime> Volumes<R> {
             ))));
         }
         check_options(&options).map_err(|message| Error::InvalidParameter(fail(message)))?;
-        self.runtime
+        if let Some(existing) = self
+            .runtime
+            .volume(name)
+            .await
+            .map_err(|error| Error::Internal(fail(error.to_string())))?
+        {
+            return Ok(existing);
+        }
+        let volume = self
+            .runtime
             .create_volume(NewVolume {
                 name: name.to_owned(),
                 driver: driver.to_owned(),
@@ -283,7 +301,16 @@ impl<R: VolumeRuntime> Volumes<R> {
                 labels,
             })
             .await
-            .map_err(|error| Error::Internal(fail(error.to_string())))
+            .map_err(|error| Error::Internal(fail(error.to_string())))?;
+        self.created(&volume);
+        Ok(volume)
+    }
+
+    /// Removes volume `name` from the runtime and publishes `destroy`. The caller holds `ops`.
+    async fn destroy(&self, name: &str) -> Result<(), RuntimeError> {
+        self.runtime.remove_volume(name).await?;
+        self.destroyed(name);
+        Ok(())
     }
 
     /// `POST /volumes/create`.
@@ -300,6 +327,7 @@ impl<R: VolumeRuntime> Volumes<R> {
         } else {
             body.name
         };
+        let _ops = self.ops.lock().await;
         let volume = self
             .ensure(&name, &body.driver, body.driver_opts, labels)
             .await?;
@@ -356,7 +384,7 @@ impl<R: VolumeRuntime> Volumes<R> {
                 users.join(", ")
             )));
         }
-        match self.runtime.remove_volume(name).await {
+        match self.destroy(name).await {
             Ok(()) => {
                 tracing::info!(volume = %name, "volume removed");
                 Ok(())
@@ -390,7 +418,7 @@ impl<R: VolumeRuntime> Volumes<R> {
             if !wanted || !self.users(&volume.name).is_empty() {
                 continue;
             }
-            match self.runtime.remove_volume(&volume.name).await {
+            match self.destroy(&volume.name).await {
                 Ok(()) | Err(RuntimeError::NotFound(_)) => deleted.push(volume.name),
                 Err(error) => {
                     tracing::warn!(volume = %volume.name, %error, "cannot prune the volume");
@@ -398,6 +426,9 @@ impl<R: VolumeRuntime> Volumes<R> {
             }
         }
         deleted.sort();
+        // The local driver reports no sizes, so nothing counts as reclaimed (as for Moby's
+        // `SpaceReclaimed` here).
+        self.pruned(0);
         let deleted = if deleted.is_empty() {
             Value::Null
         } else {
@@ -461,7 +492,7 @@ impl<R: VolumeRuntime> Volumes<R> {
             }
             Err(error) => {
                 for name in created {
-                    if let Err(error) = self.runtime.remove_volume(&name).await {
+                    if let Err(error) = self.destroy(&name).await {
                         tracing::warn!(volume = %name, %error, "cannot remove the volume");
                     }
                 }
@@ -581,7 +612,7 @@ impl<R: VolumeRuntime> Volumes<R> {
             if !self.users(&name).is_empty() {
                 continue;
             }
-            match self.runtime.remove_volume(&name).await {
+            match self.destroy(&name).await {
                 Ok(()) | Err(RuntimeError::NotFound(_)) => {
                     tracing::info!(volume = %name, container = %id, "anonymous volume removed");
                 }

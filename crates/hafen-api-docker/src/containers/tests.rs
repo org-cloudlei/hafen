@@ -293,7 +293,8 @@ async fn create_errors_match_moby() {
                 .json(&json!({"Image": "alpine"})),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Moby with containerd's image store: the image lacks that platform.
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -980,8 +981,8 @@ async fn list_entries_have_the_moby_shape() {
             "HostConfig": {"NetworkMode": "bridge"},
             "NetworkSettings": {"Networks": {}},
             "Mounts": [],
-            "SizeRw": 0,
-            "SizeRootFs": 0,
+            "SizeRw": super::fake::FAKE_RW_SIZE,
+            "SizeRootFs": super::fake::FAKE_RW_SIZE + super::fake::FAKE_IMAGE_SIZE,
         })
     );
     h.post("/containers/web/stop").await;

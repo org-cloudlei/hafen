@@ -3,7 +3,7 @@
 //! with [`ContainerdRuntime`]: create, start, inspect, list, stop (SIGTERM, then SIGKILL),
 //! kill, wait, restart, rm, and checks Docker's isolation and spec defaults by exit codes, users
 //! resolved from the image's `/etc/passwd` and `/etc/group` (read by `hafen-init`), OOM kills and
-//! restart policies. The standard streams go through the API served on a socket, as the docker
+//! restart policies, pause and unpause on the cgroup freezer ([`pause`]). The standard streams go through the API served on a socket, as the docker
 //! CLI uses them: attach (multiplexed and with a terminal, upgraded), logs after the exit, exec
 //! with stdin and exit code, terminal size and detach keys. Then volumes, bind mounts of a
 //! virtiofs share (`/Users`, as `hafend` shares it) and tmpfs mounts. Containers get networks
@@ -46,8 +46,8 @@ use hafen_containerd::types::{Mount, Platform};
 use hafen_guest_api::CONTAINERD_PORT;
 use hafen_guest_api::client::{AttemptError, ClientError, ControlClient, RetryPolicy};
 use hafen_guest_api::v1::{
-    BridgeNetwork, Endpoint, PortMapping, PortProtocol, RootfsMount, Sandbox, Share,
-    ShutdownAction, WorkdirState,
+    BridgeNetwork, Endpoint, PortMapping, PortProtocol, ReadStatsResponse, RootfsMount, Sandbox,
+    Share, ShutdownAction, StatsTarget, WorkdirState,
 };
 use hafen_guest_api::{CONTROL_PORT, STDIO_PORT, container_file_path, netns_path};
 use hafen_vmm::vz::{VzHypervisor, VzVm};
@@ -80,12 +80,17 @@ fn env_path(name: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// The VM's memory (`/info`'s `MemTotal`, the limit `docker stats` reports without one).
+const MEMORY_MIB: u64 = 1024;
+const MEMORY_BYTES: u64 = MEMORY_MIB * 1024 * 1024;
+
 struct Running;
 
 impl Engine for Running {
     fn system(&self) -> SystemState {
         SystemState {
             vm_state: "running".to_owned(),
+            memory_bytes: MEMORY_BYTES,
             ..SystemState::default()
         }
     }
@@ -169,6 +174,31 @@ impl Guest for TestGuest {
                     WorkdirState::NotADirectory => Workdir::NotADirectory,
                     WorkdirState::Exists | WorkdirState::Unspecified => Workdir::Exists,
                 })
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    async fn list_processes(
+        &self,
+        pids: Vec<u32>,
+    ) -> Result<hafen_guest_api::v1::ListProcessesResponse, String> {
+        self.control(move |client| {
+            client
+                .list_processes(pids)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    async fn read_stats(
+        &self,
+        targets: Vec<StatsTarget>,
+    ) -> Result<Option<ReadStatsResponse>, String> {
+        self.control(move |client| {
+            client
+                .read_stats(targets)
+                .map(Some)
                 .map_err(|error| error.to_string())
         })
         .await
@@ -326,6 +356,10 @@ mod commits;
 mod health;
 #[path = "containerd/imports.rs"]
 mod imports;
+#[path = "containerd/pause.rs"]
+mod pause;
+#[path = "containerd/stats.rs"]
+mod stats;
 
 type TestApi = Api<Running, ContainerdRuntime<TestGuest>, ContainerdImages, Net>;
 
@@ -677,7 +711,7 @@ fn vm_config(console: &std::path::Path) -> VmConfig {
     let mut boot = BootConfig::new(env_path("HAFEN_TEST_KERNEL"));
     boot.cmdline = KernelCmdline::guest_defaults();
     let mut config = VmConfig {
-        memory_mib: 1024,
+        memory_mib: MEMORY_MIB,
         console: ConsoleOutput::File(console.to_owned()),
         // The uplink, as `hafend` gives the VM: published ports are reached at its address.
         network: Network::Nat { mac: None },
@@ -777,6 +811,161 @@ async fn lifecycle(api: &TestApi) {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = call(api, ApiRequest::new(Method::DELETE, "/containers/sleeper")).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+
+    pause::pause_and_unpause(api).await;
+    processes(api).await;
+}
+
+/// `GET /containers/{name}/top`, with `ps_args` unless empty.
+async fn top(api: &TestApi, name: &str, args: &str) -> (StatusCode, Value) {
+    let target = if args.is_empty() {
+        format!("/v1.51/containers/{name}/top")
+    } else {
+        format!(
+            "/v1.51/containers/{name}/top?ps_args={}",
+            args.replace(' ', "%20")
+        )
+    };
+    call(api, ApiRequest::new(Method::GET, &target)).await
+}
+
+/// One column of every row of a `top` response.
+fn column(body: &Value, column: usize) -> Vec<String> {
+    body["Processes"]
+        .as_array()
+        .expect("Processes")
+        .iter()
+        .map(|row| row[column].as_str().expect("column").to_owned())
+        .collect()
+}
+
+/// `docker top`: the container's processes from containerd's PIDs and the guest's `/proc`,
+/// nothing of the guest's own.
+async fn processes(api: &TestApi) {
+    create(
+        api,
+        "top",
+        json!({"Cmd": ["/bin/sh", "-c", "sleep 61 & top -b -d 30 >/dev/null && true"], "User": "65534"}),
+    )
+    .await;
+    let (status, body) = post(api, "/containers/top/start").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // The shell forks both children right away (`&& true` keeps it from exec'ing the last);
+    // give them a moment to exec.
+    let mut body = Value::Null;
+    for _ in 0..50 {
+        let (status, listed) = top(api, "top", "").await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        body = listed;
+        let cmds = column(&body, 7);
+        if cmds.iter().any(|c| c == "sleep 61") && cmds.iter().any(|c| c.starts_with("top -b")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        body["Titles"],
+        json!(["UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"])
+    );
+    let rows = body["Processes"].as_array().expect("Processes").clone();
+    assert_eq!(rows.len(), 3, "{body}");
+    let shell = rows
+        .iter()
+        .find(|row| row[7] == "/bin/sh -c sleep 61 & top -b -d 30 >/dev/null && true")
+        .unwrap_or_else(|| panic!("no shell in {body}"));
+    for row in &rows {
+        assert_eq!(row[0], "65534", "{body}");
+        assert_eq!(row[5], "?", "{body}");
+        if row != shell {
+            assert_eq!(row[2], shell[1], "children of the shell: {body}");
+        }
+    }
+    // Moby's TestContainerAPITop: `aux --sort=comm`, the command in the last of 11 columns.
+    let (status, body) = top(api, "top", "aux --sort=comm").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["Titles"].as_array().map(Vec::len), Some(11), "{body}");
+    assert_eq!(
+        column(&body, 10),
+        [
+            "/bin/sh -c sleep 61 & top -b -d 30 >/dev/null && true",
+            "sleep 61",
+            "top -b -d 30"
+        ]
+    );
+    // TestTopMultipleArgs.
+    let (status, body) = top(api, "top", "-o pid,user,comm").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["Titles"], json!(["PID", "USER", "COMMAND"]));
+    assert_eq!(column(&body, 2), ["sh", "sleep", "top"]);
+    exec_processes(api).await;
+    top_privileged(api).await;
+}
+
+/// An exec'd process is the container's, too; nothing of the guest's own shows up.
+async fn exec_processes(api: &TestApi) {
+    let (status, created) = call(
+        api,
+        ApiRequest::new(Method::POST, "/containers/top/exec")
+            .json(&json!({"Cmd": ["sleep", "62"], "User": "0"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let exec_id = created["Id"].as_str().expect("Id");
+    let (status, body) = call(
+        api,
+        ApiRequest::new(Method::POST, &format!("/exec/{exec_id}/start"))
+            .json(&json!({"Detach": true})),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let mut listed = Vec::new();
+    for _ in 0..50 {
+        let (_, body) = top(api, "top", "-o pid,user,args").await;
+        listed = column(&body, 2);
+        if listed.iter().any(|c| c == "sleep 62") {
+            let root = body["Processes"]
+                .as_array()
+                .expect("Processes")
+                .iter()
+                .find(|row| row[2] == "sleep 62")
+                .map(|row| row[1].clone());
+            assert_eq!(root, Some(json!("root")), "{body}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(listed.iter().any(|c| c == "sleep 62"), "{listed:?}");
+    assert!(
+        !listed
+            .iter()
+            .any(|c| c.contains("containerd") || c.contains("hafen-init") || c.contains("youki")),
+        "guest processes leaked: {listed:?}"
+    );
+    let (status, body) = top(api, "top", "-L").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+}
+
+/// `TestTopPrivileged`, then `top` of stopped containers.
+async fn top_privileged(api: &TestApi) {
+    create(
+        api,
+        "top-privileged",
+        json!({"Cmd": ["top", "-b", "-d", "30"], "HostConfig": {"Privileged": true}}),
+    )
+    .await;
+    let (status, body) = post(api, "/containers/top-privileged/start").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = top(api, "top-privileged", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(column(&body, 7), ["top -b -d 30"]);
+
+    for name in ["top", "top-privileged"] {
+        let (status, body) = post(api, &format!("/containers/{name}/kill")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (status, body) = top(api, name, "").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        remove(api, name).await;
+    }
 }
 
 /// The Docker CLI uses a missing image response to decide whether to pull it. A pinned
@@ -1286,6 +1475,20 @@ async fn restart_policies(api: &TestApi) {
     }
 }
 
+/// Nothing left behind in containerd.
+async fn nothing_left(api: &TestApi, containerd: &Containerd) {
+    let (_, list) = call(api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;
+    assert_eq!(list, json!([]));
+    let left = containerd
+        .containers()
+        .list(hafen_containerd::services::containers::v1::ListContainersRequest::default())
+        .await
+        .expect("list containers")
+        .into_inner()
+        .containers;
+    assert!(left.is_empty(), "containers left in containerd: {left:?}");
+}
+
 #[tokio::test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 async fn runs_docker_containers_on_containerd() {
@@ -1358,6 +1561,7 @@ async fn runs_docker_containers_on_containerd() {
     security_options(&api).await;
     exec_security_options(&api, &server.socket).await;
     users_and_oom(&api).await;
+    stats::stats(&api).await;
     standard_streams(&api, &server.socket).await;
     restart_policies(&api).await;
     health::healthchecks(&api).await;
@@ -1367,17 +1571,7 @@ async fn runs_docker_containers_on_containerd() {
     imports::imports(&api, &tar).await;
     commits::commits(&api, &containerd).await;
 
-    // Nothing left behind in containerd.
-    let (_, list) = call(&api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;
-    assert_eq!(list, json!([]));
-    let left = containerd
-        .containers()
-        .list(hafen_containerd::services::containers::v1::ListContainersRequest::default())
-        .await
-        .expect("list containers")
-        .into_inner()
-        .containers;
-    assert!(left.is_empty(), "containers left in containerd: {left:?}");
+    nothing_left(&api, &containerd).await;
 
     // A container still running at shutdown is stopped by the guest.
     start_trapping(&api, &server.socket, "left").await;

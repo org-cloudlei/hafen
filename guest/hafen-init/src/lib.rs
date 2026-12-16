@@ -9,7 +9,7 @@
 //! masquerading, and the embedded DNS server of [`dns`] on its own thread).
 //!
 //! The platform-independent logic ([`boot`], [`bridge`], [`cgroups`], [`control`], [`copyup`]
-//! (its planning), [`dhcp`], [`dns`], [`mounts`], [`network`], [`nftables`], [`ports`],
+//! (its planning), [`dhcp`], [`dns`], [`mounts`], [`network`], [`nftables`], [`ports`], [`procs`],
 //! [`relay`], [`rootfs`] (its planning), [`rtnetlink`], [`service`], [`shares`], [`shutdown`],
 //! [`datadisk`]) is tested on the host; the Linux runtime (`pid1`, `data`, `netlink`, `netdev`,
 //! `dns_server`, `stdio`, `supervisor`, `uplink`) only builds for the guest (`cargo xtask guest`).
@@ -36,6 +36,7 @@ pub mod nftables;
 #[cfg(target_os = "linux")]
 pub mod pid1;
 pub mod ports;
+pub mod procs;
 pub mod registry;
 pub mod relay;
 pub mod rootfs;
@@ -43,6 +44,7 @@ pub mod rtnetlink;
 pub mod service;
 pub mod shares;
 pub mod shutdown;
+pub mod stats;
 #[cfg(target_os = "linux")]
 pub mod stdio;
 #[cfg(target_os = "linux")]

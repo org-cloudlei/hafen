@@ -408,12 +408,13 @@ async fn auto_remove_takes_anonymous_volumes_along() {
         .expect("name")
         .to_owned();
     assert!(h.runtime.has_volume(&name));
-    let (status, _) = h.post("/containers/once/start", &json!({})).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _) = h
-        .post("/containers/once/wait?condition=removed", &json!({}))
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    // As `docker run --rm` does: wait for the removal first, then start.
+    let empty = json!({});
+    let wait = h.post("/containers/once/wait?condition=removed", &empty);
+    let start = h.post("/containers/once/start", &empty);
+    let ((waited, _), (started, _)) = tokio::join!(wait, start);
+    assert_eq!(started, StatusCode::NO_CONTENT);
+    assert_eq!(waited, StatusCode::OK);
     // The removal finishes right after the waiters are told.
     for _ in 0..100 {
         if !h.runtime.has_volume(&name) {

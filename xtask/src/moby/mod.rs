@@ -10,10 +10,10 @@
 //! engine (`--runner docker`, another engine on the Mac) and reach the engine under test
 //! through `moby-proxy` (`tests/moby/proxy`) on a loopback TCP port.
 
-mod gotest;
-mod http;
-mod json;
-mod report;
+pub(crate) mod gotest;
+pub(crate) mod http;
+pub(crate) mod json;
+pub(crate) mod report;
 mod suite;
 
 use std::collections::BTreeSet;
@@ -255,7 +255,7 @@ pub(crate) fn main(args: &[String]) -> Result {
 }
 
 /// `GOARCH` of the test binaries: the host's architecture (the runner engine runs natively).
-fn go_arch() -> &'static str {
+pub(crate) fn go_arch() -> &'static str {
     match env::consts::ARCH {
         "aarch64" => "arm64",
         "x86_64" => "amd64",
@@ -284,12 +284,12 @@ impl Dirs {
     }
 }
 
-fn create_dir(dir: &Path) -> Result {
+pub(crate) fn create_dir(dir: &Path) -> Result {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
 }
 
 /// Runs a command in `dir` with extra environment variables.
-fn run_in(dir: &Path, env: &[(&str, &str)], program: &str, args: &[&str]) -> Result {
+pub(crate) fn run_in(dir: &Path, env: &[(&str, &str)], program: &str, args: &[&str]) -> Result {
     eprintln!("$ {program} {}", args.join(" "));
     let status = Command::new(program)
         .args(args)
@@ -304,7 +304,7 @@ fn run_in(dir: &Path, env: &[(&str, &str)], program: &str, args: &[&str]) -> Res
     }
 }
 
-fn output_in(dir: &Path, program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn output_in(dir: &Path, program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program)
         .args(args)
         .current_dir(dir)
@@ -363,7 +363,7 @@ fn fetch_moby(dirs: &Dirs) -> Result {
     Ok(())
 }
 
-fn sha256(file: &Path) -> Result<String> {
+pub(crate) fn sha256(file: &Path) -> Result<String> {
     let path = file.to_string_lossy();
     let out = output_in(Path::new("."), "shasum", &["-a", "256", &path])
         .or_else(|| output_in(Path::new("."), "sha256sum", &[&path]))
@@ -900,7 +900,7 @@ fn run_invocation(command: &mut Command, inv: &Invocation, log: &Path) -> Result
 /// local paths: the Moby checkout (`/…/target/moby/src/integration/x.go` → `integration/x.go`),
 /// Go's toolchain (`/…/golang.org/toolchain@…/src/testing/testing.go` → `$GOROOT/src/testing/…`)
 /// and the home directory (`~`).
-fn scrub_paths(message: &str, src: &Path) -> String {
+pub(crate) fn scrub_paths(message: &str, src: &Path) -> String {
     const TOOLCHAIN: &str = "/golang.org/toolchain@";
     let mut text = message.replace(&format!("{}/", src.display()), "");
     while let Some(at) = text.find(TOOLCHAIN) {
@@ -937,7 +937,7 @@ fn blocked_records(suite: &Suite, invocations: &[Invocation], reason: &str) -> V
         .collect()
 }
 
-fn hafen_commit() -> Option<String> {
+pub(crate) fn hafen_commit() -> Option<String> {
     let commit = output_in(&root(), "git", &["rev-parse", "HEAD"])?;
     let dirty = output_in(
         &root(),
@@ -963,7 +963,7 @@ fn uses_snapshotter(option: Snapshotter, engine: &Engine, info: &str) -> bool {
     }
 }
 
-fn write(path: &Path, text: &str) -> Result {
+pub(crate) fn write(path: &Path, text: &str) -> Result {
     fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 

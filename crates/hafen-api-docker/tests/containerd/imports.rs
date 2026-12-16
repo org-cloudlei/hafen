@@ -392,7 +392,11 @@ async fn with_changes(api: &TestApi, rootfs: &[u8], diff_id: &str) {
     assert_eq!(config["WorkingDir"], "/srv/app");
     assert_eq!(config["Labels"], json!({"org.example.origin": "import"}));
     // Listed with its unpacked size: the snapshot counts as the image's.
-    let (_, list) = call(api, ApiRequest::new(Method::GET, "/images/json")).await;
+    let (_, list) = call(
+        api,
+        ApiRequest::new(Method::GET, "/images/json?manifests=1"),
+    )
+    .await;
     let listed = list
         .as_array()
         .expect("array")
@@ -403,6 +407,18 @@ async fn with_changes(api: &TestApi, rootfs: &[u8], diff_id: &str) {
         .as_i64()
         .unwrap_or_default();
     assert!(unpacked > 0, "{listed}");
+    // An imported image has a creation time. Both bounds are strict even when the name
+    // resolves to the same image as the candidate (Moby's image_list.go).
+    assert!(listed["Created"].as_i64().is_some_and(|time| time > 0));
+    let name = "hafen.test/imported:plain";
+    for bound in ["before", "since"] {
+        let filters = json!({"reference": [name], (bound): [name]});
+        let target = format!("/images/json?filters={}", encode(&filters.to_string()));
+        let (status, found) = call(api, ApiRequest::new(Method::GET, &target)).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found, json!([]), "{bound}");
+    }
+
     // Its command runs with the changed environment and working directory.
     assert_eq!(
         run(api, "imported", "hafen.test/imported:plain", Value::Null).await,

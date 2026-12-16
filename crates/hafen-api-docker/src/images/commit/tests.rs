@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::containers::fake::{FakeRuntime, IMAGE_ID, ScratchDir};
 use crate::images::{
-    Archive, DeleteItem, ImageInspect, ImageStore, ImageSummary, LoginRequest, PullRequest,
-    PullStream, SaveRequest, SaveStream,
+    Archive, DeleteItem, ImageInspect, ImageStore, ImageSummary, InspectOptions, ListOptions,
+    LoginRequest, PullRequest, PullStream, SaveRequest, SaveStream,
 };
 use crate::{Api, ApiRequest, Engine, SystemState};
 
@@ -453,10 +453,10 @@ impl ImageStore for Store {
     fn pull(&self, _: PullRequest) -> PullStream {
         tokio::sync::mpsc::channel(1).1
     }
-    async fn list(&self) -> Result<Vec<ImageSummary>, ImageError> {
+    async fn list(&self, _: ListOptions) -> Result<Vec<ImageSummary>, ImageError> {
         Ok(Vec::new())
     }
-    async fn inspect(&self, name: &str) -> Result<ImageInspect, ImageError> {
+    async fn inspect(&self, name: &str, _: InspectOptions) -> Result<ImageInspect, ImageError> {
         Err(ImageError::no_such_image(name))
     }
     async fn remove(&self, name: &str, _: bool) -> Result<Vec<DeleteItem>, ImageError> {

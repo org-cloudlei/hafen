@@ -182,8 +182,8 @@ fn body_config(body: &[u8]) -> Result<Option<ContainerConfig>, ImageError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
-    let Some(object) =
-        serde_json::from_slice::<Option<Map<String, Value>>>(body).map_err(invalid)?
+    let Some(object) = crate::json_body::decode::<Option<Map<String, Value>>>(body)
+        .map_err(|error| ImageError::InvalidArgument(error.to_string()))?
     else {
         return Ok(None);
     };

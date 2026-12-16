@@ -6,11 +6,14 @@
 //! | Operation | containerd |
 //! |---|---|
 //! | [`image`](ContainerRuntime::image) | `images.Get` + the image config from the content store |
+//! | [`layer_size`](ContainerRuntime::layer_size) | `snapshots.Usage` of the container's snapshot and its parents |
 //! | [`create`](ContainerRuntime::create) | `snapshots.Prepare` (from the image's chain ID) + `containers.Create` |
 //! | [`read_files`](ContainerRuntime::read_files) | `snapshots.Mounts` + the guest reads the files (`ReadRootfsFiles`) |
 //! | [`start`](ContainerRuntime::start) | the user into the spec (`containers.Update`), stdio FIFOs in the guest, `tasks.Create` (rootfs mounts of the snapshot) + `tasks.Start` |
 //! | [`kill`](ContainerRuntime::kill) | `tasks.Kill` (the init process only) |
 //! | [`kill_exec`](ContainerRuntime::kill_exec) | `tasks.Kill` of an exec'd process (health check timeouts) |
+//! | [`pause`](ContainerRuntime::pause) | `tasks.Pause` (the shim freezes the task's cgroup) |
+//! | [`resume`](ContainerRuntime::resume) | `tasks.Resume` |
 //! | [`wait`](ContainerRuntime::wait) | `tasks.Wait`, then `tasks.Metrics` for the cgroup's OOM kills |
 //! | [`delete_task`](ContainerRuntime::delete_task) | `tasks.Delete` |
 //! | [`remove`](ContainerRuntime::remove) | `containers.Delete` + `snapshots.Remove` |
@@ -18,11 +21,14 @@
 //! | [`wait_exec`](ContainerRuntime::wait_exec) | `tasks.Wait` + `tasks.DeleteProcess` |
 //! | [`resize`](ContainerRuntime::resize) | `tasks.ResizePty` |
 //! | [`list`](ContainerRuntime::list) | `containers.List` + `tasks.List` (reconciling after a restart) |
+//! | [`processes`](ContainerRuntime::processes) | `tasks.ListPids` + the guest reads those PIDs' `/proc` entries (`ListProcesses`) |
+//! | [`task_stats`](ContainerRuntime::task_stats) | `tasks.Metrics` (cgroup v2 statistics, `docker stats`) |
+//! | [`guest_stats`](ContainerRuntime::guest_stats) | the guest's `ReadStats` (CPU time, network counters) |
 //!
 //! Docker's semantics (names, state, conflicts, stop timeouts) live above it, in
 //! [`Containers`](super::Containers); the runtime keeps no Docker state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::time::SystemTime;
 
@@ -30,6 +36,9 @@ use hyper::body::Bytes;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
+use super::platform::Platform;
+use super::stats::{GuestStats, NetworkTarget, TaskStats};
+use super::top::ProcessTable;
 use super::user::ProcessUser;
 use crate::volumes::runtime::VolumeRuntime;
 
@@ -46,6 +55,29 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
         &self,
         reference: &str,
     ) -> impl Future<Output = Result<Option<Image>, RuntimeError>> + Send;
+
+    /// [`image`](Self::image) for a container of `platform`: the image's manifest for that
+    /// platform if it has one, else the one [`image`](Self::image) picks (the caller compares
+    /// [`Image::platform`]). Without a platform, any platform the image has locally, the
+    /// host's preferred. The default ignores the platform.
+    fn image_for_platform(
+        &self,
+        reference: &str,
+        platform: Option<&Platform>,
+    ) -> impl Future<Output = Result<Option<Image>, RuntimeError>> + Send {
+        let _ = platform;
+        self.image(reference)
+    }
+
+    /// The disk usage of the container's writable layer and of its whole root file system
+    /// (Moby's `GetContainerLayerSize`). `None` if the runtime cannot tell; the default.
+    fn layer_size(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<LayerSize>, RuntimeError>> + Send {
+        let _ = id;
+        std::future::ready(Ok(None))
+    }
 
     /// Creates the container: its root file system from the image and its OCI spec. Starts
     /// nothing.
@@ -117,6 +149,22 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
         ))))
     }
 
+    /// Freezes every process of the container's running task (`docker pause`).
+    /// [`RuntimeError::NotFound`] if the container has no task.
+    fn pause(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(Err(RuntimeError::Failed(format!(
+            "this runtime cannot pause container {id}"
+        ))))
+    }
+
+    /// Thaws the processes [`pause`](Self::pause) froze (`docker unpause`).
+    /// [`RuntimeError::NotFound`] if the container has no task.
+    fn resume(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(Err(RuntimeError::Failed(format!(
+            "this runtime cannot resume container {id}"
+        ))))
+    }
+
     /// Waits until the task started last exits; returns at once if it has exited already but was
     /// not deleted yet. Reports whether the kernel's OOM killer killed a process of the
     /// container while it ran.
@@ -127,6 +175,39 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
 
     /// Removes the container and its root file system. Only called without a task.
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// The processes of the container's running task (`docker top`): the init process and every
+    /// exec'd one, nothing else. [`RuntimeError::NotFound`] if it has no task.
+    fn processes(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<ProcessTable, RuntimeError>> + Send {
+        std::future::ready(Err(RuntimeError::Failed(format!(
+            "this runtime cannot list the processes of {id}"
+        ))))
+    }
+
+    /// The cgroup statistics of the running tasks of containers `ids`, in Docker's terms. A
+    /// container without a task is left out.
+    fn task_stats(
+        &self,
+        ids: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, TaskStats>, RuntimeError>> + Send {
+        let _ = ids;
+        std::future::ready(Err(RuntimeError::Failed(
+            "this runtime cannot report container statistics".to_owned(),
+        )))
+    }
+
+    /// The guest's CPU time and the counters of each target's interfaces, read together.
+    /// `None` if the guest cannot report them (older than `ReadStats`).
+    fn guest_stats(
+        &self,
+        targets: Vec<NetworkTarget>,
+    ) -> impl Future<Output = Result<Option<GuestStats>, RuntimeError>> + Send {
+        let _ = targets;
+        std::future::ready(Ok(None))
+    }
 
     /// Every container the runtime has, with its task, to reconcile the stored containers with
     /// it ([`Containers::reconcile`](super::Containers::reconcile)).
@@ -161,6 +242,17 @@ pub struct Image {
     pub id: String,
     /// The image's config (the `config` object of the OCI image config).
     pub config: ImageConfig,
+    /// The platform of the image config (`os`, `architecture`, `variant`).
+    pub platform: Platform,
+}
+
+/// The disk usage of a container's root file system, in bytes (`SizeRw`, `SizeRootFs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayerSize {
+    /// The writable layer: what the container changed.
+    pub rw: i64,
+    /// The writable layer and the image's unpacked layers below it.
+    pub root_fs: i64,
 }
 
 /// The runtime defaults an image sets (`config` in the OCI image config, plus Docker's

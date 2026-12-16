@@ -47,11 +47,12 @@ use std::time::{Duration, Instant};
 use crate::v1::{
     AddPortMappingsRequest, BridgeNetwork, ConfigureNetworksRequest, ConfigureSandboxRequest,
     CopyUpRequest, ErrorCode, GetInfoRequest, GetInfoResponse, GuestMessage, Hello, HostMessage,
-    ListPortMappingsRequest, MakeWorkdirRequest, MountSharesRequest, NotifyFileChangesRequest,
-    NotifyFileChangesResponse, PingRequest, PortMapping, PortMappingKey, ReadRootfsFilesRequest,
+    ListPortMappingsRequest, ListProcessesRequest, ListProcessesResponse, MakeWorkdirRequest,
+    MountSharesRequest, NotifyFileChangesRequest, NotifyFileChangesResponse, PingRequest,
+    PortMapping, PortMappingKey, ReadRootfsFilesRequest, ReadStatsRequest, ReadStatsResponse,
     RemovePortMappingsRequest, RemoveSandboxRequest, Request, Response, RootfsMount, Sandbox,
-    Share, ShutdownAction, ShutdownRequest, WorkdirState, guest_message, host_message, request,
-    response,
+    Share, ShutdownAction, ShutdownRequest, StatsTarget, WorkdirState, guest_message, host_message,
+    request, response,
 };
 use crate::{FrameDecoder, FrameError, PROTOCOL_VERSION, encode_frame};
 
@@ -595,6 +596,28 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
         }
     }
 
+    /// What `/proc` reports about the processes `pids` (at most
+    /// [`MAX_LIST_PROCESSES`](crate::MAX_LIST_PROCESSES)), for `docker top`. PIDs that no longer
+    /// exist are left out. A guest older than this call answers [`ErrorCode::Unsupported`].
+    pub fn list_processes(&mut self, pids: Vec<u32>) -> Result<ListProcessesResponse, ClientError> {
+        match self.call(request::Kind::ListProcesses(ListProcessesRequest { pids }))? {
+            response::Kind::ListProcesses(response) => Ok(response),
+            other => Err(self.unexpected("ListProcesses", &other)),
+        }
+    }
+
+    /// The guest's CPU time and the network counters of each target (`docker stats`; see
+    /// `ReadStatsRequest`). A guest older than this call answers [`ErrorCode::Unsupported`].
+    pub fn read_stats(
+        &mut self,
+        targets: Vec<StatsTarget>,
+    ) -> Result<ReadStatsResponse, ClientError> {
+        match self.call(request::Kind::ReadStats(ReadStatsRequest { targets }))? {
+            response::Kind::ReadStats(response) => Ok(response),
+            other => Err(self.unexpected("ReadStats", &other)),
+        }
+    }
+
     /// Sets the guest's bridge networks to exactly `networks` (see `control.proto`).
     pub fn configure_networks(&mut self, networks: Vec<BridgeNetwork>) -> Result<(), ClientError> {
         match self.call(request::Kind::ConfigureNetworks(ConfigureNetworksRequest {
@@ -755,12 +778,51 @@ mod tests {
     use super::*;
     use crate::v1::{
         AddPortMappingsResponse, ConfigureNetworksResponse, ConfigureSandboxResponse,
-        CopyUpResponse, Error as WireError, ListPortMappingsResponse, MakeWorkdirResponse,
-        MountSharesResponse, PingResponse, PortProtocol, ReadRootfsFilesResponse,
-        RemovePortMappingsResponse, RemoveSandboxResponse, RootfsFile, ShutdownResponse,
+        CopyUpResponse, Error as WireError, GuestProcess, ListPortMappingsResponse,
+        MakeWorkdirResponse, MountSharesResponse, PingResponse, PortProtocol,
+        ReadRootfsFilesResponse, RemovePortMappingsResponse, RemoveSandboxResponse, RootfsFile,
+        ShutdownResponse,
     };
 
     const SHORT: Duration = Duration::from_millis(100);
+
+    /// The fake guest's processes: every even PID exists.
+    fn even_processes(pids: Vec<u32>) -> response::Kind {
+        response::Kind::ListProcesses(ListProcessesResponse {
+            processes: pids
+                .into_iter()
+                .filter(|pid| pid % 2 == 0)
+                .map(|pid| GuestProcess {
+                    pid,
+                    comm: "top".to_owned(),
+                    ..GuestProcess::default()
+                })
+                .collect(),
+            uptime_ms: 5000,
+            memory_total_bytes: 1 << 30,
+        })
+    }
+
+    /// Two CPUs, `eth0` with `rx_bytes` = the pid for each target; pid 0 is gone.
+    fn fake_read_stats(read: &ReadStatsRequest) -> response::Kind {
+        response::Kind::ReadStats(ReadStatsResponse {
+            cpu_ticks: 1234,
+            online_cpus: 2,
+            processes: read
+                .targets
+                .iter()
+                .map(|target| crate::v1::ProcessNetwork {
+                    pid: target.pid,
+                    found: target.pid != 0,
+                    interfaces: vec![crate::v1::InterfaceStats {
+                        name: "eth0".into(),
+                        rx_bytes: u64::from(target.pid),
+                        ..crate::v1::InterfaceStats::default()
+                    }],
+                })
+                .collect(),
+        })
+    }
 
     /// The guest end of a socketpair, speaking the protocol by hand.
     struct FakeGuest {
@@ -897,6 +959,8 @@ mod tests {
                             .into(),
                         })
                     }
+                    Some(request::Kind::ListProcesses(list)) => even_processes(list.pids),
+                    Some(request::Kind::ReadStats(read)) => fake_read_stats(&read),
                     Some(request::Kind::ConfigureNetworks(configure)) => {
                         if configure.networks.iter().all(|n| n.bridge.len() <= 15) {
                             response::Kind::ConfigureNetworks(ConfigureNetworksResponse {})
@@ -1072,6 +1136,28 @@ mod tests {
                 .expect("make_workdir");
             assert_eq!(state, expected, "{path}");
         }
+        let listed = client
+            .list_processes(vec![2, 3, 4])
+            .expect("list_processes");
+        let pids: Vec<u32> = listed.processes.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [2, 4]);
+        assert_eq!(listed.uptime_ms, 5000);
+        let target = |pid| StatsTarget {
+            pid,
+            interfaces: vec!["eth0".into()],
+        };
+        let stats = client
+            .read_stats(vec![target(7), target(0)])
+            .expect("read_stats");
+        assert_eq!((stats.cpu_ticks, stats.online_cpus), (1234, 2));
+        assert_eq!(
+            stats
+                .processes
+                .iter()
+                .map(|p| (p.pid, p.found, p.interfaces[0].rx_bytes))
+                .collect::<Vec<_>>(),
+            [(7, true, 7), (0, false, 0)]
+        );
         client
             .configure_networks(vec![BridgeNetwork {
                 bridge: "docker0".into(),

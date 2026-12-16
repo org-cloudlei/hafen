@@ -629,6 +629,15 @@ impl Networks {
     /// `POST /networks/prune`: removes user networks without endpoints that match `filters`;
     /// returns their names.
     pub fn prune(&self, filters: &Filters) -> Result<Vec<String>, Error> {
+        Ok(self
+            .prune_networks(filters)?
+            .into_iter()
+            .map(|network| network.name)
+            .collect())
+    }
+
+    /// [`Self::prune`], returning the removed networks.
+    pub fn prune_networks(&self, filters: &Filters) -> Result<Vec<Network>, Error> {
         if let Some(key) = filters.unknown_key(&["label", "label!", "until"]) {
             return Err(Error::InvalidParameter(format!("invalid filter '{key}'")));
         }
@@ -660,7 +669,7 @@ impl Networks {
         for network in &removed {
             self.forget(network);
         }
-        Ok(removed.into_iter().map(|network| network.name).collect())
+        Ok(removed)
     }
 
     /// Gives container `container_id` an address on network `network_id`: `address` if given
