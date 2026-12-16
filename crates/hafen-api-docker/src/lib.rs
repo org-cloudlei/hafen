@@ -7,7 +7,9 @@
 //! remove, update of the restart policy, which it applies: [`containers::restart`]), the standard
 //! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]), images
 //! ([`images`]), volumes ([`volumes`]: named, anonymous, bind mounts of shared Mac paths,
-//! tmpfs) and the event stream (`/events`, [`events`]). Everything else is a Docker-style `404`.
+//! tmpfs), builds on `BuildKit` in the guest ([`builds`]: `/grpc` for buildx, `/session`,
+//! `/build`, `/build/prune`, `/build/cancel`; only with [`Api::with_builder`]) and the event
+//! stream (`/events`, [`events`]). Everything else is a Docker-style `404`.
 //!
 //! Containers are kept in a [`ContainerStore`] (in `hafend` the SQLite database of
 //! [`hafen_core::state`]) and every change is published on an [`EventBus`].
@@ -21,6 +23,7 @@
 #![cfg_attr(test, recursion_limit = "256")]
 
 pub mod body;
+pub mod builds;
 pub mod containerd;
 pub mod containers;
 pub mod events;
@@ -170,6 +173,8 @@ pub struct Api<E, R, I = NoImageStore, N = NoNetwork> {
     engine: E,
     containers: Arc<Containers<R, N>>,
     images: I,
+    /// The build endpoints, if the daemon has a builder ([`Api::with_builder`]).
+    builder: Option<Arc<builds::Builder>>,
 }
 
 /// The endpoints, by path.
@@ -277,6 +282,7 @@ impl<E: Engine, R: ContainerRuntime, N: NetworkDriver> Api<E, R, NoImageStore, N
             engine,
             containers: Containers::with_network(runtime, driver, dir),
             images: NoImageStore,
+            builder: None,
         }
     }
 
@@ -297,6 +303,7 @@ impl<E: Engine, R: ContainerRuntime, N: NetworkDriver> Api<E, R, NoImageStore, N
             engine,
             containers: Containers::load(runtime, driver, dir, stores, events)?,
             images: NoImageStore,
+            builder: None,
         })
     }
 }
@@ -310,7 +317,17 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             engine: self.engine,
             containers: self.containers,
             images,
+            builder: self.builder,
         }
+    }
+
+    /// The same API with the build endpoints (`/grpc`, `/session`, `/build`, …) served by
+    /// `buildkit` ([`builds`]). Without it they answer `404`, as before.
+    #[must_use]
+    pub fn with_builder(mut self, buildkit: hafen_buildkit::Buildkit) -> Self {
+        let events = self.events().clone();
+        self.builder = Some(Arc::new(builds::Builder::new(buildkit, events)));
+        self
     }
 
     /// The same API with each container's directory (its `json-file` log) in `dir`.
@@ -398,6 +415,12 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         {
             return error_response(StatusCode::BAD_REQUEST, error.to_string());
         }
+        if let Some(builder) = &self.builder
+            && let Some(route) = builds::Route::parse(&request.method, path)
+        {
+            let version = requested.unwrap_or(MAX_VERSION);
+            return builds::handle(builder, route, request, version).await;
+        }
         if let Some(route) = images::Route::parse(&request.method, path) {
             return images::api::handle(&self.images, route, request, self.events()).await;
         }
@@ -422,7 +445,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         }
         let query = Query::parse(request.query.as_deref());
         let result = match endpoint {
-            Endpoint::Ping => return ping(method),
+            Endpoint::Ping => return ping(method, self.builder.is_some()),
             Endpoint::Version => return json_response(StatusCode::OK, &self.version()),
             Endpoint::Info => return json_response(StatusCode::OK, &self.info(SystemTime::now())),
             Endpoint::Events => return events::handle(self.events(), &query),
@@ -688,7 +711,12 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             containers_stopped: counts.stopped,
             images: 0,
             driver: String::new(),
-            driver_status: Vec::new(),
+            // Images live in containerd's image store, as in Moby with the containerd snapshotter;
+            // buildx reads this pair to load multi-platform images and attestations (#52).
+            driver_status: vec![[
+                "driver-type".to_owned(),
+                "io.containerd.snapshotter.v1".to_owned(),
+            ]],
             plugins: PluginsInfo::default(),
             memory_limit: false,
             swap_limit: false,
@@ -762,8 +790,9 @@ fn default_registry_config() -> RegistryConfig {
     }
 }
 
-/// `/_ping`: `OK`, never cached. `HEAD` sends the headers only.
-fn ping(method: &Method) -> ApiResponse {
+/// `/_ping`: `OK`, never cached. `HEAD` sends the headers only. With a builder, the
+/// `Builder-Version: 2` header tells clients to build with `BuildKit`, as Moby does.
+fn ping(method: &Method, buildkit: bool) -> ApiResponse {
     let body = if method == Method::HEAD {
         Bytes::new()
     } else {
@@ -781,6 +810,9 @@ fn ping(method: &Method) -> ApiResponse {
     );
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     headers.insert("Swarm", HeaderValue::from_static("inactive"));
+    if buildkit {
+        headers.insert("Builder-Version", HeaderValue::from_static("2"));
+    }
     if method == Method::HEAD {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
     }

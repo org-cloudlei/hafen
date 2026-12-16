@@ -6,11 +6,13 @@
 //! Names select images as in Moby's `ExportImage` ([`Selection`]): a digest or an id saves the
 //! image without a name, a repository without tag every tagged image of it.
 //!
-//! Every image is saved for the guest's platform: its index (if any), the platform's manifest,
-//! configuration and layers. Content of other platforms is not in the store and not saved, as
-//! with a pull; both `docker load` implementations accept such an index. A requested platform
-//! saves only that platform's manifest (with its configuration and layers) as the image, as
-//! Moby's `getPushDescriptor` picks it; an image without that platform's content fails.
+//! Without a platform, an image is saved with its index (if any) and every platform whose
+//! content is all in the store, as Moby saves all platforms available locally: the guest's
+//! platform after a pull, every built one after a multi-platform build (#52), with their
+//! attestations. `manifest.json` names the guest's platform. Content of other platforms is not
+//! saved; both `docker load` implementations accept such an index. A requested platform saves
+//! only that platform's manifest (with its configuration and layers) as the image, as Moby's
+//! `getPushDescriptor` picks it; an image without that platform's content fails.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -184,6 +186,12 @@ async fn plan(images: &ContainerdImages, request: &SaveRequest) -> Result<Plan, 
                 digests.push(target.digest.clone());
             }
             digests.extend(parsed.layers.iter().map(|l| l.digest.clone()));
+            if request.platform.is_none() {
+                let present = present_content(&images.containerd, &target)
+                    .await
+                    .map_err(|s| image_error(&s))?;
+                digests.extend(present);
+            }
             for digest in digests {
                 archive::blob_path(&digest)?;
                 if let std::collections::btree_map::Entry::Vacant(vacant) = blobs.entry(digest) {
@@ -352,6 +360,59 @@ async fn platform_target(
         });
     }
     choose(candidates, platform, &familiar_name(entry))
+}
+
+/// The blobs below an index `target` that are in the store: its nested indexes and every
+/// manifest whose configuration and layers are all present, with those (Moby's
+/// `CheckContentAvailable`). Nothing for a manifest `target`.
+async fn present_content(
+    containerd: &Containerd,
+    target: &Descriptor,
+) -> Result<Vec<String>, Status> {
+    let mut present = Vec::new();
+    let mut pending = vec![(target.media_type.clone(), target.digest.clone(), 0)];
+    while let Some((media_type, digest, depth)) = pending.pop() {
+        let blob = match read_blob(containerd, &digest).await {
+            Ok(blob) => blob,
+            Err(status) if status.code() == Code::NotFound => continue,
+            Err(status) => return Err(status),
+        };
+        if let Some(children) = index_children(&media_type, &blob) {
+            present.push(digest);
+            if depth < MAX_INDEX_DEPTH {
+                pending.extend(
+                    children
+                        .into_iter()
+                        .map(|c| (c.media_type, c.digest, depth + 1)),
+                );
+            }
+            continue;
+        }
+        if depth == 0 {
+            continue;
+        }
+        let Ok(manifest) = serde_json::from_slice::<oci::Manifest>(&blob) else {
+            continue;
+        };
+        let mut blobs = vec![manifest.config.digest];
+        blobs.extend(manifest.layers.into_iter().map(|l| l.digest));
+        let mut complete = true;
+        for blob in &blobs {
+            match blob_size(containerd, blob).await {
+                Ok(_) => {}
+                Err(status) if status.code() == Code::NotFound => {
+                    complete = false;
+                    break;
+                }
+                Err(status) => return Err(status),
+            }
+        }
+        if complete {
+            present.push(digest);
+            present.extend(blobs);
+        }
+    }
+    Ok(present)
 }
 
 /// The platform of an image manifest's configuration, if the configuration and every layer

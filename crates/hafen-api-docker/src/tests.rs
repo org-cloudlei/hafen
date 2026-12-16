@@ -214,7 +214,7 @@ async fn info_has_the_moby_shape() {
             "ContainersStopped": 0,
             "Images": 0,
             "Driver": "",
-            "DriverStatus": [],
+            "DriverStatus": [["driver-type", "io.containerd.snapshotter.v1"]],
             "Plugins": {"Volume": [], "Network": [], "Authorization": [], "Log": []},
             "MemoryLimit": false,
             "SwapLimit": false,
