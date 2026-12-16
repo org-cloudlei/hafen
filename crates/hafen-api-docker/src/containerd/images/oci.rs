@@ -214,8 +214,8 @@ mod tests {
         let config: ImageConfig =
             serde_json::from_str(r#"{"created":null,"rootfs":{"type":"layers","diff_ids":null}}"#)
                 .expect("metadata-only BuildKit image");
-        assert!(config.created.is_empty());
-        assert!(config.rootfs.diff_ids.is_empty());
+        assert_eq!(config.created, "");
+        assert_eq!(config.rootfs.diff_ids, Vec::<String>::new());
         assert!(serde_json::from_str::<ImageConfig>(r#"{"created":42}"#).is_err());
         assert!(serde_json::from_str::<ImageConfig>(r#"{"rootfs":{"diff_ids":{}}}"#).is_err());
     }
