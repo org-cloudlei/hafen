@@ -142,6 +142,24 @@ The frozen images (`busybox:latest`, `busybox:glibc`, `debian:bookworm-slim`,
 `contrib/download-frozen-image-v2.sh` for the engine's architecture and loaded with
 `POST /images/load` when the engine lacks them, so the suite never pulls them itself.
 
+## Container lifecycle tests that still fail by design
+
+These tests of the container area stay in the suite and are expected to fail for a known reason
+(#38); they are not engine bugs of create, start, stop, rm, inspect, ps or wait:
+
+- Older API versions, below Hafen's floor of 1.44: `TestInspectAPIContainerResponse` and
+  `TestInspectAPIContainerVolumeDriver` (1.24/1.25), `TestRunRmPre125Api`, `TestIpcModeOlderClient`
+  (1.39) and the API 1.43 case of `TestCreateWithMultipleEndpointSettings`. The engine refuses
+  these versions as it should.
+- `TestCreatePlatformSpecificImageNoPlatform` needs `arm32v7/hello-world`, which Moby's own CI
+  preloads but the harness's frozen images do not include; Hafen pulls nothing during a run.
+- `TestPsShowMounts` bind-mounts a path below `/tmp`, which lies outside the default `/Users`
+  share on the Mac and fails with `Mounts denied`.
+- Legacy links beyond create-time checks (`TestLinksContainerNames`, `TestRenameLinkedContainer`),
+  `--network container:` resolved at create (`TestContainerAPICreateOtherNetworkModes`) and
+  `network connect` conflicts (`TestContainerWithConflictingNoneNetwork`) belong to the network
+  area.
+
 ## Curating
 
 - Exclude only what is out of Hafen's scope (Swarm, plugins, checkpoint, Windows), needs

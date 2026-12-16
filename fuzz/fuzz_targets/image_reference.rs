@@ -8,7 +8,7 @@
 
 use hafen_api_docker::containerd::reference;
 use hafen_api_docker::images::reference::is_digest;
-use hafen_api_docker::images::{PullProgress, Reference, TransferEvent};
+use hafen_api_docker::images::{PullProgress, Reference, ReferenceError, TransferEvent};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -41,7 +41,19 @@ fuzz_target!(|data: &[u8]| {
         && parsed.path().split_once('/').is_some_and(|(first, _)| {
             first.contains(['.', ':']) || first == "localhost" || first != first.to_lowercase()
         });
-    if !hub_path_like_a_domain {
+    // Moby also shortens library/<64 lowercase hex digits> to a bare image ID.
+    // ParseNormalizedNamed rejects that exact untagged string as a repository name.
+    let bare_id = familiar.len() == 64
+        && familiar
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if bare_id {
+        assert_eq!(parsed.name(), format!("docker.io/library/{familiar}"));
+        assert_eq!(
+            Reference::parse(&familiar),
+            Err(ReferenceError::HexName(familiar))
+        );
+    } else if !hub_path_like_a_domain {
         assert_eq!(
             Reference::parse(&familiar).as_ref(),
             Ok(&parsed),

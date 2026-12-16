@@ -579,6 +579,17 @@ async fn create_validates_networking() {
         let (got, response) = h.create("", body.clone()).await;
         assert_eq!(got, status, "{body}: {response}");
     }
+    // A link must name an existing container (Moby's `registerLinks`).
+    let (status, response) = h
+        .create("linked", sleep(json!({"HostConfig": {"Links": ["db:db"]}})))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response["message"],
+        "could not get container for db: No such container: db"
+    );
+    let (status, _) = h.create("db", sleep(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED);
     let (status, created) = h
         .create("linked", sleep(json!({"HostConfig": {"Links": ["db:db"]}})))
         .await;
@@ -780,5 +791,198 @@ async fn rename_updates_dns_names() {
     assert_eq!(
         h.net.sandbox(&web).expect("sandbox").endpoints[0].dns_names,
         ["database", "www", short]
+    );
+}
+
+/// The names `GET /containers/json` lists with `filters` (JSON), sorted.
+async fn names(h: &Harness, filters: &str) -> Vec<String> {
+    let (status, list) = h.get(&format!("/containers/json?filters={filters}")).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let mut names: Vec<String> = list
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|c| c["Names"][0].as_str().expect("name").to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `docker ps --filter network=…`, `publish=…` and `expose=…`, as Moby's
+/// `TestPsListContainersFilterNetwork` and `TestPsListContainersFilterPorts` use them.
+#[tokio::test]
+async fn the_container_list_filters_by_network_and_ports() {
+    let h = harness();
+    h.run(
+        "random",
+        sleep(json!({"ExposedPorts": {"80/tcp": {}},
+                     "HostConfig": {"PortBindings": {"80/tcp": [{"HostPort": ""}]}}})),
+    )
+    .await;
+    h.run("exposed", sleep(json!({"ExposedPorts": {"8080/tcp": {}}})))
+        .await;
+    h.run(
+        "fixed",
+        sleep(json!({"ExposedPorts": {"90/tcp": {}},
+                     "HostConfig": {"PortBindings": {"90/tcp": [{"HostPort": "1090"}]}}})),
+    )
+    .await;
+    h.run(
+        "isolated",
+        sleep(json!({"HostConfig": {"NetworkMode": "none"}})),
+    )
+    .await;
+    assert_eq!(
+        names(&h, r#"{"publish":["80-8080/udp"]}"#).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(&h, r#"{"expose":["8081"]}"#).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(&h, r#"{"publish":["80-81"]}"#).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(names(&h, r#"{"expose":["80/tcp"]}"#).await, ["/random"]);
+    assert_eq!(names(&h, r#"{"publish":["1090"]}"#).await, ["/fixed"]);
+    assert_eq!(names(&h, r#"{"expose":["8080/tcp"]}"#).await, ["/exposed"]);
+
+    assert_eq!(
+        names(&h, r#"{"network":["doesnotexist"]}"#).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(&h, r#"{"network":["bridge"]}"#).await,
+        ["/exposed", "/fixed", "/random"]
+    );
+    assert_eq!(names(&h, r#"{"network":["none"]}"#).await, ["/isolated"]);
+    assert_eq!(names(&h, r#"{"network":["bridge","none"]}"#).await.len(), 4);
+    let (_, bridge) = h.get("/networks/bridge").await;
+    let id = bridge["Id"].as_str().expect("network ID").to_owned();
+    let by_prefix = format!(r#"{{"network":["{}"]}}"#, &id[..4]);
+    assert_eq!(names(&h, &by_prefix).await.len(), 3);
+
+    let (status, body) = h
+        .get(r#"/containers/json?filters={"publish":["1:80"]}"#)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["message"],
+        "filter for 'publish' should not contain ':': 1:80"
+    );
+}
+
+/// Interfaces as `(network, interface)` of a container's sandbox.
+fn interfaces(h: &Harness, id: &str) -> Vec<(String, String)> {
+    let sandbox = h.net.sandbox(id).expect("sandbox");
+    sandbox
+        .endpoints
+        .iter()
+        .map(|e| (e.network_name.clone(), e.interface.clone()))
+        .collect()
+}
+
+/// `com.docker.network.endpoint.ifname` (Compose's `interface_name`) names the interface in
+/// the container, as in Moby's `TestEndpointWithCustomIfname` and Compose's `TestInterfaceName`.
+#[tokio::test]
+async fn endpoints_name_their_interfaces() {
+    let ifname = "com.docker.network.endpoint.ifname";
+    let h = harness();
+    let id = h
+        .run(
+            "custom",
+            sleep(json!({"NetworkingConfig": {"EndpointsConfig": {
+                "bridge": {"DriverOpts": {ifname: "foobar"}},
+            }}})),
+        )
+        .await;
+    assert_eq!(interfaces(&h, &id), [("bridge".into(), "foobar".into())]);
+    let inspect = h.inspect("custom").await;
+    assert_eq!(
+        inspect["NetworkSettings"]["Networks"]["bridge"]["DriverOpts"],
+        json!({ifname: "foobar"})
+    );
+
+    // A generated name never takes a requested one, whatever the order.
+    h.network("n", json!({})).await;
+    let id = h
+        .run(
+            "two",
+            sleep(json!({
+                "HostConfig": {"NetworkMode": "bridge"},
+                "NetworkingConfig": {"EndpointsConfig": {
+                    "bridge": {},
+                    "n": {"DriverOpts": {ifname: "eth0"}},
+                }},
+            })),
+        )
+        .await;
+    let mut names = interfaces(&h, &id);
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            ("bridge".into(), "eth1".into()),
+            ("n".into(), "eth0".into())
+        ]
+    );
+
+    // Connected while running: the name must be free in the container.
+    h.network("m", json!({})).await;
+    let (status, body) = h
+        .post(
+            "/networks/m/connect",
+            &json!({"Container": "two", "EndpointConfig": {"DriverOpts": {ifname: "eth1"}}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["message"],
+        "interface name eth1 of network m is already used in the container"
+    );
+    let (status, body) = h
+        .post(
+            "/networks/m/connect",
+            &json!({"Container": "two", "EndpointConfig": {"DriverOpts": {ifname: "backend"}}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(interfaces(&h, &id).contains(&("m".into(), "backend".into())));
+
+    // Like Moby, create takes any name; the start refuses one Linux does not accept and
+    // leaves nothing behind.
+    for bad in ["lo", "a/b", "sixteen-chars-xx", "with space"] {
+        let (status, created) = h
+            .create(
+                "bad",
+                sleep(json!({"NetworkingConfig": {"EndpointsConfig": {
+                    "bridge": {"DriverOpts": {ifname: bad}},
+                }}})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let bad_id = created["Id"].as_str().expect("Id").to_owned();
+        let (status, body) = h.start("bad").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .expect("message")
+                .starts_with(&format!("invalid interface name {bad:?}")),
+            "{body}"
+        );
+        assert!(h.net.sandbox(&bad_id).is_none());
+        assert!(!h.runtime.has_task(&bad_id));
+        let (status, _) = h
+            .call(ApiRequest::new(Method::DELETE, "/containers/bad"))
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (_, bridge) = h.get("/networks/bridge").await;
+    assert_eq!(
+        bridge["Containers"].as_object().expect("Containers").len(),
+        2,
+        "only custom and two hold addresses: {bridge}"
     );
 }

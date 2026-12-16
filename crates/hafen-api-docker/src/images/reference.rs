@@ -344,6 +344,16 @@ mod tests {
     }
 
     #[test]
+    fn familiar_name_can_look_like_an_image_id() {
+        let id = "a".repeat(64);
+        let image = Reference::parse(&format!("library/{id}")).expect("qualified name");
+        assert_eq!(image.familiar(), id);
+        assert_eq!(Reference::parse(&id), Err(ReferenceError::HexName(id)));
+        let tagged = image.with_default_tag();
+        assert_eq!(Reference::parse(&tagged.familiar()), Ok(tagged));
+    }
+
+    #[test]
     fn familiar_forms() {
         let familiar = |s: &str| Reference::parse(s).expect(s).familiar();
         assert_eq!(familiar("docker.io/library/alpine:latest"), "alpine:latest");

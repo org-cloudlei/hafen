@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use hafen_api_docker::containers::platform::Platform;
 use hafen_api_docker::containers::runtime::{
     ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, ImageConfig, Output, OutputStream,
     ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
@@ -18,8 +19,8 @@ use hafen_api_docker::containers::runtime::{
 use hafen_api_docker::containers::user::ProcessUser;
 use hafen_api_docker::images::{
     Archive, Credentials, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary,
-    JsonMessage, LoginRequest, PullProgress, PullRequest, PullStream, Reference, SaveRequest,
-    SaveStream, TransferEvent,
+    InspectOptions, JsonMessage, ListOptions, LoginRequest, PullProgress, PullRequest, PullStream,
+    Reference, SaveRequest, SaveStream, TransferEvent,
 };
 use hafen_api_docker::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
 use hafen_api_docker::{ApiRequest, Engine, SystemState, Upload};
@@ -247,6 +248,7 @@ impl FuzzRuntime {
                 exposed_ports: [("80/tcp".to_owned(), serde_json::json!({}))].into(),
                 ..ImageConfig::default()
             },
+            platform: Platform::host(),
         })
     }
 
@@ -568,11 +570,18 @@ impl ImageStore for FuzzImages {
         stream(messages.into_iter().map(Ok).collect())
     }
 
-    fn list(&self) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send {
+    fn list(
+        &self,
+        _options: ListOptions,
+    ) -> impl Future<Output = Result<Vec<ImageSummary>, ImageError>> + Send {
         std::future::ready(Ok(Vec::new()))
     }
 
-    fn inspect(&self, name: &str) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send {
+    fn inspect(
+        &self,
+        name: &str,
+        _options: InspectOptions,
+    ) -> impl Future<Output = Result<ImageInspect, ImageError>> + Send {
         std::future::ready(Err(ImageError::no_such_image(name)))
     }
 

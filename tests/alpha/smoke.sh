@@ -7,7 +7,7 @@
 #
 # Isolation: hafend gets its own sockets, state database, containers directory, MAC file, data
 # disk (a clone of the template) and console log in a fresh /tmp/hfa.XXXXXX directory (short:
-# Unix socket paths are limited to 104 bytes). The docker CLI gets DOCKER_HOST and an empty
+# Unix socket paths are limited to 104 bytes). The docker CLI gets DOCKER_HOST and a private
 # DOCKER_CONFIG for this process only: no docker context, credential helper or other engine is
 # read or changed. Bind mounts use a directory under target/alpha/ of this checkout (it must lie
 # under /Users, hafend's default share).
@@ -106,6 +106,8 @@ unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 export DOCKER_HOST=unix://$work/docker.sock
 export DOCKER_CONFIG=$work/docker-config
 mkdir -p "$DOCKER_CONFIG"
+# With an empty config the CLI would automatically discover a system credential helper.
+printf '{"auths":{"placeholder.invalid":{}}}\n' >"$DOCKER_CONFIG/config.json"
 export HAFEN_SOCKET=$work/hafend.sock
 
 boot=0
@@ -234,6 +236,18 @@ check_logs() {
     expect 0 docker wait hfa-log
     expect "last-$nonce" docker logs hfa-log
 }
+check_export() { # docker export | docker import: the image runs; the volume stays out of the archive
+    docker run --name hfa-export -v hfa-data:/data "$image" \
+        sh -c "echo export-$nonce > /exported && ln -s exported /link"
+    docker export hfa-export >"$run_dir/export.tar"
+    tar -tf "$run_dir/export.tar" | grep -qx exported || { echo "/exported not in the archive"; return 1; }
+    ! tar -tf "$run_dir/export.tar" | grep -q '^data/.' || { echo "volume content in the archive"; return 1; }
+    rm -f "$run_dir/export.tar"
+    docker export hfa-export | docker import - "hfa-exported:$nonce"
+    expect "export-$nonce" docker run --rm "hfa-exported:$nonce" cat /link
+    docker rm hfa-export
+    docker rmi "hfa-exported:$nonce"
+}
 check_egress() {
     docker run --rm "$image" wget -q -O /dev/null http://deb.debian.org/debian/
 }
@@ -273,8 +287,8 @@ check_stop() {
     [[ ! -e $work/docker.sock && ! -e $work/hafend.sock ]] || { echo "sockets left behind"; return 1; }
 }
 
-for name in boot api pull run network port dns bind_write volume exec logs egress restart recovery \
-    cleanup stop; do
+for name in boot api pull run network port dns bind_write volume exec logs export egress restart \
+    recovery cleanup stop; do
     [[ -z $failed ]] || break
     [[ $name == egress && $egress == 0 ]] && continue
     step "$name"

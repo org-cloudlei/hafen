@@ -46,6 +46,7 @@ problem (missing files, wrong host, build failure). `--help` lists the options.
 | `volume` | data written to a named volume is read by another container |
 | `exec` | `docker exec` in the running server |
 | `logs` | `docker wait` and `docker logs` of a finished container |
+| `export` | `docker export` of a finished container lists its file but not its volume's; `docker export \| docker import -` gives an image that runs |
 | `egress` | a container fetches a page from the internet (skip with `--no-egress`) |
 | `restart` | `hafend` stops in order (sockets removed) and starts again |
 | `recovery` | after the restart: containers listed, the `unless-stopped` server running again and serving on its port, volume and log content kept |
@@ -131,6 +132,7 @@ credentials; check before posting anything from real projects).
 | `port`, `dns`, `network` | container networking (#42): `hafend` log around `publish`, `forward` |
 | `bind_write`, `volume` | shares and volumes (#41): `share mounted` in `console.log`, `Mounts denied` |
 | `exec`, `logs`, `run` | containers and streams (#38, #39) |
+| `export` | `docker export` (#55): `export` lines in `hafend-1.log` and `console.log`; a guest older than the daemon (`cargo xtask install-vm`) |
 | `restart`, `recovery`, `stop` | state database, reconciliation and restart policies (#120): `start at boot failed`, `containers reconciled` in `hafend-2.log` |
 | `cleanup` | something was left behind: which object, and whether `docker rm -f` reports an error |
 
