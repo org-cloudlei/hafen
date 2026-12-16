@@ -154,7 +154,15 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:0", "TCP address to listen on")
 	logPath := flag.String("stub-log", "", "file that records the stubbed endpoints")
 	noStub := flag.Bool("no-stub", false, "never stub, pass every 404 through")
+	fromRunner := flag.Bool("from-runner", false, "accept the Mac runner bridge on loopback")
+	toHost := flag.String("to-host", "", "bridge to host:port and run the test command after --")
 	flag.Parse()
+	if *toHost != "" {
+		if flag.NArg() == 0 {
+			log.Fatal("moby-proxy: -to-host needs a command")
+		}
+		os.Exit(runBridged(*toHost, flag.Args()))
+	}
 
 	dial, err := dialer(*upstream)
 	if err != nil {
@@ -220,7 +228,16 @@ func main() {
 	if err != nil {
 		log.Fatalf("moby-proxy: %v", err)
 	}
-	fmt.Println(ln.Addr().String())
+	addr := ln.Addr().String()
+	if *fromRunner {
+		entry, err := bridge(addr, hostSide)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer entry.Close()
+		addr = entry.Addr().String()
+	}
+	fmt.Println(addr)
 	os.Stdout.Sync()
 	log.Fatal(http.Serve(ln, handler))
 }

@@ -9,6 +9,8 @@
 //! - `echo …`: writes its arguments and a newline to stdout, exits 0.
 //! - `warn …`: writes its arguments and a newline to stderr, exits 0.
 //! - `cat`: copies stdin to stdout until stdin closes, then exits 0.
+//! - `flood OUT ERR [CODE]`: writes `OUT` bytes to stdout and `ERR` bytes to stderr ([`flood`]'s
+//!   pattern, in pieces, waiting for the reader like a pipe), then exits with `CODE` (0).
 //! - `emit CODE TEXT…`: writes the text (no newline) to stdout, exits with `CODE`.
 //! - `chatty …`: writes its arguments and a newline to stdout, then runs like `sleep`.
 //! - `check NAME` (exec only): what [`FakeRuntime::set_check`] set for `NAME` (default: exit 0
@@ -270,6 +272,56 @@ fn set_exit(exit: &watch::Sender<Option<Exit>>, code: i64, oom_killed: bool) {
     });
 }
 
+/// Largest piece `flood` writes at a time, like a read of the guest's stdio relay.
+const FLOOD_PIECE: usize = 32 << 10;
+
+/// `len` bytes of `flood`'s output on stream `seed` (0: stdout, 1: stderr) from byte `offset`:
+/// printable ASCII lines, so the `json-file` log holds them unchanged.
+pub(crate) fn flood(seed: usize, offset: usize, len: usize) -> Bytes {
+    (offset..offset + len)
+        .map(|i| {
+            let i = i + 13 * seed;
+            if i % 61 == 60 {
+                b'\n'
+            } else {
+                b'!' + u8::try_from(i % 90).expect("< 90")
+            }
+        })
+        .collect()
+}
+
+/// `flood OUT ERR [CODE]`: writes the output in pieces as the reader takes it, then exits.
+fn spawn_flood(args: &[String], stream: OutputStream, task: &mut Task) {
+    let size = |index: usize| args.get(index).map_or(0, |n| n.parse().expect("a number"));
+    let (out, err) = (size(1), size(2));
+    let code = args
+        .get(3)
+        .map_or(0, |code| code.parse().expect("exit code"));
+    let output = task.output.take().expect("just set");
+    let exit = Arc::clone(&task.exit);
+    tokio::spawn(async move {
+        let mut sent = [0; 2];
+        let mut turn = 0;
+        while sent[0] < out || sent[1] < err {
+            let (stream, total, seed) = if (turn % 4 != 3 || sent[1] >= err) && sent[0] < out {
+                (OutputStream::Stdout, out, 0)
+            } else {
+                (stream, err, 1)
+            };
+            turn += 1;
+            let done = &mut sent[seed];
+            let piece = (total - *done).min(FLOOD_PIECE);
+            let data = flood(seed, *done, piece);
+            *done += piece;
+            if output.send(Output { stream, data }).await.is_err() {
+                break;
+            }
+        }
+        drop(output);
+        set_exit(&exit, code, false);
+    });
+}
+
 /// Runs the fake process `args` with `stdio`: its task and its streams.
 fn spawn(args: &[String], stdio: Stdio) -> Result<(Task, ProcessIo), RuntimeError> {
     let immediate_exit = match args[0].as_str() {
@@ -330,6 +382,9 @@ fn spawn(args: &[String], stdio: Stdio) -> Result<(Task, ProcessIo), RuntimeErro
         ignores_term: args[0] == "ignore-term",
         output: Some(output),
     };
+    if args[0] == "flood" {
+        spawn_flood(args, stream, &mut task);
+    }
     if args[0] == "cat" {
         let mut input = input.unwrap_or_else(|| mpsc::channel(1).1);
         let output = task.output.take().expect("just set");

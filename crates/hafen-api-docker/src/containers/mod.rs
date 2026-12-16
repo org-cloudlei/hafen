@@ -79,7 +79,7 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the exit monitor waits for the output of an exited process to end (Moby waits as
 /// long). Output normally ends with the process; a process that passed its stdout on to one that
 /// outlives the container's init would hold up the exit forever otherwise.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A failed container operation, with the HTTP status Moby answers it with.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

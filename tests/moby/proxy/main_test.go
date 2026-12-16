@@ -47,6 +47,11 @@ func TestOnlyUnknownRoutesAreStubbed(t *testing.T) {
 
 // An attach client that closes stdin must still get the output, as with the engine directly.
 func TestTunnelKeepsOutputAfterStdinCloses(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { checkTunnel(t, false) })
+	t.Run("Mac runner", func(t *testing.T) { checkTunnel(t, true) })
+}
+
+func checkTunnel(t *testing.T, bridged bool) {
 	engine, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +82,11 @@ func TestTunnelKeepsOutputAfterStdinCloses(t *testing.T) {
 	}))
 	defer proxy.Close()
 
-	conn, err := net.Dial("tcp", strings.TrimPrefix(proxy.URL, "http://"))
+	addr := strings.TrimPrefix(proxy.URL, "http://")
+	if bridged {
+		addr = testBridge(t, testBridge(t, addr, hostSide), runnerSide)
+	}
+	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
