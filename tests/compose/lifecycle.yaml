@@ -1,0 +1,63 @@
+# Compose project of tests/compose/lifecycle.sh: project labels, lifecycle, recreate, scale,
+# `service_completed_successfully`, `run --rm` and `watch` against Hafen's engine. Only a pinned
+# busybox from Docker Hub, nothing to build. The script copies this file into a scratch project
+# directory (the `watch` paths are relative to it).
+
+x-base: &base
+  image: busybox:1.37.0
+  # busybox `sleep` as PID 1 ignores SIGTERM; kill at once so `down` does not wait 10 s each.
+  stop_signal: SIGKILL
+  command: ["sleep", "3600"]
+
+services:
+  app:
+    <<: *base
+    environment:
+      GREETING: ${GREETING:-hello}
+    labels:
+      com.example.role: app
+    networks: [front, back]
+    volumes:
+      - data:/data
+    develop:
+      watch:
+        - path: ./watch/restart.txt
+          action: restart
+        - path: ./watch/sync
+          target: /synced
+          action: sync
+
+  worker:
+    <<: *base
+    networks: [back]
+
+  # Runs once; `after` may start only when it exited with 0.
+  once:
+    <<: *base
+    command: ["sh", "-c", "echo once-done"]
+    networks: [back]
+
+  after:
+    <<: *base
+    networks: [back]
+    depends_on:
+      once:
+        condition: service_completed_successfully
+
+  # Only for `compose run`.
+  job:
+    <<: *base
+    profiles: [tools]
+    command: ["sh", "-c", "echo job-ran"]
+    networks: [back]
+
+networks:
+  front: {}
+  back:
+    labels:
+      com.example.net: back
+
+volumes:
+  data:
+    labels:
+      com.example.vol: data

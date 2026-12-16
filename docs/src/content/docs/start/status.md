@@ -39,9 +39,11 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
   `docker events` streams what happens to containers, images, volumes and networks.
 - Health checks: `HEALTHCHECK` from the image, `--health-*` and `--no-healthcheck` on
   `docker run`, the `healthy`/`unhealthy` status in `docker ps` and `docker inspect`, the
-  `health` filter and `health_status` events. This is the status Compose's `depends_on` with
-  `condition: service_healthy` waits for; Docker Compose itself (including `watch`, profiles
-  and builds) has not been verified against Hafen yet.
+  `health` filter and `health_status` events. Compose waits for this status with
+  `depends_on` and `condition: service_healthy`.
+- Docker Compose has partial support. Local exercises cover startup order, profiles,
+  service discovery, scaling and `watch` with the restart action. Full compatibility
+  still requires a passing upstream Compose suite.
 - [Networking](../../reference/networking/): the default `bridge` network and user-defined
   networks (`docker network create`, `ls`, `inspect`, `rm`, `prune`, `connect`, `disconnect`),
   where containers reach each other by name through the embedded DNS server; `host`, `none`

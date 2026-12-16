@@ -34,6 +34,7 @@ say() { echo "compose: $*" >&2; }
 fail() { say "FAILED: $*"; exit 1; }
 command -v docker >/dev/null || { say "setup: no docker CLI on PATH"; exit 2; }
 command -v python3 >/dev/null || { say "setup: no python3 on PATH"; exit 2; }
+unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 export DOCKER_HOST=$docker_host
 docker version >/dev/null 2>&1 || { say "setup: no engine at $DOCKER_HOST"; exit 2; }
 docker compose version >/dev/null 2>&1 || { say "setup: no docker compose plugin"; exit 2; }
@@ -48,7 +49,11 @@ field() { docker inspect --format "$2" "$project-$1-1"; }
 health() { field "$1" '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}'; }
 
 say "1/3 up --wait ($project)"
-compose up --detach --wait --wait-timeout 60 || fail "up --wait did not report every service ready"
+# Compose v2.40.3 falls back to running only for a nil Config.Healthcheck. A disabled
+# check has Test=["NONE"] and no State.Health, so --wait rejects it even when running.
+compose up --detach --wait --wait-timeout 60 db web || fail "up --wait did not report db and web ready"
+compose up --detach nocheck || fail "could not start nocheck"
+[[ $(field nocheck '{{.State.Status}}') == running ]] || fail "nocheck is not running"
 [[ $(health db) == healthy ]] || fail "db is $(health db), not healthy"
 [[ $(field web '{{.State.Status}}') == running ]] || fail "web is not running"
 [[ $(health nocheck) == none ]] || fail "nocheck has health state $(health nocheck)"
@@ -78,7 +83,7 @@ if docker inspect "$project-broken-1" >/dev/null 2>&1; then
 fi
 
 say "2/3 --profile failing up (must fail: broken never becomes healthy)"
-if compose --profile failing up --detach --wait --wait-timeout 60 2>"${TMPDIR:-/tmp}/$project.err"; then
+if compose --profile failing up --detach --wait --wait-timeout 60 broken blocked 2>"${TMPDIR:-/tmp}/$project.err"; then
     fail "up succeeded although broken is unhealthy"
 fi
 grep -q "unhealthy" "${TMPDIR:-/tmp}/$project.err" ||
