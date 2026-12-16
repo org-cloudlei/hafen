@@ -648,9 +648,12 @@ mod tests {
                 .map(|(i, _)| i)
                 .collect()
         };
-        assert!(matching(&filter("publish", "80-8080/udp")).is_empty());
-        assert!(matching(&filter("expose", "8081")).is_empty());
-        assert!(matching(&filter("publish", "80-81")).is_empty());
+        assert_eq!(
+            matching(&filter("publish", "80-8080/udp")),
+            Vec::<usize>::new()
+        );
+        assert_eq!(matching(&filter("expose", "8081")), Vec::<usize>::new());
+        assert_eq!(matching(&filter("publish", "80-81")), Vec::<usize>::new());
         assert_eq!(matching(&filter("expose", "80/tcp")), [0]);
         assert_eq!(matching(&filter("publish", "1090")), [2]);
         assert_eq!(matching(&filter("expose", "8080/tcp")), [1]);

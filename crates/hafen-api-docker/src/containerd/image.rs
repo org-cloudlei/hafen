@@ -511,13 +511,13 @@ mod tests {
         let arm64 = OciPlatform::parse("linux/arm64").expect("platform");
         assert_eq!(digests(Selection::Exactly(&arm64)), ["sha256:arm"]);
         let other = OciPlatform::parse("linuxDifferentOS/arm64/v8").expect("platform");
-        assert!(digests(Selection::Exactly(&other)).is_empty());
+        assert_eq!(digests(Selection::Exactly(&other)), Vec::<String>::new());
         // Only the 32-bit ARM manifest: any platform is taken without a request.
         assert_eq!(
             candidates(&entries[1..2], Selection::HostOrPresent),
             [("m".to_owned(), "sha256:v7".to_owned())]
         );
-        assert!(candidates(&entries[1..2], Selection::Host).is_empty());
+        assert_eq!(candidates(&entries[1..2], Selection::Host), Vec::new());
     }
 
     #[test]

@@ -52,7 +52,6 @@ fn quote_char(byte: u8) -> String {
         b'\t' => r"'\t'".to_owned(),
         b'\x0b' => r"'\v'".to_owned(),
         b'\\' => r"'\\'".to_owned(),
-        0x20..=0x7e => format!("'{}'", char::from(byte)),
         0x00..=0x1f | 0x7f => format!(r"'\x{byte:02x}'"),
         // Go converts the byte to the rune U+0080..U+00FF; those below U+00A0 are not printable.
         0x80..=0x9f => format!(r"'\u{:04x}'", u32::from(byte)),
@@ -187,10 +186,6 @@ impl Scanner {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per state of Go's scanner, kept together"
-    )]
     fn step(&mut self, state: State, byte: u8) -> Result<Step, BodyError> {
         let space = is_space(byte);
         match state {

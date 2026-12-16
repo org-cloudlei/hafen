@@ -832,17 +832,25 @@ async fn the_container_list_filters_by_network_and_ports() {
         sleep(json!({"HostConfig": {"NetworkMode": "none"}})),
     )
     .await;
-    assert!(names(&h, r#"{"publish":["80-8080/udp"]}"#).await.is_empty());
-    assert!(names(&h, r#"{"expose":["8081"]}"#).await.is_empty());
-    assert!(names(&h, r#"{"publish":["80-81"]}"#).await.is_empty());
+    assert_eq!(
+        names(&h, r#"{"publish":["80-8080/udp"]}"#).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(&h, r#"{"expose":["8081"]}"#).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(&h, r#"{"publish":["80-81"]}"#).await,
+        Vec::<String>::new()
+    );
     assert_eq!(names(&h, r#"{"expose":["80/tcp"]}"#).await, ["/random"]);
     assert_eq!(names(&h, r#"{"publish":["1090"]}"#).await, ["/fixed"]);
     assert_eq!(names(&h, r#"{"expose":["8080/tcp"]}"#).await, ["/exposed"]);
 
-    assert!(
-        names(&h, r#"{"network":["doesnotexist"]}"#)
-            .await
-            .is_empty()
+    assert_eq!(
+        names(&h, r#"{"network":["doesnotexist"]}"#).await,
+        Vec::<String>::new()
     );
     assert_eq!(
         names(&h, r#"{"network":["bridge"]}"#).await,

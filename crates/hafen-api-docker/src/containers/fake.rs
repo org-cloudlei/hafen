@@ -446,13 +446,12 @@ impl FakeRuntime {
             reference
         };
         let id_prefix = reference.strip_prefix("sha256:").unwrap_or(reference);
-        if !known.contains(&reference)
-            && !(IMAGE_ID.starts_with(reference)
-                || (!id_prefix.is_empty()
-                    && IMAGE_ID
-                        .trim_start_matches("sha256:")
-                        .starts_with(id_prefix)))
-        {
+        let by_id = IMAGE_ID.starts_with(reference)
+            || (!id_prefix.is_empty()
+                && IMAGE_ID
+                    .trim_start_matches("sha256:")
+                    .starts_with(id_prefix));
+        if !known.contains(&reference) && !by_id {
             return Ok(None);
         }
         Ok(Some(Image {

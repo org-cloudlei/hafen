@@ -52,8 +52,7 @@ pub(super) fn links(host: &HostConfig) -> Vec<&str> {
     host.extra
         .get("Links")
         .and_then(Value::as_array)
-        .map(|links| links.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
+        .map_or_default(|links| links.iter().filter_map(Value::as_str).collect())
 }
 
 /// `opts.ParseLink`: the container a link names (without a leading `/`).
