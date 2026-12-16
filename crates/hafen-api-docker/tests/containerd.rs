@@ -1303,6 +1303,20 @@ async fn restart_policies(api: &TestApi) {
     }
 }
 
+/// Nothing left behind in containerd.
+async fn nothing_left(api: &TestApi, containerd: &Containerd) {
+    let (_, list) = call(api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;
+    assert_eq!(list, json!([]));
+    let left = containerd
+        .containers()
+        .list(hafen_containerd::services::containers::v1::ListContainersRequest::default())
+        .await
+        .expect("list containers")
+        .into_inner()
+        .containers;
+    assert!(left.is_empty(), "containers left in containerd: {left:?}");
+}
+
 #[tokio::test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 async fn runs_docker_containers_on_containerd() {
@@ -1384,17 +1398,7 @@ async fn runs_docker_containers_on_containerd() {
     networking(&api, &Net(Arc::clone(&vm))).await;
     imports::imports(&api, &tar).await;
 
-    // Nothing left behind in containerd.
-    let (_, list) = call(&api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;
-    assert_eq!(list, json!([]));
-    let left = containerd
-        .containers()
-        .list(hafen_containerd::services::containers::v1::ListContainersRequest::default())
-        .await
-        .expect("list containers")
-        .into_inner()
-        .containers;
-    assert!(left.is_empty(), "containers left in containerd: {left:?}");
+    nothing_left(&api, &containerd).await;
 
     // A container still running at shutdown is stopped by the guest.
     start_trapping(&api, &server.socket, "left").await;

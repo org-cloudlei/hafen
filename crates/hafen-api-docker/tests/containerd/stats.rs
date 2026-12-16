@@ -111,12 +111,11 @@ pub(super) async fn stats(api: &TestApi) {
     let system_delta =
         number(two, "/cpu_stats/system_cpu_usage") - number(two, "/precpu_stats/system_cpu_usage");
     assert!(cpu_delta > 0 && system_delta > 0, "{two}");
-    let percent = cpu_delta as f64 / system_delta as f64
-        * number(two, "/cpu_stats/online_cpus") as f64
-        * 100.0;
+    // Docker's CPU percentage, cpu_delta / system_delta * online_cpus * 100, above 50 %.
+    let online = number(two, "/cpu_stats/online_cpus");
     assert!(
-        percent > 50.0,
-        "a busy loop uses a CPU: {percent:.1} % in {two}"
+        u128::from(cpu_delta) * u128::from(online) * 100 > u128::from(system_delta) * 50,
+        "a busy loop uses a CPU: {two}"
     );
     assert_ne!(two["preread"], "0001-01-01T00:00:00Z");
     remove(api, "busy").await;
