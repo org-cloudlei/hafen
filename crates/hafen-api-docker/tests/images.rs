@@ -1,12 +1,16 @@
 //! The image endpoints on containerd in a real VM: boots the rootfs with the NAT network, then
 //! drives [`Api::handle`] with [`ContainerdImages`]: `docker load` of the self-test image,
-//! list (with unpacked sizes), inspect (by name and id prefix), `docker save` by digest, id,
-//! tag, repository and platform, `docker save` → `rmi` → `load` round trip, tag, the `rmi`
-//! conflicts (several names, a container using it) and removal; then
+//! list (with unpacked sizes and Moby's filters), inspect (by name and id prefix, with
+//! manifests and by platform), `docker save` by digest, id, tag, repository and platform,
+//! `docker save` → `rmi` → `load` round trip, tag, the `rmi` conflicts (several names, a
+//! container using it), removal by repository digest and removal; then
 //! `docker pull --all-tags` from a registry this test serves on the host (Basic auth, paginated
-//! tag list, over the guest's `REGISTRY_PORT` relay and containerd); then `docker pull` and
-//! `docker pull --all-tags` from Docker Hub and a `docker login` there with wrong credentials
-//! (skipped with `HAFEN_TEST_NO_PULL=1`, e.g. offline).
+//! tag list, over the guest's `REGISTRY_PORT` relay and containerd), and `docker login` to it and
+//! to a second one that sends clients to a token server of its own (credentials go to the token
+//! server only); then `docker pull` and `docker pull --all-tags` from Docker Hub and a
+//! `docker login` there with wrong credentials (skipped with `HAFEN_TEST_NO_PULL=1`, e.g.
+//! offline). A successful Docker Hub login is checked only with a test account given in
+//! `HAFEN_TEST_HUB_USERNAME` and `HAFEN_TEST_HUB_TOKEN` (an access token; never printed).
 //!
 //! Opt-in: needs a kernel, the rootfs with its self-test image and the virtualization
 //! entitlement, so it is `#[ignore]`d. Run it with `cargo xtask vm-test` (after
@@ -18,6 +22,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::env;
+use std::fmt::Write as _;
 use std::io;
 use std::net::IpAddr;
 use std::os::fd::OwnedFd;
@@ -209,6 +214,146 @@ async fn pinned_images(api: &TestApi, id: &str) {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// `GET /images/json?filters=…` as `docker images` sends it.
+fn filtered(filters: &Value) -> String {
+    let mut target = String::from("/v1.51/images/json?filters=");
+    for byte in filters.to_string().bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            target.push(char::from(byte));
+        } else {
+            let _ = write!(target, "%{byte:02X}");
+        }
+    }
+    target
+}
+
+/// `docker images REPO`, `-q` with tags, patterns and the other filters, with the image under
+/// two repositories (`hafen.test/selftest:1`, `me/copy:v1`).
+async fn list_filters(api: &TestApi, id: &str) {
+    let list = |filters: Value| async move {
+        let (status, list) = call(api, Method::GET, &filtered(&filters)).await;
+        assert_eq!(status, StatusCode::OK, "{filters}: {list}");
+        list
+    };
+    let all = list(json!({})).await;
+    assert_eq!(all[0]["RepoTags"], json!([IMAGE, "me/copy:v1"]), "{all}");
+    for (pattern, tags) in [
+        ("me/copy", json!(["me/copy:v1"])),
+        ("me/copy:v1", json!(["me/copy:v1"])),
+        ("hafen.test/selftest", json!([IMAGE])),
+        ("*/*", json!([IMAGE, "me/copy:v1"])),
+        ("hafen.test/*:1", json!([IMAGE])),
+    ] {
+        let found = list(json!({"reference": [pattern]})).await;
+        assert_eq!(
+            found.as_array().map(Vec::len),
+            Some(1),
+            "{pattern}: {found}"
+        );
+        assert_eq!(found[0]["Id"], id, "{pattern}");
+        assert_eq!(found[0]["RepoTags"], tags, "{pattern}");
+    }
+    let both = list(json!({"reference": ["me/copy:v1", "hafen.test/selftest:1"]})).await;
+    assert_eq!(both[0]["RepoTags"], json!([IMAGE, "me/copy:v1"]), "{both}");
+    for none in [
+        json!({"reference": ["me/copy:v2"]}),
+        json!({"reference": ["copy"]}),
+        json!({"dangling": ["true"]}),
+        json!({"label": ["hafen.no-such-label"]}),
+        json!({"until": ["1970-01-02T00:00:00Z"]}),
+        json!({"before": [IMAGE]}),
+        json!({"since": [IMAGE]}),
+    ] {
+        assert_eq!(list(none.clone()).await, json!([]), "{none}");
+    }
+    assert_eq!(list(json!({"dangling": ["false"]})).await[0]["Id"], id);
+    let (status, body) = call(api, Method::GET, &filtered(&json!({"FOO": ["1"]}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["message"], "invalid filter 'FOO'");
+    let (status, body) = call(
+        api,
+        Method::GET,
+        &filtered(&json!({"since": ["no/such:image"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+/// `docker rmi REPO@DIGEST` of a repository that is one of several names of the image only
+/// removes that repository's names.
+async fn remove_by_digest(api: &TestApi, id: &str) {
+    let (status, body) = call(
+        api,
+        Method::POST,
+        &format!("/images/{IMAGE}/tag?repo=me/pinned&tag=v1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(api, Method::DELETE, &format!("/images/me/pinned@{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([{"Untagged": "me/pinned:v1"}]));
+    let (status, body) = call(api, Method::GET, &format!("/images/{IMAGE}/json")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(api, Method::DELETE, &format!("/images/me/pinned@{id}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = call(api, Method::DELETE, "/images/%20").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["message"], "image name cannot be blank");
+}
+
+/// `docker image inspect` with `manifests` and `--platform`.
+async fn inspect_options(api: &TestApi, id: &str) {
+    let (status, inspect) = call(
+        api,
+        Method::GET,
+        &format!("/v1.51/images/{IMAGE}/json?manifests=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{inspect}");
+    let manifests = inspect["Manifests"].as_array().expect("Manifests");
+    assert!(
+        manifests
+            .iter()
+            .any(|m| m["Kind"] == "image" && m["Available"] == true),
+        "{inspect}"
+    );
+    let arm64 = "platform=%7B%22os%22%3A%22linux%22%2C%22architecture%22%3A%22arm64%22%7D";
+    let (status, native) = call(
+        api,
+        Method::GET,
+        &format!("/v1.51/images/{IMAGE}/json?{arm64}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{native}");
+    assert_eq!(native["Architecture"], "arm64");
+    assert!(native["Descriptor"]["digest"].is_string(), "{native}");
+    let (status, old) = call(api, Method::GET, &format!("/v1.47/images/{IMAGE}/json")).await;
+    assert_eq!(status, StatusCode::OK, "{old}");
+    assert!(old.get("Descriptor").is_none(), "{old}");
+    assert_eq!(old["Id"], id);
+    let windows = "platform=%7B%22os%22%3A%22windows%22%2C%22architecture%22%3A%22amd64%22%7D";
+    let (status, body) = call(
+        api,
+        Method::GET,
+        &format!("/v1.51/images/{IMAGE}/json?{windows}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("does not provide the specified platform (windows/amd64)")),
+        "{body}"
+    );
+    let (status, body) = call(
+        api,
+        Method::GET,
+        &format!("/v1.51/images/{IMAGE}/json?manifests=1&{arm64}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
 /// Load, list, inspect, tag and every `rmi` case, on the self-test image.
 async fn local_images(api: &TestApi, tar: Vec<u8>) {
     let loaded = Instant::now();
@@ -220,7 +365,7 @@ async fn local_images(api: &TestApi, tar: Vec<u8>) {
     );
     eprintln!("loaded {IMAGE} in {:?}", loaded.elapsed());
 
-    let (status, list) = call(api, Method::GET, "/images/json").await;
+    let (status, list) = call(api, Method::GET, "/images/json?manifests=1").await;
     assert_eq!(status, StatusCode::OK, "{list}");
     let images = list.as_array().expect("array");
     assert_eq!(images.len(), 1, "{list}");
@@ -249,7 +394,10 @@ async fn local_images(api: &TestApi, tar: Vec<u8>) {
     );
     let layers = inspect["RootFS"]["Layers"].as_array().expect("layers");
     assert_ne!(layers.len(), 0, "{inspect}");
+    assert_eq!(inspect["Descriptor"]["digest"], id.as_str(), "{inspect}");
+    assert!(inspect.get("Manifests").is_none(), "{inspect}");
 
+    inspect_options(api, &id).await;
     pinned_images(api, &id).await;
     save_selections(api, &id).await;
     save_round_trip(api, &id).await;
@@ -271,6 +419,8 @@ async fn local_images(api: &TestApi, tar: Vec<u8>) {
     );
     let (status, body) = call(api, Method::DELETE, &format!("/images/{short}")).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    list_filters(api, &id).await;
+    remove_by_digest(api, &id).await;
 
     // A container keeps the image's last name from being removed, but not another one.
     let (status, body) = call_text(
@@ -625,12 +775,37 @@ const REGISTRY_USER: &str = "hafen";
 const REGISTRY_PASSWORD: &str = "s3cret";
 const REGISTRY_REPOSITORY: &str = "hafen/selftest";
 
-/// A private registry like `registry:2` with htpasswd: Basic auth on every request, the
+/// The token the test token server issues for the right credentials.
+const REGISTRY_TOKEN: &str = "hafen-test-token";
+
+/// How the test registry authenticates clients.
+enum Scheme {
+    /// `registry:2` with htpasswd: Basic auth on every request.
+    Basic,
+    /// Distribution's token auth: `Bearer` tokens from the token server at this realm, which
+    /// is another origin (port) than the registry's.
+    Bearer(String),
+}
+
+/// `Basic` for the test registry's user.
+fn basic_credentials() -> String {
+    use base64::Engine as _;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD
+            .encode(format!("{REGISTRY_USER}:{REGISTRY_PASSWORD}"))
+    )
+}
+
+/// A private registry like `registry:2`, authenticating as its [`Scheme`] says, with the
 /// self-test image under two tags, and a tag list that pages one tag at a time.
 struct LocalRegistry {
+    scheme: Scheme,
     blobs: HashMap<String, Vec<u8>>,
     manifest: String,
     seen: Mutex<Vec<String>>,
+    /// Every `Authorization` header it was sent.
+    authorizations: Mutex<Vec<String>>,
 }
 
 impl LocalRegistry {
@@ -641,21 +816,35 @@ impl LocalRegistry {
             .clone()
     }
 
+    fn authorizations(&self) -> Vec<String> {
+        self.authorizations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn respond(&self, method: &Method, path: &str, authorization: Option<&str>) -> Response {
-        use base64::Engine as _;
         self.seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(format!("{method} {path}"));
-        let expected = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD
-                .encode(format!("{REGISTRY_USER}:{REGISTRY_PASSWORD}"))
-        );
+        if let Some(authorization) = authorization {
+            self.authorizations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(authorization.to_owned());
+        }
+        let (expected, challenge) = match &self.scheme {
+            Scheme::Basic => (basic_credentials(), "Basic realm=\"hafen-test\"".to_owned()),
+            Scheme::Bearer(realm) => (
+                format!("Bearer {REGISTRY_TOKEN}"),
+                format!("Bearer realm=\"{realm}\",service=\"hafen-test\""),
+            ),
+        };
         if authorization != Some(expected.as_str()) {
             return reply(
                 StatusCode::UNAUTHORIZED,
-                &[("www-authenticate", "Basic realm=\"hafen-test\"".to_owned())],
+                &[("www-authenticate", challenge)],
                 br#"{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}"#
                     .to_vec(),
             );
@@ -743,7 +932,7 @@ fn not_found() -> Response {
 
 /// Serves [`LocalRegistry`] with the blobs of the self-test archive on `address` (the host's
 /// side of VZ's NAT, so only the VM reaches it); returns the port.
-async fn serve_registry(address: IpAddr, tar: &[u8]) -> (u16, Arc<LocalRegistry>) {
+async fn serve_registry(address: IpAddr, tar: &[u8], scheme: Scheme) -> (u16, Arc<LocalRegistry>) {
     let files = tar_files(tar);
     let index: Value = serde_json::from_slice(&files["index.json"]).expect("index.json");
     let manifest = index["manifests"][0]["digest"]
@@ -758,9 +947,11 @@ async fn serve_registry(address: IpAddr, tar: &[u8]) -> (u16, Arc<LocalRegistry>
         })
         .collect();
     let registry = Arc::new(LocalRegistry {
+        scheme,
         blobs,
         manifest,
         seen: Mutex::default(),
+        authorizations: Mutex::default(),
     });
     let listener = tokio::net::TcpListener::bind((address, 0))
         .await
@@ -793,6 +984,199 @@ async fn serve_registry(address: IpAddr, tar: &[u8]) -> (u16, Arc<LocalRegistry>
         }
     });
     (port, registry)
+}
+
+/// A token server for [`Scheme::Bearer`]: issues [`REGISTRY_TOKEN`] for the test user's
+/// credentials, sent as containerd sends them (an `OAuth2` password grant in a `POST` form, or
+/// `Basic` on a `GET`), and answers `401` otherwise.
+#[derive(Default)]
+struct TokenServer {
+    /// `(method, whether the right credentials came with it)` of every request.
+    requests: Mutex<Vec<(String, bool)>>,
+}
+
+impl TokenServer {
+    fn requests(&self) -> Vec<(String, bool)> {
+        self.requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn respond(&self, method: &Method, authorization: Option<&str>, form: &str) -> Response {
+        let field = |name: &str| {
+            form.split('&')
+                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+                .unwrap_or_default()
+        };
+        let accepted = if method == Method::POST {
+            field("username") == REGISTRY_USER && field("password") == REGISTRY_PASSWORD
+        } else {
+            authorization == Some(basic_credentials().as_str())
+        };
+        self.requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((method.to_string(), accepted));
+        if !accepted {
+            return reply(
+                StatusCode::UNAUTHORIZED,
+                &[("content-type", "application/json".to_owned())],
+                br#"{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}"#
+                    .to_vec(),
+            );
+        }
+        reply(
+            StatusCode::OK,
+            &[("content-type", "application/json".to_owned())],
+            format!(
+                r#"{{"token":"{REGISTRY_TOKEN}","access_token":"{REGISTRY_TOKEN}","expires_in":300}}"#
+            )
+            .into_bytes(),
+        )
+    }
+}
+
+/// Serves a [`TokenServer`] on `address`; returns the port.
+async fn serve_tokens(address: IpAddr) -> (u16, Arc<TokenServer>) {
+    let server = Arc::new(TokenServer::default());
+    let listener = tokio::net::TcpListener::bind((address, 0))
+        .await
+        .expect("bind the token server");
+    let port = listener.local_addr().expect("address").port();
+    let serving = Arc::clone(&server);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let server = Arc::clone(&serving);
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |request| {
+                    let server = Arc::clone(&server);
+                    async move {
+                        let request: hyper::Request<hyper::body::Incoming> = request;
+                        let method = request.method().clone();
+                        let authorization = request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let form = request.into_body().collect().await.map_or_else(
+                            |_| String::new(),
+                            |body| String::from_utf8_lossy(&body.to_bytes()).into_owned(),
+                        );
+                        Ok::<_, Infallible>(server.respond(
+                            &method,
+                            authorization.as_deref(),
+                            &form,
+                        ))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (port, server)
+}
+
+/// `POST /auth` as `docker login` sends it.
+async fn login(api: &TestApi, username: &str, password: &str, server: &str) -> (StatusCode, Value) {
+    let request = ApiRequest::new(Method::POST, "/v1.51/auth").json(&json!({
+        "username": username,
+        "password": password,
+        "serveraddress": server,
+    }));
+    let (status, text) = call_text(api, request).await;
+    let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    (status, body)
+}
+
+/// No login leaves its probe's image record behind.
+async fn no_login_probe_left(api: &TestApi) {
+    let (status, list) = call(
+        api,
+        Method::GET,
+        &filtered(&json!({"reference": ["hafen.internal/*"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list, json!([]), "a login probe was left behind");
+}
+
+/// `docker login` to the Basic registry: accepted, then refused with Docker's message.
+async fn login_basic(api: &TestApi, registry: &str) {
+    let (status, body) = login(api, REGISTRY_USER, REGISTRY_PASSWORD, registry).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["Status"], "Login Succeeded");
+    let (status, body) = login(api, REGISTRY_USER, "wrong", registry).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(
+        body["message"],
+        format!("login attempt to http://{registry}/v2/ failed with status: 401 Unauthorized")
+    );
+    no_login_probe_left(api).await;
+}
+
+/// `docker login` to the token-auth registry: the credentials go to its token server only, the
+/// registry sees nothing but the token.
+async fn login_bearer(api: &TestApi, registry: &str, local: &LocalRegistry, tokens: &TokenServer) {
+    let (status, body) = login(api, REGISTRY_USER, REGISTRY_PASSWORD, registry).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["Status"], "Login Succeeded");
+    assert!(
+        tokens.requests().iter().any(|(_, accepted)| *accepted),
+        "the token server never saw the credentials: {:?}",
+        tokens.requests()
+    );
+    let (status, body) = login(api, REGISTRY_USER, "wrong", registry).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(
+        body["message"],
+        format!("Get \"http://{registry}/v2/\": unauthorized: incorrect username or password")
+    );
+    let sent = local.authorizations();
+    assert!(
+        sent.iter()
+            .all(|a| a == &format!("Bearer {REGISTRY_TOKEN}")),
+        "the registry got more than the token: {:?}",
+        sent.iter()
+            .map(|a| a.split(' ').next().unwrap_or_default())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        sent.iter().all(|a| !a.contains(REGISTRY_PASSWORD)),
+        "the password reached the registry"
+    );
+    no_login_probe_left(api).await;
+}
+
+/// `docker login` to Docker Hub with a test account from the environment, if one is given:
+/// `HAFEN_TEST_HUB_USERNAME` and `HAFEN_TEST_HUB_TOKEN` (an access token of an account that
+/// exists for this check; never a personal one). Neither value is printed.
+async fn login_hub(api: &TestApi) {
+    let (Ok(username), Ok(token)) = (
+        env::var("HAFEN_TEST_HUB_USERNAME"),
+        env::var("HAFEN_TEST_HUB_TOKEN"),
+    ) else {
+        eprintln!(
+            "HAFEN_TEST_HUB_USERNAME/HAFEN_TEST_HUB_TOKEN not set: a successful Docker Hub login \
+             is not checked"
+        );
+        return;
+    };
+    let (status, body) = login(api, &username, &token, "https://index.docker.io/v1/").await;
+    let message = body["message"]
+        .as_str()
+        .unwrap_or_default()
+        .replace(&token, "***");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "Docker Hub refused the test account: {message}"
+    );
+    assert_eq!(body["Status"], "Login Succeeded");
+    no_login_probe_left(api).await;
+    eprintln!("logged in to Docker Hub with the test account");
 }
 
 /// `POST /images/create` for every tag of `repository`, with `X-Registry-Auth` for `auth`.
@@ -915,18 +1299,27 @@ async fn registries(
     gateway: IpAddr,
     tar: &[u8],
 ) {
-    let (port, local) = serve_registry(gateway, tar).await;
+    let (port, local) = serve_registry(gateway, tar, Scheme::Basic).await;
     let local_name = format!("{gateway}:{port}");
+    let (token_port, tokens) = serve_tokens(gateway).await;
+    let realm = format!("http://{gateway}:{token_port}/token");
+    let (bearer_port, bearer) = serve_registry(gateway, tar, Scheme::Bearer(realm)).await;
+    let bearer_name = format!("{gateway}:{bearer_port}");
     let registry_api = Api::new(
         hafen_core::host::Host::detect(),
         Running,
         ContainerdRuntime::new(containerd.clone(), NoFiles),
     )
     .with_images(
-        ContainerdImages::new(containerd.clone(), vec![local_name.clone()])
-            .with_registry(VsockDialer(Arc::clone(vm))),
+        ContainerdImages::new(
+            containerd.clone(),
+            vec![local_name.clone(), bearer_name.clone()],
+        )
+        .with_registry(VsockDialer(Arc::clone(vm))),
     );
     all_tags_local(&registry_api, &local_name, &local).await;
+    login_basic(&registry_api, &local_name).await;
+    login_bearer(&registry_api, &bearer_name, &bearer, &tokens).await;
 
     if env::var_os("HAFEN_TEST_NO_PULL").is_some() {
         eprintln!("HAFEN_TEST_NO_PULL is set: not pulling from Docker Hub");
@@ -934,6 +1327,7 @@ async fn registries(
         pull(api).await;
         all_tags_hub(&registry_api).await;
         login_refused(api).await;
+        login_hub(api).await;
     }
 }
 
