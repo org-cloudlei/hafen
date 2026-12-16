@@ -43,6 +43,7 @@ pub mod rtnetlink;
 pub mod service;
 pub mod shares;
 pub mod shutdown;
+pub mod stats;
 #[cfg(target_os = "linux")]
 pub mod stdio;
 #[cfg(target_os = "linux")]

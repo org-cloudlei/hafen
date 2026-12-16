@@ -18,11 +18,13 @@
 //! | [`wait_exec`](ContainerRuntime::wait_exec) | `tasks.Wait` + `tasks.DeleteProcess` |
 //! | [`resize`](ContainerRuntime::resize) | `tasks.ResizePty` |
 //! | [`list`](ContainerRuntime::list) | `containers.List` + `tasks.List` (reconciling after a restart) |
+//! | [`task_stats`](ContainerRuntime::task_stats) | `tasks.Metrics` (cgroup v2 statistics, `docker stats`) |
+//! | [`guest_stats`](ContainerRuntime::guest_stats) | the guest's `ReadStats` (CPU time, network counters) |
 //!
 //! Docker's semantics (names, state, conflicts, stop timeouts) live above it, in
 //! [`Containers`](super::Containers); the runtime keeps no Docker state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::time::SystemTime;
 
@@ -30,6 +32,7 @@ use hyper::body::Bytes;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
+use super::stats::{GuestStats, NetworkTarget, TaskStats};
 use super::user::ProcessUser;
 use crate::volumes::runtime::VolumeRuntime;
 
@@ -127,6 +130,28 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
 
     /// Removes the container and its root file system. Only called without a task.
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// The cgroup statistics of the running tasks of containers `ids`, in Docker's terms. A
+    /// container without a task is left out.
+    fn task_stats(
+        &self,
+        ids: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, TaskStats>, RuntimeError>> + Send {
+        let _ = ids;
+        std::future::ready(Err(RuntimeError::Failed(
+            "this runtime cannot report container statistics".to_owned(),
+        )))
+    }
+
+    /// The guest's CPU time and the counters of each target's interfaces, read together.
+    /// `None` if the guest cannot report them (older than `ReadStats`).
+    fn guest_stats(
+        &self,
+        targets: Vec<NetworkTarget>,
+    ) -> impl Future<Output = Result<Option<GuestStats>, RuntimeError>> + Send {
+        let _ = targets;
+        std::future::ready(Ok(None))
+    }
 
     /// Every container the runtime has, with its task, to reconcile the stored containers with
     /// it ([`Containers::reconcile`](super::Containers::reconcile)).

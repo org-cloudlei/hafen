@@ -23,6 +23,11 @@
 //! `check image` every 2 s with 2 retries. Every container sees the same root file system
 //! files ([`FakeRuntime::set_file`]).
 //!
+//! Statistics ([`ContainerRuntime::task_stats`], [`ContainerRuntime::guest_stats`]) count up
+//! with every round: round `n` reports `n` ms of CPU time for each running task and `n * 10` ms
+//! for the guest, 2 CPUs, and `rx_bytes` = the target's PID on each interface asked for.
+//! [`FakeRuntime::set_guest_stats`] turns the guest's part off (an older guest) or makes it fail.
+//!
 //! Volumes live in memory, each with a directory `/volumes/NAME`; a copy-up copies from a path
 //! with files ([`FakeRuntime::set_file`]) into an empty volume and fills it.
 
@@ -31,7 +36,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use hyper::body::Bytes;
 use tokio::sync::{mpsc, watch};
@@ -41,6 +46,9 @@ use super::runtime::{
     ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
 };
 use super::signal::SIGKILL;
+use super::stats::{
+    CpuStats, CpuUsage, GuestStats, MemoryStats, NetworkStats, NetworkTarget, PidsStats, TaskStats,
+};
 use super::user::ProcessUser;
 use crate::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
 
@@ -111,6 +119,12 @@ struct Inner {
     checks: HashMap<String, (i64, String)>,
     /// Signals sent to exec'd processes: exec ID, signal.
     exec_kills: Vec<(String, i32)>,
+    /// `task_stats` calls so far, with the IDs each asked for.
+    stats_rounds: Vec<Vec<String>>,
+    /// `guest_stats` calls so far, with their targets.
+    guest_rounds: Vec<Vec<NetworkTarget>>,
+    /// What `guest_stats` does: report (`Ok(true)`), report nothing (`Ok(false)`), or fail.
+    guest_stats: Option<Result<bool, String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -177,6 +191,21 @@ impl FakeRuntime {
     /// How many times container `id` was started.
     pub(crate) fn starts(&self, id: &str) -> usize {
         self.inner().starts.get(id).copied().unwrap_or(0)
+    }
+
+    /// The IDs of every `task_stats` call so far.
+    pub(crate) fn stats_rounds(&self) -> Vec<Vec<String>> {
+        self.inner().stats_rounds.clone()
+    }
+
+    /// The targets of every `guest_stats` call so far.
+    pub(crate) fn guest_rounds(&self) -> Vec<Vec<NetworkTarget>> {
+        self.inner().guest_rounds.clone()
+    }
+
+    /// `Ok(false)`: the guest reports nothing (older than `ReadStats`); `Err`: it fails.
+    pub(crate) fn set_guest_stats(&self, behavior: Result<bool, String>) {
+        self.inner().guest_stats = Some(behavior);
     }
 
     /// Whether volume `name` exists.
@@ -705,6 +734,83 @@ impl ContainerRuntime for FakeRuntime {
 
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(self.remove_now(id))
+    }
+
+    fn task_stats(
+        &self,
+        ids: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, TaskStats>, RuntimeError>> + Send {
+        let mut inner = self.inner();
+        inner.stats_rounds.push(ids.to_vec());
+        let round = inner.stats_rounds.len() as u64;
+        let stats = ids
+            .iter()
+            .filter(|id| {
+                inner
+                    .tasks
+                    .get(*id)
+                    .is_some_and(|task| task.exit.borrow().is_none())
+            })
+            .map(|id| {
+                let stats = TaskStats {
+                    read: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + round),
+                    pids: PidsStats {
+                        current: 1,
+                        limit: 0,
+                    },
+                    cpu: CpuStats {
+                        cpu_usage: CpuUsage {
+                            total_usage: round * 1_000_000,
+                            ..CpuUsage::default()
+                        },
+                        ..CpuStats::default()
+                    },
+                    memory: MemoryStats {
+                        usage: 4096,
+                        limit: u64::MAX,
+                        stats: BTreeMap::from([("inactive_file".to_owned(), 1024)]),
+                        ..MemoryStats::default()
+                    },
+                    ..TaskStats::default()
+                };
+                (id.clone(), stats)
+            })
+            .collect();
+        std::future::ready(Ok(stats))
+    }
+
+    fn guest_stats(
+        &self,
+        targets: Vec<NetworkTarget>,
+    ) -> impl Future<Output = Result<Option<GuestStats>, RuntimeError>> + Send {
+        let mut inner = self.inner();
+        inner.guest_rounds.push(targets.clone());
+        let round = inner.guest_rounds.len() as u64;
+        let result = match inner.guest_stats.clone().unwrap_or(Ok(true)) {
+            Err(message) => Err(RuntimeError::Failed(message)),
+            Ok(false) => Ok(None),
+            Ok(true) => Ok(Some(GuestStats {
+                system_usage: round * 10_000_000,
+                online_cpus: 2,
+                networks: targets
+                    .iter()
+                    .map(|target| {
+                        target
+                            .interfaces
+                            .iter()
+                            .map(|name| {
+                                let stats = NetworkStats {
+                                    rx_bytes: u64::from(target.pid),
+                                    ..NetworkStats::default()
+                                };
+                                (name.clone(), stats)
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            })),
+        };
+        std::future::ready(result)
     }
 
     fn list(&self) -> impl Future<Output = Result<Vec<RuntimeContainer>, RuntimeError>> + Send {

@@ -80,6 +80,7 @@ use crate::rootfs;
 use crate::service;
 use crate::shares::{Mounter, Share, Shares};
 use crate::shutdown::{PowerAction, ShutdownPlan};
+use crate::stats;
 use crate::stdio::Sessions;
 use crate::supervisor::{self, Supervised};
 use crate::workdir;
@@ -704,6 +705,16 @@ fn serve_connection(
         {
             // A few directories in a freshly mounted overlay: answered in place.
             let kind = control::make_workdir_kind(request, workdir::make);
+            connection.send(&control::reply(*id, kind))?;
+            continue;
+        }
+        if let Some(host_message::Message::Request(Request {
+            id,
+            kind: Some(request::Kind::ReadStats(request)),
+        })) = &message.message
+        {
+            // A few small `/proc` reads: answered in place.
+            let kind = control::read_stats_kind(request, stats::read_proc_file);
             connection.send(&control::reply(*id, kind))?;
             continue;
         }

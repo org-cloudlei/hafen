@@ -24,6 +24,7 @@ use crate::ports::{self, Family, Firewall, PortError, PortForwarding, Protocol, 
 use crate::rootfs::{self, ReadError};
 use crate::shares::{Mounter, ShareError, Shares};
 use crate::shutdown::ShutdownPlan;
+use crate::stats;
 use crate::workdir;
 
 /// Version of `hafen-init`, reported in `Hello` and `GetInfo`.
@@ -137,11 +138,12 @@ pub fn handle(
         ),
         Some(request::Kind::ReadRootfsFiles(read)) => (read_rootfs_files(&read, read_rootfs), None),
         Some(request::Kind::CopyUp(copy)) => (copy_up_kind(&copy, copy_up), None),
-        // The event loop answers it itself (`make_workdir_kind`), before it calls `handle`.
-        Some(request::Kind::MakeWorkdir(_)) => (
+        // The event loop answers these itself (`make_workdir_kind`, `read_stats_kind`), before
+        // it calls `handle`.
+        Some(kind @ (request::Kind::MakeWorkdir(_) | request::Kind::ReadStats(_))) => (
             error(
                 ErrorCode::Internal,
-                "MakeWorkdir reached the generic handler",
+                &format!("{} reached the generic handler", kind_name(&kind)),
             ),
             None,
         ),
@@ -183,6 +185,15 @@ pub fn handle(
     })
 }
 
+/// The request names of the kinds the event loop answers itself.
+fn kind_name(kind: &request::Kind) -> &'static str {
+    match kind {
+        request::Kind::MakeWorkdir(_) => "MakeWorkdir",
+        request::Kind::ReadStats(_) => "ReadStats",
+        _ => "request",
+    }
+}
+
 pub(crate) fn reply(id: u64, kind: response::Kind) -> GuestMessage {
     GuestMessage {
         message: Some(guest_message::Message::Response(Response {
@@ -220,6 +231,21 @@ pub(crate) fn copy_up_kind(
     match copy(&plan) {
         Ok(copied) => response::Kind::CopyUp(CopyUpResponse { copied }),
         Err(failed) => error(ErrorCode::Internal, &failed.to_string()),
+    }
+}
+
+/// Answers a `ReadStats` request: checks it and reads the files with `read_file`
+/// ([`stats::read_proc_file`] in the guest).
+pub fn read_stats_kind(
+    request: &v1::ReadStatsRequest,
+    read_file: impl FnMut(&str) -> std::io::Result<Option<String>>,
+) -> response::Kind {
+    if let Err(message) = stats::check(request) {
+        return error(ErrorCode::Invalid, &message);
+    }
+    match stats::answer(request, read_file) {
+        Ok(answer) => response::Kind::ReadStats(answer),
+        Err(message) => error(ErrorCode::Internal, &message),
     }
 }
 

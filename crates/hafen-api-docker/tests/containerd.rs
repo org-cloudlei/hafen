@@ -45,8 +45,8 @@ use hafen_containerd::types::{Mount, Platform};
 use hafen_guest_api::CONTAINERD_PORT;
 use hafen_guest_api::client::{AttemptError, ClientError, ControlClient, RetryPolicy};
 use hafen_guest_api::v1::{
-    BridgeNetwork, Endpoint, PortMapping, PortProtocol, RootfsMount, Sandbox, Share,
-    ShutdownAction, WorkdirState,
+    BridgeNetwork, Endpoint, PortMapping, PortProtocol, ReadStatsResponse, RootfsMount, Sandbox,
+    Share, ShutdownAction, StatsTarget, WorkdirState,
 };
 use hafen_guest_api::{CONTROL_PORT, STDIO_PORT, container_file_path, netns_path};
 use hafen_vmm::vz::{VzHypervisor, VzVm};
@@ -79,12 +79,17 @@ fn env_path(name: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// The VM's memory (`/info`'s `MemTotal`, the limit `docker stats` reports without one).
+const MEMORY_MIB: u64 = 1024;
+const MEMORY_BYTES: u64 = MEMORY_MIB * 1024 * 1024;
+
 struct Running;
 
 impl Engine for Running {
     fn system(&self) -> SystemState {
         SystemState {
             vm_state: "running".to_owned(),
+            memory_bytes: MEMORY_BYTES,
             ..SystemState::default()
         }
     }
@@ -168,6 +173,19 @@ impl Guest for TestGuest {
                     WorkdirState::NotADirectory => Workdir::NotADirectory,
                     WorkdirState::Exists | WorkdirState::Unspecified => Workdir::Exists,
                 })
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    async fn read_stats(
+        &self,
+        targets: Vec<StatsTarget>,
+    ) -> Result<Option<ReadStatsResponse>, String> {
+        self.control(move |client| {
+            client
+                .read_stats(targets)
+                .map(Some)
                 .map_err(|error| error.to_string())
         })
         .await
@@ -323,6 +341,8 @@ impl NetworkDriver for Net {
 mod health;
 #[path = "containerd/imports.rs"]
 mod imports;
+#[path = "containerd/stats.rs"]
+mod stats;
 
 type TestApi = Api<Running, ContainerdRuntime<TestGuest>, ContainerdImages, Net>;
 
@@ -674,7 +694,7 @@ fn vm_config(console: &std::path::Path) -> VmConfig {
     let mut boot = BootConfig::new(env_path("HAFEN_TEST_KERNEL"));
     boot.cmdline = KernelCmdline::guest_defaults();
     let mut config = VmConfig {
-        memory_mib: 1024,
+        memory_mib: MEMORY_MIB,
         console: ConsoleOutput::File(console.to_owned()),
         // The uplink, as `hafend` gives the VM: published ports are reached at its address.
         network: Network::Nat { mac: None },
@@ -1355,6 +1375,7 @@ async fn runs_docker_containers_on_containerd() {
     security_options(&api).await;
     exec_security_options(&api, &server.socket).await;
     users_and_oom(&api).await;
+    stats::stats(&api).await;
     standard_streams(&api, &server.socket).await;
     restart_policies(&api).await;
     health::healthchecks(&api).await;

@@ -35,6 +35,7 @@ pub mod seccomp;
 pub mod security;
 pub mod signal;
 pub mod spec;
+pub mod stats;
 pub mod stdio;
 pub mod store;
 pub mod user;
@@ -466,6 +467,8 @@ pub struct Containers<R, N = NoNetwork> {
     volumes: Volumes<R>,
     /// The Mac directories bind mounts may use.
     shares: Mutex<Arc<Shares>>,
+    /// Subscribers of `docker stats` samples.
+    stats: Arc<stats::Collector>,
 }
 
 impl<R: std::fmt::Debug, N> std::fmt::Debug for Containers<R, N> {
@@ -557,6 +560,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             execs: Mutex::new(HashMap::new()),
             dir,
             shares: Mutex::new(Arc::new(Shares::default())),
+            stats: Arc::default(),
         }
     }
 
