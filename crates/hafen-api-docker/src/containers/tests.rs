@@ -293,7 +293,8 @@ async fn create_errors_match_moby() {
                 .json(&json!({"Image": "alpine"})),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Moby with containerd's image store: the image lacks that platform.
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

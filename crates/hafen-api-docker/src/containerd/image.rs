@@ -14,6 +14,7 @@ use serde_json::Value;
 use tonic::{Code, Status};
 
 use super::reference;
+use crate::containers::platform::Platform as OciPlatform;
 use crate::containers::runtime::{Image, ImageConfig};
 use crate::images::Reference;
 
@@ -57,7 +58,20 @@ impl ResolvedImage {
         Ok(Image {
             id: self.target_digest.clone(),
             config: self.image_config()?,
+            platform: self.platform(),
         })
+    }
+
+    /// The platform the image config names (`os`, `architecture`, `variant`).
+    #[must_use]
+    pub fn platform(&self) -> OciPlatform {
+        let field = |name: &str| {
+            self.config
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        };
+        OciPlatform::new(field("os"), field("architecture"), field("variant"))
     }
 
     /// The chain ID of the image's unpacked root file system in [`SNAPSHOTTER`], which
@@ -81,14 +95,35 @@ impl ResolvedImage {
     }
 }
 
+/// Which manifest of an index a resolution takes.
+#[derive(Debug, Clone, Copy)]
+pub enum Selection<'a> {
+    /// `linux/arm64` only.
+    Host,
+    /// `linux/arm64` if the index has it, else the first other platform whose manifest is
+    /// present (Moby's `matchAllWithPreference` for containers created without a platform).
+    HostOrPresent,
+    /// Exactly this platform, after normalization (`platforms.OnlyStrict`), present.
+    Exactly(&'a OciPlatform),
+}
+
 /// Finds a local image as Docker does: by name (normalized), then by a unique ID prefix.
 /// `Ok(None)` if there is none.
 pub async fn resolve(
     containerd: &Containerd,
     reference: &str,
 ) -> Result<Option<ResolvedImage>, Status> {
+    resolve_for(containerd, reference, Selection::Host).await
+}
+
+/// [`resolve`] with the manifest `selection` picks from an index.
+pub async fn resolve_for(
+    containerd: &Containerd,
+    reference: &str,
+    selection: Selection<'_>,
+) -> Result<Option<ResolvedImage>, Status> {
     if let Some(image) = named_image(containerd, reference).await? {
-        return resolve_target(containerd, image.name.clone(), image)
+        return resolve_target_for(containerd, image.name.clone(), image, selection)
             .await
             .map(Some);
     }
@@ -117,7 +152,7 @@ pub async fn resolve(
             "multiple IDs found with provided prefix: {reference}"
         )));
     }
-    resolve_target(containerd, first.name.clone(), first)
+    resolve_target_for(containerd, first.name.clone(), first, selection)
         .await
         .map(Some)
 }
@@ -180,20 +215,26 @@ pub(crate) async fn resolve_target(
     name: String,
     image: hafen_containerd::services::images::v1::Image,
 ) -> Result<ResolvedImage, Status> {
+    resolve_target_for(containerd, name, image, Selection::Host).await
+}
+
+/// [`resolve_target`] with the manifest `selection` picks from an index.
+pub(crate) async fn resolve_target_for(
+    containerd: &Containerd,
+    name: String,
+    image: hafen_containerd::services::images::v1::Image,
+    selection: Selection<'_>,
+) -> Result<ResolvedImage, Status> {
     let target = image
         .target
         .ok_or_else(|| Status::failed_precondition(format!("image {name} has no target")))?;
     let mut descriptor = (target.media_type.clone(), target.digest.clone());
+    let mut blob = read_blob(containerd, &descriptor.1).await?;
     // An index may nest one more index (rare); more is not followed.
     for _ in 0..3 {
-        let blob = read_blob(containerd, &descriptor.1).await?;
         match parse_manifest(&descriptor.0, &blob).map_err(Status::failed_precondition)? {
             Manifest::Index(entries) => {
-                descriptor = select_platform(&entries).ok_or_else(|| {
-                    Status::not_found(format!(
-                        "no matching manifest for {OS}/{ARCHITECTURE} in the manifest list entries"
-                    ))
-                })?;
+                (descriptor, blob) = first_present(containerd, &entries, selection).await?;
             }
             Manifest::Image { config_digest } => {
                 let config = read_blob(containerd, &config_digest).await?;
@@ -215,6 +256,34 @@ pub(crate) async fn resolve_target(
     Err(Status::failed_precondition(format!(
         "image {name}: manifest indexes nest too deep"
     )))
+}
+
+/// The first of the index's `entries` that `selection` accepts and whose manifest is in the
+/// content store, with that manifest.
+async fn first_present(
+    containerd: &Containerd,
+    entries: &[IndexEntry],
+    selection: Selection<'_>,
+) -> Result<((String, String), Vec<u8>), Status> {
+    let mut missing = None;
+    for candidate in candidates(entries, selection) {
+        match read_blob(containerd, &candidate.1).await {
+            Ok(blob) => return Ok((candidate, blob)),
+            Err(status) if status.code() == Code::NotFound => missing = Some(status),
+            Err(status) => return Err(status),
+        }
+    }
+    Err(missing.unwrap_or_else(|| {
+        Status::not_found(match selection {
+            Selection::Host => {
+                format!("no matching manifest for {OS}/{ARCHITECTURE} in the manifest list entries")
+            }
+            Selection::Exactly(platform) => {
+                format!("no matching manifest for {platform} in the manifest list entries")
+            }
+            Selection::HostOrPresent => "the image provides no platform".to_owned(),
+        })
+    }))
 }
 
 /// A blob of the content store, whole. Idempotent, so retried on connection errors.
@@ -327,6 +396,37 @@ fn select_platform(entries: &[IndexEntry]) -> Option<(String, String)> {
         .map(|entry| (entry.media_type.clone(), entry.digest.clone()))
 }
 
+/// The entries `selection` accepts, in the order to try them: `(media type, digest)`.
+fn candidates(entries: &[IndexEntry], selection: Selection<'_>) -> Vec<(String, String)> {
+    let descriptor = |entry: &IndexEntry| (entry.media_type.clone(), entry.digest.clone());
+    let platform = |entry: &IndexEntry| {
+        entry
+            .platform
+            .as_ref()
+            .map(|p| OciPlatform::new(&p.os, &p.architecture, &p.variant))
+    };
+    match selection {
+        Selection::Host => select_platform(entries).into_iter().collect(),
+        Selection::Exactly(wanted) => entries
+            .iter()
+            .filter(|entry| platform(entry).is_some_and(|p| wanted.matches_strictly(&p)))
+            .map(descriptor)
+            .collect(),
+        Selection::HostOrPresent => {
+            let host = select_platform(entries);
+            // Attestation manifests (`unknown/unknown`) are not images.
+            let others = entries
+                .iter()
+                .filter(|entry| {
+                    platform(entry).is_none_or(|p| p.os != "unknown" && !p.os.is_empty())
+                })
+                .map(descriptor)
+                .filter(|candidate| host.as_ref() != Some(candidate));
+            host.clone().into_iter().chain(others).collect()
+        }
+    }
+}
+
 /// Fuzzing hook (`fuzz/`, `--cfg fuzzing`): manifest and index parsing, platform selection
 /// and the image config, as [`resolve_target`] does them on blobs from a registry.
 #[cfg(fuzzing)]
@@ -378,6 +478,59 @@ mod tests {
             ))
         );
         assert_eq!(select_platform(&entries[..2]), None);
+    }
+
+    #[test]
+    fn candidates_follow_the_selection() {
+        let index = br#"{"manifests": [
+            {"mediaType": "m", "digest": "sha256:amd",
+             "platform": {"architecture": "amd64", "os": "linux"}},
+            {"mediaType": "m", "digest": "sha256:v7",
+             "platform": {"architecture": "arm", "os": "linux", "variant": "v7"}},
+            {"mediaType": "m", "digest": "sha256:arm",
+             "platform": {"architecture": "arm64", "os": "linux", "variant": "v8"}},
+            {"mediaType": "m", "digest": "sha256:att",
+             "platform": {"architecture": "unknown", "os": "unknown"}}
+        ]}"#;
+        let Ok(Manifest::Index(entries)) = parse_manifest("", index) else {
+            panic!("an index");
+        };
+        let digests = |selection| -> Vec<String> {
+            candidates(&entries, selection)
+                .into_iter()
+                .map(|(_, digest)| digest)
+                .collect()
+        };
+        assert_eq!(digests(Selection::Host), ["sha256:arm"]);
+        assert_eq!(
+            digests(Selection::HostOrPresent),
+            ["sha256:arm", "sha256:amd", "sha256:v7"]
+        );
+        let amd64 = OciPlatform::parse("linux/amd64").expect("platform");
+        assert_eq!(digests(Selection::Exactly(&amd64)), ["sha256:amd"]);
+        let arm64 = OciPlatform::parse("linux/arm64").expect("platform");
+        assert_eq!(digests(Selection::Exactly(&arm64)), ["sha256:arm"]);
+        let other = OciPlatform::parse("linuxDifferentOS/arm64/v8").expect("platform");
+        assert!(digests(Selection::Exactly(&other)).is_empty());
+        // Only the 32-bit ARM manifest: any platform is taken without a request.
+        assert_eq!(
+            candidates(&entries[1..2], Selection::HostOrPresent),
+            [("m".to_owned(), "sha256:v7".to_owned())]
+        );
+        assert!(candidates(&entries[1..2], Selection::Host).is_empty());
+    }
+
+    #[test]
+    fn the_platform_comes_from_the_config() {
+        let image = ResolvedImage {
+            name: "docker.io/arm32v7/hello-world:latest".to_owned(),
+            target_digest: "sha256:t".to_owned(),
+            manifest_digest: "sha256:m".to_owned(),
+            config_digest: "sha256:c".to_owned(),
+            config: serde_json::json!({"os": "linux", "architecture": "arm", "variant": "v7"}),
+        };
+        assert_eq!(image.platform(), OciPlatform::new("linux", "arm", "v7"));
+        assert_eq!(image.to_image().expect("image").platform, image.platform());
     }
 
     #[test]

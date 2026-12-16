@@ -36,6 +36,7 @@ use std::time::SystemTime;
 use hyper::body::Bytes;
 use tokio::sync::{mpsc, watch};
 
+use super::platform::Platform;
 use super::runtime::{
     ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, ImageConfig, Output, OutputStream,
     ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
@@ -433,8 +434,21 @@ impl FakeRuntime {
         let known = ["alpine", "alpine:latest", "busybox", "busybox:latest"];
         // `checked`: an image with a `HEALTHCHECK`.
         let checked = reference == "checked";
-        let reference = if checked { "alpine" } else { reference };
-        if !known.contains(&reference) && !IMAGE_ID.starts_with(reference) {
+        // `amd64-only`: an image for another architecture than the host's.
+        let foreign = reference == "amd64-only";
+        let reference = if checked || foreign {
+            "alpine"
+        } else {
+            reference
+        };
+        let id_prefix = reference.strip_prefix("sha256:").unwrap_or(reference);
+        if !known.contains(&reference)
+            && !(IMAGE_ID.starts_with(reference)
+                || (!id_prefix.is_empty()
+                    && IMAGE_ID
+                        .trim_start_matches("sha256:")
+                        .starts_with(id_prefix)))
+        {
             return Ok(None);
         }
         Ok(Some(Image {
@@ -453,6 +467,11 @@ impl FakeRuntime {
                     })
                 }),
                 ..ImageConfig::default()
+            },
+            platform: if foreign {
+                Platform::new("linux", "amd64", "")
+            } else {
+                Platform::new("linux", "arm64", "v8")
             },
         }))
     }

@@ -30,6 +30,7 @@ use hyper::body::Bytes;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
+use super::platform::Platform;
 use super::user::ProcessUser;
 use crate::volumes::runtime::VolumeRuntime;
 
@@ -46,6 +47,19 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
         &self,
         reference: &str,
     ) -> impl Future<Output = Result<Option<Image>, RuntimeError>> + Send;
+
+    /// [`image`](Self::image) for a container of `platform`: the image's manifest for that
+    /// platform if it has one, else the one [`image`](Self::image) picks (the caller compares
+    /// [`Image::platform`]). Without a platform, any platform the image has locally, the
+    /// host's preferred. The default ignores the platform.
+    fn image_for_platform(
+        &self,
+        reference: &str,
+        platform: Option<&Platform>,
+    ) -> impl Future<Output = Result<Option<Image>, RuntimeError>> + Send {
+        let _ = platform;
+        self.image(reference)
+    }
 
     /// Creates the container: its root file system from the image and its OCI spec. Starts
     /// nothing.
@@ -161,6 +175,8 @@ pub struct Image {
     pub id: String,
     /// The image's config (the `config` object of the OCI image config).
     pub config: ImageConfig,
+    /// The platform of the image config (`os`, `architecture`, `variant`).
+    pub platform: Platform,
 }
 
 /// The runtime defaults an image sets (`config` in the OCI image config, plus Docker's

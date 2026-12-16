@@ -20,7 +20,7 @@ use crate::query::Query;
 use crate::stdcopy::Encoder;
 use crate::{
     Api, ApiRequest, ApiResponse, ContainerRuntime, Engine, ImageStore, NetworkDriver, body,
-    is_json, json_response, no_content,
+    json_response, no_content,
 };
 
 /// Log messages buffered for a client before the reader waits for it.
@@ -34,18 +34,7 @@ fn invalid(message: impl Into<String>) -> containers::Error {
 
 /// A JSON request body; empty means the default.
 fn json_body<T: serde::de::DeserializeOwned + Default>(request: &ApiRequest) -> Result<T> {
-    if let Some(content_type) = &request.content_type
-        && !request.body.is_empty()
-        && !is_json(content_type)
-    {
-        return Err(invalid(format!(
-            "unsupported Content-Type header ({content_type}): must be 'application/json'"
-        )));
-    }
-    if request.body.is_empty() {
-        return Ok(T::default());
-    }
-    serde_json::from_slice(&request.body).map_err(|error| invalid(format!("invalid JSON: {error}")))
+    Ok(crate::read_json(request)?.unwrap_or_default())
 }
 
 /// `h` and `w` of a resize request.
