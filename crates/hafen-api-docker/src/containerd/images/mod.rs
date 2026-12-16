@@ -17,12 +17,15 @@
 //! - **Save:** the archive is written from the content store ([`save`]).
 //! - **Import:** a root file system tarball becomes a one-layer image, digested and unpacked by
 //!   containerd ([`import`]).
+//! - **Commit:** a container's snapshot is diffed against its parent by containerd's differ,
+//!   and the layer is unpacked onto the parent's snapshot ([`commit`]).
 //! - **Login:** credentials are checked by containerd's registry client in the guest ([`login`]).
 //! - **Pull of all tags** (`docker pull --all-tags`): the tags are listed with the registry
 //!   client of [`crate::registry`] (containerd has no call for it), then each one is pulled as
 //!   above ([`all_tags`]).
 
 mod all_tags;
+mod commit;
 mod import;
 mod load;
 mod login;
@@ -37,9 +40,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::images::types::{GraphDriver, ImageMetadata, RootFs};
 use crate::images::{
-    Archive, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary, ImportRequest,
-    LoginRequest, ManifestImageData, ManifestSize, ManifestSummary, OciDescriptor, OciPlatform,
-    Platform, PullRequest, PullStream, Reference, SaveRequest, SaveStream, UnpackedSize,
+    Archive, CommitRequest, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary,
+    ImportRequest, LoginRequest, ManifestImageData, ManifestSize, ManifestSummary, OciDescriptor,
+    OciPlatform, Platform, PullRequest, PullStream, Reference, SaveRequest, SaveStream,
+    UnpackedSize,
 };
 use crate::registry::Dialer;
 use hafen_containerd::Containerd;
@@ -723,6 +727,10 @@ impl ImageStore for ContainerdImages {
 
     fn import(&self, request: ImportRequest) -> PullStream {
         import::start(self.clone(), request)
+    }
+
+    async fn commit(&self, request: CommitRequest) -> Result<String, ImageError> {
+        commit::start(self, request).await
     }
 
     async fn list(&self) -> Result<Vec<ImageSummary>, ImageError> {

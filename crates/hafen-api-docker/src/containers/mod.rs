@@ -19,7 +19,11 @@
 //!
 //! Health checks ([`health`]): a container whose check runs probes gets a monitor task per run,
 //! started after the start and ended by the run's end; the exit monitor marks the check stopped.
+//!
+//! `docker commit` ([`Containers::commit`]) holds the operation lock while the image store reads
+//! the container's changes.
 
+mod commit;
 pub mod config;
 pub mod detach;
 pub mod exec;
@@ -40,6 +44,7 @@ pub mod store;
 pub mod user;
 mod views;
 
+pub use commit::CommitError;
 pub use views::Summary;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

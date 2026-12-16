@@ -17,7 +17,7 @@ use super::{TestApi, call, inspect};
 use hafen_api_docker::{ApiRequest, Upload};
 
 /// The tar's entries by name (ustar, as the self-test image is written).
-fn tar_files(tar: &[u8]) -> Vec<(String, &[u8])> {
+pub(super) fn tar_files(tar: &[u8]) -> Vec<(String, &[u8])> {
     tar_entries(tar).0
 }
 

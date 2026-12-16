@@ -1,7 +1,8 @@
 //! The image endpoints: pull and import (`POST /images/create`), load (`POST /images/load`), save
 //! (`GET /images/get`, `GET /images/{name}/get`), list (`GET /images/json`), inspect
 //! (`GET /images/{name}/json`), remove (`DELETE /images/{name}`) and tag
-//! (`POST /images/{name}/tag`), and `POST /auth` (`docker login`).
+//! (`POST /images/{name}/tag`), `POST /auth` (`docker login`), and the image side of
+//! `POST /commit` (`docker commit`, [`commit`]).
 //!
 //! The daemon's image store comes in through [`ImageStore`] (in `hafend`: containerd's image,
 //! content and transfer services). This module parses requests, normalizes references
@@ -12,6 +13,7 @@
 pub(crate) mod api;
 pub mod archive;
 pub mod auth;
+pub mod commit;
 pub mod import;
 pub mod login;
 pub mod progress;
@@ -27,6 +29,7 @@ use hyper::{Method, StatusCode};
 use tokio::sync::mpsc;
 
 pub use self::auth::{AuthConfig, Credentials};
+pub use self::commit::{CommitOptions, CommitRequest, CommitSource};
 pub use self::import::{ImportRequest, ImportSource};
 pub use self::login::{LoginRequest, LoginResponse};
 pub use self::progress::{JsonMessage, PullProgress, TransferEvent};
@@ -244,6 +247,17 @@ pub trait ImageStore: Send + Sync + 'static {
     /// As with [`pull`](Self::pull), an `Err` before the first message becomes an HTTP error.
     fn import(&self, _request: ImportRequest) -> PullStream {
         failed_stream()
+    }
+
+    /// Creates an image from the root file system changes of a container (`docker commit`):
+    /// the parent image's layers plus one with the changes, named as the request says, and
+    /// returns its ID. Pauses the container's running task while its changes are read if the
+    /// request asks for it, and resumes it whatever happens; leaves nothing behind on failure.
+    fn commit(
+        &self,
+        _request: CommitRequest,
+    ) -> impl Future<Output = Result<String, ImageError>> + Send {
+        std::future::ready(Err(no_images()))
     }
 }
 
