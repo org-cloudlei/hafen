@@ -61,6 +61,7 @@ use self::store::{ContainerStore, MemoryStore, Stores};
 use crate::networks::Networks;
 use crate::networks::driver::{NetworkDriver, NoNetwork};
 use crate::query::{Filters, Query};
+use crate::version::ApiVersion;
 use crate::volumes::host::Shares;
 use crate::volumes::mounts::{self, MountPoint, MountType};
 use crate::volumes::{self, Volumes};
@@ -799,7 +800,12 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         for spec in &specs {
             let (reference, writable) =
                 mounts::parse_volumes_from(spec).map_err(Error::InvalidParameter)?;
-            let source = self.get(reference)?;
+            // Moby's `registerMountPoints` turns every lookup error into an invalid parameter
+            // (400), a missing source included.
+            let source = self.get(reference).map_err(|error| match error {
+                Error::NoSuchContainer(_) => Error::InvalidParameter(error.to_string()),
+                other => other,
+            })?;
             for point in &source.record.mounts {
                 if point.kind == MountType::Tmpfs {
                     continue;
@@ -1877,8 +1883,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         ))
     }
 
-    /// `GET /containers/json`.
-    pub fn list(&self, query: &Query) -> Result<Vec<Value>, Error> {
+    /// `GET /containers/json`, shaped for the request's API `version`.
+    pub fn list(&self, query: &Query, version: ApiVersion) -> Result<Vec<Value>, Error> {
         let filters = query.filters().map_err(Error::InvalidParameter)?;
         let limit = query
             .int("limit")
@@ -1891,6 +1897,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             filters,
             before: None,
             since: None,
+            version,
         };
         options.before = self.filter_container(&options.filters, "before")?;
         options.since = self.filter_container(&options.filters, "since")?;

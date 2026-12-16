@@ -429,7 +429,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             Endpoint::ContainerCreate => self.create_container(request, &query).await,
             Endpoint::ContainerList => self
                 .containers
-                .list(&query)
+                .list(&query, requested.unwrap_or(MAX_VERSION))
                 .map(|list| json_response(StatusCode::OK, &list)),
             Endpoint::ContainerInspect(id) => self
                 .containers
