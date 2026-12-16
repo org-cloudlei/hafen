@@ -25,6 +25,7 @@ use crate::procs;
 use crate::rootfs::{self, ReadError};
 use crate::shares::{Mounter, ShareError, Shares};
 use crate::shutdown::ShutdownPlan;
+use crate::stats;
 use crate::workdir;
 
 /// Version of `hafen-init`, reported in `Hello` and `GetInfo`.
@@ -87,24 +88,7 @@ pub fn handle(
     let id = request.id;
     let (kind, shutdown) = match request.kind {
         Some(request::Kind::Ping(_)) => (response::Kind::Ping(PingResponse {}), None),
-        Some(request::Kind::GetInfo(_)) => {
-            let info = info();
-            let uptime_ms = u64::try_from(info.uptime.as_millis()).unwrap_or(u64::MAX);
-            (
-                response::Kind::GetInfo(GetInfoResponse {
-                    init_version: INIT_VERSION.to_owned(),
-                    kernel_release: info.kernel_release,
-                    uptime_ms,
-                    containerd: Some(info.containerd),
-                    data_disk: Some(info.data_disk),
-                    uplink: info
-                        .uplink
-                        .as_ref()
-                        .map(|lease| Box::new(uplink_status(lease))),
-                }),
-                None,
-            )
-        }
+        Some(request::Kind::GetInfo(_)) => (get_info_kind(info()), None),
         Some(request::Kind::Shutdown(shutdown)) => (
             response::Kind::Shutdown(ShutdownResponse {}),
             Some(ShutdownPlan::from_request(&shutdown)),
@@ -138,10 +122,16 @@ pub fn handle(
         ),
         Some(request::Kind::ReadRootfsFiles(read)) => (read_rootfs_files(&read, read_rootfs), None),
         Some(request::Kind::CopyUp(copy)) => (copy_up_kind(&copy, copy_up), None),
-        // The event loop answers these itself (`make_workdir_kind`, `list_processes_kind`),
-        // before it calls `handle`.
-        Some(request::Kind::MakeWorkdir(_) | request::Kind::ListProcesses(_)) => (
-            error(ErrorCode::Internal, "request reached the generic handler"),
+        // The event loop answers these before it calls `handle`.
+        Some(
+            kind @ (request::Kind::MakeWorkdir(_)
+            | request::Kind::ListProcesses(_)
+            | request::Kind::ReadStats(_)),
+        ) => (
+            error(
+                ErrorCode::Internal,
+                &format!("{} reached the generic handler", kind_name(&kind)),
+            ),
             None,
         ),
         Some(request::Kind::ConfigureNetworks(configure)) => (
@@ -180,6 +170,30 @@ pub fn handle(
         reply: reply(id, kind),
         shutdown,
     })
+}
+
+fn get_info_kind(info: GuestInfo) -> response::Kind {
+    response::Kind::GetInfo(GetInfoResponse {
+        init_version: INIT_VERSION.to_owned(),
+        kernel_release: info.kernel_release,
+        uptime_ms: u64::try_from(info.uptime.as_millis()).unwrap_or(u64::MAX),
+        containerd: Some(info.containerd),
+        data_disk: Some(info.data_disk),
+        uplink: info
+            .uplink
+            .as_ref()
+            .map(|lease| Box::new(uplink_status(lease))),
+    })
+}
+
+/// The request names of the kinds the event loop answers itself.
+fn kind_name(kind: &request::Kind) -> &'static str {
+    match kind {
+        request::Kind::MakeWorkdir(_) => "MakeWorkdir",
+        request::Kind::ListProcesses(_) => "ListProcesses",
+        request::Kind::ReadStats(_) => "ReadStats",
+        _ => "request",
+    }
 }
 
 pub(crate) fn reply(id: u64, kind: response::Kind) -> GuestMessage {
@@ -231,6 +245,21 @@ pub fn list_processes_kind(
     match procs::plan(request) {
         Ok(pids) => response::Kind::ListProcesses(list(&pids)),
         Err(message) => error(ErrorCode::Invalid, &message),
+    }
+}
+
+/// Answers a `ReadStats` request: checks it and reads the files with `read_file`
+/// ([`stats::read_proc_file`] in the guest).
+pub fn read_stats_kind(
+    request: &v1::ReadStatsRequest,
+    read_file: impl FnMut(&str) -> std::io::Result<Option<String>>,
+) -> response::Kind {
+    if let Err(message) = stats::check(request) {
+        return error(ErrorCode::Invalid, &message);
+    }
+    match stats::answer(request, read_file) {
+        Ok(answer) => response::Kind::ReadStats(answer),
+        Err(message) => error(ErrorCode::Internal, &message),
     }
 }
 

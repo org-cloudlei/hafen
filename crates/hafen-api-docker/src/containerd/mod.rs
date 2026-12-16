@@ -22,6 +22,7 @@
 
 pub mod image;
 pub mod images;
+mod metrics;
 pub mod reference;
 mod size;
 pub mod stdio;
@@ -50,6 +51,7 @@ use hafen_containerd::services::tasks::v1::{
     ResumeTaskRequest, StartRequest, WaitRequest,
 };
 use hafen_containerd::types::Mount;
+use hafen_guest_api::v1::{ReadStatsResponse, StatsTarget};
 use prost::Message as _;
 use serde_json::{Value, json};
 use tonic::{Code, Request, Status};
@@ -61,6 +63,7 @@ use crate::containers::runtime::{
     RuntimeError, Started, Stdio, TaskState,
 };
 use crate::containers::spec;
+use crate::containers::stats::{GuestStats, NetworkStats, NetworkTarget, TaskStats};
 use crate::containers::top::ProcessTable;
 use crate::containers::user::ProcessUser;
 
@@ -75,9 +78,6 @@ const PROCESS_TYPE_URL: &str = "types.containerd.io/opencontainers/runtime-spec/
 
 /// Metadata header that puts a request under a lease.
 const LEASE_HEADER: &str = "containerd-lease";
-
-/// Type URL of cgroup v2 statistics in `tasks.Metrics`.
-const CGROUP_V2_METRICS: &str = "io.containerd.cgroups.v2.Metrics";
 
 /// What the runtime needs from the guest besides containerd.
 pub trait Guest: Send + Sync + 'static {
@@ -122,6 +122,17 @@ pub trait Guest: Send + Sync + 'static {
     {
         let _ = pids;
         std::future::ready(Err("this guest link cannot list processes".to_owned()))
+    }
+
+    /// The guest's CPU time and the named interfaces' counters of each target's network
+    /// namespace (`hafen-init`'s `ReadStats`, `docker stats`); `None` from a guest older than
+    /// that request. The error text is logged.
+    fn read_stats(
+        &self,
+        targets: Vec<StatsTarget>,
+    ) -> impl Future<Output = Result<Option<ReadStatsResponse>, String>> + Send {
+        let _ = targets;
+        std::future::ready(Ok(None))
     }
 }
 
@@ -413,12 +424,8 @@ impl<G: Guest> ContainerdRuntime<G> {
             .iter()
             .filter(|metric| metric.id == id)
             .filter_map(|metric| metric.data.as_ref())
-            .filter(|data| {
-                data.type_url
-                    .trim_start_matches('/')
-                    .ends_with(CGROUP_V2_METRICS)
-            })
-            .filter_map(|data| CgroupMetrics::decode(data.value.as_slice()).ok())
+            .filter(|data| metrics::is_cgroup_v2(&data.type_url))
+            .filter_map(|data| metrics::Metrics::decode(data.value.as_slice()).ok())
             .any(|metrics| {
                 metrics
                     .memory_events
@@ -652,21 +659,6 @@ fn process_with_user(mut process: Value, user: &ProcessUser) -> Value {
     process
 }
 
-/// The part of containerd's cgroup v2 statistics (`io.containerd.cgroups.v2.Metrics` from
-/// `containerd/cgroups`) that tells OOM kills.
-#[derive(Clone, PartialEq, prost::Message)]
-struct CgroupMetrics {
-    #[prost(message, optional, tag = "8")]
-    memory_events: Option<MemoryEvents>,
-}
-
-/// `memory.events` of the cgroup.
-#[derive(Clone, PartialEq, prost::Message)]
-struct MemoryEvents {
-    #[prost(uint64, tag = "5")]
-    oom_kill: u64,
-}
-
 /// `message` as a request under `lease`.
 fn leased<T>(lease: &str, message: T) -> Request<T> {
     let mut request = Request::new(message);
@@ -739,6 +731,40 @@ fn selection(platform: &Platform) -> image::Selection<'_> {
 
 fn failed(status: &Status) -> RuntimeError {
     RuntimeError::Failed(status.message().to_owned())
+}
+
+/// The guest's answer to `ReadStats` in Docker's terms: CPU time in nanoseconds, as Moby
+/// converts `/proc/stat`'s clock ticks (100 per second), and each target's interfaces.
+fn guest_stats(response: ReadStatsResponse) -> GuestStats {
+    const NANOS_PER_TICK: u64 = 1_000_000_000 / 100;
+    GuestStats {
+        system_usage: response.cpu_ticks.saturating_mul(NANOS_PER_TICK),
+        online_cpus: response.online_cpus,
+        networks: response
+            .processes
+            .into_iter()
+            .map(|process| {
+                process
+                    .interfaces
+                    .into_iter()
+                    .map(|i| {
+                        let stats = NetworkStats {
+                            rx_bytes: i.rx_bytes,
+                            rx_packets: i.rx_packets,
+                            rx_errors: i.rx_errors,
+                            rx_dropped: i.rx_dropped,
+                            tx_bytes: i.tx_bytes,
+                            tx_packets: i.tx_packets,
+                            tx_errors: i.tx_errors,
+                            tx_dropped: i.tx_dropped,
+                            ..NetworkStats::default()
+                        };
+                        (i.name, stats)
+                    })
+                    .collect()
+            })
+            .collect(),
+    }
 }
 
 fn system_time(timestamp: Option<&prost_types::Timestamp>) -> SystemTime {
@@ -970,6 +996,62 @@ impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
         top::processes(&self.containerd, &self.guest, id).await
     }
 
+    async fn task_stats(&self, ids: &[String]) -> Result<HashMap<String, TaskStats>, RuntimeError> {
+        if ids.is_empty() {
+            // No filter would match every task.
+            return Ok(HashMap::new());
+        }
+        // containerd ORs the filters: one call for every container of the round. A read, so
+        // it is retried across a reconnect.
+        let filters: Vec<String> = ids.iter().map(|id| format!("id=={id}")).collect();
+        let metrics = self
+            .containerd
+            .retry(|c| {
+                let filters = filters.clone();
+                async move { c.tasks().metrics(MetricsRequest { filters }).await }
+            })
+            .await
+            .map_err(|status| failed(&status))?
+            .into_inner()
+            .metrics;
+        Ok(metrics
+            .into_iter()
+            .filter(|metric| ids.contains(&metric.id))
+            .filter_map(|metric| {
+                let data = metric.data.as_ref()?;
+                if !metrics::is_cgroup_v2(&data.type_url) {
+                    tracing::debug!(container = %metric.id, type_url = %data.type_url, "unexpected type of metrics");
+                    return None;
+                }
+                let decoded = metrics::Metrics::decode(data.value.as_slice()).ok()?;
+                let read = system_time(metric.timestamp.as_ref());
+                Some((metric.id, metrics::task_stats(&decoded, read)))
+            })
+            .collect())
+    }
+
+    async fn guest_stats(
+        &self,
+        targets: Vec<NetworkTarget>,
+    ) -> Result<Option<GuestStats>, RuntimeError> {
+        let wire = targets
+            .into_iter()
+            .map(|target| StatsTarget {
+                pid: target.pid,
+                interfaces: target.interfaces,
+            })
+            .collect();
+        let Some(response) = self
+            .guest
+            .read_stats(wire)
+            .await
+            .map_err(RuntimeError::Failed)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(guest_stats(response)))
+    }
+
     async fn list(&self) -> Result<Vec<RuntimeContainer>, RuntimeError> {
         // Both are reads: retry across a reconnect.
         let containers = self
@@ -1103,13 +1185,63 @@ mod tests {
     }
 
     #[test]
+    fn converts_the_guests_stats_like_moby() {
+        use hafen_guest_api::v1::{InterfaceStats, ProcessNetwork};
+        let stats = guest_stats(ReadStatsResponse {
+            // Moby: ticks * 1e9 / 100 (USER_HZ).
+            cpu_ticks: 22_637_015,
+            online_cpus: 4,
+            processes: vec![
+                ProcessNetwork {
+                    pid: 9,
+                    found: true,
+                    interfaces: vec![InterfaceStats {
+                        name: "eth0".to_owned(),
+                        rx_bytes: 1,
+                        rx_packets: 2,
+                        rx_errors: 3,
+                        rx_dropped: 4,
+                        tx_bytes: 5,
+                        tx_packets: 6,
+                        tx_errors: 7,
+                        tx_dropped: 8,
+                    }],
+                },
+                ProcessNetwork::default(),
+            ],
+        });
+        assert_eq!(stats.system_usage, 226_370_150_000_000);
+        assert_eq!(stats.online_cpus, 4);
+        assert_eq!(stats.networks.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&stats.networks[0]).expect("JSON"),
+            json!({"eth0": {
+                "rx_bytes": 1, "rx_packets": 2, "rx_errors": 3, "rx_dropped": 4,
+                "tx_bytes": 5, "tx_packets": 6, "tx_errors": 7, "tx_dropped": 8
+            }})
+        );
+        assert_eq!(stats.networks[1], std::collections::BTreeMap::new());
+        let saturated = guest_stats(ReadStatsResponse {
+            cpu_ticks: u64::MAX,
+            ..ReadStatsResponse::default()
+        });
+        assert_eq!(saturated.system_usage, u64::MAX);
+    }
+
+    #[test]
     fn decodes_oom_kills_from_cgroup_metrics() {
         // Field 8 (memory_events), length 2: field 5 (oom_kill) = 3.
         let encoded = [0x42, 0x02, 0x28, 0x03];
-        let metrics = CgroupMetrics::decode(encoded.as_slice()).expect("decode");
-        assert_eq!(metrics.memory_events, Some(MemoryEvents { oom_kill: 3 }));
+        let decoded = metrics::Metrics::decode(encoded.as_slice()).expect("decode");
         assert_eq!(
-            CgroupMetrics::decode([].as_slice())
+            decoded.memory_events,
+            Some(metrics::MemoryEvents {
+                oom: 0,
+                oom_kill: 3
+            })
+        );
+        assert_eq!(
+            metrics::Metrics::decode([].as_slice())
                 .expect("decode")
                 .memory_events,
             None

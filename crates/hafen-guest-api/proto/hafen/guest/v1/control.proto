@@ -61,6 +61,8 @@ message Request {
     RemoveSandboxRequest remove_sandbox = 14;
     // 15–19 are left to other additions; 20 matches the response's number.
     MakeWorkdirRequest make_workdir = 20;
+    // 37 matches the response's number.
+    ReadStatsRequest read_stats = 37;
     // 43 matches the response's number.
     ListProcessesRequest list_processes = 43;
   }
@@ -84,6 +86,7 @@ message Response {
     RemoveSandboxResponse remove_sandbox = 14;
     Error error = 15;
     MakeWorkdirResponse make_workdir = 20;
+    ReadStatsResponse read_stats = 37;
     ListProcessesResponse list_processes = 43;
   }
 }
@@ -397,6 +400,63 @@ message MakeWorkdirRequest {
 
 message MakeWorkdirResponse {
   WorkdirState state = 1;
+}
+
+// --- Container statistics (`docker stats`) ------------------------------------------------------
+//
+// What `docker stats` needs besides containerd's cgroup metrics, read in one request per sampling
+// interval for every container a client watches: the guest's CPU time, as Moby reads it on Linux,
+// and each container's network interface counters, read in its network namespace. Answered at
+// once (a few small `/proc` reads, nothing waits).
+
+message ReadStatsRequest {
+  // The containers whose network counters to read. At most 1024 targets and 4096 interface
+  // names in all; the guest refuses more.
+  repeated StatsTarget targets = 1;
+}
+
+// A container's network namespace, by its init process, and the interfaces to report from it.
+message StatsTarget {
+  // The process whose namespace to read (`/proc/<pid>/net/dev`).
+  uint32 pid = 1;
+  // Interface names inside the namespace (`eth0`, ...): those of the container's own endpoints.
+  // Interfaces the namespace does not have are left out of the answer.
+  repeated string interfaces = 2;
+}
+
+message ReadStatsResponse {
+  // The guest's CPU time in clock ticks (`USER_HZ`, 100 per second): the sum of the first seven
+  // fields (user, nice, system, idle, iowait, irq, softirq) of `/proc/stat`'s `cpu` line, as Moby's
+  // `readSystemCPUUsage` adds them up.
+  uint64 cpu_ticks = 1;
+  // The number of `cpuN` lines in `/proc/stat` (online CPUs).
+  uint32 online_cpus = 2;
+  // One entry per target, in the request's order.
+  repeated ProcessNetwork processes = 3;
+}
+
+message ProcessNetwork {
+  uint32 pid = 1;
+  // Whether its namespace was read: false if the process is gone (no `/proc` entry) or the target
+  // named no interface (then nothing is read).
+  bool found = 2;
+  // The requested interfaces the namespace has, from `/proc/<pid>/net/dev`, in the kernel's
+  // order.
+  repeated InterfaceStats interfaces = 3;
+}
+
+// One line of `/proc/net/dev`. The kernel prints `rx_dropped + rx_missed_errors` as the receive
+// `drop` column and `rx_errors`, `tx_errors`, `tx_dropped` unchanged.
+message InterfaceStats {
+  string name = 1;
+  uint64 rx_bytes = 2;
+  uint64 rx_packets = 3;
+  uint64 rx_errors = 4;
+  uint64 rx_dropped = 5;
+  uint64 tx_bytes = 6;
+  uint64 tx_packets = 7;
+  uint64 tx_errors = 8;
+  uint64 tx_dropped = 9;
 }
 
 enum WorkdirState {

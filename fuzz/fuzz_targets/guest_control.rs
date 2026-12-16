@@ -126,6 +126,26 @@ fuzz_target!(|data: &[u8]| {
                 encode_frame(&reply).expect("a process list fits in a frame");
                 continue;
             }
+            // PID 1 answers ReadStats before the generic handler, too; the reader stands in
+            // for `/proc`.
+            if let Some(host_message::Message::Request(Request {
+                id,
+                kind: Some(request::Kind::ReadStats(request)),
+            })) = &message.message
+            {
+                let kind = control::read_stats_kind(request, |path| {
+                    Ok((path == "/proc/stat")
+                        .then(|| "cpu  1 2 3 4 5 6 7\ncpu0 1 2 3 4 5 6 7\n".to_owned()))
+                });
+                let reply = GuestMessage {
+                    message: Some(guest_message::Message::Response(Response {
+                        id: *id,
+                        kind: Some(kind),
+                    })),
+                };
+                encode_frame(&reply).expect("a stats reply fits in a frame");
+                continue;
+            }
             // `NotifyFileChanges` touches paths in mounted shares (a real `chmod`); with no
             // share mounted it only validates them, which is the part to fuzz.
             let handled = if is_notify(&message) {

@@ -45,8 +45,8 @@ use hafen_containerd::types::{Mount, Platform};
 use hafen_guest_api::CONTAINERD_PORT;
 use hafen_guest_api::client::{AttemptError, ClientError, ControlClient, RetryPolicy};
 use hafen_guest_api::v1::{
-    BridgeNetwork, Endpoint, PortMapping, PortProtocol, RootfsMount, Sandbox, Share,
-    ShutdownAction, WorkdirState,
+    BridgeNetwork, Endpoint, PortMapping, PortProtocol, ReadStatsResponse, RootfsMount, Sandbox,
+    Share, ShutdownAction, StatsTarget, WorkdirState,
 };
 use hafen_guest_api::{CONTROL_PORT, STDIO_PORT, container_file_path, netns_path};
 use hafen_vmm::vz::{VzHypervisor, VzVm};
@@ -79,12 +79,17 @@ fn env_path(name: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// The VM's memory (`/info`'s `MemTotal`, the limit `docker stats` reports without one).
+const MEMORY_MIB: u64 = 1024;
+const MEMORY_BYTES: u64 = MEMORY_MIB * 1024 * 1024;
+
 struct Running;
 
 impl Engine for Running {
     fn system(&self) -> SystemState {
         SystemState {
             vm_state: "running".to_owned(),
+            memory_bytes: MEMORY_BYTES,
             ..SystemState::default()
         }
     }
@@ -180,6 +185,19 @@ impl Guest for TestGuest {
         self.control(move |client| {
             client
                 .list_processes(pids)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    async fn read_stats(
+        &self,
+        targets: Vec<StatsTarget>,
+    ) -> Result<Option<ReadStatsResponse>, String> {
+        self.control(move |client| {
+            client
+                .read_stats(targets)
+                .map(Some)
                 .map_err(|error| error.to_string())
         })
         .await
@@ -337,6 +355,8 @@ mod health;
 mod imports;
 #[path = "containerd/pause.rs"]
 mod pause;
+#[path = "containerd/stats.rs"]
+mod stats;
 
 type TestApi = Api<Running, ContainerdRuntime<TestGuest>, ContainerdImages, Net>;
 
@@ -688,7 +708,7 @@ fn vm_config(console: &std::path::Path) -> VmConfig {
     let mut boot = BootConfig::new(env_path("HAFEN_TEST_KERNEL"));
     boot.cmdline = KernelCmdline::guest_defaults();
     let mut config = VmConfig {
-        memory_mib: 1024,
+        memory_mib: MEMORY_MIB,
         console: ConsoleOutput::File(console.to_owned()),
         // The uplink, as `hafend` gives the VM: published ports are reached at its address.
         network: Network::Nat { mac: None },
@@ -1452,6 +1472,20 @@ async fn restart_policies(api: &TestApi) {
     }
 }
 
+/// Nothing left behind in containerd.
+async fn nothing_left(api: &TestApi, containerd: &Containerd) {
+    let (_, list) = call(api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;
+    assert_eq!(list, json!([]));
+    let left = containerd
+        .containers()
+        .list(hafen_containerd::services::containers::v1::ListContainersRequest::default())
+        .await
+        .expect("list containers")
+        .into_inner()
+        .containers;
+    assert!(left.is_empty(), "containers left in containerd: {left:?}");
+}
+
 #[tokio::test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 async fn runs_docker_containers_on_containerd() {
@@ -1524,6 +1558,7 @@ async fn runs_docker_containers_on_containerd() {
     security_options(&api).await;
     exec_security_options(&api, &server.socket).await;
     users_and_oom(&api).await;
+    stats::stats(&api).await;
     standard_streams(&api, &server.socket).await;
     restart_policies(&api).await;
     health::healthchecks(&api).await;
@@ -1532,17 +1567,7 @@ async fn runs_docker_containers_on_containerd() {
     networking(&api, &Net(Arc::clone(&vm))).await;
     imports::imports(&api, &tar).await;
 
-    // Nothing left behind in containerd.
-    let (_, list) = call(&api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;
-    assert_eq!(list, json!([]));
-    let left = containerd
-        .containers()
-        .list(hafen_containerd::services::containers::v1::ListContainersRequest::default())
-        .await
-        .expect("list containers")
-        .into_inner()
-        .containers;
-    assert!(left.is_empty(), "containers left in containerd: {left:?}");
+    nothing_left(&api, &containerd).await;
 
     // A container still running at shutdown is stopped by the guest.
     start_trapping(&api, &server.socket, "left").await;

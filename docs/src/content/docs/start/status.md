@@ -31,7 +31,8 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
   `docker pause`, `docker unpause`,
   `docker inspect`, `docker ps`, `docker rm`, `docker rename`, `docker update --restart`,
   `docker logs` (with `-f`, `--since`, `--until`, `--tail` and `-t`), `docker exec` (also `-it`,
-  `-u`, `-e`, `-w`) and `docker attach` with the detach keys (`ctrl-p ctrl-q`). Container logs
+  `-u`, `-e`, `-w`), `docker attach` with the detach keys (`ctrl-p ctrl-q`) and `docker stats`
+  (CPU, memory, network, block I/O and PIDs, live or with `--no-stream`). Container logs
   are kept in Docker's `json-file` format under `~/.hafen/containers`. `docker top` lists a
   running container's processes and takes the usual `ps` options (`aux`, `-o pid,user,args`,
   `--sort`).
@@ -69,7 +70,7 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
 ## Not available yet
 
 - An installer or Homebrew cask.
-- `docker cp`, `docker export`, `docker stats` and `docker push`. The
+- `docker cp`, `docker export` and `docker push`. The
   [compatibility dashboard](../../compatibility/moby/#tests) also lists cases where supported
   commands behave differently from Docker.
 - IPv6 container networks, local domains, Kubernetes and the MCP server.

@@ -5,7 +5,8 @@
 //! endpoints (`/_ping`, `/version`, `/info`, with API version negotiation, [`version`]), the
 //! container lifecycle ([`containers`]: create, start, stop, kill, restart, wait, inspect, list,
 //! remove, update of the restart policy, which it applies: [`containers::restart`]), the standard
-//! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]), images
+//! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]), their statistics
+//! (`docker stats`, [`containers::stats`]), images
 //! ([`images`]), volumes ([`volumes`]: named, anonymous, bind mounts of shared Mac paths,
 //! tmpfs) and the event stream (`/events`, [`events`]). Everything else is a Docker-style `404`.
 //!
@@ -186,6 +187,8 @@ enum Endpoint<'a> {
     Container(&'a str),
     ContainerInspect(&'a str),
     ContainerAction(&'a str, &'a str),
+    /// `GET /containers/{id}/stats` ([`containers::stats`]).
+    ContainerStats(&'a str),
     /// `logs` (`GET`), `attach`, `resize` and `exec` (`POST`): [`streaming`].
     ContainerStream(&'a str, &'a str),
     /// `/exec/{id}/start`, `/exec/{id}/resize`, `/exec/{id}/json`.
@@ -215,6 +218,7 @@ impl<'a> Endpoint<'a> {
                 action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update" | "rename"
                 | "pause" | "unpause"),
             ] if !id.is_empty() => Self::ContainerAction(id, action),
+            ["containers", id, "stats"] if !id.is_empty() => Self::ContainerStats(id),
             [
                 "containers",
                 id,
@@ -242,6 +246,7 @@ impl<'a> Endpoint<'a> {
             | Self::Events
             | Self::ContainerList
             | Self::ContainerInspect(_)
+            | Self::ContainerStats(_)
             | Self::NetworkList
             | Self::ContainerStream(_, "logs")
             | Self::Exec(_, "json") => &[Method::GET],
@@ -472,6 +477,10 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             }
             Endpoint::ContainerAction(id, action) => {
                 self.container_action(id, action, &query, request).await
+            }
+            Endpoint::ContainerStats(id) => {
+                let memory = self.engine.system().memory_bytes;
+                self.containers.stats(id, &query, memory).await
             }
             Endpoint::ContainerStream(id, "attach") => self.attach(request, id, &query),
             Endpoint::ContainerStream(id, "logs") => self.logs(id, &query),

@@ -24,7 +24,8 @@ use hafen_containerd::Containerd;
 use hafen_containerd::types::Mount;
 use hafen_guest_api::client::{ClientError, ControlClient, GuestErrorCode};
 use hafen_guest_api::v1::{
-    GetInfoResponse, ListProcessesResponse, RootfsMount, ServiceState, ServiceStatus, WorkdirState,
+    GetInfoResponse, ListProcessesResponse, ReadStatsResponse, RootfsMount, ServiceState,
+    ServiceStatus, StatsTarget, WorkdirState,
 };
 use hafen_guest_api::{
     CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, REGISTRY_PORT, STDIO_PORT,
@@ -142,6 +143,10 @@ const READ_FILES_TIMEOUT: Duration = Duration::from_secs(10);
 /// take, handshake included.
 const LIST_PROCESSES_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long reading the guest's statistics may take (`docker stats`, once a second while a
+/// client watches): a few small `/proc` reads.
+const READ_STATS_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long copying image content into a new volume may take: content of any size, but
 /// `docker create` waits for it.
 const COPY_UP_TIMEOUT: Duration = Duration::from_secs(600);
@@ -244,6 +249,22 @@ impl Guest for GuestLink {
                 }
                 error => format!("the guest cannot read them: {error}"),
             })
+        })
+        .await
+    }
+
+    async fn read_stats(
+        &self,
+        targets: Vec<StatsTarget>,
+    ) -> Result<Option<ReadStatsResponse>, String> {
+        self.control(READ_STATS_TIMEOUT, move |client| {
+            match client.read_stats(targets) {
+                Ok(response) => Ok(Some(response)),
+                Err(ClientError::Guest(error)) if error.code == GuestErrorCode::Unsupported => {
+                    Ok(None)
+                }
+                Err(error) => Err(format!("the guest did not report its statistics: {error}")),
+            }
         })
         .await
     }

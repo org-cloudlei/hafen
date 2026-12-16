@@ -82,6 +82,7 @@ use crate::rootfs;
 use crate::service;
 use crate::shares::{Mounter, Share, Shares};
 use crate::shutdown::{PowerAction, ShutdownPlan};
+use crate::stats;
 use crate::stdio::Sessions;
 use crate::supervisor::{self, Supervised};
 use crate::workdir;
@@ -717,6 +718,16 @@ fn serve_connection(
             // A few small `/proc` files per PID, at most `MAX_LIST_PROCESSES`: answered in place.
             let kind =
                 control::list_processes_kind(request, |pids| procs::list(Path::new("/proc"), pids));
+            connection.send(&control::reply(*id, kind))?;
+            continue;
+        }
+        if let Some(host_message::Message::Request(Request {
+            id,
+            kind: Some(request::Kind::ReadStats(request)),
+        })) = &message.message
+        {
+            // A few small `/proc` reads: answered in place.
+            let kind = control::read_stats_kind(request, stats::read_proc_file);
             connection.send(&control::reply(*id, kind))?;
             continue;
         }
