@@ -805,6 +805,22 @@ impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
             .map_err(|status| convert(&status))
     }
 
+    async fn kill_exec(&self, id: &str, exec_id: &str, signal: i32) -> Result<(), RuntimeError> {
+        let signal = u32::try_from(signal)
+            .map_err(|_| RuntimeError::Failed(format!("invalid signal {signal}")))?;
+        self.containerd
+            .tasks()
+            .kill(KillRequest {
+                container_id: id.to_owned(),
+                exec_id: exec_id.to_owned(),
+                signal,
+                all: false,
+            })
+            .await
+            .map(drop)
+            .map_err(|status| convert(&status))
+    }
+
     async fn wait(&self, id: &str) -> Result<Exit, RuntimeError> {
         // Waiting is idempotent: after a broken connection, wait again.
         let exit = self

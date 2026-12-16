@@ -10,6 +10,7 @@
 //! | [`read_files`](ContainerRuntime::read_files) | `snapshots.Mounts` + the guest reads the files (`ReadRootfsFiles`) |
 //! | [`start`](ContainerRuntime::start) | the user into the spec (`containers.Update`), stdio FIFOs in the guest, `tasks.Create` (rootfs mounts of the snapshot) + `tasks.Start` |
 //! | [`kill`](ContainerRuntime::kill) | `tasks.Kill` (the init process only) |
+//! | [`kill_exec`](ContainerRuntime::kill_exec) | `tasks.Kill` of an exec'd process (health check timeouts) |
 //! | [`wait`](ContainerRuntime::wait) | `tasks.Wait`, then `tasks.Metrics` for the cgroup's OOM kills |
 //! | [`delete_task`](ContainerRuntime::delete_task) | `tasks.Delete` |
 //! | [`remove`](ContainerRuntime::remove) | `containers.Delete` + `snapshots.Remove` |
@@ -102,6 +103,20 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
     /// running task.
     fn kill(&self, id: &str, signal: i32) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
+    /// Sends `signal` to the exec'd process `exec_id` of container `id` (a health check probe
+    /// past its timeout). [`RuntimeError::NotFound`] if it is gone.
+    fn kill_exec(
+        &self,
+        id: &str,
+        exec_id: &str,
+        signal: i32,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        let _ = (id, signal);
+        std::future::ready(Err(RuntimeError::Failed(format!(
+            "this runtime cannot signal exec'd process {exec_id}"
+        ))))
+    }
+
     /// Waits until the task started last exits; returns at once if it has exited already but was
     /// not deleted yet. Reports whether the kernel's OOM killer killed a process of the
     /// container while it ran.
@@ -168,6 +183,9 @@ pub struct ImageConfig {
     pub exposed_ports: BTreeMap<String, serde_json::Value>,
     #[serde(deserialize_with = "crate::serde_util::null_default")]
     pub volumes: BTreeMap<String, serde_json::Value>,
+    /// The image's `HEALTHCHECK` (`container.HealthConfig`), as stored; read by
+    /// [`health`](super::health).
+    pub healthcheck: Option<serde_json::Value>,
 }
 
 /// Everything [`ContainerRuntime::create`] needs.

@@ -16,12 +16,16 @@
 //! Restart policies ([`restart`]): the exit monitor decides after every exit, marks the container
 //! `restarting` and sleeps for the back-off; it takes the operation lock only to start it again.
 //! A stop, kill or rm cancels a pending restart by changing the state, which ends the sleep.
+//!
+//! Health checks ([`health`]): a container whose check runs probes gets a monitor task per run,
+//! started after the start and ended by the run's end; the exit monitor marks the check stopped.
 
 pub mod config;
 pub mod detach;
 pub mod exec;
 #[cfg(test)]
 pub(crate) mod fake;
+pub mod health;
 pub mod logs;
 pub mod names;
 mod network;
@@ -225,6 +229,8 @@ pub(crate) struct State {
     /// Stopped or killed by hand since the last manual start (Moby's `HasBeenManuallyStopped`).
     manually_stopped: bool,
     restart: RestartManager,
+    /// The health check's state; only containers whose check runs probes have one, once started.
+    health: Option<health::Health>,
 }
 
 impl State {
@@ -244,6 +250,7 @@ impl State {
             restart_count: 0,
             manually_stopped: false,
             restart: RestartManager::default(),
+            health: None,
         }
     }
 
@@ -585,6 +592,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     state.status = Status::Exited;
                     state.exit_code = LOST_EXIT_CODE;
                     state.finished_at = Some(now);
+                    health::monitor::on_stop(&mut state);
                     true
                 }
                 Status::Removing => {
@@ -948,6 +956,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             networking_config,
         } = body;
         let invalid = |error: config::ConfigError| Error::InvalidParameter(error.to_string());
+        health::validate(&config).map_err(Error::InvalidParameter)?;
         host_config.validate_and_default().map_err(invalid)?;
         let (log_config, log_warning) =
             LogConfig::resolve(&mut host_config.extra).map_err(Error::InvalidParameter)?;
@@ -965,6 +974,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             .await?
             .ok_or_else(|| Error::NoSuchImage(familiar_reference(&config.image)))?;
         let command = config.merge_image(&image.config).map_err(invalid)?;
+        health::merge_image(&mut config, &image.config).map_err(Error::InvalidParameter)?;
         let id = names::random_id().map_err(|e| internal(&e))?;
         let mut warnings = warnings(&host_config, self.driver.paths(&id).is_some());
         let net = self.prepare_network(
@@ -1212,6 +1222,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         match started {
             Ok(runtime::Started { pid, io }) => {
                 let drained = container.streams.begin(io);
+                let check = health::Check::of(config);
+                let mut run = 0;
+                let now = tokio::time::Instant::now();
                 self.update_state(container, |state| {
                     state.status = Status::Running;
                     state.pid = pid;
@@ -1219,11 +1232,18 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     state.error.clear();
                     state.oom_killed = false;
                     state.started_at = Some(SystemTime::now());
-                    state.live_since = Some(tokio::time::Instant::now());
+                    state.live_since = Some(now);
+                    run = state.exits;
+                    if check.is_some() {
+                        health::monitor::on_start(state);
+                    }
                 });
                 tracing::info!(container = %container.id(), pid, "started");
                 self.emit(&container.record, "start", &[]);
                 tokio::spawn(Arc::clone(self).monitor(Arc::clone(container), drained));
+                if let Some(check) = check {
+                    self.start_health(container, check, run, now);
+                }
                 if config.tty
                     && let Some([height, width]) = spec::console_size(&container.record.host_config)
                     && let Err(error) = self
@@ -1309,6 +1329,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         self.update_state(&container, |state| {
             state.pid = 0;
             state.exits += 1;
+            health::monitor::on_stop(state);
             match &exit {
                 Ok(exit) => {
                     state.exit_code = exit.code;
@@ -2231,6 +2252,8 @@ fn familiar_reference(reference: &str) -> String {
     }
 }
 
+#[cfg(test)]
+mod health_tests;
 #[cfg(test)]
 mod state_tests;
 #[cfg(test)]

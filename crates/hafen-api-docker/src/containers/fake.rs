@@ -9,11 +9,16 @@
 //! - `echo …`: writes its arguments and a newline to stdout, exits 0.
 //! - `warn …`: writes its arguments and a newline to stderr, exits 0.
 //! - `cat`: copies stdin to stdout until stdin closes, then exits 0.
+//! - `emit CODE TEXT…`: writes the text (no newline) to stdout, exits with `CODE`.
+//! - `chatty …`: writes its arguments and a newline to stdout, then runs like `sleep`.
+//! - `check NAME` (exec only): what [`FakeRuntime::set_check`] set for `NAME` (default: exit 0
+//!   without output), as `emit`. Health check probes use it.
 //!
 //! [`FakeRuntime::exit`] ends a process as if it exited on its own, [`FakeRuntime::lose`] as if
 //! the VM stopped.
 //!
-//! Exec'd processes understand the same commands. Every container sees the same root file system
+//! Exec'd processes understand the same commands. Image `checked` has a `HEALTHCHECK` running
+//! `check image` every 2 s with 2 retries. Every container sees the same root file system
 //! files ([`FakeRuntime::set_file`]).
 //!
 //! Volumes live in memory, each with a directory `/volumes/NAME`; a copy-up copies from a path
@@ -100,6 +105,10 @@ struct Inner {
     fail_start: HashMap<String, String>,
     /// Simulate a runtime signal failure independently of the task's exit.
     fail_signal: HashMap<String, String>,
+    /// Results of `check NAME`: exit code and output.
+    checks: HashMap<String, (i64, String)>,
+    /// Signals sent to exec'd processes: exec ID, signal.
+    exec_kills: Vec<(String, i32)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -210,6 +219,28 @@ impl FakeRuntime {
         self.inner().exec_processes.get(exec_id).cloned()
     }
 
+    /// Makes `check NAME` exit with `code` after writing `output`.
+    pub(crate) fn set_check(&self, name: &str, code: i64, output: &str) {
+        self.inner()
+            .checks
+            .insert(name.to_owned(), (code, output.to_owned()));
+    }
+
+    /// How many processes were exec'd so far (`docker exec` and health check probes).
+    pub(crate) fn exec_count(&self) -> usize {
+        self.inner().exec_processes.len()
+    }
+
+    /// Every exec'd process so far.
+    pub(crate) fn exec_processes(&self) -> Vec<ExecProcess> {
+        self.inner().exec_processes.values().cloned().collect()
+    }
+
+    /// Signals sent to exec'd processes: exec ID, signal.
+    pub(crate) fn exec_kills(&self) -> Vec<(String, i32)> {
+        self.inner().exec_kills.clone()
+    }
+
     /// Terminal resizes so far: container, exec, width, height.
     pub(crate) fn resizes(&self) -> Vec<(String, Option<String>, u32, u32)> {
         self.inner().resizes.clone()
@@ -254,7 +285,7 @@ fn spawn(args: &[String], stdio: Stdio) -> Result<(Task, ProcessIo), RuntimeErro
             ));
         }
         "true" | "oom" | "echo" | "warn" => Some(0),
-        "exit" => Some(args[1].parse().expect("exit code")),
+        "exit" | "emit" => Some(args[1].parse().expect("exit code")),
         _ => None,
     };
     let (output, receiver) = mpsc::channel(64);
@@ -271,7 +302,16 @@ fn spawn(args: &[String], stdio: Stdio) -> Result<(Task, ProcessIo), RuntimeErro
         OutputStream::Stderr
     };
     match args[0].as_str() {
-        "echo" => {
+        "emit" => {
+            let text = args[2..].join(" ");
+            if !text.is_empty() {
+                let _ = output.try_send(Output {
+                    stream: OutputStream::Stdout,
+                    data: Bytes::from(text),
+                });
+            }
+        }
+        "echo" | "chatty" => {
             let _ = output.try_send(Output {
                 stream: OutputStream::Stdout,
                 data: line(),
@@ -336,6 +376,9 @@ fn spawn(args: &[String], stdio: Stdio) -> Result<(Task, ProcessIo), RuntimeErro
 impl FakeRuntime {
     fn image_now(&self, reference: &str) -> Result<Option<Image>, RuntimeError> {
         let known = ["alpine", "alpine:latest", "busybox", "busybox:latest"];
+        // `checked`: an image with a `HEALTHCHECK`.
+        let checked = reference == "checked";
+        let reference = if checked { "alpine" } else { reference };
         if !known.contains(&reference) && !IMAGE_ID.starts_with(reference) {
             return Ok(None);
         }
@@ -347,6 +390,13 @@ impl FakeRuntime {
                 ],
                 cmd: Some(vec!["/bin/sh".to_owned()]),
                 labels: [("org.example.image".to_owned(), "fake".to_owned())].into(),
+                healthcheck: checked.then(|| {
+                    serde_json::json!({
+                        "Test": ["CMD", "check", "image"],
+                        "Interval": 2_000_000_000_i64,
+                        "Retries": 2,
+                    })
+                }),
                 ..ImageConfig::default()
             },
         }))
@@ -422,7 +472,14 @@ impl FakeRuntime {
         {
             return Err(RuntimeError::NotFound(format!("no running task for {id}")));
         }
-        let (task, io) = spawn(&process.args, stdio)?;
+        let args = if process.args.first().is_some_and(|arg| arg == "check") {
+            let name = process.args.get(1).cloned().unwrap_or_default();
+            let (code, output) = inner.checks.get(&name).cloned().unwrap_or_default();
+            vec!["emit".to_owned(), code.to_string(), output]
+        } else {
+            process.args.clone()
+        };
+        let (task, io) = spawn(&args, stdio)?;
         inner.execs.insert(exec_id.to_owned(), task);
         inner.exec_processes.insert(exec_id.to_owned(), process);
         inner.next_pid += 1;
@@ -455,6 +512,20 @@ impl FakeRuntime {
             .get_mut(id)
             .filter(|task| task.exit.borrow().is_none())
             .ok_or_else(|| RuntimeError::NotFound(format!("no running task for {id}")))?;
+        if signal == SIGKILL || !task.ignores_term {
+            finish(task, 128 + i64::from(signal));
+        }
+        Ok(())
+    }
+
+    fn kill_exec_now(&self, exec_id: &str, signal: i32) -> Result<(), RuntimeError> {
+        let mut inner = self.inner();
+        inner.exec_kills.push((exec_id.to_owned(), signal));
+        let task = inner
+            .execs
+            .get_mut(exec_id)
+            .filter(|task| task.exit.borrow().is_none())
+            .ok_or_else(|| RuntimeError::NotFound(format!("no running exec {exec_id}")))?;
         if signal == SIGKILL || !task.ignores_term {
             finish(task, 128 + i64::from(signal));
         }
@@ -547,6 +618,15 @@ impl ContainerRuntime for FakeRuntime {
 
     fn kill(&self, id: &str, signal: i32) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(self.kill_now(id, signal))
+    }
+
+    fn kill_exec(
+        &self,
+        _id: &str,
+        exec_id: &str,
+        signal: i32,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(self.kill_exec_now(exec_id, signal))
     }
 
     async fn wait(&self, id: &str) -> Result<Exit, RuntimeError> {
