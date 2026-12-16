@@ -86,7 +86,7 @@ fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
 
 /// Days since 1970-01-01 to `(year, month, day)` in the proleptic Gregorian calendar (Howard
 /// Hinnant's `civil_from_days`).
-fn civil_from_days(days: u64) -> (u64, u64, u64) {
+pub(crate) fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let era = z / 146_097;
     let doe = z % 146_097;

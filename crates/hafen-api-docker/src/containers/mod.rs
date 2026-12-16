@@ -44,6 +44,7 @@ pub mod signal;
 pub mod spec;
 pub mod stdio;
 pub mod store;
+pub mod top;
 pub mod user;
 mod validate;
 mod views;

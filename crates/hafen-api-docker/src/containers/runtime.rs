@@ -21,6 +21,7 @@
 //! | [`wait_exec`](ContainerRuntime::wait_exec) | `tasks.Wait` + `tasks.DeleteProcess` |
 //! | [`resize`](ContainerRuntime::resize) | `tasks.ResizePty` |
 //! | [`list`](ContainerRuntime::list) | `containers.List` + `tasks.List` (reconciling after a restart) |
+//! | [`processes`](ContainerRuntime::processes) | `tasks.ListPids` + the guest reads those PIDs' `/proc` entries (`ListProcesses`) |
 //!
 //! Docker's semantics (names, state, conflicts, stop timeouts) live above it, in
 //! [`Containers`](super::Containers); the runtime keeps no Docker state.
@@ -34,6 +35,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use super::platform::Platform;
+use super::top::ProcessTable;
 use super::user::ProcessUser;
 use crate::volumes::runtime::VolumeRuntime;
 
@@ -170,6 +172,17 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
 
     /// Removes the container and its root file system. Only called without a task.
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// The processes of the container's running task (`docker top`): the init process and every
+    /// exec'd one, nothing else. [`RuntimeError::NotFound`] if it has no task.
+    fn processes(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<ProcessTable, RuntimeError>> + Send {
+        std::future::ready(Err(RuntimeError::Failed(format!(
+            "this runtime cannot list the processes of {id}"
+        ))))
+    }
 
     /// Every container the runtime has, with its task, to reconcile the stored containers with
     /// it ([`Containers::reconcile`](super::Containers::reconcile)).

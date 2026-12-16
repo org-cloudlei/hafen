@@ -10,17 +10,18 @@ use hafen_guest_api::PROTOCOL_VERSION;
 use hafen_guest_api::v1::{
     self, AddPortMappingsRequest, AddPortMappingsResponse, CopyUpRequest, CopyUpResponse,
     DataDiskStatus, Error, ErrorCode, GetInfoResponse, GuestMessage, Hello, HostMessage, IpFamily,
-    ListPortMappingsResponse, MakeWorkdirRequest, MakeWorkdirResponse, MountSharesResponse,
-    NotifyFileChangesResponse, PingResponse, PortProtocol, ReadRootfsFilesRequest,
-    ReadRootfsFilesResponse, RemovePortMappingsRequest, RemovePortMappingsResponse, Response,
-    RootfsFile, ServiceStatus, ShutdownResponse, UplinkStatus, WorkdirState, guest_message,
-    host_message, request, response,
+    ListPortMappingsResponse, ListProcessesRequest, ListProcessesResponse, MakeWorkdirRequest,
+    MakeWorkdirResponse, MountSharesResponse, NotifyFileChangesResponse, PingResponse,
+    PortProtocol, ReadRootfsFilesRequest, ReadRootfsFilesResponse, RemovePortMappingsRequest,
+    RemovePortMappingsResponse, Response, RootfsFile, ServiceStatus, ShutdownResponse,
+    UplinkStatus, WorkdirState, guest_message, host_message, request, response,
 };
 
 use crate::bridge::{NetError, NetSystem, Networking};
 use crate::copyup;
 use crate::network::Lease;
 use crate::ports::{self, Family, Firewall, PortError, PortForwarding, Protocol, Selector};
+use crate::procs;
 use crate::rootfs::{self, ReadError};
 use crate::shares::{Mounter, ShareError, Shares};
 use crate::shutdown::ShutdownPlan;
@@ -137,12 +138,10 @@ pub fn handle(
         ),
         Some(request::Kind::ReadRootfsFiles(read)) => (read_rootfs_files(&read, read_rootfs), None),
         Some(request::Kind::CopyUp(copy)) => (copy_up_kind(&copy, copy_up), None),
-        // The event loop answers it itself (`make_workdir_kind`), before it calls `handle`.
-        Some(request::Kind::MakeWorkdir(_)) => (
-            error(
-                ErrorCode::Internal,
-                "MakeWorkdir reached the generic handler",
-            ),
+        // The event loop answers these itself (`make_workdir_kind`, `list_processes_kind`),
+        // before it calls `handle`.
+        Some(request::Kind::MakeWorkdir(_) | request::Kind::ListProcesses(_)) => (
+            error(ErrorCode::Internal, "request reached the generic handler"),
             None,
         ),
         Some(request::Kind::ConfigureNetworks(configure)) => (
@@ -220,6 +219,18 @@ pub(crate) fn copy_up_kind(
     match copy(&plan) {
         Ok(copied) => response::Kind::CopyUp(CopyUpResponse { copied }),
         Err(failed) => error(ErrorCode::Internal, &failed.to_string()),
+    }
+}
+
+/// Answers a `ListProcesses` request: checks it and calls `list` with the PIDs
+/// (`procs::list` on `/proc` in the guest).
+pub fn list_processes_kind(
+    request: &ListProcessesRequest,
+    list: impl FnOnce(&[u32]) -> ListProcessesResponse,
+) -> response::Kind {
+    match procs::plan(request) {
+        Ok(pids) => response::Kind::ListProcesses(list(&pids)),
+        Err(message) => error(ErrorCode::Invalid, &message),
     }
 }
 
@@ -844,6 +855,31 @@ mod tests {
             Err(ReadError::System("mount failed: EBUSY".into()))
         });
         assert_eq!(error_code(&failed), ErrorCode::Internal);
+    }
+
+    #[test]
+    fn lists_processes_through_the_reader() {
+        let kind = list_processes_kind(
+            &ListProcessesRequest {
+                pids: vec![7, 3, 7],
+            },
+            |pids| {
+                assert_eq!(pids, [7, 3]);
+                ListProcessesResponse {
+                    uptime_ms: 1,
+                    ..ListProcessesResponse::default()
+                }
+            },
+        );
+        let response::Kind::ListProcesses(response) = kind else {
+            panic!("expected ListProcesses, got {kind:?}");
+        };
+        assert_eq!(response.uptime_ms, 1);
+        let never = |_: &[u32]| -> ListProcessesResponse {
+            panic!("an invalid request must not reach the reader")
+        };
+        let zero = list_processes_kind(&ListProcessesRequest { pids: vec![0] }, never);
+        assert_eq!(error_code(&zero), ErrorCode::Invalid);
     }
 
     fn copy_request(path: &str) -> HostMessage {
