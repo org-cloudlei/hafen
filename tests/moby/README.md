@@ -58,7 +58,10 @@ dashboard instead.
    Linux they run directly (`--runner native`). On a Mac they run in a container of another Linux
    engine (`--runner docker`), with the Moby tree and the binaries bind-mounted; that container
    reaches the engine under test at `host.docker.internal` through `moby-proxy` on 127.0.0.1
-   (Linux uses `--network host`; `--runner-gateway` overrides the host name).
+   (Linux uses `--network host`, `--runner-gateway` overrides the host name). On a Mac the
+   build also puts a Linux copy of `moby-proxy` in the runner's binary directory for the
+   connection to the host. Run `cargo xtask moby build` once before reusing `--no-build`
+   after a proxy change.
 3. **Remote-engine mode.** The tests get `DOCKER_REMOTE_DAEMON=1`, so Moby skips what needs a
    daemon on the test machine (its files, its network namespace, starting extra daemons).
    `TEST_INTEGRATION_USE_SNAPSHOTTER=1` is set for engines with containerd's image store (Hafen
@@ -70,6 +73,21 @@ dashboard instead.
    the end of the failure output. Each test gets an area from `suite.txt`. Every selected test
    gets exactly one result, even when a test binary dies (see below), so the totals always add
    up to the selection `cargo xtask moby list` shows for the same `--area`/`--filter`.
+
+### Half-closes on the Mac
+
+The Docker CLI can close stdin before reading the output of an attached container. On OrbStack
+the connection through `host.docker.internal` can then reset with output still in flight. A
+plain TCP transfer of 4,096,000 bytes to a slow reader reproduced this even without an engine
+(#55). The Mac runner therefore connects the Linux test binary to a loopback listener. Between
+that listener and the Mac, the proxy encodes the request stream in chunks. The last, empty chunk
+signals EOF while the TCP connection stays open for the response. The Mac restores the original
+byte stream and half-close on a loopback connection to the regular proxy. The response bytes
+pass through unchanged.
+
+Run `go test -race ./...` in `tests/moby/proxy` to check the bridge and the attach tunnel.
+On the Mac, `cargo xtask moby run --filter SlowStdoutConsumer` exercises both `docker run`
+and `docker logs --follow` with Moby's slow reader. Check each test's result in the report.
 
 ## Reading the results
 

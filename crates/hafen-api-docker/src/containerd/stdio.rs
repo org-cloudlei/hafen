@@ -4,14 +4,8 @@
 //! [`open`] asks the guest for FIFOs (`StdioOpen` → `StdioReady`); their paths go into
 //! `tasks.Create`/`tasks.Exec`, so containerd's shim connects the process to them. [`Relay::start`]
 //! then turns the connection into a [`ProcessIo`]: one task reads output chunks until the guest
-//! marks the end of the output (an empty stdout chunk; older guests close the connection instead),
-//! another (only with stdin) writes the client's input as chunks and an empty chunk when the input
-//! ends. Both wait on the socket's readiness; nothing polls.
-//!
-//! The host, not the guest, closes the connection once the output has ended, so the connection
-//! never goes away while output is still on its way. Before, the guest closed its end right after
-//! its last write; with a slow client (`docker run` read at a few MB/s) megabytes were still in
-//! flight between the guest and `hafend` then, and `docker run` lost part of them (#55).
+//! closes the connection, another (only with stdin) writes the client's input as chunks and an
+//! empty chunk when the input ends. Both wait on the socket's readiness; nothing polls.
 //!
 //! The shim keeps a write end of the stdin FIFO open itself (for `tasks.CloseIO`), so the guest
 //! closing its end is not enough for the process to see EOF: when the input ends, the relay also
@@ -66,7 +60,6 @@ pub async fn open(mut stream: UnixStream, stdio: Stdio) -> Result<(Paths, Relay)
     let request = StdioOpen {
         stdin: stdio.stdin,
         terminal: stdio.terminal,
-        end_of_output: true,
     };
     let handshake = async {
         let frame = encode_frame(&request).map_err(io::Error::other)?;
@@ -123,9 +116,8 @@ impl Relay {
     }
 }
 
-/// Reads output chunks until the guest marks the end of the output or closes the connection; the
-/// connection closes once this returns (and the input side, which then ends too). If nobody takes
-/// the output any more, it is read and dropped, so the process never blocks on it.
+/// Reads output chunks until the guest closes the connection. If nobody takes the output any
+/// more, it is read and dropped, so the process never blocks on it.
 async fn read_output(
     stream: Arc<UnixStream>,
     output: mpsc::Sender<Output>,
@@ -164,14 +156,7 @@ async fn read_output(
                     return;
                 }
             };
-            if data.is_empty() {
-                if stream_kind == OutputStream::Stdout {
-                    // The end of the output: everything before it was read.
-                    return;
-                }
-                continue;
-            }
-            if discard {
+            if discard || data.is_empty() {
                 continue;
             }
             let chunk = Output {
@@ -228,9 +213,6 @@ mod tests {
     use hafen_guest_api::FrameDecoder;
 
     use super::*;
-
-    /// Bound on anything a test waits for, so a hang fails instead of blocking the run.
-    const TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Plays the guest: answers the handshake, then returns the guest end.
     async fn guest(mut guest: UnixStream, ready: StdioReady) -> (StdioOpen, UnixStream) {
@@ -309,78 +291,6 @@ mod tests {
                 },
             ]
         );
-    }
-
-    /// #55: the guest marks the end of the output and leaves closing the connection to the host,
-    /// which reads (slowly, like a slow `docker run` client) up to the marker and then closes it,
-    /// with stdin still open on its side.
-    #[tokio::test]
-    async fn reads_to_the_end_marker_and_then_closes_the_connection() {
-        const OUTPUT_LEN: usize = 1 << 20;
-        let (host, guest_end) = UnixStream::pair().expect("pair");
-        let ready = StdioReady {
-            stdin: "/run/hafen/stdio/1/stdin".to_owned(),
-            stdout: "/run/hafen/stdio/1/stdout".to_owned(),
-            stderr: "/run/hafen/stdio/1/stderr".to_owned(),
-            error: String::new(),
-        };
-        let guest_side = tokio::spawn(guest(guest_end, ready));
-        let stdio = Stdio {
-            stdin: true,
-            terminal: false,
-        };
-        let (_, relay) = open(host, stdio).await.expect("open");
-        let (request, mut guest_end) = guest_side.await.expect("guest");
-        assert!(request.end_of_output, "the host asks for the end marker");
-        let mut io = relay.start(async {});
-        let _input = io.stdin.take().expect("stdin");
-
-        let payload: Vec<u8> = (0..OUTPUT_LEN)
-            .map(|i| u8::try_from(i % 251).expect("< 251"))
-            .collect();
-        let (mut want_stdout, mut want_stderr) = (Vec::new(), Vec::new());
-        let mut frames = Vec::new();
-        for (i, piece) in payload.chunks(32 << 10).enumerate() {
-            let (stream, want) = if i % 4 == 3 {
-                (STDERR, &mut want_stderr)
-            } else {
-                (STDOUT, &mut want_stdout)
-            };
-            chunks::encode(stream, piece, &mut frames);
-            want.extend_from_slice(piece);
-        }
-        // An empty stderr chunk is no marker; the empty stdout chunk is.
-        chunks::encode(STDERR, b"", &mut frames);
-        chunks::encode(STDOUT, b"", &mut frames);
-        let guest_writes = tokio::spawn(async move {
-            guest_end.write_all(&frames).await.expect("output");
-            // The guest keeps its end open until the host closes the connection.
-            let mut rest = Vec::new();
-            tokio::time::timeout(TIMEOUT, guest_end.read_to_end(&mut rest))
-                .await
-                .expect("the host closes the connection after the marker")
-                .expect("read");
-            rest
-        });
-
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        while let Some(chunk) = tokio::time::timeout(TIMEOUT, io.output.recv())
-            .await
-            .expect("output or its end")
-        {
-            match chunk.stream {
-                OutputStream::Stdout => stdout.extend_from_slice(&chunk.data),
-                OutputStream::Stderr => stderr.extend_from_slice(&chunk.data),
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        assert_eq!(stdout.len(), want_stdout.len());
-        assert_eq!(stderr.len(), want_stderr.len());
-        assert!(
-            stdout == want_stdout && stderr == want_stderr,
-            "byte-exact output"
-        );
-        assert_eq!(guest_writes.await.expect("guest"), b"", "no input was sent");
     }
 
     #[tokio::test]

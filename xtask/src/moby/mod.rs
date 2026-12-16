@@ -456,6 +456,15 @@ fn build(dirs: &Dirs) -> Result {
         "go",
         &["build", "-o", &proxy, "."],
     )?;
+    if cfg!(target_os = "macos") {
+        let relay = dirs.bin.join("moby-proxy");
+        run_in(
+            &root().join("tests/moby/proxy"),
+            &go_env("linux", go_arch()),
+            "go",
+            &["build", "-o", &relay.to_string_lossy(), "."],
+        )?;
+    }
     eprintln!("→ {}", dirs.bin.display());
     Ok(())
 }
@@ -543,7 +552,7 @@ struct Proxy {
 }
 
 impl Proxy {
-    fn start(dirs: &Dirs, upstream: &Endpoint, stub_log: &Path, no_stub: bool) -> Result<Self> {
+    fn start(dirs: &Dirs, upstream: &Endpoint, stub_log: &Path, options: &Options) -> Result<Self> {
         let binary = dirs.host_bin.join("moby-proxy");
         let mut command = Command::new(&binary);
         command
@@ -556,8 +565,11 @@ impl Proxy {
             .arg("-stub-log")
             .arg(stub_log)
             .stdout(Stdio::piped());
-        if no_stub {
+        if options.no_stub {
             command.arg("-no-stub");
+        }
+        if cfg!(target_os = "macos") && matches!(options.runner, Runner::Docker) {
+            command.arg("-from-runner");
         }
         let mut child = command.spawn().map_err(|e| {
             format!(
@@ -815,8 +827,17 @@ fn test_command(
             for (key, value) in test_env(&docker_host, "/moby/bin/docker", snapshotter) {
                 command.args(["--env", &format!("{key}={value}")]);
             }
+            command.args([RUNNER_IMAGE, "-c", fold]);
+            // Preserve a client's half-close across host.docker.internal (#55).
+            if cfg!(target_os = "macos") {
+                command.args([
+                    "/moby/bin/moby-proxy",
+                    "-to-host",
+                    &format!("{gateway}:{port}"),
+                    "--",
+                ]);
+            }
             command
-                .args([RUNNER_IMAGE, "-c", fold])
                 .arg(format!("/moby/bin/{}", inv.binary))
                 .args(&test_args);
             command
@@ -1113,7 +1134,7 @@ fn run(options: &Options) -> Result {
     }
 
     let records = if setup.blocked.is_empty() {
-        let proxy = Proxy::start(&dirs, &engine_endpoint, &stub_log, options.no_stub)?;
+        let proxy = Proxy::start(&dirs, &engine_endpoint, &stub_log, options)?;
         let context = RunContext {
             options,
             dirs: &dirs,

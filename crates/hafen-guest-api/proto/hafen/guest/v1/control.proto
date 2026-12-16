@@ -531,21 +531,14 @@ enum ErrorCode {
 // shim opens them in the guest. After that both directions carry chunks: an 8-byte header
 // (stream, three zero bytes, big-endian length; the layout of Docker's stdcopy) and the data.
 // The host sends stdin (stream 0; an empty chunk closes stdin), the guest stdout (1) and stderr
-// (2). Once the process side closed every output FIFO, the guest closes the connection; with
-// `end_of_output` it sends an empty stdout chunk instead and keeps the connection open until the
-// host closes it. If the host closes it, the guest removes the FIFOs (output still in flight is
-// lost).
+// (2). Once the process side closed every output FIFO, the guest closes the connection. If the
+// host closes it, the guest removes the FIFOs (output still in flight is lost).
 
 message StdioOpen {
   // Create a stdin FIFO (the process reads `/dev/null` otherwise).
   bool stdin = 1;
   // The process gets a terminal: output arrives on stdout only, there is no stderr FIFO.
   bool terminal = 2;
-  // End the output with an empty stdout chunk and leave closing the connection to the host. The
-  // guest closing its end while output is still on its way does not lose it then: the host has
-  // read everything up to the marker before the connection goes away. A guest that does not know
-  // the field closes the connection after the output, as before.
-  bool end_of_output = 3;
 }
 
 message StdioReady {
