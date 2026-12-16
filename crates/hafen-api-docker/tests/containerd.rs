@@ -791,8 +791,6 @@ async fn lifecycle(api: &TestApi) {
 
 /// The Docker CLI uses a missing image response to decide whether to pull it. A pinned
 /// image is already present if its repository and target digest match a local tag.
-/// `docker top`: the container's processes from containerd's PIDs and the guest's `/proc`,
-/// nothing of the guest's own.
 /// `GET /containers/{name}/top`, with `ps_args` unless empty.
 async fn top(api: &TestApi, name: &str, args: &str) -> (StatusCode, Value) {
     let target = if args.is_empty() {
@@ -816,6 +814,8 @@ fn column(body: &Value, column: usize) -> Vec<String> {
         .collect()
 }
 
+/// `docker top`: the container's processes from containerd's PIDs and the guest's `/proc`,
+/// nothing of the guest's own.
 async fn processes(api: &TestApi) {
     create(
         api,
@@ -920,7 +920,7 @@ async fn exec_processes(api: &TestApi) {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
 }
 
-/// TestTopPrivileged, then `top` of stopped containers.
+/// `TestTopPrivileged`, then `top` of stopped containers.
 async fn top_privileged(api: &TestApi) {
     create(
         api,
