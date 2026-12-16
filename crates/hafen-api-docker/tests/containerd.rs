@@ -789,8 +789,6 @@ async fn lifecycle(api: &TestApi) {
     processes(api).await;
 }
 
-/// The Docker CLI uses a missing image response to decide whether to pull it. A pinned
-/// image is already present if its repository and target digest match a local tag.
 /// `GET /containers/{name}/top`, with `ps_args` unless empty.
 async fn top(api: &TestApi, name: &str, args: &str) -> (StatusCode, Value) {
     let target = if args.is_empty() {
@@ -943,6 +941,8 @@ async fn top_privileged(api: &TestApi) {
     }
 }
 
+/// The Docker CLI uses a missing image response to decide whether to pull it. A pinned
+/// image is already present if its repository and target digest match a local tag.
 async fn image_lookups(api: &TestApi) {
     let (status, body) = call(
         api,
