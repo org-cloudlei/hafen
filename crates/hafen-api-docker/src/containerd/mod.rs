@@ -22,7 +22,11 @@
 //!
 //! `docker export` streams the container's snapshot as a tar archive from `hafen-init`'s
 //! `EXPORT_PORT` ([`Guest::connect_export`], [`export`]).
+//!
+//! `docker cp` ([`archive`]): the guest builds the container's view and streams tars over a
+//! connection to its archive port ([`Guest::connect_archive`]).
 
+mod archive;
 pub mod export;
 pub mod image;
 pub mod images;
@@ -61,6 +65,7 @@ use serde_json::{Value, json};
 use tonic::{Code, Request, Status};
 
 use self::image::SNAPSHOTTER;
+use crate::archive::{CopyError, PathStat, PutOptions, Target};
 use crate::containers::platform::Platform;
 use crate::containers::runtime::{
     ContainerRuntime, CreateRequest, ExecProcess, Exit, Export, Image, LayerSize, RuntimeContainer,
@@ -70,6 +75,7 @@ use crate::containers::spec;
 use crate::containers::stats::{GuestStats, NetworkStats, NetworkTarget, TaskStats};
 use crate::containers::top::ProcessTable;
 use crate::containers::user::ProcessUser;
+use crate::images::Archive;
 
 /// The shim every container runs under.
 pub const RUNTIME: &str = "io.containerd.runc.v2";
@@ -145,6 +151,16 @@ pub trait Guest: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<ReadStatsResponse>, String>> + Send {
         let _ = targets;
         std::future::ready(Ok(None))
+    }
+
+    /// A new connection to `hafen-init`'s `ARCHIVE_PORT`, for one `docker cp` operation
+    /// ([`archive`]). The error text is shown to the client.
+    fn connect_archive(
+        &self,
+    ) -> impl Future<Output = Result<tokio::net::UnixStream, String>> + Send {
+        std::future::ready(Err(
+            "this guest cannot copy files from or into containers".to_owned()
+        ))
     }
 }
 
@@ -790,6 +806,23 @@ fn system_time(timestamp: Option<&prost_types::Timestamp>) -> SystemTime {
 }
 
 impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
+    async fn stat_path(&self, target: Target) -> Result<PathStat, CopyError> {
+        self.archive_stat(target).await
+    }
+
+    async fn archive_path(&self, target: Target) -> Result<(PathStat, Archive), CopyError> {
+        self.archive_get(target).await
+    }
+
+    async fn extract_to_dir(
+        &self,
+        target: Target,
+        options: PutOptions,
+        archive: Archive,
+    ) -> Result<(), CopyError> {
+        self.archive_put(target, options, archive).await
+    }
+
     async fn image(&self, reference: &str) -> Result<Option<Image>, RuntimeError> {
         match image::resolve(&self.containerd, reference).await {
             Ok(Some(resolved)) => resolved.to_image().map(Some).map_err(RuntimeError::Failed),

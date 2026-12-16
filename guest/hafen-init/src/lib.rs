@@ -16,6 +16,7 @@
 //! [`datadisk`]) is tested on the host; the Linux runtime (`pid1`, `data`, `netlink`, `netdev`,
 //! `dns_server`, `stdio`, `supervisor`, `uplink`) only builds for the guest (`cargo xtask guest`).
 
+pub mod archive;
 pub mod boot;
 pub mod bridge;
 pub mod cgroups;

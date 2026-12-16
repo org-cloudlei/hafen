@@ -11,7 +11,7 @@
 //! guest needs ([`Guest`]): reading files from container root file systems, copying image
 //! content into new volumes and reading container processes for `docker top` (one control
 //! connection per request), and connecting containers'
-//! standard streams ([`STDIO_PORT`]) and export streams ([`EXPORT_PORT`]).
+//! standard streams ([`STDIO_PORT`]), exports ([`EXPORT_PORT`]) and file copies ([`ARCHIVE_PORT`]).
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -28,8 +28,8 @@ use hafen_guest_api::v1::{
     ServiceStatus, StatsTarget, WorkdirState,
 };
 use hafen_guest_api::{
-    CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, EXPORT_PORT, REGISTRY_PORT,
-    STDIO_PORT,
+    ARCHIVE_PORT, CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, EXPORT_PORT,
+    REGISTRY_PORT, STDIO_PORT,
 };
 use hafen_vmm::{VmmError, VsockStream};
 use tokio::net::UnixStream;
@@ -283,6 +283,12 @@ impl Guest for GuestLink {
                 // A guest from before `docker export` does not listen on the port.
                 format!("{error} (if the guest is older than this hafend: cargo xtask install-vm)")
             })
+    }
+
+    async fn connect_archive(&self) -> Result<UnixStream, String> {
+        self.dial(ARCHIVE_PORT, "the container archive service")
+            .await
+            .map_err(|error| error.to_string())
     }
 }
 

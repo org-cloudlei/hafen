@@ -1,0 +1,132 @@
+// Container file system archives (`docker cp`), version 1 of `hafen.guest.v1`.
+//
+// Not part of the control channel: every connection to `ARCHIVE_PORT` carries one operation of
+// Docker's archive API (`HEAD`, `GET` and `PUT /containers/{id}/archive`). Messages are framed as
+// on the control channel: a 4-byte big-endian length followed by that many bytes of Protobuf.
+//
+// Flow: the host sends one `ArchiveRequest`. The guest builds a private view of the container's
+// file system (in a mount namespace of its own, which disappears with the connection: the root
+// file system plus the container's volumes, bind mounts and network files, as Moby's
+// `openContainerFS` does), resolves the path inside it and answers one `ArchiveReply`: the
+// path's metadata, or why the operation cannot start.
+//
+// - `ARCHIVE_OPERATION_STAT`: nothing follows; the guest closes the connection.
+// - `ARCHIVE_OPERATION_GET`: the guest sends the tar stream as `ArchiveChunk` frames, the last one
+//   with `end` set (and `error` if the archive broke off), then closes the connection.
+// - `ARCHIVE_OPERATION_PUT`: the host sends the tar stream as `ArchiveChunk` frames, the last one
+//   with `end` set (`error` set if the upload failed: the guest stops). The guest extracts while
+//   the data arrives and answers one `ArchiveChunk` with `end` set (and `error` if the extraction
+//   failed) once the archive's end is reached or the extraction failed, then closes the
+//   connection. It does not read the rest of an upload it no longer needs.
+//
+// Either side may close the connection at any time to cancel; the guest then stops and drops its
+// view. Every path is resolved inside the container's root: symbolic links (also absolute ones
+// and `..`) never leave it.
+syntax = "proto3";
+
+package hafen.guest.v1;
+
+import "hafen/guest/v1/control.proto";
+
+enum ArchiveOperation {
+  ARCHIVE_OPERATION_UNSPECIFIED = 0;
+  // `HEAD /containers/{id}/archive`: the path's metadata.
+  ARCHIVE_OPERATION_STAT = 1;
+  // `GET /containers/{id}/archive`: the path as a tar stream.
+  ARCHIVE_OPERATION_GET = 2;
+  // `PUT /containers/{id}/archive`: extract a tar stream into the directory at the path.
+  ARCHIVE_OPERATION_PUT = 3;
+}
+
+// A mount of the container's view besides its root file system: a Docker volume, a bind mount or
+// one of the network files (`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`).
+message ArchiveMount {
+  // Absolute guest path of the file or directory to mount (a volume's directory, a virtiofs path,
+  // a network file).
+  string source = 1;
+  // Absolute path inside the container. Symbolic links on it are resolved inside the root; a
+  // missing mount point is created (a directory, or an empty file for a file source), as Moby's
+  // `openContainerFS` does.
+  string destination = 2;
+  bool read_only = 3;
+  // `bind` instead of `rbind`.
+  bool non_recursive = 4;
+  // One of the container's Docker mount points (a volume or bind mount): its `read_only` decides
+  // whether `PUT` may write below it. Network files are not.
+  bool mount_point = 5;
+  // Skip the mount if `source` does not exist (the network files of a stopped container).
+  bool optional = 6;
+}
+
+message ArchiveRequest {
+  ArchiveOperation operation = 1;
+  // The container ID (64 lowercase hex digits). While containerd has the container's root file
+  // system mounted (its task exists), the guest uses that mount.
+  string container_id = 2;
+  // The container's root file system as `snapshots.Mounts` returns it (exactly one overlay or
+  // bind mount of the active snapshot), mounted writable when the task has none mounted.
+  repeated RootfsMount rootfs = 3;
+  // Mounted in order, so parents come before their children.
+  repeated ArchiveMount mounts = 4;
+  // The path as the client sent it (`path` query parameter), not empty. `STAT` reads it as is,
+  // relative paths from the root; `GET` and `PUT` make it absolute first. A trailing `/` or `/.`
+  // asks for a directory and follows a final symbolic link.
+  string path = 5;
+  // `PUT`: the container's root file system is read-only (`--read-only`); writing outside a
+  // writable mount point fails.
+  bool readonly_rootfs = 6;
+  // `PUT`: never replace a directory with a non-directory or the other way round.
+  bool no_overwrite_dir_non_dir = 7;
+  // `PUT`: every extracted entry is owned by `user` (resolved from the container's own
+  // `/etc/passwd` and `/etc/group`) instead of the owner in the archive.
+  bool copy_uid_gid = 8;
+  // `PUT` with `copy_uid_gid`: the container's `Config.User` (`name`, `uid`, `name:group`, …);
+  // empty keeps the archive's owners.
+  string user = 9;
+}
+
+enum ArchiveErrorKind {
+  // No error.
+  ARCHIVE_ERROR_KIND_UNSPECIFIED = 0;
+  // The path does not exist (Docker: `404`, "Could not find the file …").
+  ARCHIVE_ERROR_KIND_NOT_FOUND = 1;
+  // The request cannot be carried out as asked, e.g. the extraction point is not a directory or
+  // is read-only (Docker: `400`).
+  ARCHIVE_ERROR_KIND_INVALID = 2;
+  // Anything else (Docker: `500`).
+  ARCHIVE_ERROR_KIND_SYSTEM = 3;
+}
+
+// Metadata of the requested path (`lstat`), as Docker's `PathStat` needs it.
+message ArchivePathStat {
+  // The path's last element.
+  string name = 1;
+  int64 size = 2;
+  // Linux `st_mode` (type and permission bits); the host converts it to Go's `os.FileMode`.
+  uint32 mode = 3;
+  // Modification time.
+  int64 mtime_seconds = 4;
+  uint32 mtime_nanos = 5;
+  // For a symbolic link: its target with every link resolved inside the root, as an absolute
+  // path. Empty otherwise.
+  string link_target = 6;
+}
+
+message ArchiveReply {
+  ArchiveErrorKind error_kind = 1;
+  // Why the operation cannot start; empty without an error.
+  string error = 2;
+  // Set without an error.
+  ArchivePathStat stat = 3;
+}
+
+// A piece of a tar stream, in either direction.
+message ArchiveChunk {
+  bytes data = 1;
+  // The last chunk of the stream.
+  bool end = 2;
+  // With `end`: the stream failed (guest → host) or the upload failed (host → guest).
+  string error = 3;
+  // With `end` and `error` (guest → host): what kind of failure.
+  ArchiveErrorKind error_kind = 4;
+}

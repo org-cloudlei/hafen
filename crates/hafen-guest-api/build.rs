@@ -1,7 +1,10 @@
 //! Generates the message types from `proto/`. Uses `protox` (pure Rust), so no `protoc` is needed.
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const PROTOS: &[&str] = &["hafen/guest/v1/control.proto"];
+    const PROTOS: &[&str] = &[
+        "hafen/guest/v1/control.proto",
+        "hafen/guest/v1/archive.proto",
+    ];
     println!("cargo:rerun-if-changed=proto");
 
     let fds = protox::compile(PROTOS, ["proto"])?;

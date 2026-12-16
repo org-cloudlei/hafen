@@ -46,8 +46,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use hafen_guest_api::v1::{GuestMessage, HostMessage, Request, host_message, request};
 use hafen_guest_api::{
-    CONTAINERD_PORT, CONTROL_PORT, EXPORT_PORT, FrameDecoder, REGISTRY_PORT, STDIO_PORT,
-    encode_frame,
+    ARCHIVE_PORT, CONTAINERD_PORT, CONTROL_PORT, EXPORT_PORT, FrameDecoder, REGISTRY_PORT,
+    STDIO_PORT, encode_frame,
 };
 use nix::errno::Errno;
 use nix::libc::{VMADDR_CID_ANY, VMADDR_CID_HOST};
@@ -68,6 +68,7 @@ use tracing_subscriber::fmt::time::Uptime;
 
 use hafen_guest_api::v1::ServiceStatus;
 
+use crate::archive;
 use crate::boot::BootOptions;
 use crate::bridge::Networking;
 use crate::control::{self, GuestInfo, INIT_VERSION, parse_proc_uptime};
@@ -106,6 +107,10 @@ const MAX_REGISTRY_SESSIONS: usize = 16;
 /// Most container exports (`EXPORT_PORT`) running at a time; each holds a read-only mount of a
 /// root file system and a thread.
 const MAX_EXPORT_SESSIONS: usize = 8;
+
+/// Most `docker cp` operations (`ARCHIVE_PORT`) at a time; each holds a thread and a mount
+/// namespace while it streams.
+const MAX_ARCHIVE_SESSIONS: usize = 16;
 
 /// How long to wait for processes to die after SIGKILL before powering off anyway (processes
 /// stuck in uninterruptible sleep never die).
@@ -195,6 +200,11 @@ fn run() -> Result<PowerAction> {
         docker,
     )?;
     init.export_listener = export_listener;
+    // Without it, everything but `docker cp` works.
+    init.archive_listener = listen_vsock(ARCHIVE_PORT)
+        .inspect(|_| info!(port = ARCHIVE_PORT, "serving container archives"))
+        .inspect_err(|error| error!(%error, port = ARCHIVE_PORT, "cannot listen on vsock"))
+        .ok();
     init.containerd.start();
     let plan = match boot
         .selftest_disk
@@ -307,6 +317,10 @@ struct Init {
     /// could not be created or a shutdown has started.
     export_listener: Option<OwnedFd>,
     export: export::Sessions,
+    /// vsock listener for `docker cp` from the host ([`crate::archive`]); `None` if it could
+    /// not be created or a shutdown has started.
+    archive_listener: Option<OwnedFd>,
+    archive: archive::Sessions,
     docker: Option<docker::DockerSocket>,
     connections: Vec<Connection>,
     /// Published ports; applied to `nf_tables` on every change.
@@ -342,6 +356,8 @@ impl Init {
             registry: registry::Sessions::new(MAX_REGISTRY_SESSIONS),
             export_listener: None,
             export: export::Sessions::new(MAX_EXPORT_SESSIONS),
+            archive_listener: None,
+            archive: archive::Sessions::new(MAX_ARCHIVE_SESSIONS),
             connections: Vec::new(),
             ports: PortForwarding::new(NftFirewall::new()),
             shares: Shares::new(Virtiofs),
@@ -384,6 +400,10 @@ impl Init {
                 fds.push(PollFd::new(export.as_fd(), PollFlags::POLLIN));
                 fds.len() - 1
             });
+            let archive = self.archive_listener.as_ref().map(|archive| {
+                fds.push(PollFd::new(archive.as_fd(), PollFlags::POLLIN));
+                fds.len() - 1
+            });
             let docker = self.docker.as_ref().map(|socket| {
                 fds.push(PollFd::new(socket.listener(), PollFlags::POLLIN));
                 fds.len() - 1
@@ -423,6 +443,9 @@ impl Init {
             }
             if export.is_some_and(|index| ready[index]) {
                 self.accept_export_connections();
+            }
+            if archive.is_some_and(|index| ready[index]) {
+                self.accept_archive_connections();
             }
             if docker.is_some_and(|index| ready[index])
                 && let Some(socket) = &mut self.docker
@@ -651,6 +674,37 @@ impl Init {
         }
     }
 
+    /// Accepts `docker cp` connections; each gets its own thread. Only the host may open them,
+    /// like registry connections: they reach every container's files.
+    fn accept_archive_connections(&mut self) {
+        let Some(listener) = &self.archive_listener else {
+            return;
+        };
+        loop {
+            match accept4(listener.as_fd(), SockFlag::SOCK_CLOEXEC) {
+                Ok(fd) => {
+                    let peer = getpeername::<VsockAddr>(fd.as_raw_fd()).map(|addr| addr.cid());
+                    if peer != Ok(VMADDR_CID_HOST) {
+                        warn!(
+                            ?peer,
+                            "refusing an archive connection that is not from the host"
+                        );
+                        continue;
+                    }
+                    if let Err(error) = self.archive.spawn(fd) {
+                        warn!(%error, "dropping an archive connection");
+                    }
+                }
+                Err(Errno::EAGAIN) => return,
+                Err(Errno::EINTR | Errno::ECONNABORTED) => {}
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    return;
+                }
+            }
+        }
+    }
+
     fn stop_processes(mut self, plan: ShutdownPlan) -> Result<()> {
         let start = Instant::now();
         self.listener = None;
@@ -658,6 +712,7 @@ impl Init {
         self.stdio_listener = None;
         self.registry_listener = None;
         self.export_listener = None;
+        self.archive_listener = None;
         self.docker = None;
         // Finish writes before stopping containerd and unmounting the data disk.
         for connection in self.connections.drain(..) {

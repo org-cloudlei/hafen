@@ -24,6 +24,7 @@
 //! task frozen in the guest; probes are suspended, and `kill`, `stop` and `rm -f` thaw it after
 //! the signal, as Moby's `killWithSignal` does.
 
+mod archive;
 mod commit;
 pub mod config;
 pub mod detach;

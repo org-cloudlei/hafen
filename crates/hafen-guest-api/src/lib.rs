@@ -16,6 +16,7 @@
 
 use prost::Message;
 
+pub mod archive;
 #[cfg(all(feature = "client", unix))]
 pub mod client;
 pub mod stdio;
@@ -70,6 +71,10 @@ pub const EXPORT_PORT: u32 = 1032;
 /// Largest `ExportChunk.data`: small enough that a frame stays far below [`MAX_FRAME_LEN`], large
 /// enough for few frames per megabyte.
 pub const EXPORT_CHUNK_LEN: usize = 64 << 10;
+
+/// vsock port on which `hafen-init` serves container file system archives (`docker cp`): one
+/// operation per connection, `ArchiveRequest` first (see `archive.proto` and [`archive`]).
+pub const ARCHIVE_PORT: u32 = 1031;
 
 /// Directory in the guest where `hafen-init` bind-mounts the network namespace of every sandbox
 /// (`ConfigureSandbox`) as `<dir>/<container id>`; containers join it by this path.
