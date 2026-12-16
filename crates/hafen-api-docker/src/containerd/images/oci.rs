@@ -42,6 +42,7 @@ impl Manifest {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub(crate) struct ImageConfig {
+    #[serde(deserialize_with = "crate::serde_util::null_default")]
     pub(crate) created: String,
     pub(crate) author: String,
     pub(crate) architecture: String,
@@ -69,6 +70,7 @@ pub(crate) struct History {
 pub(crate) struct RootFs {
     #[serde(rename = "type")]
     pub(crate) kind: String,
+    #[serde(deserialize_with = "crate::serde_util::null_default")]
     pub(crate) diff_ids: Vec<String>,
 }
 
@@ -205,6 +207,17 @@ mod tests {
             serde_json::from_str(r#"{"config":{"size":5},"layers":[{"size":7},{"size":-3}]}"#)
                 .expect("valid manifest");
         assert_eq!(small.content_size(10), 22);
+    }
+
+    #[test]
+    fn scratch_builds_can_have_a_null_timestamp_and_no_layers() {
+        let config: ImageConfig =
+            serde_json::from_str(r#"{"created":null,"rootfs":{"type":"layers","diff_ids":null}}"#)
+                .expect("metadata-only BuildKit image");
+        assert!(config.created.is_empty());
+        assert!(config.rootfs.diff_ids.is_empty());
+        assert!(serde_json::from_str::<ImageConfig>(r#"{"created":42}"#).is_err());
+        assert!(serde_json::from_str::<ImageConfig>(r#"{"rootfs":{"diff_ids":{}}}"#).is_err());
     }
 
     #[test]

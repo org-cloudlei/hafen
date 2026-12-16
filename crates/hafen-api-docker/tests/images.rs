@@ -28,7 +28,7 @@ use std::net::IpAddr;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hafen_api_docker::containerd::images::ContainerdImages;
 use hafen_api_docker::containerd::{ContainerdRuntime, Guest};
@@ -261,10 +261,13 @@ async fn list_filters(api: &TestApi, id: &str) {
         json!({"dangling": ["true"]}),
         json!({"label": ["hafen.no-such-label"]}),
         json!({"until": ["1970-01-02T00:00:00Z"]}),
-        json!({"before": [IMAGE]}),
-        json!({"since": [IMAGE]}),
     ] {
         assert_eq!(list(none.clone()).await, json!([]), "{none}");
+    }
+    // The self-test OCI config deliberately has no creation time. Moby's setupFilters
+    // ignores such a bound. The import exercise checks strict bounds with a dated image.
+    for filter in ["before", "since"] {
+        assert_eq!(list(json!({(filter): [IMAGE]})).await, all, "{filter}");
     }
     assert_eq!(list(json!({"dangling": ["false"]})).await[0]["Id"], id);
     let (status, body) = call(api, Method::GET, &filtered(&json!({"FOO": ["1"]}))).await;
@@ -631,6 +634,11 @@ async fn save_platform(api: &TestApi) {
 
 /// `docker save` → `docker rmi` → `docker load` gives back the same image.
 async fn save_round_trip(api: &TestApi, id: &str) {
+    // To the nanosecond: the other save tests run just before.
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after the epoch");
+    let since = format!("{}.{:09}", since.as_secs(), since.subsec_nanos());
     let saved = Instant::now();
     let response = api
         .handle(ApiRequest::new(
@@ -679,13 +687,48 @@ async fn save_round_trip(api: &TestApi, id: &str) {
     let (status, inspect) = call(api, Method::GET, &format!("/images/{IMAGE}/json")).await;
     assert_eq!(status, StatusCode::OK, "{inspect}");
     assert_eq!(inspect["Id"], id, "the round trip keeps the image id");
+
+    // TestEventsImageLoad: `save` and `load` name the image by its ID, as Moby does.
+    let until = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs()
+        + 1;
+    // filters={"type":["image"],"event":["save","load"]}
+    let target = format!(
+        "/v1.51/events?since={since}&until={until}&filters=%7B%22type%22%3A%5B%22image%22%5D%2C\
+         %22event%22%3A%5B%22save%22%2C%22load%22%5D%7D"
+    );
+    let (status, events) = call_text(api, ApiRequest::new(Method::GET, &target)).await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    let events: Vec<(String, String, String)> = events
+        .lines()
+        .map(|line| {
+            let event: Value = serde_json::from_str(line).expect("JSON event");
+            (
+                event["Action"].as_str().expect("Action").to_owned(),
+                event["Actor"]["ID"].as_str().expect("ID").to_owned(),
+                event["Actor"]["Attributes"]["name"]
+                    .as_str()
+                    .expect("name")
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("save".to_owned(), id.to_owned(), id.to_owned()),
+            ("load".to_owned(), id.to_owned(), id.to_owned()),
+        ]
+    );
 }
 
 /// `docker login` to Docker Hub with wrong credentials is refused with Docker's message.
 async fn login_refused(api: &TestApi) {
     let request = ApiRequest::new(Method::POST, "/v1.51/auth").json(&json!({
         "username": "hafen-test-no-such-user",
-        "password": "wrong",
+        "password": test_secret(),
         "serveraddress": "https://index.docker.io/v1/",
     }));
     let (status, body) = call_text(api, request).await;
@@ -717,6 +760,24 @@ async fn pull(api: &TestApi) {
     let (status, body) = call(api, Method::GET, "/images/hello-world/json").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["Architecture"], "arm64");
+
+    // A pull keeps Docker Hub's original multi-platform index but only the guest's
+    // platform. A save/load round trip must keep the ID despite the absent variants.
+    let (status, tar) = save(api, "/v1.51/images/hello-world:latest/get").await;
+    assert_eq!(status, StatusCode::OK);
+    let id = &body["Id"];
+    assert_eq!(&saved_index(&tar)["manifests"][0]["digest"], id);
+    let (status, deleted) = call(api, Method::DELETE, "/images/hello-world:latest").await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let (status, output) = load(api, tar).await;
+    assert_eq!(status, StatusCode::OK, "{output}");
+    assert!(
+        output.contains("Loaded image: hello-world:latest"),
+        "{output}"
+    );
+    let (status, loaded) = call(api, Method::GET, "/images/hello-world/json").await;
+    assert_eq!(status, StatusCode::OK, "{loaded}");
+    assert_eq!(&loaded["Id"], id);
 
     let (status, output) = call_text(
         api,
@@ -772,11 +833,23 @@ fn tar_files(tar: &[u8]) -> HashMap<String, Vec<u8>> {
 }
 
 const REGISTRY_USER: &str = "hafen";
-const REGISTRY_PASSWORD: &str = "s3cret";
 const REGISTRY_REPOSITORY: &str = "hafen/selftest";
 
+/// Generate fresh credentials per test process, including for unsuccessful attempts.
+fn test_secret() -> String {
+    hafen_api_docker::containers::names::random_id().expect("generate test credentials")
+}
+
+fn registry_password() -> &'static str {
+    static PASSWORD: std::sync::LazyLock<String> = std::sync::LazyLock::new(test_secret);
+    &PASSWORD
+}
+
 /// The token the test token server issues for the right credentials.
-const REGISTRY_TOKEN: &str = "hafen-test-token";
+fn registry_token() -> &'static str {
+    static TOKEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(test_secret);
+    &TOKEN
+}
 
 /// How the test registry authenticates clients.
 enum Scheme {
@@ -793,7 +866,7 @@ fn basic_credentials() -> String {
     format!(
         "Basic {}",
         base64::engine::general_purpose::STANDARD
-            .encode(format!("{REGISTRY_USER}:{REGISTRY_PASSWORD}"))
+            .encode(format!("{REGISTRY_USER}:{}", registry_password()))
     )
 }
 
@@ -837,7 +910,7 @@ impl LocalRegistry {
         let (expected, challenge) = match &self.scheme {
             Scheme::Basic => (basic_credentials(), "Basic realm=\"hafen-test\"".to_owned()),
             Scheme::Bearer(realm) => (
-                format!("Bearer {REGISTRY_TOKEN}"),
+                format!("Bearer {}", registry_token()),
                 format!("Bearer realm=\"{realm}\",service=\"hafen-test\""),
             ),
         };
@@ -986,7 +1059,7 @@ async fn serve_registry(address: IpAddr, tar: &[u8], scheme: Scheme) -> (u16, Ar
     (port, registry)
 }
 
-/// A token server for [`Scheme::Bearer`]: issues [`REGISTRY_TOKEN`] for the test user's
+/// A token server for [`Scheme::Bearer`]: issues [`registry_token`] for the test user's
 /// credentials, sent as containerd sends them (an `OAuth2` password grant in a `POST` form, or
 /// `Basic` on a `GET`), and answers `401` otherwise.
 #[derive(Default)]
@@ -1010,7 +1083,7 @@ impl TokenServer {
                 .unwrap_or_default()
         };
         let accepted = if method == Method::POST {
-            field("username") == REGISTRY_USER && field("password") == REGISTRY_PASSWORD
+            field("username") == REGISTRY_USER && field("password") == registry_password()
         } else {
             authorization == Some(basic_credentials().as_str())
         };
@@ -1030,7 +1103,8 @@ impl TokenServer {
             StatusCode::OK,
             &[("content-type", "application/json".to_owned())],
             format!(
-                r#"{{"token":"{REGISTRY_TOKEN}","access_token":"{REGISTRY_TOKEN}","expires_in":300}}"#
+                r#"{{"token":"{token}","access_token":"{token}","expires_in":300}}"#,
+                token = registry_token()
             )
             .into_bytes(),
         )
@@ -1105,10 +1179,10 @@ async fn no_login_probe_left(api: &TestApi) {
 
 /// `docker login` to the Basic registry: accepted, then refused with Docker's message.
 async fn login_basic(api: &TestApi, registry: &str) {
-    let (status, body) = login(api, REGISTRY_USER, REGISTRY_PASSWORD, registry).await;
+    let (status, body) = login(api, REGISTRY_USER, registry_password(), registry).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["Status"], "Login Succeeded");
-    let (status, body) = login(api, REGISTRY_USER, "wrong", registry).await;
+    let (status, body) = login(api, REGISTRY_USER, &test_secret(), registry).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(
         body["message"],
@@ -1120,7 +1194,7 @@ async fn login_basic(api: &TestApi, registry: &str) {
 /// `docker login` to the token-auth registry: the credentials go to its token server only, the
 /// registry sees nothing but the token.
 async fn login_bearer(api: &TestApi, registry: &str, local: &LocalRegistry, tokens: &TokenServer) {
-    let (status, body) = login(api, REGISTRY_USER, REGISTRY_PASSWORD, registry).await;
+    let (status, body) = login(api, REGISTRY_USER, registry_password(), registry).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["Status"], "Login Succeeded");
     assert!(
@@ -1128,7 +1202,7 @@ async fn login_bearer(api: &TestApi, registry: &str, local: &LocalRegistry, toke
         "the token server never saw the credentials: {:?}",
         tokens.requests()
     );
-    let (status, body) = login(api, REGISTRY_USER, "wrong", registry).await;
+    let (status, body) = login(api, REGISTRY_USER, &test_secret(), registry).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(
         body["message"],
@@ -1137,14 +1211,14 @@ async fn login_bearer(api: &TestApi, registry: &str, local: &LocalRegistry, toke
     let sent = local.authorizations();
     assert!(
         sent.iter()
-            .all(|a| a == &format!("Bearer {REGISTRY_TOKEN}")),
+            .all(|a| a == &format!("Bearer {}", registry_token())),
         "the registry got more than the token: {:?}",
         sent.iter()
             .map(|a| a.split(' ').next().unwrap_or_default())
             .collect::<Vec<_>>()
     );
     assert!(
-        sent.iter().all(|a| !a.contains(REGISTRY_PASSWORD)),
+        sent.iter().all(|a| !a.contains(registry_password())),
         "the password reached the registry"
     );
     no_login_probe_left(api).await;
@@ -1204,7 +1278,7 @@ async fn all_tags_local(api: &TestApi, registry: &str, local: &LocalRegistry) {
     let repository = format!("{registry}/{REGISTRY_REPOSITORY}");
     let (status, output) = call_text(
         api,
-        pull_all(&repository, Some((REGISTRY_USER, "wrong", registry))),
+        pull_all(&repository, Some((REGISTRY_USER, &test_secret(), registry))),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{output}");
@@ -1220,7 +1294,7 @@ async fn all_tags_local(api: &TestApi, registry: &str, local: &LocalRegistry) {
         api,
         pull_all(
             &repository,
-            Some((REGISTRY_USER, REGISTRY_PASSWORD, registry)),
+            Some((REGISTRY_USER, registry_password(), registry)),
         ),
     )
     .await;

@@ -41,12 +41,13 @@ fail() { say "FAILED: $*"; exit 1; }
 command -v docker >/dev/null || { say "setup: no docker CLI on PATH"; exit 2; }
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/hafen-images.XXXXXX")
+unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 export DOCKER_HOST=$docker_host
 export DOCKER_CONFIG=$work/config
 mkdir -p "$DOCKER_CONFIG"
-# A config with credential helpers set (even none) keeps the CLI from picking the platform's
-# default store (osxkeychain): logins land in this file and go away with it.
-printf '{"auths":{},"credHelpers":{}}\n' >"$DOCKER_CONFIG/config.json"
+# Empty auths and credHelpers let the CLI select the system credential helper, including
+# for logout. A dummy entry keeps authentication in this disposable file on macOS, too.
+printf '{"auths":{"placeholder.invalid":{}}}\n' >"$DOCKER_CONFIG/config.json"
 docker version >/dev/null 2>&1 || { rm -rf "$work"; say "setup: no engine at $DOCKER_HOST"; exit 2; }
 
 image=busybox:1.37.0
@@ -55,7 +56,6 @@ first=$run-a
 second=$run-b
 cleanup() {
     docker rmi "$first:v1" "$first:v2" "$second:v1" >/dev/null 2>&1 || true
-    docker logout >/dev/null 2>&1 || true
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -68,7 +68,9 @@ say "1/5 docker images REPO"
 docker tag "$image" "$first:v1"
 docker tag "$image" "$first:v2"
 docker tag "$image" "$second:v1"
-ids=$(docker images -q --no-trunc "$first")
+# Docker CLI 28 and 29 can print the same ID once per tag in quiet mode. Check image identity
+# here and the exact list of tags below, independently of that presentation choice.
+ids=$(docker images -q --no-trunc "$first" | sort -u)
 [[ $(printf '%s\n' "$ids" | grep -c .) == 1 ]] || fail "docker images -q $first listed: $ids"
 id=$ids
 [[ $id == sha256:* ]] || fail "not an image ID: $id"
@@ -86,7 +88,7 @@ if out=$(docker images -f dangling=invalid 2>&1); then fail "dangling=invalid su
 [[ $out == *"invalid filter"* ]] || fail "docker images -f dangling=invalid: $out"
 
 say "2/5 docker save by short ID and by tag"
-short=$(docker images -q "$first")
+short=$(docker images -q "$first" | sort -u)
 [[ $(printf '%s\n' "$short" | grep -c .) == 1 ]] || fail "docker images -q $first listed: $short"
 docker save "$short" -o "$work/by-id.tar"
 entries=$(tar -tf "$work/by-id.tar")
@@ -122,6 +124,9 @@ if [[ -n ${HAFEN_TEST_HUB_USERNAME:-} && -n ${HAFEN_TEST_HUB_TOKEN:-} ]]; then
     [[ $out == *"Login Succeeded"* ]] || fail "docker login (test account): no 'Login Succeeded'"
     grep -q '"auth"' "$DOCKER_CONFIG/config.json" || fail "the login was not stored in $DOCKER_CONFIG"
     docker logout >/dev/null || fail "docker logout"
+    if grep -q '"auth"' "$DOCKER_CONFIG/config.json"; then
+        fail "docker logout left the login in the temporary config"
+    fi
     hub=succeeded
 else
     say "HAFEN_TEST_HUB_USERNAME/HAFEN_TEST_HUB_TOKEN not set: a successful Docker Hub login is not checked"

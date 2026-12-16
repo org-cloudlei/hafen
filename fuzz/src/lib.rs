@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use hafen_api_docker::containers::platform::Platform;
 use hafen_api_docker::containers::runtime::{
     ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, ImageConfig, Output, OutputStream,
     ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
@@ -247,6 +248,7 @@ impl FuzzRuntime {
                 exposed_ports: [("80/tcp".to_owned(), serde_json::json!({}))].into(),
                 ..ImageConfig::default()
             },
+            platform: Platform::host(),
         })
     }
 

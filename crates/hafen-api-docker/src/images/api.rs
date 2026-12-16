@@ -1,6 +1,7 @@
 //! The image endpoints as HTTP: requests to [`ImageStore`] calls, results to Docker's responses,
-//! and Docker's image events (`pull`, `import`, `load`, `tag`, `untag`, `delete`) for what
-//! succeeded.
+//! and Docker's image events (`pull`, `import`, `load`, `save`, `tag`, `untag`, `delete`) for
+//! what succeeded. As in Moby's containerd image store, `load`, `save`, `import` and `delete`
+//! name the image by its ID (both actor and `name`).
 
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -86,7 +87,7 @@ pub(crate) async fn handle<I: ImageStore>(
             Err(error) => Err(error),
         },
         Route::Save(name) => match SaveRequest::new(name, query.pairs(), version) {
-            Ok(save) => store.save(save).await.map(tar_response),
+            Ok(save) => save_archive(store, save, events).await,
             Err(error) => Err(error),
         },
         // Moby pulls when `fromImage` is set and imports otherwise.
@@ -170,6 +171,17 @@ pub(crate) async fn handle<I: ImageStore>(
     result.unwrap_or_else(|error| image_error(&error))
 }
 
+async fn save_archive<I: ImageStore>(
+    store: &I,
+    save: SaveRequest,
+    events: &EventBus,
+) -> Result<ApiResponse, ImageError> {
+    let names = save.names.clone();
+    let chunks = store.save(save).await?;
+    publish_saved(store, events, &names).await;
+    Ok(tar_response(chunks))
+}
+
 /// A saved archive as a streamed `200` (`application/x-tar`). A failure while streaming aborts
 /// the response, so `docker save` reports it instead of writing a cut-off archive.
 fn tar_response(mut chunks: SaveStream) -> ApiResponse {
@@ -195,6 +207,20 @@ fn tar_response(mut chunks: SaveStream) -> ApiResponse {
         HeaderValue::from_static("application/x-tar"),
     );
     response
+}
+
+/// One `save` event per saved image (Moby's `exportImage`), by ID; names of one image count
+/// once.
+async fn publish_saved<I: ImageStore>(store: &I, events: &EventBus, names: &[String]) {
+    let mut saved = Vec::new();
+    for name in names {
+        if let Some((id, labels)) = identify(store, name).await
+            && !saved.contains(&id)
+        {
+            events.publish(image_event("save", &id, &id, labels));
+            saved.push(id);
+        }
+    }
 }
 
 /// `untag` and `delete` events for what a removal did, in its order. `image` is what the name
@@ -262,7 +288,13 @@ async fn streamed(mut messages: PullStream, events: EventBus, done: Done) -> Api
         let mut pulled = Vec::new();
         let mut note = |message: &JsonMessage| {
             if let Some(image) = loaded_image(message) {
-                loaded.push(image.to_owned());
+                // Moby names a loaded image by its ID; stores that cannot tell it give the name.
+                let id = if message.image_id.is_empty() {
+                    image
+                } else {
+                    &message.image_id
+                };
+                loaded.push(id.to_owned());
             }
             if message.status.starts_with("sha256:") {
                 imported = Some(message.status.clone());
@@ -430,6 +462,9 @@ mod tests {
             .send(Ok(JsonMessage::stream("Loaded image ID: sha256:1\n")))
             .await
             .expect("open");
+        let mut named = JsonMessage::stream("Loaded image: busybox:latest");
+        "sha256:2".clone_into(&mut named.image_id);
+        sender.send(Ok(named)).await.expect("open");
         drop(sender);
         let bus = EventBus::new();
         let (_, mut subscription) = bus.subscribe(
@@ -438,7 +473,8 @@ mod tests {
         );
         let (status, _) = text(streamed(receiver, bus, Done::Load).await).await;
         assert_eq!(status, StatusCode::OK);
-        for expected in ["alpine:latest", "sha256:1"] {
+        // A store that names the image's ID is reported by it, as Moby does.
+        for expected in ["alpine:latest", "sha256:1", "sha256:2"] {
             let event = subscription.next().await.expect("load event");
             assert_eq!(
                 (event.action.as_str(), event.actor_id.as_str()),
