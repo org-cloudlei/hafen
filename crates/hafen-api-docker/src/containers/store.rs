@@ -17,6 +17,7 @@ use hafen_core::state::Store;
 use serde::{Deserialize, Serialize};
 
 use super::config::{Command, Config, HostConfig, RestartPolicy};
+use super::health::StoredHealth;
 use super::logs::LogConfig;
 use super::network::{Attachment, Mode, NetState};
 use super::restart::RestartManager;
@@ -193,6 +194,9 @@ struct StoredState {
     /// networking.
     #[serde(default)]
     networks: Option<StoredNetworks>,
+    /// The health check's state (`State.Health`), if the container has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    health: Option<StoredHealth>,
 }
 
 /// A container's networks: what it gets addresses on when it starts.
@@ -233,6 +237,10 @@ pub(super) fn state_document(state: &State, net: &NetState) -> Result<String, St
             mode: net.mode.clone(),
             attachments: net.attachments.clone(),
         }),
+        health: state
+            .health
+            .as_ref()
+            .map(|health| StoredHealth::of(health, nanos)),
     };
     serde_json::to_string(&stored).map_err(|e| format!("cannot encode the state: {e}"))
 }
@@ -300,6 +308,7 @@ pub(super) fn from_row(row: &ContainerRow) -> Result<(Record, State, NetState), 
         restart_count: stored.restart_count,
         manually_stopped: stored.manually_stopped,
         restart: RestartManager::default(),
+        health: stored.health.map(|health| health.health(time)),
     };
     Ok((record, state, net))
 }

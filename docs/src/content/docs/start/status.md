@@ -35,6 +35,11 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
   `inspect`, `rm` and `prune`. Trusted containers can also mount
   [Hafen's Docker socket](../../reference/file-sharing/#docker-socket) at `/var/run/docker.sock`.
   `docker events` streams what happens to containers and images.
+- Health checks: `HEALTHCHECK` from the image, `--health-*` and `--no-healthcheck` on
+  `docker run`, the `healthy`/`unhealthy` status in `docker ps` and `docker inspect`, the
+  `health` filter and `health_status` events. This is the status Compose's `depends_on` with
+  `condition: service_healthy` waits for; Docker Compose itself (including `watch`, profiles
+  and builds) has not been verified against Hafen yet.
 - [Networking](../../reference/networking/): the default `bridge` network and user-defined
   networks (`docker network create`, `ls`, `inspect`, `rm`, `prune`, `connect`, `disconnect`),
   where containers reach each other by name through the embedded DNS server; `host`, `none`
@@ -57,9 +62,9 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
 ## Not available yet
 
 - An installer or Homebrew cask.
-- `docker cp`, `docker export`, `docker stats`, `docker push` and running container health
-  checks. The [compatibility dashboard](../../compatibility/moby/#tests) also lists cases
-  where supported commands behave differently from Docker.
+- `docker cp`, `docker export`, `docker stats` and `docker push`. The
+  [compatibility dashboard](../../compatibility/moby/#tests) also lists cases where supported
+  commands behave differently from Docker.
 - IPv6 container networks, local domains, Kubernetes and the MCP server.
 
 ## Planned for v1.0

@@ -319,6 +319,8 @@ impl NetworkDriver for Net {
     }
 }
 
+#[path = "containerd/health.rs"]
+mod health;
 #[path = "containerd/imports.rs"]
 mod imports;
 
@@ -1355,6 +1357,7 @@ async fn runs_docker_containers_on_containerd() {
     users_and_oom(&api).await;
     standard_streams(&api, &server.socket).await;
     restart_policies(&api).await;
+    health::healthchecks(&api).await;
     bind_mounts(&api).await;
     volumes(&api).await;
     networking(&api, &Net(Arc::clone(&vm))).await;

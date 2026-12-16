@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use super::network::{self, NetState};
-use super::{Error, Record, State, Status};
+use super::{Error, Record, State, Status, health};
 use crate::networks::driver::SandboxPaths;
 use crate::query::Filters;
 use crate::time::{GO_ZERO_TIME, rfc3339_nanos};
@@ -32,7 +32,10 @@ pub(super) fn status_text(state: &State, now: SystemTime) -> String {
         )
     };
     match state.status {
-        Status::Running => format!("Up {}", since(state.started_at)),
+        Status::Running => match &state.health {
+            Some(health) => format!("Up {} ({})", since(state.started_at), health.display()),
+            None => format!("Up {}", since(state.started_at)),
+        },
         Status::Restarting => format!(
             "Restarting ({}) {} ago",
             state.exit_code,
@@ -134,6 +137,9 @@ pub(super) fn inspect(
         "Config": record.config,
         "NetworkSettings": network::settings(record, net, paths, state.running()),
     });
+    if let Some(health) = &state.health {
+        body["State"]["Health"] = health.api();
+    }
     // `docker update` may have changed it since the container was created.
     body["HostConfig"]["RestartPolicy"] = json!(state.restart_policy);
     if size {
@@ -209,6 +215,11 @@ pub(super) fn list(
                 .map_err(|_| Error::InvalidParameter(format!("invalid filter 'exited={value}'")))?,
         );
     }
+    for value in filters.values("health") {
+        if !health::FILTER_VALUES.contains(&value.as_str()) {
+            return Err(Error::InvalidParameter(health::invalid_filter(value)));
+        }
+    }
     for value in filters.values("is-task") {
         if value != "true" && value != "false" {
             return Err(Error::InvalidParameter(format!(
@@ -255,7 +266,9 @@ fn matches_filters(record: &Record, state: &State, filters: &Filters, exited: &[
         && any("status", &|v| v == status(state))
         && all("label", &|v| label_matches(v, &record.config.labels))
         && any("ancestor", &|v| ancestor_matches(v, record))
-        && any("health", &|v| v == "none")
+        && any("health", &|v| {
+            v == health::filter_value(state.health.as_ref())
+        })
         && any("is-task", &|v| v == "false")
         && any("volume", &|v| {
             record
