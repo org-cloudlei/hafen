@@ -11,6 +11,8 @@
 //! | [`start`](ContainerRuntime::start) | the user into the spec (`containers.Update`), stdio FIFOs in the guest, `tasks.Create` (rootfs mounts of the snapshot) + `tasks.Start` |
 //! | [`kill`](ContainerRuntime::kill) | `tasks.Kill` (the init process only) |
 //! | [`kill_exec`](ContainerRuntime::kill_exec) | `tasks.Kill` of an exec'd process (health check timeouts) |
+//! | [`pause`](ContainerRuntime::pause) | `tasks.Pause` (the shim freezes the task's cgroup) |
+//! | [`resume`](ContainerRuntime::resume) | `tasks.Resume` |
 //! | [`wait`](ContainerRuntime::wait) | `tasks.Wait`, then `tasks.Metrics` for the cgroup's OOM kills |
 //! | [`delete_task`](ContainerRuntime::delete_task) | `tasks.Delete` |
 //! | [`remove`](ContainerRuntime::remove) | `containers.Delete` + `snapshots.Remove` |
@@ -114,6 +116,22 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
         let _ = (id, signal);
         std::future::ready(Err(RuntimeError::Failed(format!(
             "this runtime cannot signal exec'd process {exec_id}"
+        ))))
+    }
+
+    /// Freezes every process of the container's running task (`docker pause`).
+    /// [`RuntimeError::NotFound`] if the container has no task.
+    fn pause(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(Err(RuntimeError::Failed(format!(
+            "this runtime cannot pause container {id}"
+        ))))
+    }
+
+    /// Thaws the processes [`pause`](Self::pause) froze (`docker unpause`).
+    /// [`RuntimeError::NotFound`] if the container has no task.
+    fn resume(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(Err(RuntimeError::Failed(format!(
+            "this runtime cannot resume container {id}"
         ))))
     }
 

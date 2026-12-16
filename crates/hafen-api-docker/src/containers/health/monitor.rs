@@ -11,6 +11,11 @@
 //! timeout is killed (`SIGKILL`) and waited for, so dying probes never pile up. Probes publish the
 //! same `exec_create`, `exec_start` and `exec_die` events as Moby's; they are not `docker exec`
 //! instances (no exec ID to inspect), so a check every second does not grow the exec table.
+//!
+//! While the container is paused the monitor only waits (Moby closes its monitor and opens a new
+//! one on unpause): a pause interrupts the interval, and after the unpause a full interval passes
+//! before the next probe. A probe that was running when the container froze is still waited for
+//! (its timeout kills it), so no exec'd process is left behind, but its result is dropped.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -45,6 +50,11 @@ fn run_over(state: &State, run: u64) -> bool {
         || state.live_since.is_none()
 }
 
+/// The container was paused since `pauses` was read, or is paused now.
+fn suspended(state: &State, pauses: u64) -> bool {
+    state.paused || state.pauses != pauses
+}
+
 impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     /// Starts the monitor of run `run` (the container's exit count when it started at
     /// `started`); the state is `running` already, with its health reset to `starting`.
@@ -70,18 +80,42 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let mut state = container.state.subscribe();
         let mut user = None;
         loop {
-            let status = container.state.borrow().health.as_ref().map(|h| h.status);
+            // Paused: wait for the unpause (or the end of the run).
+            let over = state
+                .wait_for(|state| run_over(state, run) || !state.paused)
+                .await
+                .map_or(true, |state| run_over(&state, run));
+            if over {
+                break;
+            }
+            let (status, pauses) = {
+                let state = container.state.borrow();
+                (state.health.as_ref().map(|h| h.status), state.pauses)
+            };
             let delay = check.next_interval(started.elapsed(), status);
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
-                _ = state.wait_for(|state| run_over(state, run)) => break,
+                changed = state.wait_for(|state| run_over(state, run) || suspended(state, pauses)) => {
+                    // A pause interrupts the interval; the loop waits for the unpause.
+                    if changed.map_or(true, |state| run_over(&state, run)) {
+                        break;
+                    }
+                    continue;
+                }
             }
             let began = Instant::now();
             let start = SystemTime::now();
+            let probe = self.probe(&container, &check, &mut user);
+            tokio::pin!(probe);
             let outcome = tokio::select! {
-                outcome = self.probe(&container, &check, &mut user) => outcome,
+                outcome = &mut probe => outcome,
                 _ = state.wait_for(|state| run_over(state, run)) => break,
             };
+            if suspended(&container.state.borrow(), pauses) {
+                // The container froze during the probe: Moby drops its result.
+                tracing::debug!(container = %id, "dropping a health check result across a pause");
+                continue;
+            }
             let (exit_code, output) = outcome.unwrap_or_else(|error| {
                 tracing::warn!(container = %id, %error, "health check error");
                 (-1, error)
@@ -96,7 +130,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             // In memory only, as in Moby: the next lifecycle change stores it.
             let mut changed = None;
             container.state.send_if_modified(|state| {
-                if run_over(state, run) {
+                if run_over(state, run) || suspended(state, pauses) {
                     return false;
                 }
                 let Some(health) = state.health.as_mut() else {

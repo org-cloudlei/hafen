@@ -19,6 +19,10 @@
 //!
 //! Health checks ([`health`]): a container whose check runs probes gets a monitor task per run,
 //! started after the start and ended by the run's end; the exit monitor marks the check stopped.
+//!
+//! Pause ([`pause`]): a paused container stays `running` with `State.Paused` (Moby's model), its
+//! task frozen in the guest; probes are suspended, and `kill`, `stop` and `rm -f` thaw it after
+//! the signal, as Moby's `killWithSignal` does.
 
 pub mod config;
 pub mod detach;
@@ -29,6 +33,7 @@ pub mod health;
 pub mod logs;
 pub mod names;
 mod network;
+mod pause;
 pub mod restart;
 pub mod runtime;
 pub mod seccomp;
@@ -206,6 +211,10 @@ const EXIT_UNKNOWN: i64 = 128;
 
 /// The changing part of a container, published to waiters.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of Moby's container state (`OOMKilled`, `Paused`, ...)"
+)]
 pub(crate) struct State {
     status: Status,
     pid: u32,
@@ -231,6 +240,10 @@ pub(crate) struct State {
     restart: RestartManager,
     /// The health check's state; only containers whose check runs probes have one, once started.
     health: Option<health::Health>,
+    /// The running task is frozen (`docker pause`); only while `status` is `Running`.
+    paused: bool,
+    /// Pauses so far, so a health check monitor notices a pause it did not see happen.
+    pauses: u64,
 }
 
 impl State {
@@ -251,6 +264,8 @@ impl State {
             manually_stopped: false,
             restart: RestartManager::default(),
             health: None,
+            paused: false,
+            pauses: 0,
         }
     }
 
@@ -331,6 +346,9 @@ pub(crate) struct Container {
     state: watch::Sender<State>,
     /// Serializes lifecycle operations.
     ops: tokio::sync::Mutex<()>,
+    /// Serializes freezing and thawing the task with signals to it, which do not take `ops`
+    /// (`kill`): a signal never races a pause ([`pause`]).
+    freeze: tokio::sync::Mutex<()>,
     pub(crate) streams: Arc<Streams>,
     /// Networks and, while running, the sandbox. Changed under `ops`.
     net: Mutex<NetState>,
@@ -424,7 +442,9 @@ pub struct WaitResult {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     pub total: u64,
+    /// Running (or restarting), not paused.
     pub running: u64,
+    pub paused: u64,
     pub stopped: u64,
 }
 
@@ -603,6 +623,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 Status::Created | Status::Exited | Status::Dead => false,
             };
             state.pid = 0;
+            // A frozen task is lost like any other.
+            state.paused = false;
             if lost {
                 tracing::info!(container = %record.id, status = state.status.as_str(), "the container's task was lost with the daemon");
                 if let Err(error) = store::state_document(&state, &net)
@@ -624,6 +646,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     record,
                     state: watch::Sender::new(state),
                     ops: tokio::sync::Mutex::new(()),
+                    freeze: tokio::sync::Mutex::new(()),
                     streams,
                     net: Mutex::new(net),
                 }),
@@ -890,12 +913,21 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     #[must_use]
     pub fn counts(&self) -> Counts {
         let all = self.all();
-        let running = all.iter().filter(|c| c.state.borrow().active()).count();
+        let (mut running, mut paused) = (0, 0);
+        for container in &all {
+            let state = container.state.borrow();
+            if state.paused {
+                paused += 1;
+            } else if state.active() {
+                running += 1;
+            }
+        }
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         Counts {
             total: count(all.len()),
             running: count(running),
-            stopped: count(all.len() - running),
+            paused: count(paused),
+            stopped: count(all.len() - running - paused),
         }
     }
 
@@ -1057,6 +1089,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             record,
             state: watch::Sender::new(state),
             ops: tokio::sync::Mutex::new(()),
+            freeze: tokio::sync::Mutex::new(()),
             streams,
             net: Mutex::new(net),
         });
@@ -1103,6 +1136,12 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let state = container.state();
         if state.removed {
             return Err(Error::NoSuchContainer(reference.to_owned()));
+        }
+        // Paused first: a paused container is running, too (Moby's `validateState`).
+        if state.paused {
+            return Err(Error::Conflict(
+                "cannot start a paused container, try unpause instead".to_owned(),
+            ));
         }
         match state.status {
             Status::Running | Status::Restarting => Err(Error::NotModified),
@@ -1329,6 +1368,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         self.update_state(&container, |state| {
             state.pid = 0;
             state.exits += 1;
+            state.paused = false;
             health::monitor::on_stop(state);
             match &exit {
                 Ok(exit) => {
@@ -1517,13 +1557,20 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
 
     /// An exit can arrive before or during the signal RPC. In either case the monitor
     /// already has the outcome. Never emit a kill event for an undelivered signal.
+    /// A paused container is thawed after a signal that ends it, so the signal arrives
+    /// ([`Self::thaw_after_signal`]).
     async fn signal_task(&self, container: &Container, signal: i32) -> Result<(), RuntimeError> {
         if container.state.borrow().live_since.is_none() {
             return Ok(());
         }
+        let _freeze = container.freeze.lock().await;
         match self.runtime.kill(container.id(), signal).await {
             Ok(()) => {
+                let thawed = self.thaw_after_signal(container, signal).await;
                 self.emit_kill(&container.record, signal);
+                if thawed {
+                    self.resumed(container);
+                }
                 Ok(())
             }
             Err(_) if container.state.borrow().live_since.is_none() => Ok(()),
@@ -1561,16 +1608,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         }
         // As Moby: `SIGKILL` or the stop signal cancels restarts (any signal if the container has
         // no stop signal of its own); every kill counts as a manual stop for `unless-stopped`.
-        let stop_signal = container
-            .record
-            .config
-            .stop_signal
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|s| signal::parse(s).ok());
-        container.stopped_by_hand(
-            signal == signal::SIGKILL || stop_signal.is_none_or(|stop| stop == signal),
-        );
+        container.stopped_by_hand(container.record.exits_on(signal));
         self.persist(&container);
         if state.status == Status::Restarting {
             // No process to signal.
@@ -1632,6 +1670,13 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             return Err(Error::NoSuchContainer(reference.to_owned()));
         }
         if state.active() {
+            if !force && state.paused {
+                return Err(Error::Conflict(format!(
+                    "cannot remove container \"{}\": container is paused and must be unpaused \
+                     first",
+                    container.record.name.get()
+                )));
+            }
             if !force {
                 let what = if state.running() {
                     "running"
@@ -1953,6 +1998,11 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         stdin: bool,
     ) -> Result<Attachment, Error> {
         let container = self.get(reference)?;
+        if container.state.borrow().paused {
+            return Err(Error::Conflict(format!(
+                "container {reference} is paused, unpause the container before attach"
+            )));
+        }
         let config = &container.record.config;
         let replay = if logs {
             Self::read_log(&container)?
@@ -2039,6 +2089,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 "container {} is not running",
                 container.id()
             )));
+        }
+        if container.state.borrow().paused {
+            return Err(Error::Conflict(pause::exec_paused(reference)));
         }
         if config.cmd.as_ref().is_none_or(Vec::is_empty) {
             return Err(Error::InvalidParameter(
@@ -2129,6 +2182,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let container = self.get(&exec.container_id).map_err(|e| e.to_string())?;
         if !container.state().running() {
             return Err(format!("container {} is not running", container.id()));
+        }
+        if container.state.borrow().paused {
+            return Err(pause::exec_paused(container.id()));
         }
         let record = &container.record;
         let config = &exec.config;
@@ -2254,6 +2310,8 @@ fn familiar_reference(reference: &str) -> String {
 
 #[cfg(test)]
 mod health_tests;
+#[cfg(test)]
+mod pause_tests;
 #[cfg(test)]
 mod state_tests;
 #[cfg(test)]

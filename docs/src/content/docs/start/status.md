@@ -26,6 +26,7 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
   and `docker rmi`. The container commands work as well:
   `docker run` (also `-it` with a terminal and `-d`, and `--restart` with every restart policy),
   `docker start -a`, `docker stop`, `docker kill`, `docker restart`, `docker wait`,
+  `docker pause`, `docker unpause`,
   `docker inspect`, `docker ps`, `docker rm`, `docker rename`, `docker update --restart`,
   `docker logs` (with `-f`, `--since`, `--until`, `--tail` and `-t`), `docker exec` (also `-it`,
   `-u`, `-e`, `-w`) and `docker attach` with the detach keys (`ctrl-p ctrl-q`). Container logs

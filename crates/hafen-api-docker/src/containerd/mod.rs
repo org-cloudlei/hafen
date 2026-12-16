@@ -41,7 +41,8 @@ use hafen_containerd::services::snapshots::v1::{
 };
 use hafen_containerd::services::tasks::v1::{
     CloseIoRequest, CreateTaskRequest, DeleteProcessRequest, DeleteTaskRequest, ExecProcessRequest,
-    KillRequest, ListTasksRequest, MetricsRequest, ResizePtyRequest, StartRequest, WaitRequest,
+    KillRequest, ListTasksRequest, MetricsRequest, PauseTaskRequest, ResizePtyRequest,
+    ResumeTaskRequest, StartRequest, WaitRequest,
 };
 use hafen_containerd::types::Mount;
 use prost::Message as _;
@@ -815,6 +816,30 @@ impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
                 exec_id: exec_id.to_owned(),
                 signal,
                 all: false,
+            })
+            .await
+            .map(drop)
+            .map_err(|status| convert(&status))
+    }
+
+    async fn pause(&self, id: &str) -> Result<(), RuntimeError> {
+        // Not retried: a pause that reached the shim before the connection broke must not be
+        // mistaken for one that failed.
+        self.containerd
+            .tasks()
+            .pause(PauseTaskRequest {
+                container_id: id.to_owned(),
+            })
+            .await
+            .map(drop)
+            .map_err(|status| convert(&status))
+    }
+
+    async fn resume(&self, id: &str) -> Result<(), RuntimeError> {
+        self.containerd
+            .tasks()
+            .resume(ResumeTaskRequest {
+                container_id: id.to_owned(),
             })
             .await
             .map(drop)

@@ -210,7 +210,8 @@ impl<'a> Endpoint<'a> {
             [
                 "containers",
                 id,
-                action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update" | "rename"),
+                action @ ("start" | "stop" | "restart" | "kill" | "wait" | "update" | "rename"
+                | "pause" | "unpause"),
             ] if !id.is_empty() => Self::ContainerAction(id, action),
             [
                 "containers",
@@ -561,6 +562,23 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             "stop" => self.containers.stop(id, timeout()?, signal).await?,
             "restart" => self.containers.restart(id, timeout()?, signal).await?,
             "kill" => self.containers.kill(id, signal).await?,
+            action @ ("pause" | "unpause") => {
+                // Finish the freeze or thaw and record it even if the client disconnects.
+                let containers = Arc::clone(&self.containers);
+                let id = id.to_owned();
+                let pause = action == "pause";
+                tokio::spawn(async move {
+                    if pause {
+                        containers.pause(&id).await
+                    } else {
+                        containers.unpause(&id).await
+                    }
+                })
+                .await
+                .map_err(|error| {
+                    containers::Error::Internal(format!("{action} failed: {error}"))
+                })??;
+            }
             "rename" => {
                 // The old name stays reserved during the guest DNS update. Finish the
                 // rename or its rollback even if the HTTP client disconnects meanwhile.
@@ -684,7 +702,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             id: String::new(),
             containers: counts.total,
             containers_running: counts.running,
-            containers_paused: 0,
+            containers_paused: counts.paused,
             containers_stopped: counts.stopped,
             images: 0,
             driver: String::new(),

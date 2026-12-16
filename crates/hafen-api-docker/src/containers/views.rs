@@ -19,9 +19,13 @@ fn time_or_zero(time: Option<SystemTime>) -> String {
     time.map_or_else(|| GO_ZERO_TIME.to_owned(), rfc3339_nanos)
 }
 
-/// `State.Status`.
+/// `State.Status` (Moby's `StateString`): a paused container is `paused`, not `running`.
 fn status(state: &State) -> &'static str {
-    state.status.as_str()
+    if state.paused {
+        "paused"
+    } else {
+        state.status.as_str()
+    }
 }
 
 /// The `Status` text of `docker ps` (Moby's `State.String`).
@@ -33,6 +37,7 @@ pub(super) fn status_text(state: &State, now: SystemTime) -> String {
         )
     };
     match state.status {
+        Status::Running if state.paused => format!("Up {} (Paused)", since(state.started_at)),
         Status::Running => match &state.health {
             Some(health) => format!("Up {} ({})", since(state.started_at), health.display()),
             None => format!("Up {}", since(state.started_at)),
@@ -109,7 +114,7 @@ pub(super) fn inspect(
         "State": {
             "Status": status(state),
             "Running": state.active(),
-            "Paused": false,
+            "Paused": state.paused,
             "Restarting": state.status == Status::Restarting,
             "OOMKilled": state.oom_killed,
             "Dead": state.status == Status::Dead,
