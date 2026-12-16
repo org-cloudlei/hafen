@@ -29,6 +29,7 @@ pub mod health;
 pub mod logs;
 pub mod names;
 mod network;
+mod network_events;
 pub mod restart;
 pub mod runtime;
 pub mod seccomp;
@@ -541,7 +542,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         events: EventBus,
     ) -> Self {
         let runtime = Arc::new(runtime);
-        let volumes = Volumes::new(Arc::clone(&runtime));
+        let volumes = Volumes::new(Arc::clone(&runtime), events.clone());
         for container in index.by_id.values() {
             volumes.adopt(container.id(), &container.record.mounts);
         }
@@ -1239,6 +1240,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     }
                 });
                 tracing::info!(container = %container.id(), pid, "started");
+                self.volumes
+                    .mounted(container.id(), &container.record.mounts);
                 self.emit(&container.record, "start", &[]);
                 tokio::spawn(Arc::clone(self).monitor(Arc::clone(container), drained));
                 if let Some(check) = check {
@@ -1325,6 +1328,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             tracing::warn!(container = %id, %error, "could not delete the exited task");
         }
         self.teardown_network(&container).await;
+        self.volumes.unmounted(&id, &container.record.mounts);
         let mut pending = None;
         self.update_state(&container, |state| {
             state.pid = 0;
@@ -1959,6 +1963,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         } else {
             Vec::new()
         };
+        // Moby publishes it once the log is replayed, before streaming.
+        self.emit(&container.record, "attach", &[]);
         Ok(Attachment {
             tty: config.tty,
             replay,
@@ -2022,7 +2028,13 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         self.runtime
             .resize(container.id(), None, width, height)
             .await
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        self.emit(
+            &container.record,
+            "resize",
+            &[("height", height.to_string()), ("width", width.to_string())],
+        );
+        Ok(())
     }
 
     /// `POST /containers/{id}/exec`: returns the new exec instance's ID.
@@ -2252,6 +2264,8 @@ fn familiar_reference(reference: &str) -> String {
     }
 }
 
+#[cfg(test)]
+mod event_tests;
 #[cfg(test)]
 mod health_tests;
 #[cfg(test)]

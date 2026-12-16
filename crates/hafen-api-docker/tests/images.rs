@@ -23,7 +23,7 @@ use std::net::IpAddr;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hafen_api_docker::containerd::images::ContainerdImages;
 use hafen_api_docker::containerd::{ContainerdRuntime, Guest};
@@ -481,6 +481,11 @@ async fn save_platform(api: &TestApi) {
 
 /// `docker save` → `docker rmi` → `docker load` gives back the same image.
 async fn save_round_trip(api: &TestApi, id: &str) {
+    // To the nanosecond: the other save tests run just before.
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after the epoch");
+    let since = format!("{}.{:09}", since.as_secs(), since.subsec_nanos());
     let saved = Instant::now();
     let response = api
         .handle(ApiRequest::new(
@@ -529,6 +534,41 @@ async fn save_round_trip(api: &TestApi, id: &str) {
     let (status, inspect) = call(api, Method::GET, &format!("/images/{IMAGE}/json")).await;
     assert_eq!(status, StatusCode::OK, "{inspect}");
     assert_eq!(inspect["Id"], id, "the round trip keeps the image id");
+
+    // TestEventsImageLoad: `save` and `load` name the image by its ID, as Moby does.
+    let until = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs()
+        + 1;
+    // filters={"type":["image"],"event":["save","load"]}
+    let target = format!(
+        "/v1.51/events?since={since}&until={until}&filters=%7B%22type%22%3A%5B%22image%22%5D%2C\
+         %22event%22%3A%5B%22save%22%2C%22load%22%5D%7D"
+    );
+    let (status, events) = call_text(api, ApiRequest::new(Method::GET, &target)).await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    let events: Vec<(String, String, String)> = events
+        .lines()
+        .map(|line| {
+            let event: Value = serde_json::from_str(line).expect("JSON event");
+            (
+                event["Action"].as_str().expect("Action").to_owned(),
+                event["Actor"]["ID"].as_str().expect("ID").to_owned(),
+                event["Actor"]["Attributes"]["name"]
+                    .as_str()
+                    .expect("name")
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("save".to_owned(), id.to_owned(), id.to_owned()),
+            ("load".to_owned(), id.to_owned(), id.to_owned()),
+        ]
+    );
 }
 
 /// `docker login` to Docker Hub with wrong credentials is refused with Docker's message.

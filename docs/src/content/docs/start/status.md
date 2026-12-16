@@ -34,7 +34,7 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
   work too: `-v`, `--mount`, `--tmpfs`, `--volumes-from` and `docker volume create`, `ls`,
   `inspect`, `rm` and `prune`. Trusted containers can also mount
   [Hafen's Docker socket](../../reference/file-sharing/#docker-socket) at `/var/run/docker.sock`.
-  `docker events` streams what happens to containers and images.
+  `docker events` streams what happens to containers, images, volumes and networks.
 - Health checks: `HEALTHCHECK` from the image, `--health-*` and `--no-healthcheck` on
   `docker run`, the `healthy`/`unhealthy` status in `docker ps` and `docker inspect`, the
   `health` filter and `health_status` events. This is the status Compose's `depends_on` with
