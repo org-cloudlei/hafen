@@ -1,0 +1,43 @@
+[package]
+name = "hafen-buildkit"
+description = "Client, gRPC proxy and session tunnel for BuildKit in the guest (generated from BuildKit's protos)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# HTTP/2 on both sides of the `/grpc` proxy (`proxy`) and the session server (`session`);
+# already in the graph through tonic, these only enable features.
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http2", "server"] }
+hyper-util.workspace = true
+prost.workspace = true
+# google.protobuf.{Any,Timestamp} in BuildKit's messages; already in the graph through protox.
+prost-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-stream.workspace = true
+# `router`: the session's own services (upload, health) are served over the tunnel.
+tonic = { workspace = true, features = ["channel", "codegen", "router", "server"] }
+tonic-prost.workspace = true
+tower = { workspace = true, features = ["util"] }
+tracing.workspace = true
+
+[features]
+# A fake `buildkitd` for tests of this crate and of the Docker API (`fake`).
+fake = []
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-stream = { workspace = true, features = ["net"] }
+
+[lints]
+workspace = true

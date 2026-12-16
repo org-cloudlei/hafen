@@ -665,7 +665,8 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
                     .with_registry(guest_link.clone()),
                 network::GuestNetwork::new(guest_link.clone()),
             ))
-            .with_shares(shared_dirs(vm_files.as_ref())),
+            .with_shares(shared_dirs(vm_files.as_ref()))
+            .with_builder(containerd::buildkit(guest_link.clone())),
     );
     let info_link = guest_link.clone();
     let (listener, _grpc_path) = socket::bind(&socket).await?;

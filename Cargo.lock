@@ -2329,6 +2329,7 @@ dependencies = [
  "base64 0.22.1",
  "bzip2-rs",
  "flate2",
+ "hafen-buildkit",
  "hafen-containerd",
  "hafen-core",
  "hafen-guest-api",
@@ -2346,6 +2347,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "tower",
  "tracing",
 ]
 
@@ -2361,6 +2363,26 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "hafen-buildkit"
+version = "0.0.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "prost-types",
+ "protox",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -2544,6 +2566,7 @@ dependencies = [
  "clap",
  "hafen-api",
  "hafen-api-docker",
+ "hafen-buildkit",
  "hafen-client",
  "hafen-containerd",
  "hafen-core",

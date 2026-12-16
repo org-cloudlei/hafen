@@ -46,8 +46,9 @@ The Docker CLI scenario needs `docker`; it is looked up on `$PATH`, then in
 ## Engines
 
 Every engine is measured through its Docker Engine API endpoint (a Unix socket), so the same
-suite runs unchanged against Docker Desktop, OrbStack, Kiri, Colima, Podman and, once its
-Docker API exists (#37), Hafen. Discovery, in this order per engine:
+suite can address Docker Desktop, OrbStack, Kiri, Colima, Podman and Hafen. To select a
+running Hafen daemon, pass `--engine "hafen=unix://$HOME/.hafen/run/docker.sock"`.
+Automatic discovery checks the engines below in this order per engine:
 
 1. a Docker CLI context with the engine's name (`~/.docker/contexts`, or `$DOCKER_CONFIG`),
 2. the engine's well-known socket path.

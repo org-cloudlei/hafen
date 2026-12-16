@@ -707,7 +707,7 @@ fn interval(name: &str, value: &str) -> Result<i64, String> {
 }
 
 /// A Go duration (`1m30s`, `1.5h`, `250ms`) in nanoseconds, as `time.ParseDuration` reads it.
-fn go_duration(text: &str) -> Result<i64, String> {
+pub(crate) fn go_duration(text: &str) -> Result<i64, String> {
     let invalid = || format!("time: invalid duration {text:?}");
     let (negative, mut rest) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),

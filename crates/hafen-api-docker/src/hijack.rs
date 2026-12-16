@@ -52,7 +52,7 @@ impl Upgrade {
         Self(Arc::new(Mutex::new(Some(on_upgrade))))
     }
 
-    fn take(&self) -> Option<OnUpgrade> {
+    pub(crate) fn take(&self) -> Option<OnUpgrade> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }

@@ -1,0 +1,46 @@
+# buildkitd configuration of the Hafen guest (#52). Part of the read-only rootfs; hafen-init
+# starts `buildkitd --config /etc/buildkit/buildkitd.toml` on the host's first connection to its
+# vsock port (BUILDKIT_PORT) and relays that port to the socket below.
+#
+# Builds run on the containerd worker in containerd's `moby` namespace, so what they build lands
+# in the image store the Docker API serves, and their containers run on the same runtime path
+# as every other container: containerd, the runc v2 shim and youki (ADR-005, ADR-006). Build
+# cache and build history live in `root` on the data disk, so they survive VM restarts.
+
+root = "/var/lib/buildkit"
+
+# `RUN --network=host` and `docker build --network host`, which Moby's embedded BuildKit allows
+# too. Build containers use the guest's network either way (see networkMode below).
+insecure-entitlements = ["network.host"]
+
+[log]
+  # buildkitd logs to its stderr, which hafen-init leaves on the console.
+  level = "warn"
+
+[grpc]
+  address = ["unix:///run/buildkit/buildkitd.sock"]
+
+# No CDI devices in the guest (GPUs and the like): nothing to scan for.
+[cdi]
+  disabled = true
+
+# The OCI worker would run builds with its own runc next to containerd: off.
+[worker.oci]
+  enabled = false
+
+[worker.containerd]
+  enabled = true
+  address = "/run/containerd/containerd.sock"
+  namespace = "moby"
+  snapshotter = "overlayfs"
+  gc = true
+  # Build steps share the guest's network namespace: the guest has no CNI plugins or iptables
+  # for an isolated build network. They reach the internet through the guest's uplink, like
+  # pulls. Platforms are left to buildkitd's detection: the native one (linux/arm64) plus every
+  # emulator registered with binfmt_misc before buildkitd starts.
+  networkMode = "host"
+
+  # buildx's `docker` driver enables multi-platform builds, the OCI and Docker exporters and
+  # cache export only on Moby's containerd image store, which it recognizes by this label.
+  [worker.containerd.labels]
+    "org.mobyproject.buildkit.worker.snapshotter" = "overlayfs"

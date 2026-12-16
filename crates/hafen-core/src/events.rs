@@ -33,6 +33,8 @@ pub enum EventType {
     Network,
     Volume,
     Daemon,
+    /// The build cache (`prune`).
+    Builder,
 }
 
 impl EventType {
@@ -45,6 +47,7 @@ impl EventType {
             Self::Network => "network",
             Self::Volume => "volume",
             Self::Daemon => "daemon",
+            Self::Builder => "builder",
         }
     }
 }

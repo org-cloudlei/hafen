@@ -18,6 +18,8 @@
 //!
 //! Boot: kernel file systems, the data file system on `/var/lib` (`hafen.data=` disk or tmpfs),
 //! the control channel, then containerd (`supervisor`), which is restarted whenever it ends.
+//! `buildkitd` starts with the host's first connection to `BUILDKIT_PORT` and is supervised the
+//! same way from then on.
 //! With `hafen.selftest=<disk>` the self-test on that disk runs next, and its end powers the VM
 //! off.
 //!
@@ -46,8 +48,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use hafen_guest_api::v1::{GuestMessage, HostMessage, Request, host_message, request};
 use hafen_guest_api::{
-    ARCHIVE_PORT, CONTAINERD_PORT, CONTROL_PORT, EXPORT_PORT, FrameDecoder, REGISTRY_PORT,
-    STDIO_PORT, encode_frame,
+    ARCHIVE_PORT, BUILDKIT_PORT, CONTAINERD_PORT, CONTROL_PORT, EXPORT_PORT, FrameDecoder,
+    REGISTRY_PORT, STDIO_PORT, encode_frame,
 };
 use nix::errno::Errno;
 use nix::libc::{VMADDR_CID_ANY, VMADDR_CID_HOST};
@@ -111,6 +113,16 @@ const MAX_EXPORT_SESSIONS: usize = 8;
 /// Most `docker cp` operations (`ARCHIVE_PORT`) at a time; each holds a thread and a mount
 /// namespace while it streams.
 const MAX_ARCHIVE_SESSIONS: usize = 16;
+
+/// Most connections to `buildkitd` at a time: `hafend` keeps one, and every `docker buildx`
+/// client (`/grpc`) and session (`/session`, a build's own) adds one while it runs.
+const MAX_BUILDKIT_RELAYS: usize = 64;
+
+/// How long a connection to `buildkitd` waits for its socket while `buildkitd` starts.
+const BUILDKIT_START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often a waiting connection tries `buildkitd`'s socket again while it starts.
+const BUILDKIT_START_INTERVAL: Duration = Duration::from_millis(20);
 
 /// How long to wait for processes to die after SIGKILL before powering off anyway (processes
 /// stuck in uninterruptible sleep never die).
@@ -188,6 +200,12 @@ fn run() -> Result<PowerAction> {
         .inspect_err(|error| error!(%error, port = EXPORT_PORT, "cannot listen on vsock"))
         .ok();
 
+    // Without it, everything but builds works.
+    let buildkit_listener = listen_vsock(BUILDKIT_PORT)
+        .inspect(|_| info!(port = BUILDKIT_PORT, "forwarding to buildkitd's socket"))
+        .inspect_err(|error| error!(%error, port = BUILDKIT_PORT, "cannot listen on vsock"))
+        .ok();
+
     let docker = docker::DockerSocket::bind()
         .inspect_err(|error| error!(%error, "cannot listen for Docker API clients"))
         .ok();
@@ -205,6 +223,7 @@ fn run() -> Result<PowerAction> {
         .inspect(|_| info!(port = ARCHIVE_PORT, "serving container archives"))
         .inspect_err(|error| error!(%error, port = ARCHIVE_PORT, "cannot listen on vsock"))
         .ok();
+    init.buildkit_listener = buildkit_listener;
     init.containerd.start();
     let plan = match boot
         .selftest_disk
@@ -321,6 +340,13 @@ struct Init {
     /// not be created or a shutdown has started.
     archive_listener: Option<OwnedFd>,
     archive: archive::Sessions,
+    /// vsock listener forwarded to `buildkitd`'s socket; `None` if it could not be created or a
+    /// shutdown has started.
+    buildkit_listener: Option<OwnedFd>,
+    /// The running forwards to `buildkitd`.
+    buildkit_relays: Relays,
+    /// `buildkitd`, started on demand and restarted whenever it ends.
+    buildkitd: Supervised,
     docker: Option<docker::DockerSocket>,
     connections: Vec<Connection>,
     /// Published ports; applied to `nf_tables` on every change.
@@ -358,6 +384,9 @@ impl Init {
             export: export::Sessions::new(MAX_EXPORT_SESSIONS),
             archive_listener: None,
             archive: archive::Sessions::new(MAX_ARCHIVE_SESSIONS),
+            buildkit_listener: None,
+            buildkit_relays: Relays::new("buildkit", MAX_BUILDKIT_RELAYS),
+            buildkitd: Supervised::buildkitd().context("cannot create the restart timer")?,
             connections: Vec::new(),
             ports: PortForwarding::new(NftFirewall::new()),
             shares: Shares::new(Virtiofs),
@@ -408,6 +437,12 @@ impl Init {
                 fds.push(PollFd::new(socket.listener(), PollFlags::POLLIN));
                 fds.len() - 1
             });
+            fds.push(PollFd::new(self.buildkitd.timer(), PollFlags::POLLIN));
+            let buildkitd_timer = fds.len() - 1;
+            let buildkit = self.buildkit_listener.as_ref().map(|listener| {
+                fds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
+                fds.len() - 1
+            });
             match poll(&mut fds, PollTimeout::NONE) {
                 Ok(_) | Err(Errno::EINTR) => {}
                 Err(error) => return Err(error).context("poll failed"),
@@ -425,6 +460,9 @@ impl Init {
             }
             if ready[2] {
                 self.containerd.on_timer();
+            }
+            if ready[buildkitd_timer] {
+                self.buildkitd.on_timer();
             }
             if let Some(plan) = self.handle_connections(&ready[3..3 + connections]) {
                 return Ok(plan);
@@ -446,6 +484,9 @@ impl Init {
             }
             if archive.is_some_and(|index| ready[index]) {
                 self.accept_archive_connections();
+            }
+            if buildkit.is_some_and(|index| ready[index]) {
+                self.accept_buildkit_connections();
             }
             if docker.is_some_and(|index| ready[index])
                 && let Some(socket) = &mut self.docker
@@ -477,7 +518,7 @@ impl Init {
             }
         }
         reap_children(|status| {
-            if self.containerd.on_exit(status) {
+            if self.containerd.on_exit(status) || self.buildkitd.on_exit(status) {
                 return;
             }
             if status.pid().is_some() && status.pid() == self.selftest {
@@ -705,6 +746,50 @@ impl Init {
         }
     }
 
+    /// Accepts connections to `buildkitd` (from the host only, like registry connections),
+    /// starts it on the first one and relays each to its socket; a relay waits, bounded, while
+    /// `buildkitd` starts. Without `buildkitd` in the guest the connection is closed.
+    fn accept_buildkit_connections(&mut self) {
+        let Some(listener) = &self.buildkit_listener else {
+            return;
+        };
+        loop {
+            match accept4(listener.as_fd(), SockFlag::SOCK_CLOEXEC) {
+                Ok(fd) => {
+                    let peer = getpeername::<VsockAddr>(fd.as_raw_fd()).map(|addr| addr.cid());
+                    if peer != Ok(VMADDR_CID_HOST) {
+                        warn!(
+                            ?peer,
+                            "refusing a BuildKit connection that is not from the host"
+                        );
+                        continue;
+                    }
+                    if !self.buildkitd.start_on_demand() {
+                        debug!("buildkitd is not available; closing the connection");
+                        continue;
+                    }
+                    let client = UnixStream::from(fd);
+                    let connect = || {
+                        crate::relay::connect_when_ready(
+                            std::path::Path::new(service::buildkitd::SOCKET),
+                            BUILDKIT_START_TIMEOUT,
+                            BUILDKIT_START_INTERVAL,
+                        )
+                    };
+                    if let Err(error) = self.buildkit_relays.spawn(client, connect) {
+                        warn!(%error, "dropping a connection to buildkitd");
+                    }
+                }
+                Err(Errno::EAGAIN) => return,
+                Err(Errno::EINTR | Errno::ECONNABORTED) => {}
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    return;
+                }
+            }
+        }
+    }
+
     fn stop_processes(mut self, plan: ShutdownPlan) -> Result<()> {
         let start = Instant::now();
         self.listener = None;
@@ -713,6 +798,7 @@ impl Init {
         self.registry_listener = None;
         self.export_listener = None;
         self.archive_listener = None;
+        self.buildkit_listener = None;
         self.docker = None;
         // Finish writes before stopping containerd and unmounting the data disk.
         for connection in self.connections.drain(..) {
@@ -721,6 +807,7 @@ impl Init {
             }
         }
         self.containerd.stop();
+        self.buildkitd.stop();
         info!(?plan, "stopping all processes");
         supervisor::stop_containers(&self.signals, start + plan.container_grace_period(), || {
             reap_children(|_| {});
@@ -740,7 +827,7 @@ impl Init {
     fn wait_for_children(&mut self, deadline: Instant) -> Result<bool> {
         loop {
             if reap_children(|status| {
-                self.containerd.on_exit(status);
+                let _ = self.containerd.on_exit(status) || self.buildkitd.on_exit(status);
             }) {
                 return Ok(true);
             }

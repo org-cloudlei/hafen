@@ -12,6 +12,7 @@
 //! content into new volumes and reading container processes for `docker top` (one control
 //! connection per request), and connecting containers'
 //! standard streams ([`STDIO_PORT`]), exports ([`EXPORT_PORT`]) and file copies ([`ARCHIVE_PORT`]).
+//! [`buildkit`] dials `buildkitd` over [`BUILDKIT_PORT`]. The first connection starts it.
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 use hafen_api::v1::{GuestService, GuestServiceState};
 use hafen_api_docker::containerd::{Guest, Workdir};
+use hafen_buildkit::Buildkit;
 use hafen_containerd::Containerd;
 use hafen_containerd::types::Mount;
 use hafen_guest_api::client::{ClientError, ControlClient, GuestErrorCode};
@@ -28,8 +30,8 @@ use hafen_guest_api::v1::{
     ServiceStatus, StatsTarget, WorkdirState,
 };
 use hafen_guest_api::{
-    ARCHIVE_PORT, CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, EXPORT_PORT,
-    REGISTRY_PORT, STDIO_PORT,
+    ARCHIVE_PORT, BUILDKIT_PORT, CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT,
+    EXPORT_PORT, REGISTRY_PORT, STDIO_PORT,
 };
 use hafen_vmm::{VmmError, VsockStream};
 use tokio::net::UnixStream;
@@ -342,6 +344,14 @@ pub(crate) fn connect(link: GuestLink) -> Containerd {
     })
 }
 
+/// The daemon's `buildkitd` handle, dialing through `link`. Must be called inside the runtime.
+pub(crate) fn buildkit(link: GuestLink) -> Buildkit {
+    Buildkit::lazy(move || {
+        let link = link.clone();
+        async move { link.dial(BUILDKIT_PORT, "buildkitd").await }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};
@@ -452,6 +462,18 @@ mod tests {
             .await
             .expect_err("no VM");
         assert!(error.contains("not running"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn buildkit_dials_its_port_through_the_attached_vm() {
+        let link = GuestLink::default();
+        let buildkit = buildkit(link.clone());
+        let error = buildkit.connect().await.expect_err("no VM yet");
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        let vm = Arc::new(Pairs::default());
+        link.attach(Arc::clone(&vm) as Arc<dyn VsockConnect>);
+        let _stream = buildkit.connect().await.expect("dial");
+        assert_eq!(vm.port.load(Ordering::SeqCst), BUILDKIT_PORT);
     }
 
     #[tokio::test]

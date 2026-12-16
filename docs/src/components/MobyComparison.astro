@@ -1,0 +1,77 @@
+---
+import { AREAS, applicable, compareTests, formatRate, parseResults, passRate } from '../lib/moby';
+import baseline from '../data/engine-2026-12-16/baseline.json';
+import integration from '../data/engine-2026-12-16/integration.json';
+
+const before = parseResults(baseline, 'baseline.json');
+const after = parseResults(integration, 'integration.json');
+const { gained, lost } = compareTests(before, after);
+const rows = [...AREAS, 'overall'].map(area => {
+  const a = area === 'overall' ? before.totals : before.areas.find(row => row.area === area)!;
+  const b = area === 'overall' ? after.totals : after.areas.find(row => row.area === area)!;
+  return { area, a, b, delta: b.pass - a.pass };
+});
+---
+<div class="comparison not-content">
+  <div class="key">
+    <span>Baseline</span>
+    <span>Integration</span>
+    <span>Tests passed / applicable</span>
+  </div>
+  {rows.map(({ area, a, b, delta }) => (
+    <div class="row">
+      <div class="label">{area}</div>
+      <div class="bars">
+        {[a, b].map((counts, i) => (
+          <div class="series">
+            <span class="sr-only">{i === 0 ? 'Baseline' : 'Integration'}</span>
+            <span class="track" aria-hidden="true">
+              <span style={`width:${passRate(counts) ?? 0}%`}></span>
+            </span>
+            <span>{counts.pass} / {applicable(counts)}</span>
+            <span>{formatRate(passRate(counts))}</span>
+          </div>
+        ))}
+      </div>
+      <span class:list={['delta', { loss: delta < 0 }]}>
+        {delta > 0 ? '+' : ''}{delta}<span class="sr-only"> passed tests</span>
+      </span>
+    </div>
+  ))}
+</div>
+{[{ tests: lost, label: 'New failures' }, { tests: gained, label: 'New passes' }].map(({ tests, label }) => (
+  <details>
+    <summary>{label} ({tests.length})</summary>
+    <ul class="cases">
+      {tests.map(t => <li><code>{t.package} · {t.name}</code></li>)}
+    </ul>
+  </details>
+))}
+<style>
+  .comparison { font-size: .9rem; font-variant-numeric: tabular-nums; }
+  .key { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem 1rem; }
+  .key span:nth-child(-n+2)::before {
+    content: ''; display: inline-block; width: .9rem; height: .45rem;
+    margin-right: .4rem; border-radius: .2rem; background: var(--sl-color-gray-3);
+  }
+  .row, .series { display: grid; align-items: center; gap: .5rem; }
+  .row {
+    grid-template-columns: 6rem 1fr 3rem;
+    padding-block: .6rem; border-bottom: 1px solid var(--sl-color-gray-5);
+  }
+  .row:last-child { font-weight: 600; }
+  .label { text-transform: capitalize; }
+  .series { grid-template-columns: 1fr 5.2rem 4rem; text-align: end; }
+  .track { height: .5rem; border-radius: .25rem; background: var(--sl-color-gray-6); }
+  .track span { display: block; height: 100%; background: var(--sl-color-gray-3); border-radius: inherit; }
+  .series:last-child .track span, .key span:nth-child(2)::before { background: var(--sl-color-text-accent); }
+  .delta { text-align: end; font-weight: 600; }
+  .loss { color: var(--sl-color-orange-high); }
+  .cases code { overflow-wrap: anywhere; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  @media (max-width: 34rem) {
+    .row { grid-template-columns: 1fr auto; gap: .25rem; }
+    .bars { grid-column: 1 / -1; grid-row: 2; }
+    .delta { grid-column: 2; grid-row: 1; }
+  }
+</style>

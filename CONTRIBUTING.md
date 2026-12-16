@@ -28,7 +28,7 @@ cargo xtask ci       # check everything CI checks
 | `cargo run -p hafen-cli -- bench compare --base <FILE>… --head <FILE>…` | Compare two runs with the statistical regression gate (ADR-010, [bench/methodology.md](./bench/methodology.md#regression-gate)) |
 | `cargo xtask guest` | Build `hafen-init` as a static Linux binary for the guest VM |
 | `cargo xtask kernel [--verify]` | Build the guest kernel in Docker (OrbStack or Docker Desktop) → `target/kernel/Image`; `--verify` builds twice and compares |
-| `cargo xtask rootfs [--verify]` | Build the guest root file system in Docker → `target/rootfs/rootfs.erofs` (read-only erofs image with `hafen-init`, containerd and youki) plus the container self-test images; `--verify` builds twice and compares |
+| `cargo xtask rootfs [--verify]` | Build the guest root file system in Docker → `target/rootfs/rootfs.erofs` (read-only erofs image with `hafen-init`, containerd, youki and BuildKit) plus the container self-test images; `--verify` builds twice and compares |
 | `cargo xtask qemu-test [--kernel <Image>]` | Boot the guest under QEMU and run the container self-test (containerd + youki, no network) without and with a data disk; see [guest/rootfs/README.md](./guest/rootfs/README.md) |
 | `cargo xtask install-vm [--no-build]` | Build kernel and rootfs (as above) and install them and the data disk template `data.ext4` atomically into `~/.hafen/vm`, where `hafend` boots them from (`data.img`, the user's data, is never touched); `--no-build` installs the existing `target/` files, `--kernel`/`--rootfs`/`--data <path>` install given files, `--dir <path>` another directory. Restart a running `hafend` afterwards |
 | `bench/idle-memory.sh [--no-vm] [<hafend>]` | Idle memory (`phys_footprint`, RSS) and CPU of a signed `hafend` with a running VM after 60 s (`cargo xtask sign --release` first); results in `bench/memory.md` |
@@ -41,6 +41,7 @@ cargo xtask ci       # check everything CI checks
 | `cargo xtask moby run` | Run the curated Moby integration tests against a running `hafend` (or `--docker-host`); see [tests/moby/README.md](./tests/moby/README.md) |
 | `tests/images/cli.sh --docker-host unix:///path/to/docker.sock` | Check image selection, save/load, removal and Docker Hub login through the real CLI against a disposable Hafen daemon. Successful login needs a test account |
 | `tests/compose/e2e.sh [--no-suite] [--load ARCHIVE]` | Run health checks and the Compose lifecycle on a private daemon. The full run includes the [upstream Compose suite](./tests/compose/README.md). Use a BusyBox 1.37.0 archive to run the exercises offline |
+| `tests/build/buildx.sh --docker-host unix:///path/to/docker.sock` | Check BuildKit, multi-platform images, cache reuse, cancellation and pruning. Use a disposable Hafen daemon because pruning removes build cache |
 | `cargo xtask ci` | fmt, clippy (host and guest), tests, cargo-deny (not the VM boot test) |
 | `cargo xtask fuzz [--time <s>] [<target>…]` | Run the cargo-fuzz targets in `fuzz/` (every parser of untrusted input; default all, 60 s each); needs `rustup toolchain install nightly` and `cargo install cargo-fuzz`, see [fuzz/README.md](./fuzz/README.md) |
 | `cargo xtask fmt` | Format |

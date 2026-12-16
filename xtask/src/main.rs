@@ -38,7 +38,7 @@ Commands:
                 --verify builds it twice from scratch and fails unless both are identical
   rootfs [--verify] [--jobs N]
                 Build the guest root file system in Docker → target/rootfs/rootfs.erofs
-                (hafen-init, containerd, youki on a read-only erofs image), plus the container
+                (hafen-init, containerd, youki, buildkitd on a read-only erofs image), plus the
                 empty data disk template data.ext4 and the container self-test disk
                 selftest.erofs; --verify as for kernel
   install-vm [--no-build] [--kernel <path>] [--rootfs <path>] [--data <path>] [--dir <path>]

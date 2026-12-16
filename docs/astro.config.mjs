@@ -50,11 +50,17 @@ export default defineConfig({
         },
         {
           label: 'Compatibility',
-          items: [{ label: 'Moby test suite', slug: 'compatibility/moby' }],
+          items: [
+            { label: 'Moby test suite', slug: 'compatibility/moby' },
+            { label: 'Engine comparison', slug: 'compatibility/mac-results' },
+          ],
         },
         {
           label: 'Benchmarks',
-          items: [{ label: 'Methodology', slug: 'benchmarks/methodology' }],
+          items: [
+            { label: 'Mac measurements', slug: 'benchmarks/mac-results' },
+            { label: 'Methodology', slug: 'benchmarks/methodology' },
+          ],
         },
         {
           label: 'Security',

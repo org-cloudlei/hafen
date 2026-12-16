@@ -140,7 +140,11 @@ scope). Tests of the plugin area still talk to Hafen and fail where an endpoint 
 The frozen images (`busybox:latest`, `busybox:glibc`, `debian:bookworm-slim`,
 `hello-world:frozen`, `hello-world:amd64`, `hello-world:arm64`) are downloaded with Moby's own
 `contrib/download-frozen-image-v2.sh` for the engine's architecture and loaded with
-`POST /images/load` when the engine lacks them, so the suite never pulls them itself.
+`POST /images/load` when the engine lacks them at the start. If an image disappears
+during a run, a later CLI command may try pulling it again. Capture the first missing
+reference and the command output before attributing downstream failures to the CLI.
+The [Mac comparison](../../docs/src/content/docs/compatibility/mac-results.mdx) records
+an example involving `busybox:latest`.
 
 ## Container lifecycle tests that still fail by design
 
@@ -152,7 +156,7 @@ These tests of the container area stay in the suite and are expected to fail for
   (1.39) and the API 1.43 case of `TestCreateWithMultipleEndpointSettings`. The engine refuses
   these versions as it should.
 - `TestCreatePlatformSpecificImageNoPlatform` needs `arm32v7/hello-world`, which Moby's own CI
-  preloads but the harness's frozen images do not include; Hafen pulls nothing during a run.
+  preloads but the harness's frozen images do not include.
 - `TestPsShowMounts` bind-mounts a path below `/tmp`, which lies outside the default `/Users`
   share on the Mac and fails with `Mounts denied`.
 - Legacy links beyond create-time checks (`TestLinksContainerNames`, `TestRenameLinkedContainer`),
@@ -167,10 +171,10 @@ These tests of the container area stay in the suite and are expected to fail for
   in any remote-engine setup (tests that start their own `dockerd` without skipping for remote
   engines; the reference run on Docker shows them). Every `skip` needs a reason; the dashboard
   lists them.
-- Tests of image builds themselves (the Build suite, `TestBuildAPI*`) are excluded until BuildKit
-  integration starts; they will get their own area. About 55 other tests build an image as a
-  fixture (`buildImage`, `build.Do`); they stay in and fail until Hafen can build, because
-  builds are v1.0 scope (PLAN.md 5.1) and leaving them out would inflate the pass rate.
+- The pinned 978-case selection excludes the dedicated Build suite and `TestBuildAPI*`.
+  About 55 tests that build an image as a fixture (`buildImage`, `build.Do`) remain in scope.
+  Exercise BuildKit directly with [buildx.sh](../build/buildx.sh) on a disposable engine.
+  Track a larger selection as a new series so that the denominators stay comparable.
 - Moby's CI runs integration-cli with docker CLI 18.06.3-ce (`DOCKERCLI_INTEGRATION_VERSION`),
   which speaks API 1.38, below Hafen's minimum (1.44). The harness uses CLI 28.5.2 instead;
   tests that assert the old CLI's messages are excluded with that reason.

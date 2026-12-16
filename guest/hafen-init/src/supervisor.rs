@@ -119,6 +119,29 @@ impl Supervised {
         })
     }
 
+    /// `buildkitd` with the default restart policy, started on demand
+    /// ([`Supervised::start_on_demand`]).
+    pub fn buildkitd() -> nix::Result<Self> {
+        Ok(Self {
+            service: Service::new("buildkitd", RestartPolicy::DEFAULT),
+            program: service::buildkitd::PROGRAM,
+            args: service::buildkitd::ARGS,
+            timer: TimerFd::new(
+                ClockId::CLOCK_MONOTONIC,
+                TimerFlags::TFD_NONBLOCK | TimerFlags::TFD_CLOEXEC,
+            )?,
+        })
+    }
+
+    /// Starts the service if it was never started; from then on it is supervised like any
+    /// other. Returns `false` if it is not installed or no longer supervised (shutdown).
+    pub fn start_on_demand(&mut self) -> bool {
+        if self.service.never_started() {
+            self.start();
+        }
+        !self.service.is_settled()
+    }
+
     /// Starts the process. A missing binary marks the service unavailable for good (the test
     /// initramfs has none); other failures are retried after the back-off.
     pub fn start(&mut self) {

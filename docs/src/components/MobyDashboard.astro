@@ -163,7 +163,8 @@ const problemsByArea = (r: Results) =>
       reference && (
         <>
           The reference column is {engineLabel(reference.engine)} ({reference.engine.os}/{reference.engine.arch}) run
-          through the same harness on {day(reference.date)}; it shows what is reachable at all in this setup.
+          through the same harness on {day(reference.date)}. Its platform and skipped tests differ from Hafen’s.
+          The reference measures API compatibility only.
         </>
       )
     }

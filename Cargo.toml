@@ -18,6 +18,7 @@ publish = false
 # Internal crates: add them only once another crate uses them (Cargo warns otherwise).
 hafen-api = { path = "crates/hafen-api" }
 hafen-api-docker = { path = "crates/hafen-api-docker" }
+hafen-buildkit = { path = "crates/hafen-buildkit" }
 hafen-client = { path = "crates/hafen-client" }
 hafen-containerd = { path = "crates/hafen-containerd" }
 hafen-core = { path = "crates/hafen-core" }

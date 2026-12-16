@@ -18,6 +18,18 @@ pub mod containerd {
     pub const SOCKET: &str = "/run/containerd/containerd.sock";
 }
 
+/// buildkitd: `BuildKit`'s daemon with its containerd worker (guest/rootfs). Started on the
+/// first connection to `BUILDKIT_PORT`, not at boot: a guest that never builds does not pay
+/// for it.
+pub mod buildkitd {
+    /// The daemon (static, from the official release).
+    pub const PROGRAM: &str = "/usr/bin/buildkitd";
+    /// Its arguments. The configuration lives in the read-only rootfs.
+    pub const ARGS: &[&str] = &["--config", "/etc/buildkit/buildkitd.toml"];
+    /// The gRPC socket clients use (`grpc.address` in the configuration).
+    pub const SOCKET: &str = "/run/buildkit/buildkitd.sock";
+}
+
 /// The `PATH` of every process `hafen-init` starts. containerd finds the shim and the shim
 /// finds the OCI runtime (`runc`, a link to youki) through it.
 pub const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -92,6 +104,12 @@ impl Service {
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    /// `true` until the service is started the first time.
+    #[must_use]
+    pub fn never_started(&self) -> bool {
+        self.state == ServiceState::Unspecified
     }
 
     /// `true` once `hafen-init` has stopped supervising it (shutdown) or it is not installed.
@@ -275,6 +293,17 @@ mod tests {
         s.stop();
         assert_eq!(s.status().state(), ServiceState::Unavailable);
         assert!(s.is_settled());
+    }
+
+    #[test]
+    fn knows_whether_it_was_ever_started() {
+        let mut s = Service::new("buildkitd", RestartPolicy::DEFAULT);
+        assert!(s.never_started());
+        s.started(9, Instant::now());
+        assert!(!s.never_started());
+        let mut missing = Service::new("buildkitd", RestartPolicy::DEFAULT);
+        missing.unavailable("not installed".into());
+        assert!(!missing.never_started());
     }
 
     #[test]

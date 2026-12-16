@@ -8,6 +8,11 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
 [Getting started](../getting-started/) to run a development build. The roadmap is in
 [PLAN.md](https://github.com/org-cloudlei/hafen/blob/main/PLAN.md).
 
+See the [engine comparison](../../compatibility/mac-results/) for Docker test outcomes
+and [Mac measurements](../../benchmarks/mac-results/) for startup, memory, networking
+and file sharing. Multi-platform builds and local Compose exercises are available while
+Phase 2 compatibility work continues.
+
 ## Works today
 
 - `cargo xtask dev` builds Hafen from source, starts a local engine if needed and opens the
@@ -18,7 +23,8 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
 - `hafen status`: queries the `hafend` daemon over its gRPC API.
 - `hafen bench`: benchmarks installed container engines through their Docker API.
 - The Docker Engine API on `~/.hafen/run/docker.sock`: `docker version` and `docker info` work
-  against `hafend`, and so do the image commands: `docker login`, `docker pull` (Docker Hub and
+  against `hafend`, and so do the image commands: `docker login` (private registry tested, successful Docker Hub sign-in pending),
+  `docker pull` (Docker Hub and
   private registries, including `docker pull --all-tags`), `docker save`, `docker load`,
   `docker import` (a root file system tarball from a file, stdin or a URL in plain, gzip, zstd,
   xz or bzip2 format, with `--change` and `--message`), `docker commit` (also of a running
@@ -48,8 +54,16 @@ Hafen has a working local engine, CLI and desktop prototype on Apple Silicon. Wo
   `health` filter and `health_status` events. Compose waits for this status with
   `depends_on` and `condition: service_healthy`.
 - Docker Compose has partial support. Local exercises cover startup order, profiles,
-  service discovery, scaling and `watch` with the restart action. Full compatibility
+  service discovery, scaling and the `watch` restart and sync actions. Full compatibility
   still requires a passing upstream Compose suite.
+- Image builds: `docker build` and `docker buildx build` with
+  buildx's `default` builder run on BuildKit inside the VM, and built images land in the same
+  image store as pulled ones. This covers the build cache, which survives restarts on the data
+  disk, `docker builder prune`, `docker buildx prune`, cancelling with Ctrl-C and the legacy
+  `DOCKER_BUILDKIT=0` output. Multi-platform builds (`--platform linux/arm64,linux/amd64`) work
+  when the other platforms' steps don't run there, for example through
+  `FROM --platform=$BUILDPLATFORM`. `RUN` steps for amd64 need emulation, which is not
+  available yet.
 - [Networking](../../reference/networking/): the default `bridge` network and user-defined
   networks (`docker network create`, `ls`, `inspect`, `rm`, `prune`, `connect`, `disconnect`),
   where containers reach each other by name through the embedded DNS server; `host`, `none`

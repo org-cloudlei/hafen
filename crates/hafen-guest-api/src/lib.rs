@@ -76,6 +76,11 @@ pub const EXPORT_CHUNK_LEN: usize = 64 << 10;
 /// operation per connection, `ArchiveRequest` first (see `archive.proto` and [`archive`]).
 pub const ARCHIVE_PORT: u32 = 1031;
 
+/// vsock port on which `hafen-init` forwards every connection from the host, byte for byte, to
+/// `buildkitd`'s gRPC socket (`/run/buildkit/buildkitd.sock`), starting `buildkitd` on the first
+/// one. The host speaks `BuildKit`'s own API over it (`hafen-buildkit`).
+pub const BUILDKIT_PORT: u32 = 1029;
+
 /// Directory in the guest where `hafen-init` bind-mounts the network namespace of every sandbox
 /// (`ConfigureSandbox`) as `<dir>/<container id>`; containers join it by this path.
 pub const NETNS_DIR: &str = "/run/hafen/netns";

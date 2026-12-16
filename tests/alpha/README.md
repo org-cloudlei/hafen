@@ -59,7 +59,7 @@ problem (missing files, wrong host, build failure). `--help` lists the options.
   fresh clone of the template, sparse, 8 GiB) and console log in a new `/tmp/hfa.XXXXXX`
   directory, removed at the end, also after a failure or Ctrl-C. Your `~/.hafen` state and
   `~/.hafen/vm/data.img` are never opened.
-- The `docker` CLI gets `DOCKER_HOST` and an empty `DOCKER_CONFIG` for the script only: your
+- The `docker` CLI gets `DOCKER_HOST` and a private `DOCKER_CONFIG` with a placeholder auth entry for the script only: your
   docker contexts, `~/.docker/config.json`, credential helpers and other engines are neither read
   nor changed. Do not run `docker context use` for Hafen.
 - Kept in the checkout (`target/alpha/`, ignored by git): `history.jsonl` (one summary line per
@@ -94,8 +94,9 @@ export DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock
 
 Good daily checks are the things you normally do: run a database or service with a published
 port, a dev server on a bind-mounted project with a file watcher, `docker logs -f`, `docker exec
--it`, restarting the daemon or the Mac in between. Not there yet (do not file bugs for these):
-Compose, `docker build`, `docker stats`, `docker push`, amd64 images, IPv6,
+-it`, restarting the daemon or the Mac in between. Try `docker build`, `docker stats --no-stream`, `docker cp` and the
+[Compose exercises](../compose/README.md) with disposable projects. Record any differences
+from Docker. Known gaps include `docker push`, running amd64 code, IPv6 and
 `*.hafen.test` domains ([project status](../../docs/src/content/docs/start/status.md)).
 
 ## Recording a day

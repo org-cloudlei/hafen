@@ -117,7 +117,7 @@ pub(crate) fn line(event: &Event) -> Vec<u8> {
             message.insert("status".into(), json!(event.action));
             message.insert("id".into(), json!(event.actor_id));
         }
-        EventType::Network | EventType::Volume | EventType::Daemon => {}
+        EventType::Network | EventType::Volume | EventType::Daemon | EventType::Builder => {}
     }
     message.insert("Type".into(), json!(event.kind.as_str()));
     message.insert("Action".into(), json!(event.action));

@@ -11,6 +11,12 @@ compatibility. This page shows the latest run of a curated part of
 Hafen, per API area, and how the pass rate develops. PLAN.md targets over 90 % for
 Phase 2 and over 98 % for v1.0.
 
+:::note[Additional integration results]
+The [16 December engine comparison](../mac-results/) pairs two complete runs and
+lists every test that changed outcome. Its pre-merge working tree is kept separate
+from the published history below.
+:::
+
 <MobyDashboard />
 
 ## How the numbers come about
@@ -35,7 +41,9 @@ Phase 2 and over 98 % for v1.0.
 To run it yourself, see
 [`tests/moby/README.md`](https://github.com/org-cloudlei/hafen/blob/main/tests/moby/README.md):
 
+Use a disposable daemon with private sockets, state and disk. The suite can remove
+images, containers, networks and volumes. Pass its socket path explicitly.
+
 ```sh
-cargo xtask sign && target/debug/hafend &   # the engine under test
-cargo xtask moby run                        # results in target/moby/runs/<date>/
+cargo xtask moby run --docker-host "unix://${TEST_DOCKER_SOCKET:?Set the disposable socket path}"
 ```

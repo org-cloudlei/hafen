@@ -85,6 +85,7 @@ async fn handle<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver>
     );
     if crate::images::is_upload(&parts.method, &path)
         || crate::archive::is_upload(&parts.method, &path)
+        || crate::builds::is_upload(&parts.method, &path)
     {
         let request = ApiRequest {
             method: parts.method,
