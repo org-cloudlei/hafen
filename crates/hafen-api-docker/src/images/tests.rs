@@ -148,4 +148,27 @@ fn tag_targets() {
     assert_eq!(target.to_string(), "localhost:5000/app:latest");
     assert!(tag_target(&query(&[("repo", "app"), ("tag", "-x")])).is_err());
     assert!(tag_target(&query(&[])).is_err());
+    // `docker tag busybox sha256:sometag`.
+    assert_eq!(
+        tag_target(&query(&[("repo", "sha256"), ("tag", "sometag")])),
+        Err(ImageError::InvalidArgument(
+            "refusing to create an ambiguous tag using digest algorithm as name".into()
+        ))
+    );
+    assert!(tag_target(&query(&[("repo", "ghcr.io/sha256"), ("tag", "x")])).is_ok());
+}
+
+#[test]
+fn path_names_are_percent_decoded() {
+    assert_eq!(path_name("alpine:3"), "alpine:3");
+    assert_eq!(path_name("%20"), " ");
+    assert_eq!(path_name("ghcr.io%2Fo%2Fa%3Av1"), "ghcr.io/o/a:v1");
+    assert_eq!(path_name("bad%zz%4"), "bad%zz%4");
+    let route = Route::parse(&Method::DELETE, "/images/%20").expect("route");
+    let name = route.name().map(path_name);
+    assert_eq!(route.with_name(name.as_deref()), Route::Remove(" "));
+    let route = Route::parse(&Method::GET, "/images/get").expect("route");
+    assert_eq!(route.name(), None);
+    assert_eq!(route.with_name(None), Route::Save(None));
+    assert_eq!(Route::List.with_name(None), Route::List);
 }

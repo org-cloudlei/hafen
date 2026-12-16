@@ -116,6 +116,7 @@ impl LogConfig {
                 Driver::JsonFile
             }
         };
+        validate_options(driver_name, &raw.config)?;
         let option = |key: &str| raw.config.get(key).and_then(Value::as_str);
         let max_size = match option("max-size") {
             None | Some("" | "-1") => None,
@@ -150,6 +151,57 @@ impl LogConfig {
 }
 
 /// A size as Docker's `units.RAMInBytes` reads it: `10m`, `1.5g`, `512KiB`, binary multiples.
+/// Moby's `logger.ValidateLogOpts` for the drivers Hafen knows: the logging mode, then the
+/// driver's own option names. Options of a driver Hafen does not support are not checked, as
+/// that driver is replaced by `json-file` with a warning.
+fn validate_options(driver: &str, options: &Map<String, Value>) -> Result<(), String> {
+    const JSON_FILE_OPTIONS: &[&str] = &[
+        "max-file",
+        "max-size",
+        "compress",
+        "labels",
+        "labels-regex",
+        "env",
+        "env-regex",
+        "tag",
+    ];
+    const LOCAL_OPTIONS: &[&str] = &["max-file", "max-size", "compress"];
+    if driver == "none" {
+        return Ok(());
+    }
+    let option = |key: &str| options.get(key).and_then(Value::as_str);
+    let mode = option("mode").unwrap_or_default();
+    if !matches!(mode, "" | "blocking" | "non-blocking") {
+        return Err(format!("logger: logging mode not supported: {mode}"));
+    }
+    if let Some(size) = option("max-buffer-size") {
+        if mode != "non-blocking" {
+            return Err(
+                "logger: max-buffer-size option is only supported with 'mode=non-blocking'"
+                    .to_owned(),
+            );
+        }
+        parse_size(size)
+            .map_err(|error| format!("error parsing option max-buffer-size: {error}"))?;
+    }
+    let (known, unknown): (&[&str], fn(&str) -> String) = match driver {
+        JSON_FILE => (JSON_FILE_OPTIONS, |key| {
+            format!("unknown log opt '{key}' for json-file log driver")
+        }),
+        "local" => (LOCAL_OPTIONS, |key| {
+            format!("unknown log opt '{key}' for log driver local")
+        }),
+        _ => return Ok(()),
+    };
+    // `Map` iterates in key order, so the reported option does not depend on the request.
+    match options.keys().find(|key| {
+        !matches!(key.as_str(), "mode" | "max-buffer-size") && !known.contains(&key.as_str())
+    }) {
+        Some(key) => Err(unknown(key)),
+        None => Ok(()),
+    }
+}
+
 fn parse_size(text: &str) -> Result<u64, String> {
     let invalid = || format!("invalid size: '{text}'");
     let number_end = text
@@ -1013,6 +1065,41 @@ mod tests {
             json!({"Type": "json-file", "Config": {"max-file": "0"}}),
         );
         assert!(LogConfig::resolve(&mut extra).is_err());
+
+        let refused = |config: Value| {
+            let mut extra = Map::new();
+            extra.insert("LogConfig".to_owned(), config);
+            LogConfig::resolve(&mut extra).expect_err("refused")
+        };
+        assert_eq!(
+            refused(json!({"Type": "json-file", "Config": {"invalid": "true"}})),
+            "unknown log opt 'invalid' for json-file log driver"
+        );
+        assert_eq!(
+            refused(json!({"Config": {"invalid": "true"}})),
+            "unknown log opt 'invalid' for json-file log driver"
+        );
+        assert_eq!(
+            refused(json!({"Type": "local", "Config": {"tag": "x"}})),
+            "unknown log opt 'tag' for log driver local"
+        );
+        assert_eq!(
+            refused(json!({"Config": {"mode": "lossy"}})),
+            "logger: logging mode not supported: lossy"
+        );
+        assert_eq!(
+            refused(json!({"Config": {"max-buffer-size": "4m"}})),
+            "logger: max-buffer-size option is only supported with 'mode=non-blocking'"
+        );
+        for config in [
+            json!({"Type": "none", "Config": {"invalid": "true"}}),
+            json!({"Type": "syslog", "Config": {"syslog-address": "udp://x:514"}}),
+            json!({"Config": {"mode": "non-blocking", "max-buffer-size": "4m", "tag": "{{.Name}}"}}),
+        ] {
+            let mut extra = Map::new();
+            extra.insert("LogConfig".to_owned(), config.clone());
+            assert!(LogConfig::resolve(&mut extra).is_ok(), "{config}");
+        }
     }
 
     #[test]

@@ -44,7 +44,7 @@ fn status(error: &containers::Error) -> Status {
     use containers::Error;
     let message = error.to_string();
     match error {
-        Error::NoSuchContainer(_) => Status::not_found(message),
+        Error::NoSuchContainer(_) | Error::NotFound(_) => Status::not_found(message),
         Error::NoSuchImage(_)
         | Error::NoSuchExec(_)
         | Error::NoSuchNetwork(_)

@@ -33,7 +33,9 @@ pub mod health;
 pub mod logs;
 pub mod names;
 mod network;
+mod network_events;
 mod pause;
+pub mod platform;
 pub mod restart;
 pub mod runtime;
 pub mod seccomp;
@@ -43,6 +45,7 @@ pub mod spec;
 pub mod stdio;
 pub mod store;
 pub mod user;
+mod validate;
 mod views;
 
 pub use views::Summary;
@@ -61,9 +64,11 @@ use self::config::{Command, Config, CreateBody, HostConfig, RestartPolicy, Updat
 use self::exec::{Exec, ExecConfig, ExecState};
 use self::logs::{Driver, LogConfig};
 use self::network::NetState;
+use self::platform::Platform;
 use self::restart::{ExitInfo, Pending, Policy, RestartManager};
 use self::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Output, ProcessIo, RuntimeError, Stdio, TaskState,
+    ContainerRuntime, CreateRequest, ExecProcess, Image, Output, ProcessIo, RuntimeError, Stdio,
+    TaskState,
 };
 use self::stdio::{LogState, Streams};
 use self::store::{ContainerStore, MemoryStore, Stores};
@@ -97,6 +102,9 @@ pub enum Error {
     NoSuchExec(String),
     #[error("network {0} not found")]
     NoSuchNetwork(String),
+    /// `404 Not Found` with its own message.
+    #[error("{0}")]
+    NotFound(String),
     /// `403 Forbidden`.
     #[error("{0}")]
     Forbidden(String),
@@ -561,7 +569,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         events: EventBus,
     ) -> Self {
         let runtime = Arc::new(runtime);
-        let volumes = Volumes::new(Arc::clone(&runtime));
+        let volumes = Volumes::new(Arc::clone(&runtime), events.clone());
         for container in index.by_id.values() {
             volumes.adopt(container.id(), &container.record.mounts);
         }
@@ -981,6 +989,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         name: Option<&str>,
         body: CreateBody,
         kernel: Option<&str>,
+        platform: Option<&Platform>,
     ) -> Result<(String, Vec<String>), Error> {
         let CreateBody {
             mut config,
@@ -990,25 +999,30 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let invalid = |error: config::ConfigError| Error::InvalidParameter(error.to_string());
         health::validate(&config).map_err(Error::InvalidParameter)?;
         host_config.validate_and_default().map_err(invalid)?;
+        validate::create(&config, &host_config).map_err(Error::InvalidParameter)?;
+        validate::adapt(&mut host_config);
         let (log_config, log_warning) =
             LogConfig::resolve(&mut host_config.extra).map_err(Error::InvalidParameter)?;
         let requested = mounts::parse(&host_config).map_err(Error::InvalidParameter)?;
         let name = requested_name(name)?;
+        self.check_links(&host_config)?;
+        if config.image.is_empty() && config.cmd.is_none() && config.entrypoint.is_none() {
+            return Err(invalid(config::ConfigError::NoCommand));
+        }
         if config.image.is_empty() {
             return Err(Error::InvalidParameter(
                 "config.Image cannot be empty".to_owned(),
             ));
         }
 
-        let image = self
-            .runtime
-            .image(&config.image)
-            .await?
-            .ok_or_else(|| Error::NoSuchImage(familiar_reference(&config.image)))?;
+        let (image, platform_warning) = self.image_for_create(&config.image, platform).await?;
         let command = config.merge_image(&image.config).map_err(invalid)?;
         health::merge_image(&mut config, &image.config).map_err(Error::InvalidParameter)?;
         let id = names::random_id().map_err(|e| internal(&e))?;
-        let mut warnings = warnings(&host_config, self.driver.paths(&id).is_some());
+        let mut warnings: Vec<String> = platform_warning
+            .into_iter()
+            .chain(warnings(&host_config, self.driver.paths(&id).is_some()))
+            .collect();
         let net = self.prepare_network(
             &id,
             &mut config,
@@ -1075,6 +1089,80 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         };
         self.register(record, state, net, streams);
         Ok((id, warnings))
+    }
+
+    /// Moby's `registerLinks` checks at create: every link names an existing container (an
+    /// invalid parameter otherwise) that does not use the host network. Hafen does not wire up
+    /// legacy links; user-defined networks resolve names.
+    fn check_links(&self, host: &HostConfig) -> Result<(), Error> {
+        let mode = host.network_mode.as_str();
+        let user_defined = !matches!(mode, "" | "default" | "bridge" | "host" | "none")
+            && !mode.starts_with("container:");
+        if user_defined {
+            return Ok(());
+        }
+        for link in validate::links(host) {
+            let target = validate::link_target(link).map_err(Error::InvalidParameter)?;
+            let mut child = self.get(target).map_err(|error| {
+                Error::InvalidParameter(format!("could not get container for {target}: {error}"))
+            })?;
+            // Through `container:` network modes to the container that owns the namespace.
+            for _ in 0..16 {
+                let Some(owner) = child
+                    .record
+                    .host_config
+                    .network_mode
+                    .strip_prefix("container:")
+                else {
+                    break;
+                };
+                child = self.get(owner).map_err(|error| {
+                    Error::InvalidParameter(format!("could not get container for {owner}: {error}"))
+                })?;
+            }
+            if child.record.host_config.network_mode == "host" {
+                return Err(Error::InvalidParameter(
+                    "conflicting options: host type networking can't be used with links. This \
+                     would result in undefined behavior"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The image a new container is made from, as Moby's create looks it up: the reference
+    /// checked against Docker's grammar, then the image for `platform` (strictly) or, without
+    /// one, any platform it has, with a warning if the host cannot run that one.
+    async fn image_for_create(
+        &self,
+        reference: &str,
+        platform: Option<&Platform>,
+    ) -> Result<(Image, Option<String>), Error> {
+        // `reference.ParseAnyReference`: an ID (prefix) or a valid name.
+        if crate::containerd::reference::id_prefix(reference).is_none()
+            && let Err(error) = crate::images::Reference::parse(reference)
+        {
+            return Err(Error::InvalidParameter(error.to_string()));
+        }
+        let image = match self.runtime.image_for_platform(reference, platform).await {
+            Ok(Some(image)) => image,
+            Ok(None) => return Err(Error::NoSuchImage(familiar_reference(reference))),
+            Err(RuntimeError::NotFound(message)) => return Err(Error::NotFound(message)),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(wanted) = platform else {
+            let warning = platform::mismatch_warning(&image.platform);
+            return Ok((image, warning));
+        };
+        if !wanted.matches_strictly(&image.platform) {
+            return Err(Error::NotFound(format!(
+                "image with reference {} was found but does not provide the specified platform \
+                 ({wanted})",
+                familiar_reference(reference)
+            )));
+        }
+        Ok((image, None))
     }
 
     /// Adds a new container: stores it, publishes `create` and indexes it (its name is
@@ -1278,6 +1366,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     }
                 });
                 tracing::info!(container = %container.id(), pid, "started");
+                self.volumes
+                    .mounted(container.id(), &container.record.mounts);
                 self.emit(&container.record, "start", &[]);
                 tokio::spawn(Arc::clone(self).monitor(Arc::clone(container), drained));
                 if let Some(check) = check {
@@ -1364,6 +1454,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             tracing::warn!(container = %id, %error, "could not delete the exited task");
         }
         self.teardown_network(&container).await;
+        self.volumes.unmounted(&id, &container.record.mounts);
         let mut pending = None;
         self.update_state(&container, |state| {
             state.pid = 0;
@@ -1926,8 +2017,30 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         })
     }
 
-    /// `GET /containers/{id}/json`.
-    pub fn inspect(&self, reference: &str, size: bool) -> Result<Value, Error> {
+    /// `GET /containers/{id}/json`; `size` adds `SizeRw` and `SizeRootFs` from the runtime.
+    pub async fn inspect(&self, reference: &str, size: bool) -> Result<Value, Error> {
+        let mut body = self.inspect_now(reference, size)?;
+        if size && let Some(id) = body["Id"].as_str().map(str::to_owned) {
+            self.add_layer_size(&id, &mut body).await;
+        }
+        Ok(body)
+    }
+
+    /// Writes the container's sizes into its inspect or list entry; zero if the runtime cannot
+    /// tell (a container it lost), as an entry must not fail the whole list.
+    async fn add_layer_size(&self, id: &str, body: &mut Value) {
+        let size = match self.runtime.layer_size(id).await {
+            Ok(size) => size.unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(container = %id, %error, "cannot measure the container's size");
+                runtime::LayerSize::default()
+            }
+        };
+        body["SizeRw"] = size.rw.into();
+        body["SizeRootFs"] = size.root_fs.into();
+    }
+
+    fn inspect_now(&self, reference: &str, size: bool) -> Result<Value, Error> {
         let container = self.get(reference)?;
         let mut exec_ids: Vec<String> = self
             .execs()
@@ -1950,7 +2063,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     }
 
     /// `GET /containers/json`, shaped for the request's API `version`.
-    pub fn list(&self, query: &Query, version: ApiVersion) -> Result<Vec<Value>, Error> {
+    pub async fn list(&self, query: &Query, version: ApiVersion) -> Result<Vec<Value>, Error> {
         let filters = query.filters().map_err(Error::InvalidParameter)?;
         let limit = query
             .int("limit")
@@ -1967,7 +2080,16 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         };
         options.before = self.filter_container(&options.filters, "before")?;
         options.since = self.filter_container(&options.filters, "since")?;
-        views::list(&self.snapshot(), options, SystemTime::now())
+        let size = options.size;
+        let mut list = views::list(&self.snapshot(), options, SystemTime::now())?;
+        if size {
+            for entry in &mut list {
+                if let Some(id) = entry["Id"].as_str().map(str::to_owned) {
+                    self.add_layer_size(&id, entry).await;
+                }
+            }
+        }
+        Ok(list)
     }
 
     /// The container list of Hafen's own API: what `GET /containers/json` (with `all`, without
@@ -2009,6 +2131,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         } else {
             Vec::new()
         };
+        // Moby publishes it once the log is replayed, before streaming.
+        self.emit(&container.record, "attach", &[]);
         Ok(Attachment {
             tty: config.tty,
             replay,
@@ -2072,7 +2196,13 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         self.runtime
             .resize(container.id(), None, width, height)
             .await
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        self.emit(
+            &container.record,
+            "resize",
+            &[("height", height.to_string()), ("width", width.to_string())],
+        );
+        Ok(())
     }
 
     /// `POST /containers/{id}/exec`: returns the new exec instance's ID.
@@ -2309,7 +2439,11 @@ fn familiar_reference(reference: &str) -> String {
 }
 
 #[cfg(test)]
+mod event_tests;
+#[cfg(test)]
 mod health_tests;
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod pause_tests;
 #[cfg(test)]

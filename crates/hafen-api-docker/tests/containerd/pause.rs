@@ -22,7 +22,13 @@ pub(super) async fn pause_and_unpause(api: &TestApi) {
     create(
         api,
         "ticker",
-        json!({"Cmd": ["/bin/sh", "-c", "trap 'exit 7' TERM; while true; do echo tick; sleep 0.1; done"]}),
+        json!({
+            "StopSignal": "SIGTERM",
+            "Cmd": ["/bin/sh", "-c", concat!(
+                "trap 'exit 7' TERM; trap 'echo notified' USR1; ",
+                "while true; do echo tick; sleep 0.1; done",
+            )],
+        }),
     )
     .await;
     let (status, body) = post(api, "/containers/ticker/start").await;
@@ -50,11 +56,21 @@ pub(super) async fn pause_and_unpause(api: &TestApi) {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
+    // A notification cannot make a frozen task run. The runtime must retain its paused
+    // state, so an explicit unpause can deliver the pending signal.
+    let (status, body) = post(api, "/containers/ticker/kill?signal=SIGUSR1").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "notify: {body}");
+    assert_eq!(inspect(api, "ticker").await["State"]["Paused"], true);
+    assert_eq!(ticks(api, "ticker").await, frozen);
+
     let (status, body) = post(api, "/containers/ticker/unpause").await;
     assert_eq!(status, StatusCode::NO_CONTENT, "unpause: {body}");
     assert_eq!(inspect(api, "ticker").await["State"]["Status"], "running");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(ticks(api, "ticker").await > frozen, "unpause lets it run");
+
+    let log = raw_body(api, "/containers/ticker/logs?stdout=1").await;
+    assert!(String::from_utf8_lossy(&log).contains("notified"));
 
     // A stop thaws the frozen task after SIGTERM: the trap's exit code shows it arrived.
     let (status, body) = post(api, "/containers/ticker/pause").await;

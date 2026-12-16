@@ -20,6 +20,7 @@
 pub mod image;
 pub mod images;
 pub mod reference;
+mod size;
 pub mod stdio;
 mod volumes;
 
@@ -50,9 +51,10 @@ use serde_json::{Value, json};
 use tonic::{Code, Request, Status};
 
 use self::image::SNAPSHOTTER;
+use crate::containers::platform::Platform;
 use crate::containers::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, RuntimeContainer, RuntimeError,
-    Started, Stdio, TaskState,
+    ContainerRuntime, CreateRequest, ExecProcess, Exit, Image, LayerSize, RuntimeContainer,
+    RuntimeError, Started, Stdio, TaskState,
 };
 use crate::containers::spec;
 use crate::containers::user::ProcessUser;
@@ -133,6 +135,26 @@ impl<G: Guest> ContainerdRuntime<G> {
         Self { containerd, guest }
     }
 
+    /// The image for `platform` (see [`ContainerRuntime::image_for_platform`]): its manifest if
+    /// it has one, else any present one, which the caller then compares.
+    async fn resolve_platform(
+        &self,
+        reference: &str,
+        platform: Option<&Platform>,
+    ) -> Result<Option<image::ResolvedImage>, Status> {
+        let selection = platform.map_or(image::Selection::HostOrPresent, selection);
+        match image::resolve_for(&self.containerd, reference, selection).await {
+            Err(status)
+                if matches!(selection, image::Selection::Exactly(_))
+                    && status.code() == Code::NotFound =>
+            {
+                image::resolve_for(&self.containerd, reference, image::Selection::HostOrPresent)
+                    .await
+            }
+            other => other,
+        }
+    }
+
     async fn create_container(&self, request: CreateRequest) -> Result<(), RuntimeError> {
         let CreateRequest {
             id,
@@ -141,7 +163,9 @@ impl<G: Guest> ContainerdRuntime<G> {
             spec,
             labels,
         } = request;
-        let resolved = image::resolve(&self.containerd, &image_reference)
+        // The manifest of the platform `image` was chosen for.
+        let resolved = self
+            .resolve_platform(&image_reference, Some(&image.platform))
             .await
             .map_err(|status| failed(&status))?
             .filter(|resolved| resolved.target_digest == image.id)
@@ -687,6 +711,15 @@ fn runc_wording(message: &str) -> String {
     format!("{}{runc}{}", &message[..start], &rest[end..])
 }
 
+/// The manifest selection for an image chosen for `platform` (none known: any present).
+fn selection(platform: &Platform) -> image::Selection<'_> {
+    if platform.os.is_empty() {
+        image::Selection::HostOrPresent
+    } else {
+        image::Selection::Exactly(platform)
+    }
+}
+
 fn failed(status: &Status) -> RuntimeError {
     RuntimeError::Failed(status.message().to_owned())
 }
@@ -710,8 +743,29 @@ impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
         }
     }
 
+    async fn image_for_platform(
+        &self,
+        reference: &str,
+        platform: Option<&Platform>,
+    ) -> Result<Option<Image>, RuntimeError> {
+        match self.resolve_platform(reference, platform).await {
+            Ok(Some(resolved)) => resolved.to_image().map(Some).map_err(RuntimeError::Failed),
+            Ok(None) => Ok(None),
+            Err(status) if status.code() == Code::NotFound => {
+                Err(RuntimeError::NotFound(status.message().to_owned()))
+            }
+            Err(status) => Err(failed(&status)),
+        }
+    }
+
     async fn create(&self, request: CreateRequest) -> Result<(), RuntimeError> {
         self.create_container(request).await
+    }
+
+    async fn layer_size(&self, id: &str) -> Result<Option<LayerSize>, RuntimeError> {
+        size::layer_size(&self.containerd, id)
+            .await
+            .map_err(|status| failed(&status))
     }
 
     async fn read_files(
