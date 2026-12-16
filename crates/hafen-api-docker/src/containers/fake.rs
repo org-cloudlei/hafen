@@ -23,6 +23,8 @@
 //! `check image` every 2 s with 2 retries. Every container sees the same root file system
 //! files ([`FakeRuntime::set_file`]).
 //!
+//! `docker cp` sees the same files ([`FakeRuntime::copies`] records every operation).
+//!
 //! Volumes live in memory, each with a directory `/volumes/NAME`; a copy-up copies from a path
 //! with files ([`FakeRuntime::set_file`]) into an empty volume and fills it.
 
@@ -42,6 +44,8 @@ use super::runtime::{
 };
 use super::signal::SIGKILL;
 use super::user::ProcessUser;
+use crate::archive::{CopyError, PathStat, PutOptions, Target};
+use crate::images::Archive;
 use crate::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
 
 /// Image ID of every image the fake knows.
@@ -111,6 +115,17 @@ struct Inner {
     checks: HashMap<String, (i64, String)>,
     /// Signals sent to exec'd processes: exec ID, signal.
     exec_kills: Vec<(String, i32)>,
+    /// Every `docker cp` operation: what it asked for and what a `PUT` received.
+    copies: Vec<Copy>,
+}
+
+/// A `docker cp` operation the fake ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Copy {
+    pub(crate) target: Target,
+    /// `PUT` only.
+    pub(crate) options: Option<PutOptions>,
+    pub(crate) data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -136,6 +151,42 @@ impl FakeRuntime {
         self.inner()
             .files
             .insert(path.to_owned(), content.as_bytes().to_vec());
+    }
+
+    /// The `docker cp` operations so far.
+    pub(crate) fn copies(&self) -> Vec<Copy> {
+        self.inner().copies.clone()
+    }
+
+    /// `docker cp`'s view of the files ([`FakeRuntime::set_file`]): `/` is a directory, every
+    /// file a regular file, anything else missing.
+    fn copy_stat(&self, target: &Target) -> Result<PathStat, CopyError> {
+        let path = format!("/{}", target.path.trim_start_matches('/'));
+        let name = path.rsplit('/').next().unwrap_or_default();
+        if path == "/" || path.ends_with("/.") {
+            return Ok(PathStat {
+                name: if path == "/" {
+                    "/".to_owned()
+                } else {
+                    ".".to_owned()
+                },
+                size: 4096,
+                mode: 0o040_755,
+                mtime: SystemTime::UNIX_EPOCH,
+                link_target: String::new(),
+            });
+        }
+        let inner = self.inner();
+        let content = inner.files.get(&path).ok_or_else(|| {
+            CopyError::NotFound(format!("lstat {path}: no such file or directory"))
+        })?;
+        Ok(PathStat {
+            name: name.to_owned(),
+            size: i64::try_from(content.len()).unwrap_or(i64::MAX),
+            mode: 0o100_644,
+            mtime: SystemTime::UNIX_EPOCH,
+            link_target: String::new(),
+        })
     }
 
     /// The user container `id` was started as last.
@@ -705,6 +756,66 @@ impl ContainerRuntime for FakeRuntime {
 
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
         std::future::ready(self.remove_now(id))
+    }
+
+    fn stat_path(
+        &self,
+        target: Target,
+    ) -> impl Future<Output = Result<PathStat, CopyError>> + Send {
+        let stat = self.copy_stat(&target);
+        self.inner().copies.push(Copy {
+            target,
+            options: None,
+            data: Vec::new(),
+        });
+        std::future::ready(stat)
+    }
+
+    /// The "archive" is the file's content (or nothing for a directory).
+    fn archive_path(
+        &self,
+        target: Target,
+    ) -> impl Future<Output = Result<(PathStat, Archive), CopyError>> + Send {
+        std::future::ready(self.copy_stat(&target).map(|stat| {
+            let path = format!("/{}", target.path.trim_start_matches('/'));
+            let content = self.inner().files.get(&path).cloned().unwrap_or_default();
+            self.inner().copies.push(Copy {
+                target,
+                options: None,
+                data: Vec::new(),
+            });
+            let (sender, receiver) = mpsc::channel(1);
+            sender
+                .try_send(Ok(Bytes::from(content)))
+                .expect("room for one chunk");
+            (stat, receiver)
+        }))
+    }
+
+    /// Extracts into `/` or a `.` path only (the directories the fake has); a file is not a
+    /// directory.
+    async fn extract_to_dir(
+        &self,
+        target: Target,
+        options: PutOptions,
+        mut archive: Archive,
+    ) -> Result<(), CopyError> {
+        let stat = self.copy_stat(&target)?;
+        let mut data = Vec::new();
+        while let Some(chunk) = archive.recv().await {
+            data.extend_from_slice(&chunk.map_err(CopyError::Failed)?);
+        }
+        self.inner().copies.push(Copy {
+            target,
+            options: Some(options),
+            data,
+        });
+        if stat.mode & 0o170_000 != 0o040_000 {
+            return Err(CopyError::InvalidParameter(
+                "extraction point is not a directory".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     fn list(&self) -> impl Future<Output = Result<Vec<RuntimeContainer>, RuntimeError>> + Send {

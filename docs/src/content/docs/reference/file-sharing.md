@@ -49,6 +49,31 @@ shared Mac paths (`--opt type=none --opt o=bind --opt device=/Users/…`); the f
 mounted for each container that uses the volume, so a `tmpfs` volume is not shared between
 containers. Volumes are not shown in Finder yet.
 
+## Copying files (`docker cp`)
+
+`docker cp` copies files from and into containers, running or stopped, as with Docker:
+
+```sh
+docker cp web:/etc/nginx/nginx.conf ./nginx.conf
+docker cp ./site/. web:/usr/share/nginx/html
+docker cp -a ./data web:/srv           # owned by the container's USER
+```
+
+The container's files live inside the VM, so the VM does the copying and streams the archive
+to the Mac and back without buffering it. It sees what the container sees: its root file
+system plus its named and anonymous volumes, bind mounts of shared Mac paths and the files
+`/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf`. Paths and symbolic links are resolved
+inside the container, never in the VM; archive entries that would leave the target directory
+are refused. Copying into a read-only volume or into the root file system of a container
+started with `--read-only` fails with Docker's messages. Without `-a`, copied files keep the owners the archive
+carries; `docker cp -a` gives them the user and group of the container's `USER` instead, looked
+up in its `/etc/passwd` and `/etc/group`.
+
+Not seen by `docker cp`, as with Docker: tmpfs mounts (`--tmpfs`; copying writes below them, into
+the root file system). Also not seen: volumes of the `local` driver with a file system of their
+own (`--opt type=tmpfs`). Uploads may be plain or gzip, bzip2 or xz compressed tars; zstd is
+refused (the `docker` CLI sends plain tars).
+
 ## Docker socket
 
 Mount Hafen's Docker API socket to let a trusted container manage the same engine as the Mac

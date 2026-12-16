@@ -115,6 +115,85 @@ pub async fn layer(mut archive: Archive) -> Result<(&'static str, Archive), Imag
     Ok((media_type, receiver))
 }
 
+/// `archive` decompressed, as Moby's `compression.DecompressStream` reads a tar for
+/// `archive.Untar` (`docker cp` into a container): plain input as it is, gzip, bzip2 and xz
+/// decoded on a blocking thread. zstd, which Moby also reads, is refused: no decoder here.
+/// An empty archive stays empty.
+pub async fn decompressed(mut archive: Archive) -> Result<Archive, String> {
+    let mut head = Vec::new();
+    while head.len() < MAGIC_LEN {
+        match archive.recv().await {
+            Some(Ok(chunk)) => head.extend_from_slice(&chunk),
+            Some(Err(error)) => return Err(error),
+            None => break,
+        }
+    }
+    let compression = Compression::detect(&head);
+    let (sender, receiver) = mpsc::channel(BUFFERED_CHUNKS);
+    match compression {
+        Compression::None => {
+            tokio::spawn(rechunk(Bytes::from(head), archive, sender));
+        }
+        Compression::Zstd => {
+            return Err(
+                "zstd-compressed archives are not supported; send a plain, gzip, bzip2 \
+                        or xz tar"
+                    .to_owned(),
+            );
+        }
+        Compression::Gzip | Compression::Xz | Compression::Bzip2 => {
+            tracing::debug!(?compression, "decompressing an uploaded archive");
+            tokio::task::spawn_blocking(move || {
+                let input = ChannelReader {
+                    current: Bytes::from(head),
+                    chunks: archive,
+                };
+                let mut output = ChannelWriter {
+                    buffer: Vec::with_capacity(CHUNK),
+                    chunks: sender.clone(),
+                };
+                let result =
+                    decompress(compression, input, &mut output).and_then(|()| output.flush());
+                if let Err(error) = result {
+                    // The consumer is gone if this fails too; nothing else to tell.
+                    let _ = sender.blocking_send(Err(error.to_string()));
+                }
+            });
+        }
+    }
+    Ok(receiver)
+}
+
+/// Decodes `input` (gzip, xz or bzip2) into `output`.
+fn decompress(
+    compression: Compression,
+    input: impl Read,
+    mut output: impl Write,
+) -> io::Result<()> {
+    match compression {
+        Compression::Gzip => {
+            let mut decoder = flate2::read::MultiGzDecoder::new(input);
+            io::copy(&mut decoder, &mut output)
+                .map_err(|error| io::Error::other(format!("invalid gzip data: {error}")))?;
+        }
+        Compression::Xz => {
+            let mut decoder = lzma_rust2::XzReader::new_mem_limit(input, true, XZ_MEMORY_LIMIT_KIB);
+            io::copy(&mut decoder, &mut output)
+                .map_err(|error| io::Error::other(format!("invalid xz data: {error}")))?;
+        }
+        Compression::Bzip2 => {
+            let mut decoder = bzip2_rs::DecoderReader::new(input);
+            io::copy(&mut decoder, &mut output)
+                .map_err(|error| io::Error::other(format!("invalid bzip2 data: {error}")))?;
+        }
+        Compression::None | Compression::Zstd => {
+            let mut input = input;
+            io::copy(&mut input, &mut output)?;
+        }
+    }
+    Ok(())
+}
+
 /// Forwards `head` and `archive` in chunks of at least [`CHUNK`] bytes (fewer, larger messages
 /// to containerd than the request body's frames).
 async fn rechunk(head: Bytes, mut archive: Archive, sender: mpsc::Sender<Result<Bytes, String>>) {
@@ -288,6 +367,28 @@ mod tests {
             .read_to_end(&mut out)
             .expect("valid gzip");
         out
+    }
+
+    #[tokio::test]
+    async fn uploads_are_decompressed() {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(TEXT).expect("gzip");
+        let gzip = gzip.finish().expect("gzip");
+        let leaked: &'static [u8] = Box::leak(gzip.into_boxed_slice());
+        for input in [TEXT, XZ, BZIP2, leaked] {
+            let output = decompressed(archive(vec![Ok(&input[..3]), Ok(&input[3..])]))
+                .await
+                .expect("decompress");
+            assert_eq!(collect(output).await.expect("data"), TEXT);
+        }
+        let empty = decompressed(archive(vec![])).await.expect("empty");
+        assert_eq!(collect(empty).await.expect("data"), b"");
+        let zstd = decompressed(archive(vec![Ok(&[0x28, 0xb5, 0x2f, 0xfd, 0, 0])])).await;
+        assert!(zstd.is_err_and(|error| error.starts_with("zstd")));
+        let broken = decompressed(archive(vec![Ok(&[0x1f, 0x8b, 0x08, 0, 1, 2, 3])]))
+            .await
+            .expect("started");
+        assert!(collect(broken).await.is_err());
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@
 //! | [`wait_exec`](ContainerRuntime::wait_exec) | `tasks.Wait` + `tasks.DeleteProcess` |
 //! | [`resize`](ContainerRuntime::resize) | `tasks.ResizePty` |
 //! | [`list`](ContainerRuntime::list) | `containers.List` + `tasks.List` (reconciling after a restart) |
+//! | [`stat_path`](ContainerRuntime::stat_path), [`archive_path`](ContainerRuntime::archive_path), [`extract_to_dir`](ContainerRuntime::extract_to_dir) | `snapshots.Mounts` + the guest's archive port (`docker cp`) |
 //!
 //! Docker's semantics (names, state, conflicts, stop timeouts) live above it, in
 //! [`Containers`](super::Containers); the runtime keeps no Docker state.
@@ -31,7 +32,12 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use super::user::ProcessUser;
+use crate::archive::{CopyError, PathStat, PutOptions, Target};
+use crate::images::Archive;
 use crate::volumes::runtime::VolumeRuntime;
+
+/// What a runtime without `docker cp` answers.
+const UNSUPPORTED_COPY: &str = "this runtime cannot copy files from or into containers";
 
 /// The container runtime in the guest.
 ///
@@ -127,6 +133,39 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
 
     /// Removes the container and its root file system. Only called without a task.
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send;
+
+    /// `HEAD /containers/{id}/archive`: the metadata of `target.path` in the container's view
+    /// (root file system, volumes, bind mounts, network files).
+    fn stat_path(
+        &self,
+        target: Target,
+    ) -> impl Future<Output = Result<PathStat, CopyError>> + Send {
+        let _ = target;
+        std::future::ready(Err(CopyError::Failed(UNSUPPORTED_COPY.to_owned())))
+    }
+
+    /// `GET /containers/{id}/archive`: the metadata of `target.path` and the path as a tar,
+    /// streamed as it is read; an `Err` chunk means the archive broke off. Dropping the
+    /// receiver stops it.
+    fn archive_path(
+        &self,
+        target: Target,
+    ) -> impl Future<Output = Result<(PathStat, Archive), CopyError>> + Send {
+        let _ = target;
+        std::future::ready(Err(CopyError::Failed(UNSUPPORTED_COPY.to_owned())))
+    }
+
+    /// `PUT /containers/{id}/archive`: extracts the (uncompressed) tar in `archive` into the
+    /// directory `target.path`. Returns once the guest has extracted it (or failed).
+    fn extract_to_dir(
+        &self,
+        target: Target,
+        options: PutOptions,
+        archive: Archive,
+    ) -> impl Future<Output = Result<(), CopyError>> + Send {
+        let _ = (target, options, archive);
+        std::future::ready(Err(CopyError::Failed(UNSUPPORTED_COPY.to_owned())))
+    }
 
     /// Every container the runtime has, with its task, to reconcile the stored containers with
     /// it ([`Containers::reconcile`](super::Containers::reconcile)).

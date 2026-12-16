@@ -9,8 +9,9 @@
 //! [`GuestLink`] is how the handle finds the VM: the supervisor ([`crate::vm`]) attaches the VM
 //! when it is running and detaches it when it stops. It also serves the Docker API's other
 //! guest needs ([`Guest`]): reading files from container root file systems and copying image
-//! content into new volumes (one control connection per request), and connecting containers'
-//! standard streams ([`STDIO_PORT`], one connection per process).
+//! content into new volumes (one control connection per request), connecting containers'
+//! standard streams ([`STDIO_PORT`], one connection per process) and `docker cp`
+//! ([`ARCHIVE_PORT`], one connection per operation).
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -26,7 +27,8 @@ use hafen_guest_api::v1::{
     GetInfoResponse, RootfsMount, ServiceState, ServiceStatus, WorkdirState,
 };
 use hafen_guest_api::{
-    CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, REGISTRY_PORT, STDIO_PORT,
+    ARCHIVE_PORT, CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT, REGISTRY_PORT,
+    STDIO_PORT,
 };
 use hafen_vmm::{VmmError, VsockStream};
 use tokio::net::UnixStream;
@@ -232,6 +234,12 @@ impl Guest for GuestLink {
 
     async fn connect_stdio(&self) -> Result<UnixStream, String> {
         self.dial(STDIO_PORT, "the stdio relay")
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn connect_archive(&self) -> Result<UnixStream, String> {
+        self.dial(ARCHIVE_PORT, "the container archive service")
             .await
             .map_err(|error| error.to_string())
     }

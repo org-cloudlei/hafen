@@ -94,7 +94,7 @@ export DOCKER_HOST=unix://$HOME/.hafen/run/docker.sock
 Good daily checks are the things you normally do: run a database or service with a published
 port, a dev server on a bind-mounted project with a file watcher, `docker logs -f`, `docker exec
 -it`, restarting the daemon or the Mac in between. Not there yet (do not file bugs for these):
-Compose, `docker build`, `docker cp`, `docker stats`, `docker push`, amd64 images, IPv6,
+Compose, `docker build`, `docker stats`, `docker push`, amd64 images, IPv6,
 `*.hafen.test` domains ([project status](../../docs/src/content/docs/start/status.md)).
 
 ## Recording a day

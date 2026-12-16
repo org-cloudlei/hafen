@@ -20,6 +20,7 @@
 //! Health checks ([`health`]): a container whose check runs probes gets a monitor task per run,
 //! started after the start and ended by the run's end; the exit monitor marks the check stopped.
 
+mod archive;
 pub mod config;
 pub mod detach;
 pub mod exec;

@@ -5,7 +5,8 @@
 //! endpoints (`/_ping`, `/version`, `/info`, with API version negotiation, [`version`]), the
 //! container lifecycle ([`containers`]: create, start, stop, kill, restart, wait, inspect, list,
 //! remove, update of the restart policy, which it applies: [`containers::restart`]), the standard
-//! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]), images
+//! streams of containers (attach, logs, exec, resize; [`hijack`], [`stdcopy`]), copies from and
+//! into containers (`docker cp`, [`archive`]), images
 //! ([`images`]), volumes ([`volumes`]: named, anonymous, bind mounts of shared Mac paths,
 //! tmpfs) and the event stream (`/events`, [`events`]). Everything else is a Docker-style `404`.
 //!
@@ -20,6 +21,7 @@
 // The `json!` literal of the full `/info` body in the tests nests deeply.
 #![cfg_attr(test, recursion_limit = "256")]
 
+pub mod archive;
 pub mod body;
 pub mod containerd;
 pub mod containers;
@@ -400,6 +402,9 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         }
         if let Some(route) = images::Route::parse(&request.method, path) {
             return images::api::handle(&self.images, route, request, self.events()).await;
+        }
+        if let Some(route) = archive::Route::parse(&request.method, path) {
+            return archive::handle(&self.containers, route, request).await;
         }
         if let Some(route) = volumes::api::Route::parse(&request.method, path) {
             return volumes::api::handle(self.containers.volumes(), route, request).await;
