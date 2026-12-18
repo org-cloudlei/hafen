@@ -716,6 +716,7 @@ impl FakeRuntime {
             } else {
                 Platform::new("linux", "arm64", "v8")
             },
+            source: None,
         }))
     }
 

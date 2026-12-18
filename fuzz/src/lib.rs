@@ -249,6 +249,7 @@ impl FuzzRuntime {
                 ..ImageConfig::default()
             },
             platform: Platform::host(),
+            source: None,
         })
     }
 

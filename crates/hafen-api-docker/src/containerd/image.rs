@@ -15,7 +15,7 @@ use tonic::{Code, Status};
 
 use super::reference;
 use crate::containers::platform::Platform as OciPlatform;
-use crate::containers::runtime::{Image, ImageConfig};
+use crate::containers::runtime::{Image, ImageConfig, ImageSource};
 use crate::images::Reference;
 
 /// The platform containers run on.
@@ -64,6 +64,10 @@ impl ResolvedImage {
             id: self.target_digest.clone(),
             config: self.image_config()?,
             platform: self.platform(),
+            source: Some(ImageSource {
+                name: self.name.clone(),
+                config_digest: self.config_digest.clone(),
+            }),
         })
     }
 
@@ -83,21 +87,29 @@ impl ResolvedImage {
     /// containerd records on the config blob when it unpacks the image
     /// (`containerd.io/gc.ref.snapshot.<snapshotter>`). `None` if it is not unpacked.
     pub async fn snapshot(&self, containerd: &Containerd) -> Result<Option<String>, Status> {
-        let digest = self.config_digest.clone();
-        let info = containerd
-            .retry(|c| {
-                let digest = digest.clone();
-                async move { c.content().info(InfoRequest { digest }).await }
-            })
-            .await?
-            .into_inner()
-            .info
-            .unwrap_or_default();
-        Ok(info
-            .labels
-            .get(&format!("containerd.io/gc.ref.snapshot.{SNAPSHOTTER}"))
-            .cloned())
+        snapshot(containerd, &self.config_digest).await
     }
+}
+
+/// The chain ID of the unpacked root file system of the image whose config is `config_digest`
+/// ([`ResolvedImage::snapshot`]).
+pub async fn snapshot(
+    containerd: &Containerd,
+    config_digest: &str,
+) -> Result<Option<String>, Status> {
+    let info = containerd
+        .retry(|c| {
+            let digest = config_digest.to_owned();
+            async move { c.content().info(InfoRequest { digest }).await }
+        })
+        .await?
+        .into_inner()
+        .info
+        .unwrap_or_default();
+    Ok(info
+        .labels
+        .get(&format!("containerd.io/gc.ref.snapshot.{SNAPSHOTTER}"))
+        .cloned())
 }
 
 /// Which manifest of an index a resolution takes.

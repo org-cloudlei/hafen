@@ -229,6 +229,7 @@ async fn reconcile_cleans_up_exited_tasks_and_reports_strangers() {
             id: IMAGE_ID.to_owned(),
             config: super::runtime::ImageConfig::default(),
             platform: super::platform::Platform::host(),
+            source: None,
         },
         image_reference: "alpine".to_owned(),
         spec: json!({"process": {"args": ["sleep", "60"]}}),

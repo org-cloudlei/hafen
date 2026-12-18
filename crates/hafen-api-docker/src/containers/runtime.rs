@@ -311,6 +311,19 @@ pub struct Image {
     pub config: ImageConfig,
     /// The platform of the image config (`os`, `architecture`, `variant`).
     pub platform: Platform,
+    /// Where the runtime found the image, so that creating a container from it in the same
+    /// request does not resolve the reference again. `None`: the runtime resolves it itself.
+    pub source: Option<ImageSource>,
+}
+
+/// The runtime's record of a resolved [`Image`]: its stored name and the digest of the config
+/// of the chosen platform manifest. Content-addressed, so it names exactly the resolved image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageSource {
+    /// The name the image is stored under (`docker.io/library/alpine:latest`).
+    pub name: String,
+    /// Digest of the image config of the platform the image was resolved for.
+    pub config_digest: String,
 }
 
 /// What happened to a path of a container's root file system (Moby's `archive.ChangeType`).

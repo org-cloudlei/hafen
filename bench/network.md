@@ -284,7 +284,26 @@ start included). The forwarder threads had **0** context switches in 5 s in both
 - Linux loopback is not the Mac path: no VZ, no vmnet, and both ends run in the same process.
   The gain shows that the copy loop overlaps; it does not prove a Mac figure.
 
-**Status: opt-in.** No Mac measurement exists yet, so the default stays inline. To switch it, Mac
+### Mac integration check, 2026-12-18
+
+The combined release build of PRs #200–#205 ran on the baseline M5 Pro, macOS 27.3,
+on battery. `bench/forward-ab.sh --image-tar FILE --threads 2 --boots 2 --samples 2 --seconds 1`
+used four private VMs in ABBA order. Each boot had one warm-up pair and two measured
+samples per direction. Each cell below is the median for that boot.
+
+| Boot | Copy mode | Upload (Gbit/s) | Download (Gbit/s) |
+|---|---|---:|---:|
+| 1 | Inline | 53.81 | 60.31 |
+| 2 | Two threads | 50.02 | 68.83 |
+| 3 | Two threads | 55.03 | 59.44 |
+| 4 | Inline | 48.40 | 59.78 |
+
+The median of the two boot medians rose from 51.11 to 52.53 Gbit/s on upload and from
+60.05 to 64.13 Gbit/s on download. The second threaded boot had the lowest download rate
+of all four boots. CPU time during the samples, including warm-up, was 4.59–4.72 seconds
+inline and 5.80–7.20 seconds with two threads.
+
+**Status.** Threading stays opt-in. To switch the default, Mac
 results must show, for the configured thread count, every boot median ahead of the inline boots
 in both directions, at least 40 Gbit/s, no idle CPU or wakeups, a footprint within the SLO,
 and a passing conformance suite.
