@@ -11,7 +11,8 @@ pub fn image_manifest(media_type: &str, blob: &[u8]) {
 }
 
 /// The OCI documents the image endpoints read: manifest sizes, the image configuration and its
-/// `created` time.
+/// `created` time; and the references `docker load` gives a skipped attestation's content.
 pub fn oci_documents(data: &[u8]) {
     crate::containerd::images::fuzz_oci(data);
+    crate::containerd::images::fuzz_partial(data);
 }

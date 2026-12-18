@@ -32,6 +32,8 @@ mod login;
 mod manifests;
 mod oci;
 #[cfg(fuzzing)]
+pub(crate) use self::load::fuzz_partial;
+#[cfg(fuzzing)]
 pub(crate) use self::oci::fuzz as fuzz_oci;
 mod pull;
 mod save;
