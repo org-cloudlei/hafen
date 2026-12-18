@@ -47,6 +47,7 @@ git. When a run finds an input worth keeping (a new shape, a crash that was fixe
 | `dhcp` | DHCP answers (`dhcp::parse`), the lease, its timing, `resolv.conf` | One UDP payload |
 | `route_helper` | The privileged route helper's inputs (`hafen-net`): XPC request and reply fields (`Request::decode`, `decode_reply`, round trip), the kernel's `NET_RT_DUMP` routing table (`rtmsg::parse_dump`), then `check_gateway`, `plan` and `stale` on the result | `op \0 gateway \0 destinations \0 routing table dump` |
 | `guest_parsers` | Kernel command line, `/proc/self/mountinfo` (unmount order), cgroup files, `/proc/uptime`, a process's `stat`/`status`/`cmdline` (`docker top`), interface names, nf_tables netlink replies; `docker cp` uploads (`archive::tar` entries, `archive::paths` names, `copyUIDGID` account files) | A selector byte, then the content |
+| `fuse_requests` | The experimental own file server (`hafen-fuse`, RFC 0001): `abi::Request::parse` for every opcode (names never `.`, `..` or with `/`), the relay's framing by length field and barrier recognition | A stream of FUSE messages, each led by its length |
 
 The seeds are real shapes: request bodies as the `docker` CLI 28 sends them for `docker run`,
 pulls with credentials, OCI and Docker manifests and image configs as registries serve them,

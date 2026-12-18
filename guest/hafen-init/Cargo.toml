@@ -11,6 +11,8 @@ publish.workspace = true
 
 [dependencies]
 hafen-guest-api.workspace = true
+# The guest half of the experimental FUSE transport for shares (RFC 0001): the relay.
+hafen-fuse.workspace = true
 thiserror.workspace = true
 # Also used by the platform-independent `relay` (its threads log), so not Linux-only.
 tracing.workspace = true

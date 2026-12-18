@@ -11,6 +11,7 @@ bench/idle-memory.sh                      # hafend idle memory and CPU (signed r
 cargo xtask bench-net                     # host ↔ guest network throughput (NAT + DNAT, vsock)
 python3 bench/container-net.py <guest-ip> # published TCP ports (setup in network.md)
 cargo xtask bench-fs                      # virtiofs bind mounts: 1 GiB read, npm-like workload
+bench/fuse-linux.sh --relay               # Linux only: experimental FUSE server
 bench/npm-install.sh                      # real `npm ci` on a bind mount vs. native (signed hafend)
 bench/engine-compare.sh --engine orbstack --suite all   # private hafend vs. other engines
 cargo run -p hafen-cli -- bench versus result.json      # Hafen vs. each engine, per metric
@@ -29,13 +30,14 @@ bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, t
 - `network.md`: host ↔ guest network throughput: results, gap to the published-port SLO, leads
 - `fs.md`: virtiofs bind mounts: read throughput, the npm-like workload and a real `npm ci` vs.
   native, where the requests go, metadata caching, the `FSEvents` → inotify bridge
+- `fuse-linux.sh` measures `npm ci` and a 1 GiB read natively and through `crates/hafen-fuse`
+  on Linux. See `fs.md` for the request counts per profile and RFC 0001 for the experiment.
 - `npm-install.sh`, `fuse-trace.js`: the real `npm ci` benchmark and its FUSE trace summary
 - `engine-compare.sh`: `hafen bench` with a private, disposable `hafend` against the engines you
   name (latency, bind mount read, TCP per direction, offline `npm ci`); `fake-engine.py`: a fake
   Docker API that checks the harness and its ceiling without any engine
 - `sources.md`: origin of all third-party figures (vendor claims, version, hardware)
-- `hardware.md`: the local baseline Mac all results come from (there are no dedicated benchmark
-  hosts or CI runners), how to read its specs and reproduce a baseline run
+- `hardware.md` describes the local baseline Mac and how to reproduce a run.
 - `results/`: local results (not versioned); pass `--output bench/results/<name>.json`
 
 The harness lives in `crates/hafen-cli/src/bench/`, the VM benchmark in

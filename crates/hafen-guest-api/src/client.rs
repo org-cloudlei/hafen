@@ -1743,6 +1743,7 @@ mod tests {
                 tag: "hafen-users".to_owned(),
                 mount_point: "/Users".to_owned(),
                 read_only: false,
+                transport: 0,
             }])
             .expect("mount");
         let error = client.mount_shares(Vec::new()).expect_err("no shares");

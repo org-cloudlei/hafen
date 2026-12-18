@@ -284,6 +284,20 @@ message Share {
   string mount_point = 2;
   // Mount read-only (`MS_RDONLY`), whatever the device allows.
   bool read_only = 3;
+  // How the share reaches the guest. Experimental (RFC 0001, issue #43): only `hafend
+  // --experimental-fuse-shares` asks for anything but virtiofs.
+  ShareTransport transport = 4;
+}
+
+// The transport of a share.
+enum ShareTransport {
+  // A virtiofs device with this tag (Virtualization.framework's file server). The default.
+  SHARE_TRANSPORT_VIRTIOFS = 0;
+  // Experimental: a FUSE mount whose `/dev/fuse` the guest relays to the host over a vsock
+  // connection to `FUSE_PORT`, where `hafend` runs the file server (crate `hafen-fuse`). The
+  // host connects after `MountShares` succeeded and sends the tag and a newline; the guest
+  // aborts the mount if no connection arrives within 10 seconds.
+  SHARE_TRANSPORT_HAFEN_FUSE = 1;
 }
 
 // Mounts shares, in order. Mounting a share that is already mounted at the same mount point

@@ -2463,6 +2463,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hafen-fuse"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "hafen-guest-api"
 version = "0.0.0"
 dependencies = [
@@ -2493,6 +2502,7 @@ name = "hafen-init"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "hafen-fuse",
  "hafen-guest-api",
  "nix",
  "rustls",
@@ -2572,6 +2582,7 @@ dependencies = [
  "hafen-containerd",
  "hafen-core",
  "hafen-fs",
+ "hafen-fuse",
  "hafen-guest-api",
  "hafen-helper",
  "hafen-net",

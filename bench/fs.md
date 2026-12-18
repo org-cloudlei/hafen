@@ -213,12 +213,141 @@ not worth its risk without a gain. Nothing of this is shipped.
 gave 8035 / 6840 ms against 8111 / 7540 ms; the guest was 15–17 % busy with 6 vCPUs and
 26–48 % with 2. No gain.
 
+## Spike: Hafen's own FUSE server (RFC 0001), Linux measurements
+
+**Linux results only.** This section was measured on a Linux workstation, not on a Mac: no VM,
+no vsock and no Apple server. The experimental server (`crates/hafen-fuse`) was mounted with
+the Linux kernel's own FUSE client. What carries over to the Mac is the **number of synchronous
+requests per file**, which the server's choices decide. The times do not carry over: a local
+FUSE request costs a few µs here, while one to Apple's server costs ≈ 50–180 µs (above). The
+Mac acceptance run is prepared in [RFC 0001](../rfcs/0001-own-file-server.md) but **has not
+been run**.
+
+### Run
+
+| | |
+|---|---|
+| Command | `bench/fuse-linux.sh --node <node-v26.15.0>/bin -n 10 --warmup 1 --read-mib 1024 --relay --out …` |
+| Date | 2026-12-16, 17:09–17:16 UTC |
+| Host | AMD Ryzen 7 PRO 8700GE (8 cores, 16 threads), Linux 6.12.121 x86_64 (Debian 13); the scratch directory and the host side of every share on tmpfs |
+| Load | load average 0.04 at the start. Other sessions share this machine, and a short `cargo test` overlapped npm round 10, so that round may be disturbed |
+| Revision | `c320943` plus the uncommitted changes of #43 |
+| Workload | `docs/` at `c9f7d96`, Node 26.15.0, npm 11.21.3, `npm ci --offline` from a warm cache, lockfile `0357f0f0…a3a19`. Every side runs as root in a user namespace (`unshare -rm`) |
+| Check | after every sample the tree is listed with the mode, size, link target and SHA-256 of every file. **All 70 samples produced the same tree**: 11 669 files, 1 179 directories, 13 links, 161 443 852 bytes |
+| Read | one fresh 1 GiB file per sample with a warm host cache, `dd bs=1M` in the mount |
+
+Sides: `native` writes to tmpfs. `fuse:<profile>` serves `/dev/fuse` in the same process,
+with 8 worker threads. `relay:<profile>` sends the same traffic through the stream relay that
+`hafen-init` uses (`/dev/fuse` ↔ a byte stream ↔ the server). This is the vsock path, here over
+a Unix socket pair. The profiles (`hafen_fuse::Profile`):
+
+- `apple` copies what Apple's server does: 1 s entry and attribute timeouts, misses not cached,
+  `FLUSH` answered.
+- `lean` adds cached misses (1 s), `HANDLE_KILLPRIV_V2`, `FLUSH` answered with `ENOSYS` once,
+  and `READDIRPLUS`.
+- `notified` is `lean` with 10 s timeouts and `keep_cache`. It is coherent only through
+  invalidation.
+
+### Results (median of 10)
+
+| Side | `npm ci` | Ratio | Worst | Synchronous requests per file | Read 1 GiB |
+|---|---|---|---|---|---|
+| native | 1360 ms | – | 1577 | – | 11.8 GB/s |
+| `fuse:apple` | 1816 ms | 1.34× | 2151 | 10.96 | 4.00 GB/s |
+| `fuse:lean` | 1708 ms | **1.26×** | 1889 | **7.95** | 4.08 GB/s |
+| `fuse:notified` | 1708 ms | 1.26× | 1971 | 7.93 | 4.02 GB/s |
+| `relay:apple` | 2253 ms | 1.66× | 2693 | 10.97 | 2.93 GB/s |
+| `relay:lean` | 2029 ms | 1.49× | 2380 | 7.93 | 2.96 GB/s |
+| `relay:notified` | 1979 ms | 1.46× | 2411 | 7.91 | 2.94 GB/s |
+
+"Synchronous requests per file" counts every request except `FORGET`, `BATCH_FORGET`,
+`RELEASE`, `RELEASEDIR`, `INTERRUPT` and `INIT`. Outside virtiofs the guest does not wait for
+those. Requests per install, from the server's counters:
+
+| Opcode | `apple` | `lean` | Why it changed |
+|---|---|---|---|
+| `LOOKUP` | 46 297 | 33 725 | misses cached for 1 s |
+| `GETXATTR` | 21 261 | 11 666 | `HANDLE_KILLPRIV_V2`: one `security.capability` per new inode instead of one per write |
+| `FLUSH` | 11 693 | 1 | `ENOSYS` once, then the kernel stops sending it |
+| `GETATTR` | 5 048 | 3 841 | attributes come with `READDIRPLUS` |
+| `WRITE` | 29 814 | 29 814 | |
+| `CREATE` | 11 669 | 11 669 | |
+| `RELEASE` | 11 693 | 11 693 | asynchronous here; synchronous on virtiofs |
+| `MKDIR`, `SETATTR`, `SYMLINK`, directory reads | 2 296 | 2 027 | |
+
+### What the spike found
+
+- **Requests:** `lean` removes 27 % of the synchronous requests: 10.96 → 7.95 per file, 3.0 per
+  file fewer. On Linux that saves 6 % of the time (1.34× → 1.26×), because a local request
+  costs a few µs. At Apple's ≈ 100 µs per request the saving would be larger, but the Mac
+  number is missing. On top of that, `RELEASE` becomes asynchronous on the Mac too: one
+  synchronous request per file that virtiofs adds and this transport does not.
+- **Write-back cache rejected:** with `FUSE_WRITEBACK_CACHE` the Linux kernel takes neither
+  the size nor the mtime of a cached regular file from the server again. It does not even do so
+  after `FUSE_NOTIFY_INVAL_INODE`. A file the Mac changes while the guest has it cached keeps
+  its old size in the guest (`tests/mount.rs`, `writeback_keeps_a_stale_size`, kernel 6.12).
+  That is a silent coherence loss, so the profiles in `hafend` never enable it, and the RFC's
+  write-back proposal is withdrawn.
+- **Longer timeouts gain nothing:** `notified` (10 s, invalidated from the bridge) is not
+  faster than `lean`. This matches the guest-side experiment above. Most lookups are for new
+  names, not expired ones.
+- **What remains is not the server's choice:**
+  - 11 669 `LOOKUP`s are the misses of new files (`lstat` before `open`).
+  - ≈ 21 000 `LOOKUP`s come from npm's tar. It calls `mkdir` on the existing parent directory
+    for every file. `mkdir` makes the kernel revalidate the dentry with `LOOKUP_EXCL`, which a
+    cached entry does not satisfy.
+  - `CREATE` and the `WRITE`s carry the data.
+  - The ≈ 1 `GETXATTR` per new inode stays even with `HANDLE_KILLPRIV_V2`.
+- **The relay costs ≈ 300 ms** per install here: two extra copies and context switches per
+  request through the stream. On the Mac, vsock replaces the Unix socket, and its latency per
+  request is the first thing to measure.
+- **Reading through the transport is slower:** 2.9 GB/s through the relay against 4.0 GB/s
+  served directly, and vsock is slower still. `bench/network.md` measures 6–14 Gbit/s, which
+  is 0.75–1.75 GB/s. That is below what virtiofs reads today (4.52 GB/s with the release build,
+  5.20 GB/s with `bench-fs`). A share on this transport would **read slower** than on virtiofs.
+  It therefore cannot reach the read target, and it does not touch virtiofs reads.
+
+### Mac bind-mount smoke test, 2026-12-18
+
+The combined build of PRs #200–#205 passed the VM bind-mount tests with both transports.
+One offline install per transport also checked the actual `docs` tree. On the baseline
+M5 Pro (macOS 27.3, battery power), each signed release daemon used its own VM and disk.
+The host and guest used Node 26.15.0, npm 11.21.3 and the Linux arm64 package selection
+with lockfile SHA-256 `9cddd31ff7e6452da334a2d522827abdd6b27da7317cd305951a2d5b320a8eb2`.
+
+| Transport | Native | Container | Container / native |
+|---|---:|---:|---:|
+| Experimental FUSE | 946 ms | 3,049 ms | 3.22× |
+| Default virtiofs | 910 ms | 3,429 ms | 3.77× |
+
+Both runs produced the same 11,659 files, 1,177 directories and 13 links as their native
+controls. All four tree manifests, including file content hashes, had the same SHA-256
+(`bf4e750059aae96668571b6877285f77b5baf58951748340d11f97e6a75b87ba`).
+Reproduce with `bench/npm-install.sh --warmup 0 -n 1 --settle 1 --hafend target/release/hafend`,
+adding `--hafend-arg --experimental-fuse-shares` for FUSE. This checks correctness.
+One sample per transport on battery cannot establish a performance advantage.
+
+### Verdict for #43
+
+- **`npm ci` ≤ 1.5× native on the Mac:** not shown. The transport removes ≈ 3 of 11 synchronous
+  requests per file here; on the Mac add `RELEASE` and possibly `SETATTR`, see the ownership
+  question in RFC 0001. With Hafen at 3.72× (3300.6 / 888.2 ms), the target needs about 60 %
+  less time. Cutting a quarter to a third of the requests is unlikely to reach it, unless one
+  vsock round trip costs much less than one request to Apple's server. Only the Mac run
+  answers that.
+- **Reading faster than OrbStack:** not reached, and not reachable with this transport (above).
+  Reads stay on virtiofs. Guest-side readahead (`read_ahead_kb` of the virtiofs mount) is the
+  read lead prepared for the Mac run.
+- **Default unchanged:** virtiofs stays the default. The transport exists only behind
+  `hafend --experimental-fuse-shares` (profile `lean` only; see RFC 0001).
+
 ## Leads to reach the `npm install` target
 
-1. **A file server of our own:** [RFC 0001](../rfcs/0001-own-file-server.md) proposes a spike
-   for a FUSE server in `hafend` over vsock that negotiates write-back caching, server-side
-   privilege dropping, negative entries and no `FLUSH`, with precise invalidation from
-   `FSEvents`: ≈ 3–4 synchronous requests per file instead of ≈ 14.7. Stays within
+1. **A file server of our own:** [RFC 0001](../rfcs/0001-own-file-server.md) proposes a FUSE
+   server in `hafend` over vsock. The spike above implements it behind
+   `--experimental-fuse-shares`, off by default. On Linux it cuts the synchronous requests by
+   27 % (10.96 → 7.95 per file). Write-back caching is rejected because it is not coherent. Its
+   full Mac acceptance run is open. The smoke test above exceeded 1.5×. Stays within
    Virtualization.framework (ADR-004).
 2. **Guest kernel tuning against Apple's server:** measured above, no gain. Not pursued.
 3. **Sync mode** (a guest-local copy kept in sync with the host): the "later" tier in PLAN.md

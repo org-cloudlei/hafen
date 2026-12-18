@@ -59,6 +59,8 @@ fuzz_target!(|data: &[u8]| {
             let _ = uplink_interface(text.lines());
         }
         7 => {
+            // Both the proc-stat and cp-archive corpus entries use selector 7.
+            archive(content, &text);
             if let Some(mut process) = procs::parse_stat(&text) {
                 procs::apply_status(&mut process, &text);
             }
@@ -69,7 +71,6 @@ fuzz_target!(|data: &[u8]| {
                 "arguments are bounded"
             );
         }
-        7 => archive(content, &text),
         _ => {
             let _ = cgroups::is_container_group(&text);
         }

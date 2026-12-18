@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use hafen_fs::{Bridge, BridgeConfig};
-use hafen_guest_api::CONTROL_PORT;
 use hafen_guest_api::client::{AttemptError, ClientError, ControlClient, RetryPolicy};
 use hafen_guest_api::v1::{Share, ShutdownAction};
+use hafen_guest_api::{CONTROL_PORT, FUSE_PORT};
 use hafen_vmm::{StopReason, VirtualMachine, VmmError, VsockStream};
 use tokio::sync::{oneshot, watch};
 
@@ -135,10 +135,102 @@ impl Timeouts {
 /// What to set up in the guest once it answers.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GuestSetup {
-    /// virtiofs shares to mount, in order.
+    /// Shares to mount, in order.
     pub(crate) shares: Vec<Share>,
     /// Forward host changes in the shares as inotify events; `None` turns the bridge off.
     pub(crate) bridge: Option<BridgeConfig>,
+    /// The experimental FUSE transport (RFC 0001): the servers to connect after mounting.
+    pub(crate) fuse: Option<FuseSetup>,
+}
+
+/// Servers for shares mounted with the experimental FUSE transport.
+#[derive(Debug, Clone)]
+pub(crate) struct FuseSetup {
+    /// Caching and features, the same for every share.
+    pub(crate) profile: hafen_fuse::Profile,
+    /// One server per share.
+    pub(crate) shares: Vec<FuseShare>,
+}
+
+/// One share served by `hafen-fuse`.
+#[derive(Debug, Clone)]
+pub(crate) struct FuseShare {
+    /// The tag the guest mounted it with.
+    pub(crate) tag: String,
+    /// Canonical host directory (as `FSEvents` reports paths).
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) read_only: bool,
+}
+
+/// Number of threads answering requests per FUSE share.
+const FUSE_WORKERS: usize = 8;
+
+/// Connects every FUSE share to its server: one vsock connection to [`FUSE_PORT`] each, the tag
+/// first, then the server's session on its own thread until the VM goes away. Blocks while
+/// connecting. Returns the servers with their roots, for invalidation.
+fn connect_fuse_shares<V: VsockConnect + ?Sized>(
+    vm: &V,
+    setup: &FuseSetup,
+) -> anyhow::Result<Vec<(std::path::PathBuf, Arc<hafen_fuse::Server>)>> {
+    use std::io::Write as _;
+
+    let mut servers = Vec::new();
+    for share in &setup.shares {
+        let server = Arc::new(
+            hafen_fuse::Server::new(
+                &share.root,
+                hafen_fuse::Config {
+                    profile: setup.profile.clone(),
+                    read_only: share.read_only,
+                    ..hafen_fuse::Config::default()
+                },
+            )
+            .with_context(|| format!("cannot serve {}", share.root.display()))?,
+        );
+        let mut stream = vm
+            .connect_port(FUSE_PORT)
+            .with_context(|| format!("cannot connect FUSE share {}", share.tag))?;
+        stream
+            .write_all(format!("{}\n", share.tag).as_bytes())
+            .context("cannot send the FUSE share's tag")?;
+        let reader = stream.try_clone().context("cannot clone the FUSE stream")?;
+        let session = Arc::clone(&server);
+        let tag = share.tag.clone();
+        std::thread::Builder::new()
+            .name(format!("fuse-{tag}"))
+            .spawn(move || {
+                let result = hafen_fuse::serve(
+                    &session,
+                    hafen_fuse::StreamSource::requests(reader),
+                    Arc::new(hafen_fuse::StreamSink::new(stream)),
+                    FUSE_WORKERS,
+                );
+                match result {
+                    Ok(()) => tracing::info!(tag, "FUSE share session ended"),
+                    Err(error) => tracing::warn!(tag, %error, "FUSE share session failed"),
+                }
+                tracing::debug!(tag, requests = %session.stats().to_json(), "FUSE requests");
+            })
+            .context("cannot start the FUSE session thread")?;
+        servers.push((share.root.clone(), server));
+    }
+    Ok(servers)
+}
+
+/// Drops the guest's cached entries for the changed host paths, in the share each lies in.
+fn invalidate(
+    servers: &[(std::path::PathBuf, Arc<hafen_fuse::Server>)],
+    changes: &[hafen_fs::Change],
+) {
+    for (root, server) in servers {
+        let paths: Vec<&std::path::Path> = changes
+            .iter()
+            .filter_map(|change| change.path.strip_prefix(root).ok())
+            .collect();
+        if !paths.is_empty() {
+            server.invalidate(&paths);
+        }
+    }
 }
 
 /// Calls on an open control connection to `hafen-init`. All methods block.
@@ -407,6 +499,26 @@ async fn set_up_guest<V: GuestVm>(vm: &Arc<V>, setup: GuestSetup) -> Option<Brid
         return None;
     }
     tracing::info!(shares = count, "shared directories mounted");
+    let servers = match setup.fuse {
+        Some(fuse) => {
+            let vm = Arc::clone(vm);
+            match blocking(move || connect_fuse_shares(&*vm, &fuse)).await {
+                Ok(servers) => {
+                    tracing::warn!(
+                        shares = servers.len(),
+                        "EXPERIMENTAL: shares served by Hafen's FUSE server (RFC 0001)"
+                    );
+                    servers
+                }
+                Err(error) => {
+                    // The guest aborts mounts nobody connects (ENOTCONN, no hang).
+                    tracing::error!(error = %format!("{error:#}"), "cannot connect the FUSE shares");
+                    return None;
+                }
+            }
+        }
+        None => Vec::new(),
+    };
     let config = setup.bridge?;
     let vm = Arc::clone(vm);
     let started = blocking(move || {
@@ -424,7 +536,15 @@ async fn set_up_guest<V: GuestVm>(vm: &Arc<V>, setup: GuestSetup) -> Option<Brid
             }
             result.map_err(|e| format!("{e:#}"))
         };
-        Ok(Bridge::start(config, notify)?)
+        if servers.is_empty() {
+            Ok(Bridge::start(config, notify)?)
+        } else {
+            Ok(Bridge::start_with(
+                config,
+                move |changes| invalidate(&servers, changes),
+                notify,
+            )?)
+        }
     })
     .await;
     match started {
@@ -719,8 +839,10 @@ mod tests {
                 tag: "hafen0".into(),
                 mount_point: "/Users".into(),
                 read_only: false,
+                transport: 0,
             }],
             bridge: None,
+            fuse: None,
         }
     }
 

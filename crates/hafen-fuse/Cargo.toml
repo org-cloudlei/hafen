@@ -1,0 +1,22 @@
+[package]
+name = "hafen-fuse"
+description = "Experimental FUSE file server for bind mounts (RFC 0001 spike); off by default."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustix = { workspace = true, features = ["fs", "std"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The tests mount the server through the kernel's FUSE client in a user namespace.
+rustix = { workspace = true, features = ["fs", "mount", "process", "std"] }
+
+[lints]
+workspace = true

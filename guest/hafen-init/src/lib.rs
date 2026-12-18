@@ -30,6 +30,7 @@ pub mod dns;
 #[cfg(target_os = "linux")]
 pub mod dns_server;
 pub mod export;
+pub mod fuse;
 pub mod mounts;
 #[cfg(target_os = "linux")]
 pub mod netdev;

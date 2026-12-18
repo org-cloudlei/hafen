@@ -1167,6 +1167,7 @@ mod tests {
             tag: tag.into(),
             mount_point: mount_point.into(),
             read_only: false,
+            transport: 0,
         };
         let mount = |shares| request::Kind::MountShares(MountSharesRequest { shares });
 
