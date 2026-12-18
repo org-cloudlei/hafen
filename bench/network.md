@@ -198,6 +198,129 @@ python3 bench/container-net.py "$GUEST_IP" --samples 3 --seconds 2
 docker rm -f netbench
 ```
 
+## Published ports on localhost (#79)
+
+`localhost:<port>` and the Mac's LAN addresses always go through `hafend`'s forwarder
+(`crates/hafend/src/forward.rs`); the guest-IP numbers above bypass it and are no reference for
+this path. An internal same-Mac comparison against another product (not published here, see
+`sources.md`) found the forwarder path behind in the container → Mac direction.
+
+**Where the time goes.** By default each connection is one task on `hafend`'s single-threaded
+runtime (`copy_bidirectional`, 256 KiB per direction). Per direction one thread alternates
+`read` (socket → buffer, one kernel copy) and `write` (buffer → socket, the second copy, plus
+the loopback receive work on Linux): the two copies never overlap. Larger buffers do not change
+that (below).
+
+**Candidate: `hafend --forward-threads <n>`** (or `HAFEN_FORWARD_THREADS`; 0, the default, keeps
+the inline copy). A pool of `n` threads (at least 2), each a single-threaded tokio runtime that
+waits in the kernel without timers, started with the first published TCP port. Each socket of a
+connection is registered on its own pool thread, round-robin; a direction's reader (thread of
+its source socket) fills a 1 MiB chunk with what is there and hands it over a bounded channel to
+the writer (thread of the destination socket), which returns the buffer. So reading the next
+chunk overlaps writing the previous one.
+
+- Backpressure: at most 2 chunks per direction; when both are with the writer the reader stops
+  reading, and TCP flow control reaches the sender. The forwarder holds back at most 2 MiB per
+  direction (inline: 256 KiB). Buffers are allocated on the first data in a direction and kept
+  until the connection closes, so an actively used connection costs up to 4 MiB, an idle one none.
+- Docker semantics as with `copy_bidirectional`: EOF on one side becomes a write shutdown on the
+  other while the other direction continues; the first error (e.g. a reset) closes both
+  sockets; stopping the container aborts its listener and every open connection, and the port
+  can be bound again. Bind addresses, port allocation, routes and UDP are unchanged.
+- The connect to the guest and the accept loop stay on the daemon's runtime.
+
+Tests (`cargo test -p hafend forward::`, both modes each): echo and port release after stop,
+8 parallel connections with 3 MiB of patterned data each way, half-close in both orders, reset
+on either side, stop with open connections, an unreachable guest port, and a guest that does not
+read (backpressure, then every byte arrives).
+
+### Linux results (forwarder only)
+
+These are **Linux** numbers for the forwarder alone, not the Mac path: AMD Ryzen 7 7700
+(8 cores, 16 threads), 61 GiB, Debian, Linux 6.12, rustc 1.100.1, release profile, revision
+`c320943` plus this change, measured 2026-12-16 on a server shared with other jobs (load average
+2.3–6.6). Benchmark: the ignored test `forward::tests::forward_throughput`. A stand-in guest
+(a sink that reads to EOF and a source that writes zeros, on `127.0.0.1`) is published once per
+mode on a single-threaded runtime of its own thread, as in `hafend`. One client stream per
+sample with a 1 MiB buffer for 2 s. Upload waits until the sink has closed. The two modes
+alternate ABBA per round after a warm-up pair. "Inline" is the unchanged default path. CPU is
+the forwarder threads' user + system time per GB moved (`/proc/self/task`). Medians in Gbit/s:
+
+| Configuration | Rounds | Inline up / down | Threads up / down | Threads faster (paired rounds) | CPU s/GB inline → threads |
+|---|---:|---:|---:|---:|---:|
+| 1 stream, 2 threads, run A | 10 | 44.73 / 52.83 | **77.45 / 76.98** | 10/10 / 10/10 | 0.159 → 0.171 |
+| 1 stream, 2 threads, run B | 10 | 46.14 / 51.68 | **75.07 / 74.36** | 10/10 / 10/10 | 0.159 → 0.173 |
+| 1 stream, 2 threads, run C (load 6.6) | 10 | 42.37 / 44.59 | **64.80 / 67.23** | 10/10 / 10/10 | 0.178 → 0.190 |
+| 1 stream, 4 threads | 10 | 44.15 / 52.04 | 74.07 / **55.53** (29–77) | 10/10 / **5/10** | 0.157 → 0.174 / 0.206 |
+| 4 streams, 2 threads | 6 | 49.36 / 49.35 | **71.42 / 71.06** | not recorded | 0.162 → 0.193 |
+| 4 streams, 4 threads | 6 | 47.82 / 48.75 | **107.17 / 108.27** | 6/6 / 6/6 | 0.165 → 0.28 |
+
+Up = client → stand-in guest (the Mac → container direction), down = the reverse. In runs A and B
+the slowest threads sample per direction was 1.03× and 1.26× the inline sample of the same
+round, the median ratio 1.45–1.72×.
+
+Chunk size, 1 stream, 2 threads, 6–8 rounds, threads medians up / down: 256 KiB 60.51 / 52.89
+(CPU 0.21 s/GB), 512 KiB 68.25 / 69.04, 1 MiB 74.66 / 74.85 (0.18), 2 MiB 74.84 / 76.59 (0.17).
+1 MiB is kept: 2 MiB adds memory for little. Two or three chunks of 1 MiB measured the same.
+The inline path with 1 or 2 MiB buffers stayed at 43–50 / 49–50, so buffer size is not its limit.
+
+Idle: 256 open connections without data, each mode first in its own process
+(`FWD_ROUNDS=0`, `FWD_IDLE_FIRST`): RSS +5.1–5.4 MiB inline, +1.7–1.9 MiB with threads (pool
+start included). The forwarder threads had **0** context switches in 5 s in both modes.
+
+**Caveats.**
+
+- **4 threads, one stream is bimodal on Linux.** Download samples were ≈ 75 or 29–46 Gbit/s,
+  some below inline. The slow samples moved ≈ 70–130 KiB per chunk instead of ≈ 1 MiB, with an
+  idle writer. The reader keeps up with the source, so every few segments cost a wakeup. It
+  appeared only with more pool threads than one connection uses, i.e. with threads idle between
+  samples; the cause in the scheduler is not established. Restricting the process to one thread
+  per core did not change it, and neither did fixed thread pairs. With
+  2 threads no sample was slower than inline. Scheduling on macOS differs; measure both counts there.
+- More CPU per byte (≈ +8 % with 2 threads at one stream, more with parallel streams). This is
+  spread over more cores, so throughput is higher.
+- Up to 4 MiB per connection that carried data instead of 512 KiB, held from its first data
+  until it closes; connections without data use less than inline.
+- Linux loopback is not the Mac path: no VZ, no vmnet, and both ends run in the same process.
+  The gain shows that the copy loop overlaps; it does not prove a Mac figure.
+
+**Status: opt-in.** No Mac measurement exists yet, so the default stays inline. To switch it, Mac
+results must show, for the configured thread count, every boot median ahead of the inline boots
+in both directions, at least 40 Gbit/s, no idle CPU or wakeups, a footprint within the SLO,
+and a passing conformance suite.
+
+### Mac acceptance (to do)
+
+1. The forwarder alone on the Mac's loopback, both thread counts:
+
+   ```sh
+   for t in 2 4; do
+     FWD_THREADS=$t FWD_ROUNDS=10 cargo test --release -p hafend -- --ignored --nocapture forward_throughput
+   done
+   FWD_STREAMS=4 FWD_THREADS=4 cargo test --release -p hafend -- --ignored --nocapture forward_throughput
+   ```
+
+   CPU and idle wakeups print `n/a` there. Watch the test process with `top -pid <pid> -stats cpu,idlew`.
+2. Run the full path with alternating disposable daemons. Use one stream each way, 1 MiB buffers,
+   and 2 s samples. Inline is A and the thread pool is B. The script records `hafend` CPU time and
+   `phys_footprint` per boot. The script uses private sockets, state and a scratch data disk.
+   Build the kernel and rootfs first (including the empty data template), or set
+   `HAFEN_KERNEL`, `HAFEN_ROOTFS` and `HAFEN_DATA_TEMPLATE` to equivalent files.
+
+   ```sh
+   cargo xtask sign --release
+   docker save h142bench:local -o /tmp/h142bench.tar   # from a daemon that has the image
+   caffeinate -dims bench/forward-ab.sh --image-tar /tmp/h142bench.tar --threads 2 --boots 3 --samples 5
+   caffeinate -dims bench/forward-ab.sh --image-tar /tmp/h142bench.tar --threads 4 --boots 3 --samples 5
+   ```
+
+3. Check the idle cost of a started pool. `bench/idle-memory.sh` publishes no port, so the pool
+   never starts there. By hand: a disposable daemon with `HAFEN_FORWARD_THREADS=2`, a container
+   with `-p 127.0.0.1:8080:80`, then 60 s of `top -pid <hafend> -stats cpu,idlew` and
+   `footprint <hafend>`. Compare this with the same steps at `HAFEN_FORWARD_THREADS=0`.
+4. Run the conformance suites as for any default change (PLAN.md, chapter 9) with
+   `HAFEN_FORWARD_THREADS` set.
+
 ## What the final path adds (#18)
 
 The SLO is measured from a client on the Mac to a server in a container. Compared with this
