@@ -301,6 +301,24 @@ fn start(c: &mut FakeContainer) {
             _ => a.clone(),
         })
         .collect();
+    // This fake executes the Linux guest script on the host. macOS has no posix_fadvise;
+    // model only that syscall, checking the descriptor and arguments. These timings are
+    // test data. The real guest and the standalone measurement tool must still evict pages.
+    #[cfg(target_os = "macos")]
+    let args = {
+        let mut args = args;
+        args[2].insert_str(
+            0,
+            r"import os
+def advise(fd, offset, length, advice):
+    assert os.fstat(fd).st_size > 0
+    assert (offset, length, advice) == (0, 0, os.POSIX_FADV_DONTNEED)
+os.POSIX_FADV_DONTNEED = 4
+os.posix_fadvise = advise
+",
+        );
+        args
+    };
     let mut child = Command::new("python3")
         .args(&args)
         .stdin(Stdio::null())
