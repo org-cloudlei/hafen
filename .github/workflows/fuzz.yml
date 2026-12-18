@@ -9,6 +9,7 @@ on:
     paths:
       - crates/hafen-api-docker/**
       - crates/hafen-core/**
+      - crates/hafen-fuse/**
       - crates/hafen-guest-api/**
       - crates/hafen-net/**
       - guest/hafen-init/**
@@ -85,6 +86,7 @@ jobs:
           - dhcp
           - docker_api
           - docker_query
+          - fuse_requests
           - guest_client
           - guest_control
           - guest_parsers

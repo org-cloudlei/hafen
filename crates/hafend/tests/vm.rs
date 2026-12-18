@@ -738,16 +738,27 @@ impl Daemon {
 #[test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 fn a_share_below_users_is_mounted_and_bind_mountable() {
+    share_round_trip("subshare", false);
+}
+
+/// Run the same real host ↔ VM ↔ container test over the opt-in vsock relay.
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
+fn experimental_fuse_share_round_trips_a_bind_mount() {
+    share_round_trip("fuseshare", true);
+}
+
+fn share_round_trip(name: &str, fuse: bool) {
     const IMAGE: &str = "hafen.test/selftest:1";
     let cli = hafen_cli();
     let pid = std::process::id();
-    let path = env::temp_dir().join(format!("hafend-subshare-{pid}"));
+    let path = env::temp_dir().join(format!("hafend-{name}-{pid}"));
     fs::create_dir(&path).expect("create a fresh scratch directory");
     let scratch = Scratch(path);
     let hafend = signed_hafend(&scratch.0);
     // Below $HOME, so below /Users on macOS (the temporary directory is in /var/folders).
     let home = PathBuf::from(env::var_os("HOME").expect("HOME"));
-    let path = home.join(format!(".hafen-test-share-{pid}"));
+    let path = home.join(format!(".hafen-test-{name}-{pid}"));
     fs::create_dir(&path).expect("create a fresh share below the home directory");
     let share = Scratch(path);
     fs::create_dir(share.0.join("app")).expect("create the shared directory");
@@ -755,14 +766,18 @@ fn a_share_below_users_is_mounted_and_bind_mountable() {
     fs::write(share_path.join("app/hello"), "from the Mac\n").expect("write host file");
     let share_arg = share_path.to_str().expect("UTF-8 share path");
 
-    let daemon = Daemon::start(
-        &hafend,
-        &cli,
-        &scratch.0,
-        "subshare",
-        &["--share", share_arg],
-    );
+    let mut args = vec!["--share", share_arg];
+    if fuse {
+        args.push("--experimental-fuse-shares=lean");
+    }
+    let daemon = Daemon::start(&hafend, &cli, &scratch.0, name, &args);
     let console = read(&daemon.console);
+    assert_eq!(
+        console.contains("experimental FUSE transport"),
+        fuse,
+        "{}",
+        daemon.logs()
+    );
     assert!(
         console.contains("tmpfs for share mount points")
             && console.contains(&format!("mount_point={}", share_path.display())),

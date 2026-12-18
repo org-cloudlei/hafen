@@ -2027,6 +2027,7 @@ async fn mount_users(mut control: ControlClient<VsockStream>) -> ControlClient<V
                 tag: SHARE_TAG.to_owned(),
                 mount_point: USERS.to_owned(),
                 read_only: false,
+                transport: 0,
             }])
             .expect("mount /Users");
         control

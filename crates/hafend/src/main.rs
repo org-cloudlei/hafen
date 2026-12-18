@@ -139,6 +139,20 @@ struct Args {
     #[arg(long)]
     no_file_events: bool,
 
+    /// EXPERIMENTAL, off by default (RFC 0001, issue #43): serve the shares with Hafen's own
+    /// FUSE file server over vsock instead of Virtualization.framework's virtiofs server.
+    /// PROFILE is `lean` (the only one so far): entries, attributes and failed lookups cached
+    /// for 1 s like virtiofs, host changes additionally invalidated through the file change
+    /// bridge. For measurements, not for daily use.
+    #[arg(
+        long,
+        value_name = "PROFILE",
+        num_args = 0..=1,
+        default_missing_value = "auto",
+        conflicts_with = "no_share"
+    )]
+    experimental_fuse_shares: Option<String>,
+
     /// Seconds the guest gets to shut down in order before the VM is stopped hard.
     #[arg(long, value_name = "SECONDS", default_value_t = 15)]
     stop_timeout: u64,
@@ -205,6 +219,8 @@ struct VmFiles {
     )]
     mac_file: PathBuf,
     shares: Vec<HostShare>,
+    /// The experimental FUSE transport for the shares instead of virtiofs; `None`: virtiofs.
+    fuse: Option<hafen_fuse::Profile>,
     /// The prepared data disk image ([`data_disk::prepare`]), attached writable after the root.
     data_disk: Option<PathBuf>,
 }
@@ -274,12 +290,18 @@ impl VmFiles {
                 .map(|s| HostShare::parse(s))
                 .collect::<anyhow::Result<_>>()?
         };
+        let fuse = args
+            .experimental_fuse_shares
+            .as_deref()
+            .map(fuse_profile)
+            .transpose()?;
         Ok(Self {
             kernel: or_default(&args.kernel, paths::kernel_path)?,
             root,
             console_log: or_default(&args.console_log, paths::console_log_path)?,
             mac_file: or_default(&args.mac_file, paths::mac_address_path)?,
             shares,
+            fuse,
             data_disk: None,
         })
     }
@@ -288,8 +310,13 @@ impl VmFiles {
     /// `file_events` is off).
     fn guest_setup(&self, file_events: bool) -> vm::GuestSetup {
         use hafen_fs::{BridgeConfig, Mapping, ShareMap};
-        use hafen_guest_api::v1::Share;
+        use hafen_guest_api::v1::{Share, ShareTransport};
 
+        let transport = if self.fuse.is_some() {
+            ShareTransport::HafenFuse
+        } else {
+            ShareTransport::Virtiofs
+        };
         let shares = self
             .shares
             .iter()
@@ -298,8 +325,23 @@ impl VmFiles {
                 tag: HostShare::tag(index),
                 mount_point: share.path.display().to_string(),
                 read_only: share.read_only,
+                transport: transport.into(),
             })
             .collect();
+        let fuse = self.fuse.clone().map(|profile| vm::FuseSetup {
+            profile,
+            shares: self
+                .shares
+                .iter()
+                .enumerate()
+                .map(|(index, share)| vm::FuseShare {
+                    tag: HostShare::tag(index),
+                    // The server and FSEvents both work with canonical paths.
+                    root: std::fs::canonicalize(&share.path).unwrap_or_else(|_| share.path.clone()),
+                    read_only: share.read_only,
+                })
+                .collect(),
+        });
         // FSEvents reports canonical paths (`/private/tmp`, not `/tmp`).
         let mappings = self
             .shares
@@ -311,7 +353,23 @@ impl VmFiles {
             .collect();
         let bridge = (file_events && !self.shares.is_empty())
             .then(|| BridgeConfig::new(ShareMap::new(mappings, noisy_paths())));
-        vm::GuestSetup { shares, bridge }
+        vm::GuestSetup {
+            shares,
+            bridge,
+            fuse,
+        }
+    }
+}
+
+/// The server profile for `--experimental-fuse-shares[=PROFILE]`. Only `lean`: its 1 s
+/// timeouts bound staleness like virtiofs even where no invalidation arrives (paths excluded
+/// from `FSEvents`, dropped events, `--no-file-events`). `notified` (10 s, coherent only with
+/// complete invalidation) and the write-back cache (never coherent with host changes) stay
+/// benchmark-only in `hafen-fuse`.
+fn fuse_profile(name: &str) -> anyhow::Result<hafen_fuse::Profile> {
+    match name {
+        "auto" | "lean" => Ok(hafen_fuse::Profile::lean()),
+        _ => bail!("--experimental-fuse-shares: unknown profile {name:?} (lean)"),
     }
 }
 
@@ -962,9 +1020,11 @@ fn vm_config(files: &VmFiles) -> VmConfig {
     let mut boot = BootConfig::new(&files.kernel);
     // Among others, a kernel panic ends the VM at once (reported as an unexpected stop).
     boot.cmdline = KernelCmdline::guest_defaults();
+    // With the experimental FUSE transport, the shares need no virtiofs devices.
     let shares = files
         .shares
         .iter()
+        .filter(|_| files.fuse.is_none())
         .enumerate()
         .map(|(index, share)| SharedDirectory {
             tag: HostShare::tag(index),
@@ -1165,6 +1225,47 @@ mod tests {
     }
 
     #[test]
+    fn the_fuse_transport_is_experimental_and_off_by_default() {
+        let plain = files(&["--kernel", "/vm/Image"]).expect("valid arguments");
+        assert!(plain.fuse.is_none());
+        assert_eq!(vm_config(&plain).shares.len(), 1, "virtiofs device");
+
+        let fuse = files(&["--kernel", "/vm/Image", "--experimental-fuse-shares"])
+            .expect("valid arguments");
+        assert_eq!(fuse.fuse, Some(hafen_fuse::Profile::lean()));
+        assert!(vm_config(&fuse).shares.is_empty(), "no virtiofs device");
+        let setup = fuse.guest_setup(true);
+        assert_eq!(
+            setup.shares[0].transport,
+            i32::from(hafen_guest_api::v1::ShareTransport::HafenFuse)
+        );
+        let fuse_setup = setup.fuse.expect("fuse setup");
+        assert_eq!(fuse_setup.shares[0].tag, "hafen0");
+
+        let lean = files(&[
+            "--kernel",
+            "/vm/Image",
+            "--no-file-events",
+            "--experimental-fuse-shares",
+        ])
+        .expect("valid arguments");
+        assert_eq!(lean.fuse, Some(hafen_fuse::Profile::lean()));
+        for bad in [
+            &["--experimental-fuse-shares=notified"][..],
+            &["--experimental-fuse-shares=lean+writeback"],
+            &["--experimental-fuse-shares=apple"],
+            &["--no-share", "--experimental-fuse-shares"],
+        ] {
+            let args: Vec<&str> = ["--kernel", "/vm/Image"]
+                .iter()
+                .chain(bad)
+                .copied()
+                .collect();
+            assert!(files(&args).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn parses_share_options() {
         let files = files(&[
             "--kernel",
@@ -1191,6 +1292,8 @@ mod tests {
         let setup = files.guest_setup(true);
         assert_eq!(setup.shares[1].tag, "hafen1");
         assert!(setup.shares[1].read_only);
+        assert_eq!(setup.shares[1].transport, 0, "virtiofs unless asked");
+        assert!(setup.fuse.is_none());
         for bad in ["relative", "/", "/Users/../etc", "/Users/./x:ro", ":ro"] {
             assert!(HostShare::parse(bad).is_err(), "{bad}");
         }

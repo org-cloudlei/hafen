@@ -81,6 +81,12 @@ pub const ARCHIVE_PORT: u32 = 1031;
 /// one. The host speaks `BuildKit`'s own API over it (`hafen-buildkit`).
 pub const BUILDKIT_PORT: u32 = 1029;
 
+/// vsock port of the experimental file server transport (RFC 0001, `SHARE_TRANSPORT_HAFEN_FUSE`
+/// in `control.proto`): the host opens one connection per FUSE share after `MountShares`, sends
+/// the share's tag and a newline, and from then on serves FUSE requests that `hafen-init` relays
+/// from the share's `/dev/fuse`. Unused unless `hafend --experimental-fuse-shares` is given.
+pub const FUSE_PORT: u32 = 1033;
+
 /// Directory in the guest where `hafen-init` bind-mounts the network namespace of every sandbox
 /// (`ConfigureSandbox`) as `<dir>/<container id>`; containers join it by this path.
 pub const NETNS_DIR: &str = "/run/hafen/netns";

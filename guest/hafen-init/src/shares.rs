@@ -1,4 +1,4 @@
-//! virtiofs shares: which ones are mounted, and the guest half of the `FSEvents` → inotify bridge.
+//! Shares (virtiofs, or the experimental FUSE transport): which ones are mounted, and the guest half of the `FSEvents` → inotify bridge.
 //!
 //! The host shares directories with the VM as virtiofs devices (`hafen_vmm::SharedDirectory`)
 //! and asks PID 1 to mount them (`MountShares`). Mounting is a system call behind [`Mounter`];
@@ -47,15 +47,26 @@ pub const MAX_TAG_LEN: usize = 35;
 /// Mount points that belong to PID 1 itself. Shares cannot be mounted on or below them.
 const RESERVED: &[&str] = &["/proc", "/sys", "/dev", "/run"];
 
-/// One virtiofs share, validated.
+/// How a share reaches the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// A virtiofs device (Virtualization.framework's file server).
+    Virtiofs,
+    /// Experimental: FUSE through `/dev/fuse`, relayed to `hafend` over vsock ([`crate::fuse`]).
+    HafenFuse,
+}
+
+/// One share, validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Share {
-    /// The device's tag.
+    /// The device's tag (virtiofs) or the name the host connects with (FUSE).
     pub tag: String,
     /// Absolute, normalized mount point.
     pub mount_point: PathBuf,
     /// Mounted read-only.
     pub read_only: bool,
+    /// virtiofs or the experimental FUSE transport.
+    pub transport: Transport,
 }
 
 impl Share {
@@ -86,10 +97,16 @@ impl Share {
                 mount_point.display()
             ));
         }
+        let transport = match v1::ShareTransport::try_from(share.transport) {
+            Ok(v1::ShareTransport::Virtiofs) => Transport::Virtiofs,
+            Ok(v1::ShareTransport::HafenFuse) => Transport::HafenFuse,
+            Err(_) => return Err(format!("unknown share transport {}", share.transport)),
+        };
         Ok(Self {
             tag: tag.clone(),
             mount_point,
             read_only: share.read_only,
+            transport,
         })
     }
 }
@@ -352,6 +369,7 @@ mod tests {
             tag: tag.to_owned(),
             mount_point: mount_point.to_owned(),
             read_only: false,
+            transport: 0,
         }
     }
 
@@ -396,7 +414,21 @@ mod tests {
                 tag: "hafen-users".into(),
                 mount_point: "/Users".into(),
                 read_only: false,
+                transport: Transport::Virtiofs,
             })
+        );
+        let fuse = Share::from_wire(&v1::Share {
+            transport: v1::ShareTransport::HafenFuse.into(),
+            ..wire("t", "/Users")
+        });
+        assert_eq!(fuse.map(|s| s.transport), Ok(Transport::HafenFuse));
+        assert!(
+            Share::from_wire(&v1::Share {
+                transport: 7,
+                ..wire("t", "/Users")
+            })
+            .is_err(),
+            "unknown transport"
         );
         for tag in ["", "a b", "a\nb", &"t".repeat(MAX_TAG_LEN + 1)] {
             assert!(Share::from_wire(&wire(tag, "/Users")).is_err(), "{tag:?}");

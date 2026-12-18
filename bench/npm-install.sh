@@ -52,8 +52,9 @@
 #      node_modules natively (untimed), wait --settle seconds, then time
 #      `npm ci --offline --ignore-scripts --no-audit --no-fund` from the same Node timer on both
 #      sides (spawn of npm until it exits). The resulting trees are compared after every sample
-#      (paths, types, sizes, modes, link targets): with the default --native-platform both sides
-#      must produce the same tree, else every sample of a side must.
+#      (paths, types, sizes, modes, link targets, SHA-256 of every file's content; untimed):
+#      with the default --native-platform both sides must produce the same tree, else every
+#      sample of a side must.
 #
 # Node and npm must have the same versions on both sides (checked). Progress goes to stderr, a
 # summary line of JSON to stdout. Method and results: bench/methodology.md and bench/fs.md.
@@ -166,7 +167,9 @@ const top = process.argv[1], lines = []; let files = 0, dirs = 0, links = 0, byt
     const m = (s.mode & 0o7777).toString(8);
     if (s.isSymbolicLink()) { links++; lines.push(`l ${r} ${fs.readlinkSync(p)}`); }
     else if (s.isDirectory()) { dirs++; lines.push(`d ${r} ${m}`); walk(p); }
-    else { files++; bytes += s.size; lines.push(`f ${r} ${m} ${s.size}`); }
+    else { files++; bytes += s.size;
+      const h = crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+      lines.push(`f ${r} ${m} ${s.size} ${h}`); }
   }
 })(top);
 if (process.argv[2]) fs.writeFileSync(process.argv[2], lines.join("\n") + "\n");

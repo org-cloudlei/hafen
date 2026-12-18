@@ -83,11 +83,13 @@ pub fn plan(
         .collect()
 }
 
-/// Receives batches until the channel closes; calls `notify` for each non-empty plan.
+/// Receives batches until the channel closes; hands every batch to `invalidate` first, then
+/// calls `notify` for each non-empty plan.
 fn run<T>(
     receiver: &Receiver<Vec<T>>,
     into_change: impl Fn(T) -> Change,
     config: &BridgeConfig,
+    mut invalidate: impl FnMut(&[Change]),
     mut notify: impl FnMut(Vec<String>) -> Result<(), String>,
 ) {
     let mut debouncer = Debouncer::new();
@@ -98,6 +100,9 @@ fn run<T>(
             .chain(receiver.try_iter().flatten())
             .map(&into_change)
             .collect();
+        // Caches first (all changes, echoes and attribute changes included), so a watcher that
+        // reacts to the event below already reads the new state.
+        invalidate(&changes);
         let paths = plan(&changes, config, &mut debouncer, FileState::of);
         if paths.is_empty() {
             continue;
@@ -142,6 +147,21 @@ impl Bridge {
         config: BridgeConfig,
         notify: impl FnMut(Vec<String>) -> Result<(), String> + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_with(config, |_| {}, notify)
+    }
+
+    /// [`start`](Self::start), and `invalidate` gets every batch of host changes, unfiltered,
+    /// before `notify` (the experimental FUSE server drops the guest's caches with it).
+    ///
+    /// # Errors
+    ///
+    /// As [`start`](Self::start).
+    #[cfg(target_os = "macos")]
+    pub fn start_with(
+        config: BridgeConfig,
+        invalidate: impl FnMut(&[Change]) + Send + 'static,
+        notify: impl FnMut(Vec<String>) -> Result<(), String> + Send + 'static,
+    ) -> io::Result<Self> {
         use crate::fsevents::{self, Stream};
 
         // The FSEvents callback runs on a dispatch queue and only sends; the work happens on
@@ -160,7 +180,7 @@ impl Bridge {
                     rescan: event.flags & fsevents::flags::MUST_SCAN_SUB_DIRS != 0,
                     path: event.path,
                 };
-                run(&batches, into_change, &config, notify);
+                run(&batches, into_change, &config, invalidate, notify);
             })?;
         Ok(Self {
             stream: Some(stream),
@@ -178,7 +198,21 @@ impl Bridge {
         config: BridgeConfig,
         notify: impl FnMut(Vec<String>) -> Result<(), String> + Send + 'static,
     ) -> io::Result<Self> {
-        let _ = (config, notify);
+        Self::start_with(config, |_| {}, notify)
+    }
+
+    /// Not available: the bridge needs `FSEvents` (macOS).
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    #[cfg(not(target_os = "macos"))]
+    pub fn start_with(
+        config: BridgeConfig,
+        invalidate: impl FnMut(&[Change]) + Send + 'static,
+        notify: impl FnMut(Vec<String>) -> Result<(), String> + Send + 'static,
+    ) -> io::Result<Self> {
+        let _ = (config, invalidate, notify);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the file change bridge needs FSEvents (macOS)",
@@ -195,9 +229,23 @@ impl Bridge {
         config: BridgeConfig,
         notify: impl FnMut(Vec<String>) -> Result<(), String> + Send + 'static,
     ) -> io::Result<Self> {
+        Self::from_channel_with(changes, config, |_| {}, notify)
+    }
+
+    /// [`from_channel`](Self::from_channel) with an `invalidate` hook (a test hook).
+    ///
+    /// # Errors
+    ///
+    /// If the thread cannot be started.
+    pub fn from_channel_with(
+        changes: Receiver<Vec<Change>>,
+        config: BridgeConfig,
+        invalidate: impl FnMut(&[Change]) + Send + 'static,
+        notify: impl FnMut(Vec<String>) -> Result<(), String> + Send + 'static,
+    ) -> io::Result<Self> {
         let thread = std::thread::Builder::new()
             .name("hafen-fs-bridge".into())
-            .spawn(move || run(&changes, |change| change, &config, notify))?;
+            .spawn(move || run(&changes, |change| change, &config, invalidate, notify))?;
         Ok(Self {
             #[cfg(target_os = "macos")]
             stream: None,
@@ -330,5 +378,61 @@ mod tests {
         drop(bridge);
         let notified = notified.lock().expect("lock");
         assert_eq!(*notified, [vec!["/Users/hafen-test-missing/a".to_owned()]]);
+    }
+
+    #[test]
+    fn invalidation_sees_every_change_before_the_notification() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (seen, notified) = (Arc::clone(&events), Arc::clone(&events));
+        let bridge = Bridge::from_channel_with(
+            receiver,
+            config(),
+            move |changes| {
+                let paths = changes.iter().map(|c| c.path.display().to_string());
+                seen.lock()
+                    .expect("lock")
+                    .extend(paths.map(|p| format!("invalidate {p}")));
+            },
+            move |paths| {
+                let paths = paths.into_iter().map(|p| format!("notify {p}"));
+                notified.lock().expect("lock").extend(paths);
+                Ok(())
+            },
+        )
+        .expect("start");
+        // The second batch is an echo (same state): no notification, but still invalidated;
+        // excluded paths are invalidated too (the server decides what it caches).
+        for _ in 0..2 {
+            sender
+                .send(vec![change("/Users/hafen-test-missing/b")])
+                .expect("send");
+        }
+        sender
+            .send(vec![change("/Users/me/Library/x")])
+            .expect("send");
+        drop(sender);
+        drop(bridge);
+        // Batches that wait are merged, so the exact interleaving depends on timing; the order
+        // within a batch does not.
+        let events = events.lock().expect("lock");
+        let invalidated: Vec<_> = events
+            .iter()
+            .filter(|e| e.starts_with("invalidate"))
+            .collect();
+        assert_eq!(invalidated.len(), 3, "{events:?}");
+        assert!(invalidated.contains(&&"invalidate /Users/me/Library/x".to_owned()));
+        let notified: Vec<_> = events.iter().filter(|e| e.starts_with("notify")).collect();
+        assert_eq!(
+            notified,
+            ["notify /Users/hafen-test-missing/b"],
+            "{events:?}"
+        );
+        let first = |e: &str| events.iter().position(|x| x == e).expect("present");
+        assert!(
+            first("invalidate /Users/hafen-test-missing/b")
+                < first("notify /Users/hafen-test-missing/b"),
+            "{events:?}"
+        );
     }
 }

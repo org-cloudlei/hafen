@@ -2,7 +2,7 @@
 
 - Status: Draft
 - Tier: v1.0
-- Date: 2026-12-15
+- Date: 2026-12-15 (spike on Linux: 2026-12-16, section "Spike status")
 
 ## Summary
 
@@ -11,10 +11,10 @@ Bind mounts use Virtualization.framework's built-in virtiofs server today. With 
 PLAN.md chapter 4), and no change on the guest side moves that (`bench/fs.md`, "Real `npm ci`").
 The cost is the number of synchronous requests per file, which Apple's server decides and which
 it does not let us configure. This RFC proposes a spike for a FUSE file server of our own in
-`hafend`, reached over vsock, which negotiates the FUSE features that cut those requests
-(write-back cache, server-side privilege dropping, cached negative lookups, no `FLUSH`) and
-invalidates the guest's caches precisely from `FSEvents`. virtiofs stays the default until the
-spike shows the gain with green conformance tests.
+`hafend`, reached over vsock. The server negotiates the FUSE features that cut those requests
+(server-side privilege dropping, cached negative lookups, no `FLUSH`) and invalidates the
+guest's caches from `FSEvents`. The spike rejected the write-back cache, see "Spike status".
+virtiofs stays the default until the spike shows the gain with green conformance tests.
 
 ## Motivation
 
@@ -57,15 +57,15 @@ transport field; gRPC API v1 additions only).
 
 | Feature | Effect on the requests above |
 |---|---|
-| `FUSE_WRITEBACK_CACHE` | writes go to the guest's page cache and are written back in large `WRITE`s, at the latest on `close` (`fuse_flush` → `write_inode_now`), so the host has the data when `close` returns; size and mtime stay valid in the guest, so `GETATTR` after a write disappears |
+| ~~`FUSE_WRITEBACK_CACHE`~~ **rejected by the spike: not coherent** (see "Spike status") | writes go to the guest's page cache and are written back in large `WRITE`s, at the latest on `close` (`fuse_flush` → `write_inode_now`), so the host has the data when `close` returns; size and mtime stay valid in the guest, so `GETATTR` after a write disappears |
 | `FUSE_HANDLE_KILLPRIV_V2` | the server clears setuid/setgid/capabilities itself; the kernel sets `SB_NOSEC` and stops asking for `security.capability` before writes |
 | `FLUSH` answered with `ENOSYS` once | the kernel stops sending it (`no_flush`); locks are released by `RELEASE`, which is asynchronous outside virtiofs |
 | entry, attribute and negative timeouts | lookups and misses are served from the guest's dentry cache |
 | `FUSE_NOTIFY_INVAL_ENTRY` / `INVAL_INODE` | `hafend` drops exactly the entries and pages `FSEvents` reports, so long timeouts do not make host changes invisible; the `chmod` that raises inotify events stays (FUSE has no notification for that) |
 
-Per file that leaves ≈ 3–4 synchronous requests (`LOOKUP` miss, `CREATE`, `SETATTR`, a `WRITE`
+Per file that was expected to leave ≈ 3–4 synchronous requests (`LOOKUP` miss, `CREATE`, `SETATTR`, a `WRITE`
 on close) instead of ≈ 14.7. At the measured latencies that is the order of magnitude the
-1.5× target needs; the spike has to show it.
+1.5× target needs; the spike has to show it. The spike measured 7.95 on Linux, see below.
 
 **Gate (go/no-go).** `bench/npm-install.sh` ≤ 1.5× native (median of 10, quiet machine,
 same tree on both sides); `cargo xtask bench-fs` read ≥ 2 GB/s; host changes visible in the
@@ -73,7 +73,96 @@ container within the bridge's latency (new, changed, deleted, renamed files and 
 including a path the guest missed before); `docker run -v` behavior unchanged in the Moby suite
 (`cargo xtask moby`, bind mount tests); `hafend` idle RAM still ≤ 15 MB.
 
-## Impact
+## Spike status (2026-12-16)
+
+The spike is implemented, **off by default**, and measured on Linux only. The Mac run is
+prepared but has not happened.
+
+**What exists:**
+
+- **`crates/hafen-fuse`** is the server. It has a bounds-checked parser for FUSE 7.33–7.36
+  (`abi`), an inode table, the operations npm and Docker bind mounts use, invalidation
+  (`Server::invalidate`) and the session loop (`serve`). It also contains the guest relay
+  (`relay`), which needs no unsafe code: rustix wraps `/dev/fuse`.
+  - **Paths:** every directory is held open by descriptor. Every other file is reached by
+    parent descriptor + name with `O_NOFOLLOW`. A name with `/`, or a name that is `.` or `..`,
+    is refused when the request is parsed. Symlinks are resolved by the guest, never on the
+    host.
+  - **Special files:** device nodes and sockets are never created. Existing FIFOs and devices
+    are never opened (`O_NONBLOCK` + type check).
+  - **xattrs:** only `user.*`.
+  - **Translation:** Linux open flags and error numbers are translated explicitly between
+    Linux and macOS.
+  - **Ownership:** the guest sees 0:0 (`Config::uid`/`gid`). `chown` to 0:0 does nothing, any
+    other owner gets `EPERM`.
+- **Ordering of invalidations and inotify events:** the host sends a barrier (a Hafen
+  extension, `HAFEN_BARRIER`) after its invalidations, and the relay acknowledges it once the
+  guest kernel has applied them. Only then does the bridge raise inotify events. A container
+  that reacts to an event never reads stale data.
+- **Guest side:** `MountShares` carries `Share.transport` (field 4, additive). `hafen-init`
+  mounts `fuse.hafen` with `default_permissions,allow_other` and accepts the host's
+  connection on vsock port 1033 (`FUSE_PORT`, host CID only). A share the host never
+  connects fails its requests with `ENOTCONN` after 10 s instead of hanging.
+- **Host side:** `hafend --experimental-fuse-shares[=lean]` serves every share with it
+  instead of adding virtiofs devices, and connects after the mount. The file change bridge
+  calls `Server::invalidate` before it raises inotify events. Only the `lean` profile is
+  accepted, because its 1 s timeouts bound staleness like virtiofs even where no invalidation
+  arrives: paths excluded from `FSEvents`, dropped events, `--no-file-events`. `notified`
+  (10 s) and write-back exist only in the crate, for benchmarks.
+- **Tests:**
+  - 11 mount tests (`crates/hafen-fuse/tests/mount.rs`; Linux, unprivileged user namespaces)
+    cover files, directories, links and modes; Linux error numbers; symlinks that point out of
+    the share; host changes reaching the guest by invalidation and, without it, within the
+    timeouts; guest writes persisting on the host; large reads; the write-back incoherence;
+    request counts per profile; the relay; and a lost host.
+  - The unit tests cover the parser, the flag and error translation, the session, the
+    `hafen-init` handshake and the `hafend` flag.
+  - The fuzz target `fuse_requests` covers the parser and the relay's framing.
+- **Benchmark:** `bench/fuse-linux.sh`, with results in `bench/fs.md` under "Spike: Hafen's own
+  FUSE server".
+
+**Findings (Linux):**
+
+- **Write-back:** with `FUSE_WRITEBACK_CACHE` the kernel keeps its own size and mtime of a
+  cached file, even after `INVAL_INODE`. A host change can stay invisible indefinitely, so it
+  is rejected.
+- **`lean`:** 7.95 synchronous requests per file instead of 10.96 for an Apple-like profile,
+  27 % fewer.
+- **Time on Linux:** 1.26× instead of 1.34× served directly, 1.49× instead of 1.66× through
+  the relay.
+- **The floor:** what remains is fixed by the kernel and npm. There are new-name misses, and
+  `mkdir` on existing directories forces a `LOOKUP_EXCL` revalidation. Then come `CREATE`, the
+  `WRITE`s and one `GETXATTR` per new inode.
+- **Reads:** reads through the relay reach 2.9 GB/s, and vsock (0.75–1.75 GB/s,
+  `bench/network.md`) is below what virtiofs reads today. So this transport cannot be the
+  read path.
+
+The [Mac smoke test](../bench/fs.md#mac-bind-mount-smoke-test-2026-12-18) verified identical
+installed trees with both transports. The FUSE sample took 3.22× the native time.
+The full acceptance run still requires a quiet Mac on external power. Use a release build
+and the same machine and session for both sides.
+
+1. Run `cargo xtask rootfs`, then `cargo xtask sign --release` to build and sign the
+   release daemon. The guest needs the new `hafen-init`. Before measuring, run
+   `cargo xtask vm-test` to verify bind mounts through both virtiofs and FUSE.
+2. Baseline: `bench/npm-install.sh -n 10 --hafend target/release/hafend --out base.json`.
+3. Transport: the same command with `--hafend-arg --experimental-fuse-shares --out fuse.json`.
+   Add `--trace base.trace` and `--trace fuse.trace` respectively for counts per opcode. This
+   also answers the ownership question below, by the `SETATTR` count and by `stat` in the
+   container.
+4. Reads: in a container on each daemon, `dd if=/app/1g of=/dev/null bs=1M` on a fresh 1 GiB
+   file, and `cargo xtask bench-fs -s virtiofs-read-cold,virtiofs-read-warm -n 10`. For the
+   virtiofs read lead, repeat the `dd` on the baseline daemon after raising `read_ahead_kb` of
+   the virtiofs mount's BDI (`/sys/class/bdi/<major:minor of the mount>/read_ahead_kb`, from a
+   `--privileged` container). This is a guest setting and needs no new transport.
+5. Semantics: `cargo xtask moby run`, bind mount tests, against a `hafend` started with the
+   flag and private `--socket`, `--docker-socket`, `--state` and `--containers-dir`. Check
+   host edits in both directions while a container watches with inotify, and idle RAM
+   (`bench/idle-memory.sh`).
+
+**Gate:** the same as above. If the transport misses ≤ 1.5× on the Mac, the spike ends as
+"no-go" and the code is removed or stays experimental, by decision of the maintainers.
+
 
 - **Performance:** measured by `bench/npm-install.sh` (real install) and `cargo xtask bench-fs`
   (synthetic workload, reads, `stat`); both already exist.
@@ -115,12 +204,19 @@ including a path the guest missed before); `docker run -v` behavior unchanged in
 
 ## Open questions
 
-- Latency per request over vsock with a user-space relay in the guest (two extra context
-  switches) compared with Apple's server: the first thing the spike measures (a control
-  request over vsock takes ≈ 0.05 ms today, `bench/vm.md`).
-- Does the guest's FUSE client need `max_pages`/`max_write` tuning over vsock for the 2 GB/s
-  read SLO, or splice?
-- One vsock connection per share or several (one per queue/thread)?
-- How do `FSEvents` and write-back caching interact when the guest itself writes (the echo of
-  its own writes must not invalidate its dirty pages)?
-- Is ownership as seen in the guest unchanged (Apple's server maps everything to the user)?
+- Latency per request over vsock with the user-space relay in the guest, compared with
+  Apple's server. The Linux relay over a Unix socket adds ≈ 300 ms per install, about 17 %.
+  The Mac number decides the spike.
+- ~~`max_pages`/splice for reads~~: answered on Linux. vsock throughput is below virtiofs reads,
+  so reads stay on virtiofs. A share has one transport, so a share on this transport reads
+  slower.
+- One vsock connection per share or several? The spike uses one, with 8 server workers on the
+  host.
+- ~~`FSEvents` and write-back caching~~: moot, write-back is rejected.
+- **Ownership:** Apple's server may report the Mac user's uid (501) rather than 0. The traced
+  Mac install sends 1.2 `SETATTR` per file, and the Linux run, where the guest sees 0:0, sends
+  almost none. That suggests npm, running as root, `chown`s every file to the owner it sees.
+  The spike reports 0:0, configurable through `Config::uid`/`gid`. Before any default, the
+  guest must see the same owners as with virtiofs. Measure it in step 3.
+- **FIFOs on macOS:** rustix has no `mkfifoat` there and the crate has no unsafe code, so the
+  spike answers `mknod` of a FIFO with `EPERM` on macOS. It works on Linux.

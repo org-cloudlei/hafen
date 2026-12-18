@@ -48,8 +48,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use hafen_guest_api::v1::{GuestMessage, HostMessage, Request, host_message, request};
 use hafen_guest_api::{
-    ARCHIVE_PORT, BUILDKIT_PORT, CONTAINERD_PORT, CONTROL_PORT, EXPORT_PORT, FrameDecoder,
-    REGISTRY_PORT, STDIO_PORT, encode_frame,
+    ARCHIVE_PORT, BUILDKIT_PORT, CONTAINERD_PORT, CONTROL_PORT, EXPORT_PORT, FUSE_PORT,
+    FrameDecoder, REGISTRY_PORT, STDIO_PORT, encode_frame,
 };
 use nix::errno::Errno;
 use nix::libc::{VMADDR_CID_ANY, VMADDR_CID_HOST};
@@ -224,6 +224,10 @@ fn run() -> Result<PowerAction> {
         .inspect_err(|error| error!(%error, port = ARCHIVE_PORT, "cannot listen on vsock"))
         .ok();
     init.buildkit_listener = buildkit_listener;
+    // Only used by the experimental FUSE transport for shares; without it, virtiofs shares work.
+    init.fuse_listener = listen_vsock(FUSE_PORT)
+        .inspect_err(|error| error!(%error, port = FUSE_PORT, "cannot listen on vsock"))
+        .ok();
     init.containerd.start();
     let plan = match boot
         .selftest_disk
@@ -351,7 +355,11 @@ struct Init {
     connections: Vec<Connection>,
     /// Published ports; applied to `nf_tables` on every change.
     ports: PortForwarding<NftFirewall>,
-    /// Mounted virtiofs shares.
+    /// vsock listener for the experimental FUSE transport of shares ([`crate::fuse`]).
+    fuse_listener: Option<OwnedFd>,
+    /// FUSE shares waiting for their host connection.
+    fuse: crate::fuse::Pending,
+    /// Mounted shares.
     shares: Shares<Virtiofs>,
     /// Docker's bridge networks and the containers' sandboxes.
     net: Networking<LinuxNet>,
@@ -370,6 +378,7 @@ impl Init {
         registry_listener: Option<OwnedFd>,
         docker: Option<docker::DockerSocket>,
     ) -> Result<Self> {
+        let fuse = crate::fuse::Pending::default();
         Ok(Self {
             signals,
             listener: Some(listener),
@@ -389,7 +398,9 @@ impl Init {
             buildkitd: Supervised::buildkitd().context("cannot create the restart timer")?,
             connections: Vec::new(),
             ports: PortForwarding::new(NftFirewall::new()),
-            shares: Shares::new(Virtiofs),
+            fuse_listener: None,
+            fuse: fuse.clone(),
+            shares: Shares::new(Virtiofs { fuse }),
             net: Networking::new(LinuxNet::new()),
             containerd: Supervised::containerd().context("cannot create the restart timer")?,
             selftest: None,
@@ -443,6 +454,7 @@ impl Init {
                 fds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
                 fds.len() - 1
             });
+            let fuse = poll_also(&mut fds, self.fuse_listener.as_ref());
             match poll(&mut fds, PollTimeout::NONE) {
                 Ok(_) | Err(Errno::EINTR) => {}
                 Err(error) => return Err(error).context("poll failed"),
@@ -487,6 +499,9 @@ impl Init {
             }
             if buildkit.is_some_and(|index| ready[index]) {
                 self.accept_buildkit_connections();
+            }
+            if fuse.is_some_and(|index| ready[index]) {
+                self.accept_fuse_connections();
             }
             if docker.is_some_and(|index| ready[index])
                 && let Some(socket) = &mut self.docker
@@ -790,6 +805,43 @@ impl Init {
         }
     }
 
+    /// Accepts connections of the experimental FUSE transport (from the host only); each reads
+    /// its tag on a short-lived thread and is handed to its pending mount.
+    fn accept_fuse_connections(&mut self) {
+        let Some(listener) = &self.fuse_listener else {
+            return;
+        };
+        loop {
+            match accept4(listener.as_fd(), SockFlag::SOCK_CLOEXEC) {
+                Ok(fd) => {
+                    let peer = getpeername::<VsockAddr>(fd.as_raw_fd()).map(|addr| addr.cid());
+                    if peer != Ok(VMADDR_CID_HOST) {
+                        warn!(
+                            ?peer,
+                            "refusing a FUSE connection that is not from the host"
+                        );
+                        continue;
+                    }
+                    let pending = self.fuse.clone();
+                    let stream = UnixStream::from(fd);
+                    let spawned = std::thread::Builder::new()
+                        .name("fuse-accept".into())
+                        .stack_size(64 * 1024)
+                        .spawn(move || crate::fuse::accept(&pending, stream));
+                    if let Err(error) = spawned {
+                        warn!(%error, "dropping a FUSE connection");
+                    }
+                }
+                Err(Errno::EAGAIN) => return,
+                Err(Errno::EINTR | Errno::ECONNABORTED) => {}
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    return;
+                }
+            }
+        }
+    }
+
     fn stop_processes(mut self, plan: ShutdownPlan) -> Result<()> {
         let start = Instant::now();
         self.listener = None;
@@ -799,6 +851,7 @@ impl Init {
         self.export_listener = None;
         self.archive_listener = None;
         self.buildkit_listener = None;
+        self.fuse_listener = None;
         self.docker = None;
         // Finish writes before stopping containerd and unmounting the data disk.
         for connection in self.connections.drain(..) {
@@ -950,9 +1003,17 @@ fn serve_connection(
     Ok(if closed { Flow::Closed } else { Flow::Open })
 }
 
-/// Mounts virtiofs devices with `mount(2)`.
+/// Adds `fd`, if any, to the poll set and returns its index.
+fn poll_also<'fd>(fds: &mut Vec<PollFd<'fd>>, fd: Option<&'fd OwnedFd>) -> Option<usize> {
+    fds.push(PollFd::new(fd?.as_fd(), PollFlags::POLLIN));
+    Some(fds.len() - 1)
+}
+
+/// Mounts shares with `mount(2)`: virtiofs devices, or the experimental FUSE transport.
 #[derive(Debug)]
-struct Virtiofs;
+struct Virtiofs {
+    fuse: crate::fuse::Pending,
+}
 
 impl Mounter for Virtiofs {
     fn mount(&mut self, share: &Share) -> io::Result<()> {
@@ -979,6 +1040,24 @@ impl Mounter for Virtiofs {
         }
         let mut flags = MsFlags::empty();
         flags.set(MsFlags::MS_RDONLY, share.read_only);
+        if share.transport == crate::shares::Transport::HafenFuse {
+            crate::fuse::mount(share, &self.fuse, |share, options| {
+                Ok(mount(
+                    Some(share.tag.as_str()),
+                    &share.mount_point,
+                    Some("fuse.hafen"),
+                    flags,
+                    Some(options),
+                )?)
+            })?;
+            info!(
+                tag = share.tag,
+                mount_point = %share.mount_point.display(),
+                read_only = share.read_only,
+                "share mounted (experimental FUSE transport, waiting for the host)"
+            );
+            return Ok(());
+        }
         // Linux's virtiofs takes no cache options (only `dax`, which Virtualization.framework
         // does not offer): the file server decides the attribute and entry timeouts.
         mount(

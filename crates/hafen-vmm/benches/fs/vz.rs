@@ -398,6 +398,7 @@ fn boot(
             tag: TAG.into(),
             mount_point: MOUNT_POINT.into(),
             read_only: false,
+            transport: 0,
         }])
         .context("mounting the share")?;
     eprintln!(
