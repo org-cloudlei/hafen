@@ -1,6 +1,7 @@
 //! What a registry sends about an image, as the daemon reads it back from containerd's content
 //! store: index and manifest parsing, platform selection, the image config and its runtime
-//! defaults, manifest sizes and the `created` time.
+//! defaults, manifest sizes and the `created` time, and the garbage collector references
+//! `docker load` derives from a manifest.
 //!
 //! Input: `descriptor media type \n blob`. Requires `--cfg fuzzing` (set by `cargo fuzz`).
 

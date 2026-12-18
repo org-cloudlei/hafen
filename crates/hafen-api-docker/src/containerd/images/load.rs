@@ -8,6 +8,9 @@
 
 mod partial;
 
+#[cfg(fuzzing)]
+pub(crate) use self::partial::fuzz as fuzz_partial;
+
 use crate::containerd::leased;
 use crate::images::{Archive, ImageError, JsonMessage, Platform, PullStream, Reference};
 use hafen_containerd::services::leases::v1::DeleteRequest as DeleteLease;
@@ -182,17 +185,22 @@ async fn run(images: &ContainerdImages, archive: Archive) -> Result<Vec<JsonMess
     let mut result = transfer(images, archive, &lease, import_destination(), Some(sender)).await;
     if matches!(result, Err(ImageError::NotFound(_)))
         && let Ok(index) = index.try_recv()
-        && let Some(platforms) = partial::platforms(&images.containerd, &index).await
+        && let Some(replay) = partial::replay(&images.containerd, &index).await
         && let Some(tar) = partial::metadata(&index)
     {
-        let destination = ImageStore {
-            platforms,
-            ..import_destination()
+        result = match partial::reference_children(&images.containerd, &replay.skipped).await {
+            Ok(()) => {
+                let destination = ImageStore {
+                    platforms: replay.platforms,
+                    ..import_destination()
+                };
+                let (sender, metadata) = mpsc::channel(1);
+                let _ = sender.try_send(Ok(Bytes::from(tar)));
+                drop(sender);
+                transfer(images, metadata, &lease, destination, None).await
+            }
+            Err(error) => Err(error),
         };
-        let (sender, replay) = mpsc::channel(1);
-        let _ = sender.try_send(Ok(Bytes::from(tar)));
-        drop(sender);
-        result = transfer(images, replay, &lease, destination, None).await;
     }
     if let Err(status) = images
         .containerd

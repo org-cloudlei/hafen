@@ -3,7 +3,8 @@
 //! list (with unpacked sizes and Moby's filters), inspect (by name and id prefix, with
 //! manifests and by platform), `docker save` by digest, id, tag, repository and platform,
 //! `docker save` → `rmi` → `load` round trip, tag, the `rmi` conflicts (several names, a
-//! container using it), removal by repository digest and removal; then
+//! container using it), removal by repository digest and removal; `docker load` of a partially
+//! saved index with attestations and its broken variants ([`partial_index`], #122); then
 //! `docker pull --all-tags` from a registry this test serves on the host (Basic auth, paginated
 //! tag list, over the guest's `REGISTRY_PORT` relay and containerd), and `docker login` to it and
 //! to a second one that sends clients to a token server of its own (credentials go to the token
@@ -18,6 +19,9 @@
 //! `HAFEN_TEST_IMAGE` and signs the test binary.
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+#[path = "support/partial_index.rs"]
+mod partial_index;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -1460,6 +1464,8 @@ async fn manages_docker_images_on_containerd() {
     .with_images(ContainerdImages::new(containerd.clone(), Vec::new()));
 
     local_images(&api, tar.clone()).await;
+    // A partially saved index with attestations (#122), in namespaces of its own; unpacked.
+    partial_index::check(&containerd, "hafen-test-122", true).await;
 
     // Registries are reached once hafen-init has leased an address and written the DNS
     // configuration.
