@@ -71,8 +71,8 @@ use self::image::SNAPSHOTTER;
 use crate::archive::{CopyError, PathStat, PutOptions, Target};
 use crate::containers::platform::Platform;
 use crate::containers::runtime::{
-    Change, ContainerRuntime, CreateRequest, ExecProcess, Exit, Export, Image, LayerSize,
-    RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
+    Change, ContainerRuntime, CreateRequest, ExecProcess, Exit, Export, Image, ImageSource,
+    LayerSize, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
 };
 use crate::containers::spec;
 use crate::containers::stats::{GuestStats, NetworkStats, NetworkTarget, TaskStats};
@@ -222,21 +222,31 @@ impl<G: Guest> ContainerdRuntime<G> {
             spec,
             labels,
         } = request;
-        // The manifest of the platform `image` was chosen for.
-        let resolved = self
-            .resolve_platform(&image_reference, Some(&image.platform))
-            .await
-            .map_err(|status| failed(&status))?
-            .filter(|resolved| resolved.target_digest == image.id)
-            .ok_or_else(|| RuntimeError::NotFound(format!("No such image: {image_reference}")))?;
-        let parent = resolved
-            .snapshot(&self.containerd)
+        let source = match image.source {
+            // Resolved for this request already ([`ContainerRuntime::image_for_platform`]): the
+            // name and config digest pin the image the caller merged its config from.
+            Some(source) => source,
+            // The manifest of the platform `image` was chosen for.
+            None => self
+                .resolve_platform(&image_reference, Some(&image.platform))
+                .await
+                .map_err(|status| failed(&status))?
+                .filter(|resolved| resolved.target_digest == image.id)
+                .map(|resolved| ImageSource {
+                    name: resolved.name,
+                    config_digest: resolved.config_digest,
+                })
+                .ok_or_else(|| {
+                    RuntimeError::NotFound(format!("No such image: {image_reference}"))
+                })?,
+        };
+        let parent = image::snapshot(&self.containerd, &source.config_digest)
             .await
             .map_err(|status| failed(&status))?
             .ok_or_else(|| {
                 RuntimeError::Failed(format!(
                     "image {} is not unpacked for the {SNAPSHOTTER} snapshotter",
-                    resolved.name
+                    source.name
                 ))
             })?;
         let spec = serde_json::to_vec(&spec)
@@ -258,7 +268,7 @@ impl<G: Guest> ContainerdRuntime<G> {
         let container = Container {
             id: id.clone(),
             labels,
-            image: resolved.name.clone(),
+            image: source.name,
             runtime: Some(Runtime {
                 name: RUNTIME.to_owned(),
                 options: None,
@@ -500,11 +510,17 @@ impl<G: Guest> ContainerdRuntime<G> {
         user: &ProcessUser,
         stdio: Stdio,
     ) -> Result<Started, RuntimeError> {
-        let cwd = self.apply_user(id, user).await?;
-        let mounts = self.mounts(id).await?;
-        self.make_workdir(id, &cwd, &mounts).await?;
+        // The FIFOs are set up in the guest while containerd updates the spec. Errors keep the
+        // order of before: the root file system's first.
+        let prepare = async {
+            let cwd = self.apply_user(id, user).await?;
+            let mounts = self.mounts(id).await?;
+            self.make_workdir(id, &cwd, &mounts).await?;
+            Ok::<_, RuntimeError>(mounts)
+        };
+        let (mounts, stdio_result) = tokio::join!(prepare, self.open_stdio(stdio));
         // Dropping the relay on an error closes the connection, which removes the FIFOs.
-        let (paths, relay) = self.open_stdio(stdio).await?;
+        let (mounts, (paths, relay)) = (mounts?, stdio_result?);
         self.containerd
             .tasks()
             .create(CreateTaskRequest {
@@ -1036,19 +1052,16 @@ impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
     }
 
     async fn remove(&self, id: &str) -> Result<(), RuntimeError> {
-        let container = self
-            .containerd
-            .containers()
-            .delete(DeleteContainerRequest { id: id.to_owned() })
-            .await;
-        let snapshot = self
-            .containerd
-            .snapshots()
-            .remove(RemoveSnapshotRequest {
+        // Independent records in containerd's metadata: both are deleted, at the same time.
+        let mut containers = self.containerd.containers();
+        let mut snapshots = self.containerd.snapshots();
+        let (container, snapshot) = tokio::join!(
+            containers.delete(DeleteContainerRequest { id: id.to_owned() }),
+            snapshots.remove(RemoveSnapshotRequest {
                 snapshotter: SNAPSHOTTER.to_owned(),
                 key: id.to_owned(),
             })
-            .await;
+        );
         for result in [container.map(drop), snapshot.map(drop)] {
             match result.map_err(|status| convert(&status)) {
                 Ok(()) | Err(RuntimeError::NotFound(_)) => {}

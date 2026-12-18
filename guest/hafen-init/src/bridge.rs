@@ -507,6 +507,9 @@ struct Applied {
 pub struct Networking<S> {
     bridges: BTreeMap<String, Bridge>,
     sandboxes: BTreeMap<String, Applied>,
+    /// The bridges the forwarding rules were last applied for successfully; `None` before the
+    /// first time and after a failure.
+    rules: Option<Vec<Bridge>>,
     system: S,
 }
 
@@ -516,6 +519,7 @@ impl<S: NetSystem> Networking<S> {
         Self {
             bridges: BTreeMap::new(),
             sandboxes: BTreeMap::new(),
+            rules: None,
             system,
         }
     }
@@ -587,7 +591,15 @@ impl<S: NetSystem> Networking<S> {
             self.bridges.insert(bridge.name.clone(), bridge.clone());
         }
         let all: Vec<Bridge> = self.bridges.values().cloned().collect();
-        self.system.apply_rules(&all).map_err(NetError::System)
+        // The host sends every network before each container start: rules that are applied
+        // already stay as they are, the kernel's table is not rebuilt for nothing.
+        if self.rules.as_ref() == Some(&all) {
+            return Ok(());
+        }
+        self.rules = None;
+        self.system.apply_rules(&all).map_err(NetError::System)?;
+        self.rules = Some(all);
+        Ok(())
     }
 
     /// Creates or updates a sandbox and returns the path of its network namespace (`None` on the
@@ -966,27 +978,66 @@ mod tests {
             net.system.calls,
             ["create-bridge docker0 172.17.0.0/16", "rules docker0"]
         );
-        // The same state again: only the rules are re-applied.
+        // The same state again (before every container start): nothing to do.
         net.configure_networks(&[network("docker0", "172.17.0.0/16", "172.17.0.1")])
             .expect("again");
-        assert_eq!(net.system.calls[2..], ["rules docker0"]);
+        assert_eq!(net.system.calls.len(), 2);
         // An internal flag is a rule change, a new subnet a new bridge.
         let mut internal = network("docker0", "172.17.0.0/16", "172.17.0.1");
         internal.internal = true;
         net.configure_networks(&[internal]).expect("internal");
-        assert_eq!(net.system.calls[3..], ["rules docker0"]);
+        assert_eq!(net.system.calls[2..], ["rules docker0"]);
         net.configure_networks(&[network("docker0", "10.10.0.0/24", "10.10.0.1")])
             .expect("new subnet");
         assert_eq!(
-            net.system.calls[4..],
+            net.system.calls[3..],
             [
                 "delete-bridge docker0",
                 "create-bridge docker0 10.10.0.0/24",
                 "rules docker0"
             ]
         );
+        // Masquerading is a rule change on the same device.
+        let mut plain = network("docker0", "10.10.0.0/24", "10.10.0.1");
+        plain.masquerade = false;
+        net.configure_networks(&[plain]).expect("no masquerade");
+        assert_eq!(net.system.calls[6..], ["rules docker0"]);
         net.configure_networks(&[]).expect("none");
         assert_eq!(net.system.calls[7..], ["delete-bridge docker0", "rules "]);
+        net.configure_networks(&[]).expect("none again");
+        assert_eq!(net.system.calls.len(), 9);
+    }
+
+    #[test]
+    fn rules_that_failed_are_applied_again() {
+        let mut net = Networking::new(Fake {
+            fail: Some("rules".into()),
+            ..Fake::default()
+        });
+        let docker0 = || [network("docker0", "172.17.0.0/16", "172.17.0.1")];
+        assert!(matches!(
+            net.configure_networks(&docker0()),
+            Err(NetError::System(_))
+        ));
+        net.system.fail = None;
+        net.configure_networks(&docker0()).expect("retry");
+        net.configure_networks(&docker0()).expect("unchanged");
+        assert_eq!(
+            net.system.calls,
+            [
+                "create-bridge docker0 172.17.0.0/16",
+                "rules docker0",
+                "rules docker0"
+            ]
+        );
+        // A failure after a success forgets the applied rules, too.
+        let mut internal = docker0();
+        internal[0].internal = true;
+        net.system.fail = Some("rules".into());
+        assert!(net.configure_networks(&internal).is_err());
+        net.system.fail = None;
+        net.configure_networks(&docker0()).expect("back");
+        assert_eq!(net.system.calls[3..], ["rules docker0", "rules docker0"]);
     }
 
     #[test]

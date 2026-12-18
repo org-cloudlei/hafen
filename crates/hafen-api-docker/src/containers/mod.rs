@@ -38,6 +38,7 @@ pub mod names;
 mod network;
 mod network_events;
 mod pause;
+mod phase;
 pub mod platform;
 mod prune;
 pub mod restart;
@@ -1209,11 +1210,14 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     /// against the pinned guest kernel.
     async fn recreate(&self, container: &Container) -> Result<(), Error> {
         let record = &container.record;
-        let image = self
+        let mut image = self
             .runtime
             .image(&record.image_id)
             .await?
             .ok_or_else(|| Error::NoSuchImage(familiar_reference(&record.config.image)))?;
+        // Resolved by ID for the host: the runtime resolves the container's own reference and
+        // platform again, as it always did here.
+        image.source = None;
         tracing::info!(container = %record.id, "creating the container in the runtime again");
         let mut spec = self.spec(
             &record.id,
@@ -1414,21 +1418,26 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             stdin: config.open_stdin,
             terminal: config.tty,
         };
-        let started = match self
-            .setup_network(container)
-            .await
-            .and_then(|()| self.check_shared_namespaces(container))
-        {
-            Ok(()) => match self.process_user(container, None).await {
-                Ok(user) => self
-                    .runtime
-                    .start(container.id(), &user, stdio)
-                    .await
-                    .map_err(|error| Self::process_failed(container, &error.to_string())),
-                Err(message) => Err(Self::process_failed(container, &message)),
-            },
-            Err(error) => Err(error),
+        // The network and the process user are independent: the guest sets up the sandbox
+        // while the user is read from the root file system (which only reads it). Errors keep
+        // Moby's order: the network's first, then the user's.
+        let mut timer = phase::Timer::new(container.id(), "start");
+        let (network, user) = tokio::join!(
+            self.setup_network(container),
+            self.process_user(container, None)
+        );
+        timer.mark("network and user");
+        let network = network.and_then(|()| self.check_shared_namespaces(container));
+        let started = match (network, user) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(message)) => Err(Self::process_failed(container, &message)),
+            (Ok(()), Ok(user)) => self
+                .runtime
+                .start(container.id(), &user, stdio)
+                .await
+                .map_err(|error| Self::process_failed(container, &error.to_string())),
         };
+        timer.mark("task");
         match started {
             Ok(runtime::Started { pid, io }) => {
                 let drained = container.streams.begin(io);
@@ -1516,6 +1525,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     ) {
         let id = container.id().to_owned();
         let exit = self.runtime.wait(&id).await;
+        let mut timer = phase::Timer::new(&id, "exit");
         // The task cannot be signalled after wait succeeds. Its shim can close during
         // delete_task, while stop, restart and rm still need to wait for this cleanup.
         // Count only the running time towards the restart back-off reset.
@@ -1531,12 +1541,20 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         if tokio::time::timeout(DRAIN_TIMEOUT, drained).await.is_err() {
             tracing::debug!(container = %id, "output still open after the exit");
         }
-        if let Err(error) = self.runtime.delete_task(&id).await
+        timer.mark("drain");
+        // Independent: the shim deletes the task (cgroup, runtime state), the guest removes the
+        // sandbox (its namespace outlives the exited process). Both end before the state
+        // changes, as before.
+        let (deleted, ()) = tokio::join!(
+            self.runtime.delete_task(&id),
+            self.teardown_network(&container)
+        );
+        if let Err(error) = deleted
             && !matches!(error, RuntimeError::NotFound(_))
         {
             tracing::warn!(container = %id, %error, "could not delete the exited task");
         }
-        self.teardown_network(&container).await;
+        timer.mark("task and network");
         self.volumes.unmounted(&id, &container.record.mounts);
         // As Moby's cleanup after an exit: the container's exec instances are gone (a later
         // start or inspect of one answers 404), even if the container starts again.
@@ -1581,6 +1599,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 state.finished_at,
             )
         };
+        timer.mark("state");
         tracing::info!(container = %id, code, "exited");
         if oom_killed {
             self.emit(&container.record, "oom", &[]);
