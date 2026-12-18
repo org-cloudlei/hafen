@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use super::docker::EngineVersion;
 use super::engine::Source;
-use super::scenario::{Order, Scenario};
+use super::fixture::{NpmProject, ReadFile};
+use super::images::{ImageCheck, Wanted};
+use super::scenario::{Kind, Order, Scenario};
+use super::versus::Versus;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Report {
@@ -30,6 +33,10 @@ pub(crate) struct Report {
     pub(crate) config: Config,
     pub(crate) engines: Vec<EngineReport>,
     pub(crate) results: Vec<ScenarioResult>,
+    /// The baseline engine against every other engine (`hafen bench versus`), if the baseline
+    /// was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) comparison: Option<Versus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +48,37 @@ pub(crate) struct Config {
     /// Per-iteration timeout.
     pub(crate) timeout_secs: u64,
     pub(crate) scenarios: Vec<Scenario>,
+    /// Everything the scenarios beyond `run-*` depend on, and the pinned images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workload: Option<Workload>,
+}
+
+/// The inputs of a run, recorded so it can be reproduced and checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Workload {
+    /// Value of the `dev.hafen.bench.run` label on everything the run created.
+    pub(crate) run_id: String,
+    /// Platform every image was pulled for.
+    pub(crate) platform: String,
+    /// The image per role, with the layers it must have.
+    pub(crate) images: Vec<Wanted>,
+    /// The Docker CLI `run-cli` used for every engine.
+    pub(crate) docker_cli: Option<DockerCli>,
+    /// The run's private directory (removed at the end unless kept).
+    pub(crate) work_dir: Option<String>,
+    pub(crate) read: Option<ReadFile>,
+    /// Bytes per TCP sample.
+    pub(crate) tcp_bytes: Option<u64>,
+    pub(crate) npm: Option<NpmProject>,
+    /// Seconds between removing `node_modules` and a timed install.
+    pub(crate) npm_settle_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DockerCli {
+    pub(crate) path: String,
+    /// `docker --version`.
+    pub(crate) version: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +100,12 @@ pub(crate) struct EngineReport {
     pub(crate) version: Option<EngineVersion>,
     /// ID of the benchmark image on this engine.
     pub(crate) image_id: Option<String>,
+    /// Every image the run used on this engine, with its layers and whether it passed the check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) images: Vec<ImageCheck>,
+    /// Why removing what the run created failed, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cleanup: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +132,9 @@ pub(crate) struct ScenarioResult {
     pub(crate) samples: Vec<u64>,
     /// Statistics over `samples`; `None` unless `status` is `ok`.
     pub(crate) summary: Option<Summary>,
+    /// Bytes moved per sample (throughput scenarios): throughput = bytes / sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bytes: Option<u64>,
 }
 
 /// Renders the report as a table for the terminal.
@@ -125,7 +172,7 @@ pub(crate) fn render_table(report: &Report) -> String {
     out.push('\n');
 
     let header = [
-        "ENGINE", "SCENARIO", "N", "P50", "P99", "MIN", "MAX", "MEAN", "STDDEV",
+        "ENGINE", "SCENARIO", "N", "P50", "P99", "MIN", "MAX", "MEAN", "STDDEV", "P50 RATE",
     ];
     let mut rows: Vec<Vec<String>> = vec![header.iter().map(|h| (*h).to_owned()).collect()];
     let mut notes = Vec::new();
@@ -135,6 +182,7 @@ pub(crate) fn render_table(report: &Report) -> String {
             (Some(s), ResultStatus::Ok) => {
                 row.push(s.n.to_string());
                 row.extend([s.p50, s.p99, s.min, s.max, s.mean, s.stddev].map(ms));
+                row.push(rate(r.scenario, r.bytes, s.p50));
             }
             (_, status) => {
                 let label = if status == ResultStatus::Skipped {
@@ -192,6 +240,19 @@ fn ms(ns: f64) -> String {
     format!("{:.2} ms", ns / 1e6)
 }
 
+/// Throughput at the median duration, for scenarios that move bytes.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "byte counts stay far below 2^53"
+)]
+fn rate(scenario: Scenario, bytes: Option<u64>, ns: f64) -> String {
+    match (scenario.kind(), bytes) {
+        (Kind::ReadThroughput, Some(b)) => format!("{:.2} GB/s", b as f64 / ns),
+        (Kind::NetThroughput, Some(b)) => format!("{:.2} Gbit/s", b as f64 * 8.0 / ns),
+        _ => "–".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use hafen_core::host::MacosVersion;
@@ -234,6 +295,7 @@ mod tests {
                 image: "alpine:latest".into(),
                 timeout_secs: 60,
                 scenarios: vec![Scenario::RunApi],
+                workload: None,
             },
             engines: vec![
                 EngineReport {
@@ -249,6 +311,8 @@ mod tests {
                         ..EngineVersion::default()
                     }),
                     image_id: Some("sha256:abc".into()),
+                    images: vec![],
+                    cleanup: None,
                 },
                 EngineReport {
                     id: "engine-b".into(),
@@ -259,6 +323,8 @@ mod tests {
                     source: None,
                     version: None,
                     image_id: None,
+                    images: vec![],
+                    cleanup: None,
                 },
             ],
             results: vec![
@@ -271,6 +337,7 @@ mod tests {
                     warmup: vec![9_000_000; 5],
                     summary: Summary::of(&samples),
                     samples,
+                    bytes: None,
                 },
                 ScenarioResult {
                     engine: "engine-a".into(),
@@ -281,8 +348,10 @@ mod tests {
                     warmup: vec![],
                     samples: vec![],
                     summary: None,
+                    bytes: None,
                 },
             ],
+            comparison: None,
         }
     }
 
@@ -342,6 +411,31 @@ mod tests {
             v["results"][0]["samples"].as_array().map(Vec::len),
             Some(30)
         );
+    }
+
+    #[test]
+    fn new_fields_are_additive() {
+        // A v1 document written before the read/TCP/install scenarios still parses.
+        let mut v = serde_json::to_value(sample_report()).expect("serializes");
+        assert!(v.get("comparison").is_none());
+        assert!(v["config"].get("workload").is_none());
+        assert!(v["engines"][0].get("images").is_none());
+        v["results"][0]
+            .as_object_mut()
+            .expect("object")
+            .remove("bytes");
+        let parsed: Report = serde_json::from_value(v).expect("parses");
+        assert_eq!(parsed, sample_report());
+    }
+
+    #[test]
+    fn throughput_rows_show_a_rate() {
+        let mut report = sample_report();
+        report.results[0].scenario = Scenario::TcpUpload;
+        report.results[0].bytes = Some(1 << 30);
+        let table = render_table(&report);
+        // 1 GiB at the p50 of 15.5 ms.
+        assert!(table.contains("554.19 Gbit/s"), "{table}");
     }
 
     #[test]
