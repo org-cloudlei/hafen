@@ -22,7 +22,7 @@ use hafen_guest_api::v1::{
 use hafen_guest_api::{container_file_path, netns_path};
 
 use crate::containerd::GuestLink;
-use crate::forward::{self, Forwarder};
+use crate::forward::{self, Forwarder, TcpCopy};
 use crate::routes::{self, HostRoutes};
 
 /// How long one network request may take, handshake included.
@@ -52,6 +52,12 @@ impl GuestNetwork {
             forwarder: Arc::new(Forwarder::default()),
             routes: None,
         }
+    }
+
+    /// Copies forwarded TCP connections as `copy` says (`--forward-threads`).
+    pub(crate) fn with_tcp_copy(mut self, copy: TcpCopy) -> Self {
+        self.forwarder = Arc::new(Forwarder::new(copy));
+        self
     }
 
     /// Also keeps host routes to the container networks through the route helper.

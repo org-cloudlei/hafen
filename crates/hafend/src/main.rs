@@ -178,6 +178,18 @@ struct Args {
     /// directly. Off by default; without the helper nothing changes.
     #[arg(long, env = "HAFEN_ROUTE_HELPER", conflicts_with = "no_vm")]
     route_helper: bool,
+
+    /// Copy the data of TCP connections to published ports on `localhost` and the Mac's other
+    /// addresses on this many threads (each socket of a connection on its own), started with
+    /// the first published TCP port. 0 copies on the daemon's main thread. Experimental: see
+    /// `bench/network.md` (#79) for the measurements still missing on a Mac.
+    #[arg(
+        long,
+        value_name = "THREADS",
+        env = "HAFEN_FORWARD_THREADS",
+        default_value_t = 0
+    )]
+    forward_threads: usize,
 }
 
 /// Files the VM boots from, and the directories it shares.
@@ -582,7 +594,8 @@ fn guest_network(
     args: &Args,
     link: containerd::GuestLink,
 ) -> anyhow::Result<network::GuestNetwork> {
-    let network = network::GuestNetwork::new(link);
+    let network = network::GuestNetwork::new(link)
+        .with_tcp_copy(forward::TcpCopy::from_threads(args.forward_threads));
     if !args.route_helper {
         return Ok(network);
     }

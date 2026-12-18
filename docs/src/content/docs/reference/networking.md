@@ -61,6 +61,10 @@ addresses go through `hafend`: only a process listening on the port gives Docker
 published-port measurements in
 [`bench/network.md`](https://github.com/org-cloudlei/hafen/blob/main/bench/network.md).
 
+By default `hafend` copies these connections on its main thread. The experimental
+`hafend --forward-threads <n>` (or `HAFEN_FORWARD_THREADS`) copies them on `n` threads
+instead, each socket of a connection on its own. It is off until its gain is measured on a Mac.
+
 ## Container IPs from the Mac (experimental)
 
 On Linux, the Docker host reaches its containers by their IP address. In Hafen this needs a
