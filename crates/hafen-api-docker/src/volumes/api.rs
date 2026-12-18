@@ -94,17 +94,52 @@ pub(crate) async fn handle<R: VolumeRuntime>(
     result.unwrap_or_else(|error| volume_error(&error))
 }
 
+/// The body as Moby's `httputils.ReadJSON` reads it (`Content-Type`, Go's error texts); an
+/// empty body creates an anonymous volume.
 fn parse_body(request: &ApiRequest) -> Result<CreateBody, Error> {
-    if request.body.is_empty() {
-        return Ok(CreateBody::default());
-    }
-    serde_json::from_slice(&request.body)
-        .map_err(|error| Error::InvalidParameter(format!("invalid JSON: {error}")))
+    crate::read_json(request)
+        .map(Option::unwrap_or_default)
+        .map_err(|error| Error::InvalidParameter(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_bodies_are_read_like_moby() {
+        // Moby's TestVolumesInvalidJSON.
+        let request = |body: &str, content_type: &str| {
+            let mut request = ApiRequest::new(Method::POST, "/volumes/create");
+            request.body = hyper::body::Bytes::copy_from_slice(body.as_bytes());
+            request.content_type = Some(content_type.to_owned());
+            request
+        };
+        let error = |body, content_type| {
+            parse_body(&request(body, content_type))
+                .expect_err("invalid")
+                .to_string()
+        };
+        assert_eq!(
+            error("{}", "text/plain"),
+            "unsupported Content-Type header (text/plain): must be 'application/json'"
+        );
+        assert_eq!(
+            error("{invalid json", "application/json"),
+            "invalid JSON: invalid character 'i' looking for beginning of object key string"
+        );
+        assert_eq!(
+            error("{} trailing content", "application/json"),
+            "unexpected content after JSON"
+        );
+        assert!(parse_body(&request("", "application/json")).is_ok());
+        assert_eq!(
+            parse_body(&request(r#"{"Name": "x"}"#, "application/json"))
+                .expect("valid")
+                .name,
+            "x"
+        );
+    }
 
     #[test]
     fn routes() {

@@ -142,6 +142,18 @@ async fn unknown_endpoints_are_docker_style_404() {
     }
 }
 
+/// Moby's `TestAPIOptionsRoute`: OPTIONS succeeds on any path, after the version check.
+#[tokio::test]
+async fn options_succeed_on_any_path() {
+    let api = api(running());
+    for path in ["/", "/v1.51/containers/json", "/v1.47/swarm"] {
+        let response = handle(&api, Method::OPTIONS, path).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    let response = handle(&api, Method::OPTIONS, "/v1.1/info").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn wrong_methods_are_rejected() {
     let response = handle(&api(running()), Method::POST, "/v1.47/info").await;
@@ -202,18 +214,23 @@ async fn version_without_a_running_guest_has_no_kernel() {
 #[tokio::test]
 async fn info_has_the_moby_shape() {
     let now = UNIX_EPOCH + Duration::new(1_797_327_000, 250_000_000);
-    let info = serde_json::to_value(api(running()).info(now)).expect("JSON");
+    let info = serde_json::to_value(
+        api(running())
+            .with_engine_id("0b9e6d8e-5c1f-4c7a-9a3e-2f4d6b8a1c3e".to_owned())
+            .info(now),
+    )
+    .expect("JSON");
     let version = hafen_core::VERSION;
     assert_eq!(
         info,
         json!({
-            "ID": "",
+            "ID": "0b9e6d8e-5c1f-4c7a-9a3e-2f4d6b8a1c3e",
             "Containers": 0,
             "ContainersRunning": 0,
             "ContainersPaused": 0,
             "ContainersStopped": 0,
             "Images": 0,
-            "Driver": "",
+            "Driver": "overlayfs",
             "DriverStatus": [["driver-type", "io.containerd.snapshotter.v1"]],
             "Plugins": {"Volume": [], "Network": [], "Authorization": [], "Log": []},
             "MemoryLimit": false,
@@ -229,7 +246,7 @@ async fn info_has_the_moby_shape() {
             "OomKillDisable": false,
             "NGoroutines": 0,
             "SystemTime": "2026-12-15T09:30:00.25Z",
-            "LoggingDriver": "",
+            "LoggingDriver": "json-file",
             "CgroupDriver": "",
             "CgroupVersion": "",
             "NEventsListener": 0,
@@ -266,8 +283,8 @@ async fn info_has_the_moby_shape() {
             ],
             "ExperimentalBuild": false,
             "ServerVersion": version,
-            "Runtimes": {},
-            "DefaultRuntime": "",
+            "Runtimes": {"runc": {"path": "youki"}},
+            "DefaultRuntime": "runc",
             "Swarm": {
                 "NodeID": "",
                 "NodeAddr": "",
@@ -343,4 +360,29 @@ async fn removing_a_blank_image_name_is_refused() {
         json_body(response).await,
         json!({"message": "image name cannot be blank"})
     );
+}
+
+/// Moby's `getInfo` and `TestInfoLegacyFields`: fields of older API versions, and an engine
+/// ID that is never empty.
+#[tokio::test]
+async fn info_adds_the_fields_of_older_versions() {
+    let api = api(running());
+    let new = json_body(handle(&api, Method::GET, "/v1.51/info").await).await;
+    assert!(new.get("BridgeNfIptables").is_none(), "{new}");
+    assert!(new["RuncCommit"].get("Expected").is_none());
+    assert_eq!(new["ID"].as_str().map(str::len), Some(36), "{new}");
+    let old = json_body(handle(&api, Method::GET, "/v1.46/info").await).await;
+    assert_eq!(old["BridgeNfIptables"], false);
+    assert_eq!(old["BridgeNfIp6tables"], false);
+    assert_eq!(old["RuncCommit"], json!({"ID": "", "Expected": ""}));
+    assert!(old["RegistryConfig"]["AllowNondistributableArtifactsCIDRs"].is_null());
+    assert!(
+        old["RegistryConfig"]
+            .as_object()
+            .is_some_and(|r| r.contains_key("AllowNondistributableArtifactsHostnames"))
+    );
+    assert_eq!(old["ID"], new["ID"], "one engine");
+    let v149 = json_body(handle(&api, Method::GET, "/v1.49/info").await).await;
+    assert_eq!(v149["BridgeNfIptables"], false);
+    assert!(v149["RuncCommit"].get("Expected").is_none());
 }

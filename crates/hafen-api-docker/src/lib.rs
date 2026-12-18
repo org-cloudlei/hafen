@@ -60,7 +60,7 @@ use hyper::body::Bytes;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Response, StatusCode};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub use crate::body::ApiBody;
 use crate::containers::config::CreateBody;
@@ -72,7 +72,7 @@ pub use crate::networks::driver::{NetworkDriver, NoNetwork};
 use crate::query::Query;
 use crate::types::{
     Commit, ComponentVersion, ErrorResponse, IndexInfo, Info, Platform, PluginsInfo,
-    RegistryConfig, SwarmInfo, Version,
+    RegistryConfig, Runtime, SwarmInfo, Version,
 };
 use crate::version::{MAX_VERSION, MIN_VERSION};
 use crate::volumes::host::{SharedDir, Shares};
@@ -88,6 +88,9 @@ pub const GO_ARCH: &str = "arm64";
 
 /// Architecture of the guest as `uname -m` reports it (`/info`'s `Architecture`).
 pub const MACHINE_ARCH: &str = "aarch64";
+
+/// The name of the default OCI runtime (`Info.DefaultRuntime`), as in Moby.
+pub const DEFAULT_RUNTIME: &str = "runc";
 
 /// Registry used when an image reference names none.
 pub const INDEX_SERVER_ADDRESS: &str = "https://index.docker.io/v1/";
@@ -178,6 +181,8 @@ pub struct Api<E, R, I = NoImageStore, N = NoNetwork> {
     images: I,
     /// The build endpoints, if the daemon has a builder ([`Api::with_builder`]).
     builder: Option<Arc<builds::Builder>>,
+    /// `Info.ID`: random per process unless the daemon keeps one ([`Api::with_engine_id`]).
+    engine_id: String,
 }
 
 /// The endpoints, by path.
@@ -189,6 +194,8 @@ enum Endpoint<'a> {
     Events,
     ContainerCreate,
     ContainerList,
+    /// `POST /containers/prune`.
+    ContainerPrune,
     Container(&'a str),
     ContainerInspect(&'a str),
     ContainerAction(&'a str, &'a str),
@@ -200,6 +207,8 @@ enum Endpoint<'a> {
     Exec(&'a str, &'a str),
     /// `GET /containers/{id}/export`.
     ContainerExport(&'a str),
+    /// `GET /containers/{id}/changes` (`docker diff`).
+    ContainerChanges(&'a str),
     NetworkList,
     NetworkCreate,
     NetworkPrune,
@@ -220,6 +229,7 @@ impl<'a> Endpoint<'a> {
             ["commit"] => Self::Commit,
             ["containers", "create"] => Self::ContainerCreate,
             ["containers", "json"] => Self::ContainerList,
+            ["containers", "prune"] => Self::ContainerPrune,
             ["containers", id] if !id.is_empty() => Self::Container(id),
             ["containers", id, "json"] if !id.is_empty() => Self::ContainerInspect(id),
             [
@@ -235,6 +245,7 @@ impl<'a> Endpoint<'a> {
                 action @ ("attach" | "logs" | "resize" | "exec"),
             ] if !id.is_empty() => Self::ContainerStream(id, action),
             ["containers", id, "export"] if !id.is_empty() => Self::ContainerExport(id),
+            ["containers", id, "changes"] if !id.is_empty() => Self::ContainerChanges(id),
             ["exec", id, action @ ("start" | "resize" | "json")] if !id.is_empty() => {
                 Self::Exec(id, action)
             }
@@ -261,8 +272,10 @@ impl<'a> Endpoint<'a> {
             | Self::NetworkList
             | Self::ContainerStream(_, "logs")
             | Self::ContainerExport(_)
+            | Self::ContainerChanges(_)
             | Self::Exec(_, "json") => &[Method::GET],
             Self::ContainerCreate
+            | Self::ContainerPrune
             | Self::ContainerAction(..)
             | Self::ContainerStream(..)
             | Self::Exec(..)
@@ -299,6 +312,7 @@ impl<E: Engine, R: ContainerRuntime, N: NetworkDriver> Api<E, R, NoImageStore, N
             containers: Containers::with_network(runtime, driver, dir),
             images: NoImageStore,
             builder: None,
+            engine_id: new_engine_id(),
         }
     }
 
@@ -320,6 +334,7 @@ impl<E: Engine, R: ContainerRuntime, N: NetworkDriver> Api<E, R, NoImageStore, N
             containers: Containers::load(runtime, driver, dir, stores, events)?,
             images: NoImageStore,
             builder: None,
+            engine_id: new_engine_id(),
         })
     }
 }
@@ -334,7 +349,16 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             containers: self.containers,
             images,
             builder: self.builder,
+            engine_id: self.engine_id,
         }
+    }
+
+    /// The same API with `id` as the engine's ID (`docker info`), which the daemon keeps
+    /// across restarts, as Moby keeps its `engine-id`.
+    #[must_use]
+    pub fn with_engine_id(mut self, id: String) -> Self {
+        self.engine_id = id;
+        self
     }
 
     /// The same API with the build endpoints (`/grpc`, `/session`, `/build`, …) served by
@@ -431,6 +455,12 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         {
             return error_response(StatusCode::BAD_REQUEST, error.to_string());
         }
+        // Moby's `optionsHandler` answers OPTIONS on any path (CORS preflight).
+        if request.method == Method::OPTIONS {
+            let mut response = Response::new(body::full(Bytes::new()));
+            *response.status_mut() = StatusCode::OK;
+            return response;
+        }
         if let Some(builder) = &self.builder
             && let Some(route) = builds::Route::parse(&request.method, path)
         {
@@ -489,7 +519,10 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         let result = match endpoint {
             Endpoint::Ping => return ping(method, self.builder.is_some()),
             Endpoint::Version => return json_response(StatusCode::OK, &self.version()),
-            Endpoint::Info => return json_response(StatusCode::OK, &self.info(SystemTime::now())),
+            Endpoint::Info => {
+                let info = self.info(SystemTime::now());
+                return json_response(StatusCode::OK, &info_for_version(&info, version));
+            }
             Endpoint::Events => return events::handle(self.events(), &query),
             Endpoint::Commit => return self.commit(request, &query).await,
             Endpoint::ContainerCreate => self.create_container(request, &query).await,
@@ -498,6 +531,14 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
                 .list(&query, version)
                 .await
                 .map(|list| json_response(StatusCode::OK, &list)),
+            Endpoint::ContainerPrune => match query.filters() {
+                Ok(filters) => self
+                    .containers
+                    .prune(&filters)
+                    .await
+                    .map(|report| json_response(StatusCode::OK, &report)),
+                Err(error) => Err(containers::Error::InvalidParameter(error)),
+            },
             Endpoint::ContainerInspect(id) => self
                 .containers
                 .inspect(id, query.bool("size"))
@@ -530,6 +571,11 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
                 );
                 response
             }),
+            Endpoint::ContainerChanges(id) => self
+                .containers
+                .changes(id)
+                .await
+                .map(|changes| json_response(StatusCode::OK, &changes)),
             Endpoint::NetworkList => query
                 .filters()
                 .map_err(containers::Error::InvalidParameter)
@@ -564,6 +610,13 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         query: &Query,
     ) -> Result<ApiResponse, containers::Error> {
         let body: CreateBody = json_body(request)?;
+        if let Ok(raw) = serde_json::from_slice::<Value>(&request.body)
+            && containers::config::has_config(&raw) == Some(false)
+        {
+            return Err(containers::Error::InvalidParameter(
+                "config cannot be empty in order to create a container".to_owned(),
+            ));
+        }
         let platform = query
             .get("platform")
             .filter(|p| !p.is_empty())
@@ -797,13 +850,14 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         }
         let counts = self.containers.counts();
         Info {
-            id: String::new(),
+            id: self.engine_id.clone(),
             containers: counts.total,
             containers_running: counts.running,
             containers_paused: counts.paused,
             containers_stopped: counts.stopped,
             images: 0,
-            driver: String::new(),
+            // Moby with the containerd image store names the snapshotter.
+            driver: containerd::image::SNAPSHOTTER.to_owned(),
             // Images live in containerd's image store, as in Moby with the containerd snapshotter;
             // buildx reads this pair to load multi-platform images and attestations (#52).
             driver_status: vec![[
@@ -824,7 +878,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             oom_kill_disable: false,
             n_goroutines: 0,
             system_time: time::rfc3339_nanos(now),
-            logging_driver: String::new(),
+            logging_driver: containers::logs::JSON_FILE.to_owned(),
             cgroup_driver: String::new(),
             cgroup_version: String::new(),
             n_events_listener: u64::try_from(self.events().subscribers()).unwrap_or(u64::MAX),
@@ -846,8 +900,15 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             labels,
             experimental_build: false,
             server_version: hafen_core::VERSION.to_owned(),
-            runtimes: BTreeMap::new(),
-            default_runtime: String::new(),
+            // Moby's name for the default runtime, which clients pass as `--runtime`: containerd's
+            // runc v2 shim, which runs youki in the guest.
+            runtimes: BTreeMap::from([(
+                DEFAULT_RUNTIME.to_owned(),
+                Runtime {
+                    path: "youki".to_owned(),
+                },
+            )]),
+            default_runtime: DEFAULT_RUNTIME.to_owned(),
             swarm: SwarmInfo::inactive(),
             live_restore_enabled: false,
             isolation: String::new(),
@@ -864,6 +925,50 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             warnings,
         }
     }
+}
+
+/// A new engine ID; empty only if the system has no randomness to give.
+fn new_engine_id() -> String {
+    containers::names::random_uuid().unwrap_or_else(|error| {
+        tracing::warn!(%error, "cannot make an engine ID");
+        String::new()
+    })
+}
+
+/// `GET /info` at API `version`: the fields Moby's `getInfo` adds for older versions.
+fn info_for_version(info: &Info, version: version::ApiVersion) -> Value {
+    let mut body = serde_json::to_value(info).unwrap_or(Value::Null);
+    let Some(object) = body.as_object_mut() else {
+        return body;
+    };
+    let older = |minor| version < version::ApiVersion::new(1, minor);
+    if older(47)
+        && let Some(registry) = object
+            .get_mut("RegistryConfig")
+            .and_then(Value::as_object_mut)
+    {
+        registry.insert(
+            "AllowNondistributableArtifactsCIDRs".to_owned(),
+            Value::Null,
+        );
+        registry.insert(
+            "AllowNondistributableArtifactsHostnames".to_owned(),
+            Value::Null,
+        );
+    }
+    if older(49) {
+        for commit in ["ContainerdCommit", "RuncCommit", "InitCommit"] {
+            if let Some(commit) = object.get_mut(commit).and_then(Value::as_object_mut) {
+                let id = commit.get("ID").cloned().unwrap_or(Value::Null);
+                commit.insert("Expected".to_owned(), id);
+            }
+        }
+    }
+    if older(50) {
+        object.insert("BridgeNfIptables".to_owned(), Value::Bool(false));
+        object.insert("BridgeNfIp6tables".to_owned(), Value::Bool(false));
+    }
+    body
 }
 
 /// Docker Hub as the only index; loopback registries are insecure, as in Moby.

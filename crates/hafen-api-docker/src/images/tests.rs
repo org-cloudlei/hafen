@@ -132,6 +132,12 @@ fn routes() {
         Route::parse(&Method::GET, "/images/ghcr.io/o/a:v1/get"),
         Some(Route::Save(Some("ghcr.io/o/a:v1")))
     );
+    assert_eq!(
+        Route::parse(&Method::GET, "/images/ghcr.io/o/a:v1/history"),
+        Some(Route::History("ghcr.io/o/a:v1"))
+    );
+    assert_eq!(Route::parse(&Method::POST, "/images/a/history"), None);
+    assert_eq!(Route::parse(&Method::GET, "/images//history"), None);
     assert_eq!(Route::parse(&Method::POST, "/auth"), Some(Route::Auth));
     assert_eq!(Route::parse(&Method::GET, "/auth"), None);
     assert_eq!(Route::parse(&Method::GET, "/images//get"), None);

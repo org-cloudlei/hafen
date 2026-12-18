@@ -17,6 +17,7 @@
 //! ([`super::stdio::LogState`]); there is no polling. `tail` counts the lines in a first pass
 //! and skips all but the last ones in a second, so a reader's memory does not grow with the log.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -150,6 +151,44 @@ impl LogConfig {
     }
 }
 
+/// Attributes of log entries (`--log-opt labels=…`, `env=…`), by name.
+pub type Attributes = BTreeMap<String, String>;
+
+/// Moby's `logger.Info.ExtraAttributes`: the container labels named by the `labels` log option
+/// and the environment variables named by `env` (comma-separated). `docker logs --details`
+/// shows them. The `-regex` variants are accepted but select nothing yet.
+#[must_use]
+pub fn extra_attributes(
+    log_config: Option<&Value>,
+    labels: &BTreeMap<String, String>,
+    env: &[String],
+) -> Attributes {
+    let option = |key: &str| {
+        log_config
+            .and_then(|config| config.get("Config"))
+            .and_then(|config| config.get(key))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let mut attrs = Attributes::new();
+    if let Some(names) = option("labels") {
+        for name in names.split(',') {
+            if let Some(value) = labels.get(name) {
+                attrs.insert(name.to_owned(), value.clone());
+            }
+        }
+    }
+    if let Some(names) = option("env") {
+        let vars: BTreeMap<&str, &str> = env.iter().filter_map(|var| var.split_once('=')).collect();
+        for name in names.split(',') {
+            if let Some(value) = vars.get(name) {
+                attrs.insert(name.to_owned(), (*value).to_owned());
+            }
+        }
+    }
+    attrs
+}
+
 /// A size as Docker's `units.RAMInBytes` reads it: `10m`, `1.5g`, `512KiB`, binary multiples.
 /// Moby's `logger.ValidateLogOpts` for the drivers Hafen knows: the logging mode, then the
 /// driver's own option names. Options of a driver Hafen does not support are not checked, as
@@ -247,10 +286,22 @@ fn rotated(path: &Path, n: usize) -> PathBuf {
 }
 
 /// Writes one container's output while it runs.
+/// One line of a `json-file` log, in Moby's field order (`jsonlog.JSONLogs`).
+#[derive(Serialize)]
+struct JsonLine<'a> {
+    log: &'a str,
+    stream: &'a str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    attrs: &'a Attributes,
+    time: String,
+}
+
 #[derive(Debug)]
 pub struct LogWriter {
     path: PathBuf,
     config: LogConfig,
+    /// The `attrs` of every entry ([`extra_attributes`]); empty: none written.
+    attrs: Attributes,
     file: File,
     size: u64,
     /// Output of each stream after its last newline.
@@ -274,10 +325,18 @@ impl LogWriter {
         Ok(Self {
             path,
             config,
+            attrs: Attributes::new(),
             file,
             size,
             partial: [Vec::new(), Vec::new()],
         })
+    }
+
+    /// Writes `attrs` with every entry, as Moby's `json-file` driver does.
+    #[must_use]
+    pub fn with_attrs(mut self, attrs: Attributes) -> Self {
+        self.attrs = attrs;
+        self
     }
 
     /// Logs `output` received at `now`. Returns whether the file was rotated.
@@ -330,12 +389,13 @@ impl LogWriter {
             }
             _ => false,
         };
-        let mut line = serde_json::to_vec(&json!({
-            "log": String::from_utf8_lossy(message),
-            "stream": stream.as_str(),
-            "time": time::rfc3339_nanos(now),
-        }))
-        .map_err(io::Error::other)?;
+        let entry = JsonLine {
+            log: &String::from_utf8_lossy(message),
+            stream: stream.as_str(),
+            attrs: &self.attrs,
+            time: time::rfc3339_nanos(now),
+        };
+        let mut line = serde_json::to_vec(&entry).map_err(io::Error::other)?;
         line.push(b'\n');
         self.file.write_all(&line)?;
         self.size += line.len() as u64;
@@ -386,6 +446,8 @@ pub struct LogOptions {
     pub until: Option<SystemTime>,
     /// Only the last `n` lines of the log (before `since`/`until` apply, as in Moby).
     pub tail: Option<usize>,
+    /// `details`: each message starts with its attributes ([`Entry::encode`]).
+    pub details: bool,
 }
 
 impl LogOptions {
@@ -397,8 +459,10 @@ impl LogOptions {
             follow: query.bool("follow"),
             timestamps: query.bool("timestamps"),
             since: parse_timestamp(query.get("since"))?,
-            until: parse_timestamp(query.get("until"))?,
+            // Moby's `ContainerLogs`: `until=0` is the default, no limit.
+            until: parse_timestamp(query.get("until").filter(|until| *until != "0"))?,
             tail: parse_tail(query.get("tail")),
+            details: query.bool("details"),
         };
         if !options.stdout && !options.stderr {
             return Err("Bad parameters: you must choose at least one stream".to_owned());
@@ -463,6 +527,7 @@ pub struct Entry {
     pub stream: OutputStream,
     pub log: Vec<u8>,
     pub time: SystemTime,
+    pub attrs: Attributes,
 }
 
 #[derive(Deserialize)]
@@ -470,6 +535,8 @@ struct RawEntry {
     log: String,
     stream: String,
     time: String,
+    #[serde(default)]
+    attrs: Attributes,
 }
 
 impl Entry {
@@ -485,21 +552,52 @@ impl Entry {
             stream,
             log: raw.log.into_bytes(),
             time: time::parse_rfc3339_utc(&raw.time)?,
+            attrs: raw.attrs,
         })
     }
 
     /// The message as the client receives it.
     #[must_use]
-    pub fn encode(&self, encoder: Encoder, timestamps: bool) -> Bytes {
+    /// As Moby's `ContainerLogs`: with `details` the attributes (`k=v,…`, by name, each part
+    /// query-escaped) and a space come first, with `timestamps` the time before everything.
+    pub fn encode(&self, encoder: Encoder, timestamps: bool, details: bool) -> Bytes {
+        if !timestamps && !details {
+            return encoder.encode(self.stream, &self.log);
+        }
+        let mut line = Vec::with_capacity(self.log.len() + 64);
         if timestamps {
-            let mut line = time::rfc3339_nanos_fixed(self.time).into_bytes();
+            line.extend_from_slice(time::rfc3339_nanos_fixed(self.time).as_bytes());
             line.push(b' ');
-            line.extend_from_slice(&self.log);
-            encoder.encode(self.stream, &line)
-        } else {
-            encoder.encode(self.stream, &self.log)
+        }
+        if details {
+            let attrs: Vec<String> = self
+                .attrs
+                .iter()
+                .map(|(key, value)| format!("{}={}", query_escape(key), query_escape(value)))
+                .collect();
+            line.extend_from_slice(attrs.join(",").as_bytes());
+            line.push(b' ');
+        }
+        line.extend_from_slice(&self.log);
+        encoder.encode(self.stream, &line)
+    }
+}
+
+/// Go's `url.QueryEscape`: unreserved bytes stay, a space is `+`, the rest `%XX`.
+fn query_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            b' ' => out.push('+'),
+            _ => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
+            }
         }
     }
+    out
 }
 
 /// Calls `line` for every complete line read from `reader`, carrying an incomplete last line
@@ -1005,6 +1103,60 @@ mod tests {
     }
 
     #[test]
+    fn details_show_the_attributes_of_log_options() {
+        // Moby's TestLogsWithDetails: `--label foo=bar -e baz=qux --log-opt labels=foo
+        // --log-opt env=baz`, then `docker logs --details --timestamps`.
+        let labels = BTreeMap::from([
+            ("foo".to_owned(), "bar".to_owned()),
+            ("other".to_owned(), "x".to_owned()),
+        ]);
+        let env = ["baz=qux".to_owned(), "PATH=/bin".to_owned()];
+        let log_config =
+            json!({"Type": "json-file", "Config": {"labels": "foo,missing", "env": "baz"}});
+        let attrs = extra_attributes(Some(&log_config), &labels, &env);
+        assert_eq!(
+            attrs,
+            BTreeMap::from([
+                ("baz".to_owned(), "qux".to_owned()),
+                ("foo".to_owned(), "bar".to_owned()),
+            ])
+        );
+        assert!(extra_attributes(None, &labels, &env).is_empty());
+
+        let dir = temp_dir("details");
+        let path = log_path(&dir, "abc");
+        let mut writer = LogWriter::open(path.clone(), LogConfig::default())
+            .expect("open")
+            .with_attrs(attrs);
+        writer
+            .write(
+                &output(Stdout, "hello\n"),
+                UNIX_EPOCH + Duration::new(1_797_327_000, 5),
+            )
+            .expect("write");
+        let text = fs::read_to_string(&path).expect("read");
+        assert_eq!(
+            text,
+            "{\"log\":\"hello\\n\",\"stream\":\"stdout\",\"attrs\":{\"baz\":\"qux\",\"foo\":\"bar\"},\"time\":\"2026-12-15T09:30:00.000000005Z\"}\n"
+        );
+        let entry = Entry::parse(text.trim_end().as_bytes()).expect("entry");
+        let raw = Encoder::new(true);
+        assert_eq!(
+            entry.encode(raw, true, true),
+            "2026-12-15T09:30:00.000000005Z baz=qux,foo=bar hello\n"
+        );
+        assert_eq!(entry.encode(raw, false, false), "hello\n");
+        // Without attributes, `details` still adds the separating space; keys and values are
+        // query-escaped.
+        let mut bare = entry.clone();
+        bare.attrs.clear();
+        assert_eq!(bare.encode(raw, false, true), " hello\n");
+        bare.attrs.insert("a b".to_owned(), "c,d=e".to_owned());
+        assert_eq!(bare.encode(raw, false, true), "a+b=c%2Cd%3De hello\n");
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
     fn parses_log_options() {
         let query = Query::parse(Some(
             "stdout=1&follow=true&timestamps=1&since=1700000000.5&until=1700000100&tail=10",
@@ -1017,6 +1169,11 @@ mod tests {
         );
         assert_eq!(options.until, Some(at(1_700_000_100)));
         assert_eq!(options.tail, Some(10));
+        // Moby's TestLogsAPIUntilDefaultValue: `until=0` is no limit.
+        let default =
+            LogOptions::parse(&Query::parse(Some("stdout=1&until=0&details=1"))).expect("valid");
+        assert_eq!(default.until, None);
+        assert!(default.details);
         let all = LogOptions::parse(&Query::parse(Some("stderr=1&tail=all"))).expect("valid");
         assert_eq!(all.tail, None);
         assert_eq!(

@@ -9,6 +9,7 @@
 use serde_json::Value;
 
 use super::config::{Config, HostConfig};
+use super::spec;
 
 /// Moby's `linuxMinMemory`: 6 MiB.
 const MIN_MEMORY: i64 = 6 * 1024 * 1024;
@@ -209,6 +210,30 @@ fn host_config(host: &HostConfig) -> Result<(), String> {
     if !matches!(cgroupns, "" | "private" | "host") {
         return Err(format!("invalid cgroup namespace mode: {cgroupns}"));
     }
+    // `validateCapabilities`.
+    for (field, caps) in [("CapAdd", &host.cap_add), ("CapDrop", &host.cap_drop)] {
+        capabilities(caps).map_err(|error| format!("invalid {field}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Moby's `caps.NormalizeLegacyCapabilities`: `ALL` or a known capability, with or without
+/// `CAP_`, in any case.
+fn capabilities(caps: &[String]) -> Result<(), String> {
+    for cap in caps {
+        let upper = cap.to_ascii_uppercase();
+        if upper == "ALL" {
+            continue;
+        }
+        let name = if upper.starts_with("CAP_") {
+            upper
+        } else {
+            format!("CAP_{upper}")
+        };
+        if !spec::ALL_CAPABILITIES.contains(&name.as_str()) {
+            return Err(format!("unknown capability: {name:?}"));
+        }
+    }
     Ok(())
 }
 
@@ -223,6 +248,18 @@ pub(super) fn adapt(host: &mut HostConfig) {
         if text(host, field).is_empty() {
             host.extra
                 .insert(field.to_owned(), Value::String("private".to_owned()));
+        }
+    }
+    // Moby's `createContainerOSSpecificSettings`: unset paths get the defaults, except for
+    // `--privileged`; an empty list stays empty.
+    if !host.privileged {
+        for (field, defaults) in [
+            ("MaskedPaths", spec::MASKED_PATHS),
+            ("ReadonlyPaths", spec::READONLY_PATHS),
+        ] {
+            if host.extra.get(field).is_none_or(Value::is_null) {
+                host.extra.insert(field.to_owned(), defaults.into());
+            }
         }
     }
 }
@@ -471,12 +508,42 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_must_be_known() {
+        // Moby's TestRunCapDropInvalid.
+        assert_eq!(
+            host_config(&host(json!({"CapDrop": ["CHPASS"]}))),
+            Err(r#"invalid CapDrop: unknown capability: "CAP_CHPASS""#.to_owned())
+        );
+        assert_eq!(
+            host_config(&host(
+                json!({"CapAdd": ["net_admin", "CAP_SYS_ADMIN", "all", "nope"]})
+            )),
+            Err(r#"invalid CapAdd: unknown capability: "CAP_NOPE""#.to_owned())
+        );
+        assert_eq!(
+            host_config(&host(
+                json!({"CapAdd": ["net_admin", "ALL"], "CapDrop": ["chown"]})
+            )),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn adapts_defaults_like_moby() {
         let mut defaults = host(json!({}));
         adapt(&mut defaults);
         assert_eq!(defaults.shm_size, 64 << 20);
         assert_eq!(defaults.extra["IpcMode"], "private");
         assert_eq!(defaults.extra["CgroupnsMode"], "private");
+        assert_eq!(defaults.extra["MaskedPaths"], json!(spec::MASKED_PATHS));
+        assert_eq!(defaults.extra["ReadonlyPaths"], json!(spec::READONLY_PATHS));
+        let mut privileged = host(json!({"Privileged": true}));
+        adapt(&mut privileged);
+        assert_eq!(privileged.extra.get("MaskedPaths"), None);
+        let mut empty = host(json!({"MaskedPaths": [], "ReadonlyPaths": ["/proc/bus"]}));
+        adapt(&mut empty);
+        assert_eq!(empty.extra["MaskedPaths"], json!([]));
+        assert_eq!(empty.extra["ReadonlyPaths"], json!(["/proc/bus"]));
         let mut set = host(json!({"ShmSize": 1 << 20, "IpcMode": "host", "CgroupnsMode": "host"}));
         adapt(&mut set);
         assert_eq!(set.shm_size, 1 << 20);

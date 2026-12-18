@@ -361,6 +361,24 @@ async fn inspect_options(api: &TestApi, id: &str) {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
+/// `docker history`: newest first, the id and tags on the newest entry only.
+async fn history(api: &TestApi, id: &str) {
+    let (status, body) = call(api, Method::GET, &format!("/v1.51/images/{IMAGE}/history")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body.as_array().expect("history");
+    assert_eq!(items.len(), 2, "{body}");
+    assert_eq!(items[0]["Id"], id, "{body}");
+    assert_eq!(items[0]["Tags"], json!([IMAGE]), "{body}");
+    assert_eq!(items[0]["CreatedBy"], "CMD /bin/sh", "{body}");
+    assert_eq!(items[0]["Size"], 0, "{body}");
+    assert_eq!(items[1]["Id"], "<missing>", "{body}");
+    assert!(items[1]["Tags"].is_null(), "{body}");
+    assert_eq!(items[1]["CreatedBy"], "ADD rootfs.tar /", "{body}");
+    assert!(items[1]["Size"].as_i64() > Some(0), "{body}");
+    let (status, body) = call(api, Method::GET, "/v1.51/images/no-such-image/history").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
 /// Load, list, inspect, tag and every `rmi` case, on the self-test image.
 async fn local_images(api: &TestApi, tar: Vec<u8>) {
     let loaded = Instant::now();
@@ -405,6 +423,7 @@ async fn local_images(api: &TestApi, tar: Vec<u8>) {
     assert!(inspect.get("Manifests").is_none(), "{inspect}");
 
     inspect_options(api, &id).await;
+    history(api, &id).await;
     pinned_images(api, &id).await;
     save_selections(api, &id).await;
     save_round_trip(api, &id).await;

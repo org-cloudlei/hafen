@@ -46,7 +46,8 @@ blobs="$work/image/blobs/sha256"
 mkdir -p "$blobs"
 mv "$work/layer.tar" "$blobs/$layer_sha"
 
-printf '{"architecture":"arm64","os":"linux","config":{"Env":["PATH=/bin"],"Cmd":["/bin/sh"]},"rootfs":{"type":"layers","diff_ids":["sha256:%s"]}}' \
+# Include one filesystem entry and one metadata-only entry for the Docker history test.
+printf '{"architecture":"arm64","os":"linux","config":{"Env":["PATH=/bin"],"Cmd":["/bin/sh"]},"rootfs":{"type":"layers","diff_ids":["sha256:%s"]},"history":[{"created_by":"ADD rootfs.tar /"},{"created_by":"CMD /bin/sh","empty_layer":true}]}' \
     "$layer_sha" > "$work/config.json"
 config_sha="$(sha "$work/config.json")"
 config_size="$(size "$work/config.json")"

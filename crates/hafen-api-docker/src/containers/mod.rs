@@ -39,6 +39,7 @@ mod network;
 mod network_events;
 mod pause;
 pub mod platform;
+mod prune;
 pub mod restart;
 pub mod runtime;
 pub mod seccomp;
@@ -657,6 +658,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     .log_path
                     .clone()
                     .map(|path| (path, record.log_config)),
+                log_attributes(&record.config, &record.host_config),
             );
             index.names.insert(record.name.get(), record.id.clone());
             index.by_id.insert(
@@ -1013,6 +1015,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         host_config.validate_and_default().map_err(invalid)?;
         validate::create(&config, &host_config).map_err(Error::InvalidParameter)?;
         validate::adapt(&mut host_config);
+        self.pin_shared_namespaces(&mut host_config)?;
         let (log_config, log_warning) =
             LogConfig::resolve(&mut host_config.extra).map_err(Error::InvalidParameter)?;
         let requested = mounts::parse(&host_config).map_err(Error::InvalidParameter)?;
@@ -1084,7 +1087,10 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             logs::remove(&self.dir.join(&id));
             return Err(error);
         }
-        let streams = Streams::new(log_path.clone().map(|path| (path, log_config)));
+        let streams = Streams::new(
+            log_path.clone().map(|path| (path, log_config)),
+            log_attributes(&config, &host_config),
+        );
 
         let state = State::new(host_config.restart_policy.clone());
         let record = Record {
@@ -1337,6 +1343,66 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         .map_err(|error| error.to_string())
     }
 
+    /// At create, an IPC or PID mode `container:<name>` must name an existing container and is
+    /// stored with its ID (Moby's `adaptContainerSettings`).
+    fn pin_shared_namespaces(&self, host_config: &mut HostConfig) -> Result<(), Error> {
+        for field in ["IpcMode", "PidMode"] {
+            let Some(reference) = host_config
+                .extra
+                .get(field)
+                .and_then(Value::as_str)
+                .and_then(|mode| mode.strip_prefix("container:"))
+            else {
+                continue;
+            };
+            // Moby's `generateSecurityOpt` looks the container up; a missing one is the
+            // request's fault (and not a missing image for the CLI to pull).
+            let other = self.get(reference).map_err(|error| match error {
+                Error::NoSuchContainer(_) => Error::InvalidParameter(error.to_string()),
+                other => other,
+            })?;
+            // `adaptSharedNamespaceContainer`: by ID, so a rename keeps the link.
+            let pinned = format!("container:{}", other.id());
+            host_config
+                .extra
+                .insert(field.to_owned(), Value::String(pinned));
+        }
+        Ok(())
+    }
+
+    /// Moby's `getIPCContainer` and `getPIDContainer` when the spec is created at start: any
+    /// failure is a system error (`500`), as it depends on the other container's state.
+    fn check_shared_namespaces(&self, container: &Container) -> Result<(), Error> {
+        for (field, kind) in [("IpcMode", "IPC"), ("PidMode", "PID")] {
+            let Some(reference) = container
+                .record
+                .host_config
+                .extra
+                .get(field)
+                .and_then(Value::as_str)
+                .and_then(|mode| mode.strip_prefix("container:"))
+            else {
+                continue;
+            };
+            let failed = |cause: String| format!("failed to join {kind} namespace: {cause}");
+            let other = self
+                .get(reference)
+                .map_err(|error| Error::Internal(failed(error.to_string())))?;
+            let status = other.state().status;
+            if status == Status::Restarting {
+                return Err(Error::Internal(failed(format!(
+                    "Container {reference} is restarting, wait until the container is running"
+                ))));
+            }
+            if status != Status::Running {
+                return Err(Error::Internal(failed(format!(
+                    "container {reference} is not running"
+                ))));
+            }
+        }
+        Ok(())
+    }
+
     /// Starts the task and the exit monitor. The caller holds the operation lock.
     ///
     /// A failed start is handled as Moby's `containerStart` does: the error and an exit code are
@@ -1348,7 +1414,11 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             stdin: config.open_stdin,
             terminal: config.tty,
         };
-        let started = match self.setup_network(container).await {
+        let started = match self
+            .setup_network(container)
+            .await
+            .and_then(|()| self.check_shared_namespaces(container))
+        {
             Ok(()) => match self.process_user(container, None).await {
                 Ok(user) => self
                     .runtime
@@ -1468,6 +1538,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         }
         self.teardown_network(&container).await;
         self.volumes.unmounted(&id, &container.record.mounts);
+        // As Moby's cleanup after an exit: the container's exec instances are gone (a later
+        // start or inspect of one answers 404), even if the container starts again.
+        self.execs().retain(|_, exec| exec.container_id != id);
         let mut pending = None;
         self.update_state(&container, |state| {
             state.pid = 0;
@@ -2031,6 +2104,23 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         })
     }
 
+    /// `GET /containers/{id}/changes` (`docker diff`): `[{"Path", "Kind"}]`, or `null` if
+    /// nothing changed, as Moby encodes an empty list.
+    pub async fn changes(&self, reference: &str) -> Result<Value, Error> {
+        let container = self.get(reference)?;
+        let started = container.state().started_at.is_some();
+        let changes = self.runtime.changes(container.id(), started).await?;
+        if changes.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(Value::Array(
+            changes
+                .into_iter()
+                .map(|change| serde_json::json!({"Path": change.path, "Kind": change.kind as u8}))
+                .collect(),
+        ))
+    }
+
     /// `GET /containers/{id}/json`; `size` adds `SizeRw` and `SizeRootFs` from the runtime.
     pub async fn inspect(&self, reference: &str, size: bool) -> Result<Value, Error> {
         let mut body = self.inspect_now(reference, size)?;
@@ -2273,6 +2363,30 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             .ok_or_else(|| Error::NoSuchExec(id.to_owned()))
     }
 
+    /// Whether the container of `exec` can run it now (Moby's `getExecConfig`): it must exist,
+    /// run and be neither paused nor restarting. Checked before the instance is claimed, so a
+    /// refused start can be repeated.
+    pub fn exec_ready(&self, exec: &Exec) -> Result<(), Error> {
+        let container = self.get_by_id(&exec.container_id)?;
+        let state = container.state.borrow();
+        if state.status == Status::Restarting {
+            return Err(Error::Conflict(format!(
+                "Container {} is restarting, wait until the container is running",
+                container.id()
+            )));
+        }
+        if !state.running() {
+            return Err(Error::Conflict(format!(
+                "container {} is not running",
+                container.id()
+            )));
+        }
+        if state.paused {
+            return Err(Error::Conflict(pause::exec_paused(container.id())));
+        }
+        Ok(())
+    }
+
     /// Starts a claimed exec instance (see [`Exec::claim`]) and watches it until it exits.
     /// `attach_stdin` connects the client's input. On failure, the error text is for the client
     /// and the instance has an exit code (127 or 126, as Moby reports them).
@@ -2412,9 +2526,18 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     }
 }
 
+/// The attributes the container's log entries carry ([`logs::extra_attributes`]).
+fn log_attributes(config: &Config, host_config: &HostConfig) -> logs::Attributes {
+    logs::extra_attributes(
+        host_config.extra.get("LogConfig"),
+        &config.labels,
+        &config.env,
+    )
+}
+
 /// Moby's exit code for a process that could not be started (`setExitCodeFromError`): `127` if
 /// it was not found, `126` if it cannot be run; `None` for other failures.
-fn start_failure_code(message: &str) -> Option<i64> {
+pub(crate) fn start_failure_code(message: &str) -> Option<i64> {
     let lower = message.to_ascii_lowercase();
     if lower.contains("not found") || lower.contains("no such file") {
         Some(127)

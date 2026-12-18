@@ -25,6 +25,48 @@ pub struct CreateBody {
     pub networking_config: Option<Value>,
 }
 
+/// The JSON fields of Moby's `container.Config`, which the create body embeds.
+const CONFIG_FIELDS: &[&str] = &[
+    "Hostname",
+    "Domainname",
+    "User",
+    "AttachStdin",
+    "AttachStdout",
+    "AttachStderr",
+    "ExposedPorts",
+    "Tty",
+    "OpenStdin",
+    "StdinOnce",
+    "Env",
+    "Cmd",
+    "Healthcheck",
+    "ArgsEscaped",
+    "Image",
+    "Volumes",
+    "WorkingDir",
+    "Entrypoint",
+    "NetworkDisabled",
+    "MacAddress",
+    "OnBuild",
+    "Labels",
+    "StopSignal",
+    "StopTimeout",
+    "Shell",
+];
+
+/// Whether a create body (a JSON object) has a configuration: Go allocates the embedded
+/// `*container.Config` only for one of its fields, matched without regard to case, and Moby
+/// refuses a body without one (`runconfig.ErrEmptyConfig`). `None` if it is no object.
+#[must_use]
+pub fn has_config(body: &Value) -> Option<bool> {
+    let object = body.as_object()?;
+    Some(object.keys().any(|key| {
+        CONFIG_FIELDS
+            .iter()
+            .any(|field| field.eq_ignore_ascii_case(key))
+    }))
+}
+
 /// `container.Config`: the portable part of a container's configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]

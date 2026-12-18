@@ -14,7 +14,7 @@ use std::time::SystemTime;
 use hyper::body::Bytes;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::logs::{LogConfig, LogWriter};
+use super::logs::{Attributes, LogConfig, LogWriter};
 use super::runtime::{Output, ProcessIo};
 
 /// Output buffered per attached client before the pump waits for it.
@@ -36,6 +36,8 @@ pub struct LogState {
 pub struct Streams {
     /// `None` for the `none` driver.
     log: Option<(std::path::PathBuf, LogConfig)>,
+    /// Written with every log entry (`--log-opt labels=…,env=…`).
+    attrs: Attributes,
     log_state: watch::Sender<LogState>,
     attached: Mutex<Vec<mpsc::Sender<Output>>>,
     /// The running process's stdin, while it runs with one and it is open.
@@ -49,9 +51,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Streams {
     /// Streams logging to `log` (path and config), or nowhere.
     #[must_use]
-    pub fn new(log: Option<(std::path::PathBuf, LogConfig)>) -> Arc<Self> {
+    pub fn new(log: Option<(std::path::PathBuf, LogConfig)>, attrs: Attributes) -> Arc<Self> {
         Arc::new(Self {
             log,
+            attrs,
             log_state: watch::Sender::new(LogState::default()),
             attached: Mutex::new(Vec::new()),
             stdin: watch::Sender::new(None),
@@ -100,6 +103,7 @@ impl Streams {
         self.stdin.send_replace(stdin);
         let writer = self.log.as_ref().and_then(|(path, config)| {
             LogWriter::open(path.clone(), *config)
+                .map(|writer| writer.with_attrs(self.attrs.clone()))
                 .inspect_err(|error| {
                     tracing::warn!(path = %path.display(), %error, "cannot open the log file");
                 })

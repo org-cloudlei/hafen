@@ -2,7 +2,17 @@
 //! `--cfg fuzzing`, which `cargo fuzz` sets; not part of the API.
 //!
 //! They reach parsers that are private to this crate because their input comes from outside
-//! (a registry's manifests and image configurations).
+//! (registry documents and container file system changes).
+
+/// Streamed layer headers from a containerd diff. A split can fall inside any header or record.
+pub fn diff_headers(data: &[u8]) {
+    let mut parser = crate::containerd::TarHeaders::default();
+    for part in data.chunks(509) {
+        if parser.feed(part).is_err() {
+            break;
+        }
+    }
+}
 
 /// Manifest and index parsing, platform selection and the image config, as image resolution
 /// does them on blobs from a registry. `media_type` is the descriptor's media type.

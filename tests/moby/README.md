@@ -138,13 +138,20 @@ Hafen serves the system, container, exec/attach/logs, image, volume and network 
 scope). Tests of the plugin area still talk to Hafen and fail where an endpoint is missing.
 
 The frozen images (`busybox:latest`, `busybox:glibc`, `debian:bookworm-slim`,
-`hello-world:frozen`, `hello-world:amd64`, `hello-world:arm64`) are downloaded with Moby's own
+`hello-world:frozen`, `arm32v7/hello-world:latest`, `hello-world:amd64`, `hello-world:arm64`)
+are downloaded with Moby's own
 `contrib/download-frozen-image-v2.sh` for the engine's architecture and loaded with
 `POST /images/load` when the engine lacks them at the start. If an image disappears
 during a run, a later CLI command may try pulling it again. Capture the first missing
 reference and the command output before attributing downstream failures to the CLI.
 The [Mac comparison](../../docs/src/content/docs/compatibility/mac-results.mdx) records
 an example involving `busybox:latest`.
+
+The pinned CLI 28.5.2 sends `POST /containers/prune` without a filter when
+`TestDockerCLIPruneSuite/TestPruneContainerLabel` supplies only `pruneFilters` in
+`config.json`. The first assertion after that prune also fails on the Docker reference
+engine. Keep the case in the suite. To check the engine's label filtering separately,
+use an explicit `--filter label=foobar` on a disposable daemon.
 
 ## Container lifecycle tests that still fail by design
 
@@ -155,8 +162,6 @@ These tests of the container area stay in the suite and are expected to fail for
   `TestInspectAPIContainerVolumeDriver` (1.24/1.25), `TestRunRmPre125Api`, `TestIpcModeOlderClient`
   (1.39) and the API 1.43 case of `TestCreateWithMultipleEndpointSettings`. The engine refuses
   these versions as it should.
-- `TestCreatePlatformSpecificImageNoPlatform` needs `arm32v7/hello-world`, which Moby's own CI
-  preloads but the harness's frozen images do not include.
 - `TestPsShowMounts` bind-mounts a path below `/tmp`, which lies outside the default `/Users`
   share on the Mac and fails with `Mounts denied`.
 - Legacy links beyond create-time checks (`TestLinksContainerNames`, `TestRenameLinkedContainer`),

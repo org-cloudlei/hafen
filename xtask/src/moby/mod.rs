@@ -64,11 +64,13 @@ const RUNNER_IMAGE: &str =
 
 /// The images the suite's `TestMain` expects, as pinned in Moby's Dockerfile (`frozen-images`),
 /// with `hello-world:latest` loaded as `hello-world:frozen` the way the suite retags it.
-const FROZEN_IMAGES: [&str; 6] = [
+const FROZEN_IMAGES: [&str; 7] = [
     "busybox:latest@sha256:95cf004f559831017cdf4628aaf1bb30133677be8702a8c5f2994629f637a209",
     "busybox:glibc@sha256:1f81263701cddf6402afe9f33fca0266d9fff379e59b1748f33d3072da71ee85",
     "debian:bookworm-slim@sha256:2bc5c236e9b262645a323e9088dfa3bb1ecb16cc75811daf40a23a824d665be9",
     "hello-world:frozen@sha256:d58e752213a51785838f9eed2b7a498ffa1cb3aa7f946dda11af39286c3db9a9",
+    // As in Moby's Dockerfile: `TestCreatePlatformSpecificImageNoPlatform` creates from it.
+    "arm32v7/hello-world:latest@sha256:50b8560ad574c779908da71f7ce370c0a2471c098d44d1c8f6b513c5a55eeeb1",
     "hello-world:amd64@sha256:90659bf80b44ce6be8234e6ff90a1ac34acbeb826903b02cfa0da11c82cbc042",
     "hello-world:arm64@sha256:963612c5503f3f1674f315c67089dee577d8cc6afc18565e0b4183ae355fb343",
 ];

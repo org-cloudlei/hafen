@@ -445,9 +445,33 @@ async fn links_ports_and_empty_configs_are_checked_like_moby() {
         "could not get container for no-such-container: No such container: no-such-container"
     );
 
-    let (status, body) = h.create("", &json!({})).await;
+    // The Go client sends `&container.Config{}` with its empty fields: a config without a
+    // command. A body without any config field has no config at all (`TestAPIErrorJSON`).
+    let (status, body) = h
+        .create(
+            "",
+            &json!({"Hostname": "", "Image": "", "Cmd": null, "HostConfig": {}}),
+        )
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(message(&body), "no command specified");
+    for empty in [
+        json!({}),
+        json!({"HostConfig": {}, "NetworkingConfig": null, "Bogus": 1}),
+    ] {
+        let (status, body) = h.create("", &empty).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{empty}");
+        assert_eq!(
+            message(&body),
+            "config cannot be empty in order to create a container"
+        );
+    }
+    let (status, body) = h.create("", &json!({"image": "busybox"})).await;
+    assert_ne!(
+        message(&body),
+        "config cannot be empty in order to create a container",
+        "Go matches field names without regard to case ({status})"
+    );
 
     let (status, body) = h
         .create(
@@ -481,4 +505,161 @@ async fn links_ports_and_empty_configs_are_checked_like_moby() {
         message(&body),
         "conflicting options: hostname and the network mode"
     );
+}
+
+/// Moby's `TestRunModeIpcContainerNotExists` and friends: `container:<name>` IPC and PID modes
+/// are checked when the container starts, never as a 404 at create (the CLI would pull).
+#[tokio::test]
+async fn shared_ipc_and_pid_namespaces_are_checked_at_start() {
+    // Moby's TestPIDModeContainer, TestRunModeIpcContainerNotExists and
+    // TestRunModePIDContainerNotExists.
+    let h = harness();
+    let start = |reference: String| {
+        let request = ApiRequest::new(Method::POST, &format!("/containers/{reference}/start"));
+        h.call(request)
+    };
+    // A missing container is refused at create, as a bad request (not a missing image).
+    for field in ["IpcMode", "PidMode"] {
+        let (status, body) = h
+            .create(
+                "",
+                &json!({"Image": "alpine", "Cmd": ["top"],
+                        "HostConfig": {field: "container:abcd1234"}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(message(&body), "No such container: abcd1234");
+    }
+    let (status, body) = h
+        .create("?name=donor", &json!({"Image": "alpine", "Cmd": ["top"]}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let donor = body["Id"].as_str().expect("Id").to_owned();
+    for (name, field) in [("pid-user", "PidMode"), ("ipc-user", "IpcMode")] {
+        let (status, body) = h
+            .create(
+                &format!("?name={name}"),
+                &json!({"Image": "alpine", "Cmd": ["top"],
+                        "HostConfig": {field: "container:donor"}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        // Stored by ID, so renaming the donor keeps the link.
+        assert_eq!(
+            h.inspect(name).await["HostConfig"][field],
+            format!("container:{donor}")
+        );
+    }
+    // The donor's state is checked at start; failures there are system errors.
+    let (status, body) = start("pid-user".to_owned()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        message(&body),
+        format!("failed to join PID namespace: container {donor} is not running")
+    );
+    let (status, body) = start("donor".to_owned()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = start("pid-user".to_owned()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // A donor removed after the create.
+    let (status, body) = h
+        .call(ApiRequest::new(
+            Method::DELETE,
+            &format!("/containers/{donor}?force=1"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = start("ipc-user".to_owned()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        message(&body),
+        format!("failed to join IPC namespace: No such container: {donor}")
+    );
+}
+
+/// `docker container prune`: what is not running goes (Moby's `ContainersPrune`); `prune` is
+/// a container route of its own, not a container named `prune`.
+#[tokio::test]
+async fn prune_removes_containers_that_are_not_running() {
+    let h = harness();
+    let running = h.run("running", &["top"]).await;
+    let (status, body) = h
+        .create(
+            "?name=labelled",
+            &json!({"Image": "alpine", "Cmd": ["top"], "Labels": {"keep": "yes"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = h
+        .create("?name=stopped", &json!({"Image": "alpine", "Cmd": ["top"]}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let stopped = body["Id"].as_str().expect("Id").to_owned();
+
+    let (status, body) = h
+        .call(ApiRequest::new(
+            Method::POST,
+            "/containers/prune?filters=%7B%22status%22%3A%5B%22exited%22%5D%7D",
+        ))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(message(&body), "invalid filter 'status'");
+
+    let (status, body) = h
+        .call(ApiRequest::new(
+            Method::POST,
+            "/v1.51/containers/prune?filters=%7B%22label!%22%3A%5B%22keep%3Dyes%22%5D%7D",
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ContainersDeleted"], json!([stopped]));
+    assert!(body["SpaceReclaimed"].is_u64(), "{body}");
+    h.inspect(&running).await;
+    h.inspect("labelled").await;
+
+    let (status, body) = h
+        .call(ApiRequest::new(Method::POST, "/containers/prune"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ContainersDeleted"].as_array().map(Vec::len), Some(1));
+    let (status, body) = h
+        .call(ApiRequest::new(Method::POST, "/containers/prune"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"ContainersDeleted": null, "SpaceReclaimed": 0})
+    );
+    h.inspect(&running).await;
+}
+
+/// `docker diff`: the runtime's changes as Moby encodes them.
+#[tokio::test]
+async fn changes_come_from_the_runtime() {
+    let h = harness();
+    let id = h.run("diffed", &["top"]).await;
+    let (status, body) = h
+        .call(ApiRequest::new(
+            Method::GET,
+            &format!("/containers/{id}/changes"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!([{"Path": "/foo", "Kind": 1}, {"Path": "/foo/bar", "Kind": 1}])
+    );
+    let (status, body) = h
+        .call(ApiRequest::new(Method::GET, "/containers/missing/changes"))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(message(&body), "No such container: missing");
+    let (status, _) = h
+        .call(ApiRequest::new(
+            Method::POST,
+            &format!("/containers/{id}/changes"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }
