@@ -86,6 +86,19 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
         std::future::ready(Ok(None))
     }
 
+    /// `GET /containers/{id}/changes`: what the container changed in its root file system
+    /// against its image, by path (Moby's `ChangesDirs`). Only started containers have
+    /// mount points created by the OCI runtime.
+    fn changes(
+        &self,
+        id: &str,
+        _started: bool,
+    ) -> impl Future<Output = Result<Vec<Change>, RuntimeError>> + Send {
+        std::future::ready(Err(RuntimeError::Failed(format!(
+            "this runtime cannot list the changes of container {id}"
+        ))))
+    }
+
     /// Creates the container: its root file system from the image and its OCI spec. Starts
     /// nothing.
     fn create(
@@ -298,6 +311,21 @@ pub struct Image {
     pub config: ImageConfig,
     /// The platform of the image config (`os`, `architecture`, `variant`).
     pub platform: Platform,
+}
+
+/// What happened to a path of a container's root file system (Moby's `archive.ChangeType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Modify = 0,
+    Add = 1,
+    Delete = 2,
+}
+
+/// One change of `docker diff`: an absolute path in the container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    pub kind: ChangeKind,
 }
 
 /// The disk usage of a container's root file system, in bytes (`SizeRw`, `SizeRootFs`).

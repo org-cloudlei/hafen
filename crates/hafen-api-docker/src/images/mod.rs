@@ -40,8 +40,8 @@ pub use self::progress::{JsonMessage, PullProgress, TransferEvent};
 pub use self::reference::{Reference, ReferenceError};
 pub use self::save::SaveRequest;
 pub use self::types::{
-    DeleteItem, ImageInspect, ImageSummary, ManifestImageData, ManifestSize, ManifestSummary,
-    OciDescriptor, OciPlatform, UnpackedSize,
+    DeleteItem, HistoryItem, ImageInspect, ImageSummary, ManifestImageData, ManifestSize,
+    ManifestSummary, OciDescriptor, OciPlatform, UnpackedSize,
 };
 
 /// Header with the registry credentials of a pull (base64url JSON).
@@ -230,6 +230,16 @@ pub trait ImageStore: Send + Sync + 'static {
         force: bool,
     ) -> impl Future<Output = Result<Vec<DeleteItem>, ImageError>> + Send;
 
+    /// The history of image `name` (`docker history`): one entry per step of its configuration,
+    /// newest first, for the guest's platform or `platform`.
+    fn history(
+        &self,
+        _name: &str,
+        _platform: Option<Platform>,
+    ) -> impl Future<Output = Result<Vec<HistoryItem>, ImageError>> + Send {
+        std::future::ready(Err(no_images()))
+    }
+
     /// Gives the image `source` the additional name `target` (replacing what had it).
     fn tag(
         &self,
@@ -417,6 +427,8 @@ pub enum Route<'a> {
     Save(Option<&'a str>),
     List,
     Inspect(&'a str),
+    /// `GET /images/{name}/history`.
+    History(&'a str),
     Remove(&'a str),
     Tag(&'a str),
 }
@@ -439,6 +451,7 @@ impl<'a> Route<'a> {
                 let named = |suffix| rest.strip_suffix(suffix).filter(|name| !name.is_empty());
                 named("/json")
                     .map(Self::Inspect)
+                    .or_else(|| named("/history").map(Self::History))
                     .or_else(|| named("/get").map(|name| Self::Save(Some(name))))
             }
             (&Method::POST, _) => rest
@@ -457,7 +470,9 @@ impl<'a> Route<'a> {
     pub fn name(&self) -> Option<&'a str> {
         match *self {
             Self::Save(name) => name,
-            Self::Inspect(name) | Self::Remove(name) | Self::Tag(name) => Some(name),
+            Self::Inspect(name) | Self::History(name) | Self::Remove(name) | Self::Tag(name) => {
+                Some(name)
+            }
             Self::Auth | Self::Create | Self::Load | Self::List => None,
         }
     }
@@ -471,6 +486,7 @@ impl<'a> Route<'a> {
         match (self, name) {
             (Self::Save(_), name) => Route::Save(name),
             (Self::Inspect(_), Some(name)) => Route::Inspect(name),
+            (Self::History(_), Some(name)) => Route::History(name),
             (Self::Remove(_), Some(name)) => Route::Remove(name),
             (Self::Tag(_), Some(name)) => Route::Tag(name),
             (route, _) => route,

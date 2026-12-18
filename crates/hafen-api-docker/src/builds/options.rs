@@ -2,6 +2,7 @@
 //! Moby's `builder-next` makes of it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hafen_buildkit::control::{CacheOptions, CacheOptionsEntry, Exporter, SolveRequest};
 use serde::Deserialize;
@@ -19,6 +20,9 @@ pub(crate) enum Output {
     Classic,
     Buildkit,
 }
+
+/// The build argument that makes a build reproducible.
+const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
 
 /// One `outputs` entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -229,6 +233,25 @@ impl BuildOptions {
             entitlements,
             ..SolveRequest::default()
         })
+    }
+
+    /// Moby runs `version=1` in its classic builder, which commits every image at the time of
+    /// the build. `BuildKit` gives an image without new layers the base image's time instead,
+    /// and one `FROM scratch` none. So a `version=1` build gets `SOURCE_DATE_EPOCH` = `now`,
+    /// unless it sets it itself: the frontend then dates the image and its new history entries
+    /// `now`. Layers and their cache keys do not depend on it, and the base image's history
+    /// keeps its times. (A Dockerfile that declares `ARG SOURCE_DATE_EPOCH` sees the value.)
+    pub(crate) fn classic_created(&self, request: &mut SolveRequest, now: SystemTime) {
+        if self.output() != Output::Classic || self.build_args.contains_key(SOURCE_DATE_EPOCH) {
+            return;
+        }
+        let Ok(since) = now.duration_since(UNIX_EPOCH) else {
+            return;
+        };
+        request
+            .frontend_attrs
+            .entry(format!("build-arg:{SOURCE_DATE_EPOCH}"))
+            .or_insert_with(|| since.as_secs().to_string());
     }
 
     /// The Dockerfile frontend's attributes (`Builder.Build`); `context` is the build context's

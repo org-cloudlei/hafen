@@ -468,7 +468,7 @@ async fn apply_and_commit(
 
 /// The chain ID of a layer with diff ID `diff_id` on the chain `parent` (OCI's `ChainID`):
 /// `sha256(parent + " " + diff_id)`, or the diff ID itself for the first layer.
-fn chain_id(parent: &str, diff_id: &str) -> String {
+pub(super) fn chain_id(parent: &str, diff_id: &str) -> String {
     if parent.is_empty() {
         return diff_id.to_owned();
     }

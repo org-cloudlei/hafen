@@ -227,7 +227,8 @@ async fn solve(
         (local.id().to_owned(), Some(context))
     };
     let reference = identity();
-    let request = options.solve(reference.clone(), session, context)?;
+    let mut request = options.solve(reference.clone(), session, context)?;
+    options.classic_created(&mut request, std::time::SystemTime::now());
 
     let mut control = builder.buildkit.control();
     let mut status_client = control.clone();

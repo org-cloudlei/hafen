@@ -831,6 +831,7 @@ where
     let store = Store::open(&path)
         .with_context(|| format!("cannot open the state database {}", path.display()))?;
     tracing::info!(path = %path.display(), "state database open");
+    let engine_id = engine_id(&path)?;
     DockerApi::with_state(
         host,
         engine,
@@ -840,7 +841,29 @@ where
         Stores::database(Arc::new(store)),
         events,
     )
+    .map(|api| api.with_engine_id(engine_id))
     .map_err(|error| anyhow::anyhow!("cannot load the containers and networks: {error}"))
+}
+
+/// The engine's ID (`docker info`), kept next to the state database `db` (`<db>.engine-id`)
+/// as Moby keeps its `engine-id` file: read, or made once and written.
+fn engine_id(db: &std::path::Path) -> anyhow::Result<String> {
+    let mut name = db.file_name().unwrap_or_default().to_os_string();
+    name.push(".engine-id");
+    let path = db.with_file_name(name);
+    match std::fs::read_to_string(&path) {
+        Ok(id) if !id.trim().is_empty() => return Ok(id.trim().to_owned()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", path.display()));
+        }
+    }
+    let id =
+        hafen_api_docker::containers::names::random_uuid().context("cannot make an engine ID")?;
+    std::fs::write(&path, format!("{id}\n"))
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(id)
 }
 
 /// Start the tasks that need a running guest and the same API as the Mac listener.
@@ -1072,6 +1095,23 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_engine_id_is_kept_next_to_the_state_database() {
+        let dir = std::env::temp_dir().join(format!("hafend-engine-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        let first = super::engine_id(&db).unwrap();
+        assert_eq!(first.len(), 36);
+        assert_eq!(super::engine_id(&db).unwrap(), first, "kept");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("state.db.engine-id")).unwrap(),
+            format!("{first}\n")
+        );
+        let other = super::engine_id(&dir.join("other.db")).unwrap();
+        assert_ne!(other, first, "one per database");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     fn files(args: &[&str]) -> anyhow::Result<VmFiles> {

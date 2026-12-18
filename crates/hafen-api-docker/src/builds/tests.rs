@@ -322,6 +322,29 @@ fn the_classic_builder_prefers_local_images_unless_pull_is_requested() {
     }
 }
 
+/// Moby's classic builder dates images at the build; `version=2` builds stay `BuildKit`'s.
+#[test]
+fn classic_builds_are_dated_now() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_800_000_001);
+    let dated = |query: &str| {
+        let options = parse(query).unwrap();
+        let mut request = options.solve(String::new(), String::new(), None).unwrap();
+        options.classic_created(&mut request, now);
+        request
+            .frontend_attrs
+            .get("build-arg:SOURCE_DATE_EPOCH")
+            .cloned()
+    };
+    assert_eq!(dated(""), Some("1800000001".to_owned()));
+    assert_eq!(dated("version=1&t=app"), Some("1800000001".to_owned()));
+    assert_eq!(dated("version=2"), None);
+    assert_eq!(
+        dated("buildargs=%7B%22SOURCE_DATE_EPOCH%22%3A%2242%22%7D"),
+        Some("42".to_owned()),
+        "the build's own value stays"
+    );
+}
+
 #[test]
 fn prune_requests_follow_moby() {
     let now = UNIX_EPOCH + Duration::from_secs(1_000_000);

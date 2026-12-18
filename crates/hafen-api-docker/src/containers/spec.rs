@@ -18,6 +18,14 @@ pub enum SpecError {
     SecurityOpt(#[from] SecurityOptError),
     #[error(transparent)]
     Seccomp(#[from] SeccompError),
+    /// runc's check: with the host's (here: the guest's) network namespace, a `net.*` sysctl
+    /// would change the guest for every container.
+    #[error("sysctl {0:?} not allowed in host network namespace")]
+    HostNetworkSysctl(String),
+    #[error("invalid argument: sysctl {0:?} is not valid for this container namespace")]
+    InvalidSysctl(String),
+    #[error("invalid argument: HostConfig.Sysctls must be a map of string values")]
+    InvalidSysctlMap,
 }
 use crate::networks::driver::SandboxPaths;
 
@@ -40,7 +48,7 @@ pub const DEFAULT_CAPABILITIES: &[&str] = &[
 ];
 
 /// Every capability of the guest kernel, for `--privileged` and `--cap-add ALL`.
-const ALL_CAPABILITIES: &[&str] = &[
+pub(super) const ALL_CAPABILITIES: &[&str] = &[
     "CAP_CHOWN",
     "CAP_DAC_OVERRIDE",
     "CAP_DAC_READ_SEARCH",
@@ -84,7 +92,7 @@ const ALL_CAPABILITIES: &[&str] = &[
     "CAP_CHECKPOINT_RESTORE",
 ];
 
-const MASKED_PATHS: &[&str] = &[
+pub(super) const MASKED_PATHS: &[&str] = &[
     "/proc/asound",
     "/proc/acpi",
     "/proc/interrupts",
@@ -99,7 +107,7 @@ const MASKED_PATHS: &[&str] = &[
     "/sys/devices/virtual/powercap",
 ];
 
-const READONLY_PATHS: &[&str] = &[
+pub(super) const READONLY_PATHS: &[&str] = &[
     "/proc/bus",
     "/proc/fs",
     "/proc/irq",
@@ -184,13 +192,21 @@ pub fn build(input: &SpecInput<'_>) -> Result<Value, SpecError> {
         &config.working_dir
     };
 
-    let (masked, readonly): (&[&str], &[&str]) = if host.privileged {
-        (&[], &[])
-    } else {
-        (MASKED_PATHS, READONLY_PATHS)
+    // `HostConfig.MaskedPaths` and `ReadonlyPaths` as set at create; containers created before
+    // they were stored get the defaults (none for `--privileged`).
+    let paths = |field: &str, defaults: &[&str]| -> Value {
+        match host.extra.get(field) {
+            Some(Value::Array(paths)) => Value::Array(paths.clone()),
+            _ if host.privileged => json!([]),
+            _ => json!(defaults),
+        }
     };
+    let masked = paths("MaskedPaths", MASKED_PATHS);
+    let readonly = paths("ReadonlyPaths", READONLY_PATHS);
 
-    let (namespaces, mounts, sysctl) = network_parts(network, host, mounts(host, writable_cgroups));
+    let (namespaces, mounts, mut sysctl) =
+        network_parts(network, host, mounts(host, writable_cgroups));
+    apply_sysctls(&mut sysctl, host, network)?;
 
     let mut spec = json!({
         "ociVersion": "1.2.0",
@@ -231,10 +247,84 @@ pub fn build(input: &SpecInput<'_>) -> Result<Value, SpecError> {
     {
         spec["process"]["consoleSize"] = console_size_spec(size);
     }
+    if let Some(rlimits) = rlimits(host) {
+        spec["process"]["rlimits"] = rlimits;
+    }
     if let Some(seccomp) = seccomp {
         spec["linux"]["seccomp"] = serde_json::to_value(seccomp).expect("serializable");
     }
     Ok(spec)
+}
+
+/// Apply only namespaced kernel settings, never a guest-wide setting. Use the same
+/// checks on recreation from persisted configuration as on a new create request.
+fn apply_sysctls(
+    out: &mut Value,
+    host: &HostConfig,
+    network: SpecNetwork<'_>,
+) -> Result<(), SpecError> {
+    let Some(settings) = host.extra.get("Sysctls").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let settings = settings.as_object().ok_or(SpecError::InvalidSysctlMap)?;
+    for (key, value) in settings {
+        let invalid = || SpecError::InvalidSysctl(key.clone());
+        if !value.is_string() {
+            return Err(SpecError::InvalidSysctlMap);
+        }
+        // The runtime turns dots into path separators below /proc/sys.
+        if key.split('.').any(str::is_empty) || key.contains(['/', '\0']) {
+            return Err(invalid());
+        }
+        if key.starts_with("net.") {
+            if matches!(network, SpecNetwork::Host(_)) || host.network_mode == "host" {
+                return Err(SpecError::HostNetworkSysctl(key.clone()));
+            }
+        } else if key == "kernel.domainname" {
+            if host.extra.get("UTSMode").and_then(Value::as_str) == Some("host") {
+                return Err(invalid());
+            }
+        } else {
+            let ipc = key.starts_with("fs.mqueue.")
+                || matches!(
+                    key.as_str(),
+                    "kernel.msgmax"
+                        | "kernel.msgmnb"
+                        | "kernel.msgmni"
+                        | "kernel.sem"
+                        | "kernel.shmall"
+                        | "kernel.shmmax"
+                        | "kernel.shmmni"
+                        | "kernel.shm_rmid_forced"
+                );
+            if !ipc || host.extra.get("IpcMode").and_then(Value::as_str) == Some("host") {
+                return Err(invalid());
+            }
+        }
+        out[key] = value.clone();
+    }
+    Ok(())
+}
+
+/// Moby's `withRlimits`: `HostConfig.Ulimits` (`{"Name": "nofile", "Soft": 50, "Hard": 50}`)
+/// as OCI rlimits; `None` without any, so the process keeps the runtime's limits. An `exec`
+/// inherits them with the rest of the container's process.
+fn rlimits(host: &HostConfig) -> Option<Value> {
+    let ulimits = host.extra.get("Ulimits")?.as_array()?;
+    let rlimits: Vec<Value> = ulimits
+        .iter()
+        .filter_map(|ulimit| {
+            let name = ulimit.get("Name")?.as_str()?;
+            let limit = |field: &str| ulimit.get(field).and_then(Value::as_i64).unwrap_or(0);
+            Some(json!({
+                "type": format!("RLIMIT_{}", name.to_ascii_uppercase()),
+                // Go's `uint64(int64)`.
+                "soft": limit("Soft").cast_unsigned(),
+                "hard": limit("Hard").cast_unsigned(),
+            }))
+        })
+        .collect();
+    (!rlimits.is_empty()).then_some(Value::Array(rlimits))
 }
 
 /// Docker's default mounts: `/proc`, `/dev` and friends, `/sys`, cgroups and `/dev/shm`.
@@ -363,7 +453,8 @@ fn mount(destination: &str, kind: &str, source: &str, options: &[&str]) -> Value
 
 /// The process environment as Moby builds it (`CreateDaemonEnvironment`): `PATH`, `HOSTNAME`
 /// and (with a TTY) `TERM`, each replaced in place by the config's variable of the same name,
-/// then the config's other variables. `HOME` is left to the OCI runtime, which sets it from the
+/// then the config's other variables. A bare name (`-e FOO` with nothing to take the value
+/// from) unsets the variable. `HOME` is left to the OCI runtime, which sets it from the
 /// user's `/etc/passwd` entry.
 fn env(config: &Config, hostname: &str, tty: bool, extra: &[String]) -> Vec<String> {
     let key = |var: &str| var.split_once('=').map_or(var, |(k, _)| k).to_owned();
@@ -372,11 +463,16 @@ fn env(config: &Config, hostname: &str, tty: bool, extra: &[String]) -> Vec<Stri
         env.push("TERM=xterm".to_owned());
     }
     for var in config.env.iter().chain(extra) {
-        match env.iter_mut().find(|existing| key(existing) == key(var)) {
-            Some(existing) => existing.clone_from(var),
-            None => env.push(var.clone()),
+        let found = env.iter_mut().find(|existing| key(existing) == key(var));
+        match (found, var.contains('=')) {
+            (Some(existing), _) => existing.clone_from(var),
+            (None, true) => env.push(var.clone()),
+            // Moby's `ReplaceOrAppendEnvValues`: a name without `=` only unsets.
+            (None, false) => {}
         }
     }
+    // A name without `=` unsets the variable it replaced.
+    env.retain(|var| var.contains('='));
     env
 }
 
@@ -567,6 +663,120 @@ mod tests {
                 "/dev/mqueue",
                 "/dev/shm"
             ]
+        );
+    }
+
+    #[test]
+    fn host_config_sets_sysctls_rlimits_and_paths() {
+        // Moby's TestRunSysctls, TestRunWithUlimits and TestCreateWithCustom*Paths.
+        let mut host = HostConfig::default();
+        host.extra.insert(
+            "Sysctls".to_owned(),
+            json!({"net.ipv4.ip_forward": "0", "net.ipv4.ip_unprivileged_port_start": "80"}),
+        );
+        host.extra.insert(
+            "Ulimits".to_owned(),
+            json!([{"Name": "nofile", "Soft": 50, "Hard": 60}, {"Name": "nproc", "Soft": -1, "Hard": -1}]),
+        );
+        host.extra
+            .insert("MaskedPaths".to_owned(), json!(["/proc/asound"]));
+        host.extra.insert("ReadonlyPaths".to_owned(), json!([]));
+        let spec = spec(&Config::default(), &host);
+        assert_eq!(
+            spec["linux"]["sysctl"],
+            json!({
+                "net.ipv4.ip_forward": "0",
+                "net.ipv4.ip_unprivileged_port_start": "80",
+                "net.ipv4.ping_group_range": "0 2147483647",
+            })
+        );
+        assert_eq!(
+            spec["process"]["rlimits"],
+            json!([
+                {"type": "RLIMIT_NOFILE", "soft": 50, "hard": 60},
+                {"type": "RLIMIT_NPROC", "soft": u64::MAX, "hard": u64::MAX},
+            ])
+        );
+        assert_eq!(spec["linux"]["maskedPaths"], json!(["/proc/asound"]));
+        assert_eq!(spec["linux"]["readonlyPaths"], json!([]));
+
+        // Without any: no rlimits; the defaults paths, none for `--privileged`.
+        let plain = self::spec(&Config::default(), &HostConfig::default());
+        assert_eq!(plain["process"].get("rlimits"), None);
+        assert_eq!(plain["linux"]["readonlyPaths"], json!(READONLY_PATHS));
+        let privileged = HostConfig {
+            privileged: true,
+            ..HostConfig::default()
+        };
+        let privileged = self::spec(&Config::default(), &privileged);
+        assert_eq!(privileged["linux"]["readonlyPaths"], json!([]));
+    }
+
+    #[test]
+    fn refuses_guest_wide_or_malformed_sysctls() {
+        for settings in [
+            json!({"kernel.foobar": "1"}),
+            json!({"net..setting": "1"}),
+            json!({"net/ipv4/ip_forward": "1"}),
+            json!({"net.ipv4.ip_forward": 1}),
+            json!(["net.ipv4.ip_forward"]),
+        ] {
+            let mut host = HostConfig::default();
+            host.extra.insert("Sysctls".into(), settings);
+            assert!(apply_sysctls(&mut json!({}), &host, SpecNetwork::Isolated).is_err());
+        }
+        let mut host = HostConfig::default();
+        host.extra
+            .insert("Sysctls".into(), json!({"kernel.shmmax": "1024"}));
+        assert!(apply_sysctls(&mut json!({}), &host, SpecNetwork::Isolated).is_ok());
+        host.extra.insert("IpcMode".into(), json!("host"));
+        assert!(apply_sysctls(&mut json!({}), &host, SpecNetwork::Isolated).is_err());
+    }
+
+    #[test]
+    fn net_sysctls_are_refused_with_the_guests_network() {
+        let mut host = HostConfig::default();
+        host.extra
+            .insert("Sysctls".to_owned(), json!({"net.ipv4.ip_forward": "0"}));
+        let paths = SandboxPaths {
+            netns: String::new(),
+            hostname: "/h".to_owned(),
+            hosts: "/hosts".to_owned(),
+            resolv_conf: "/r".to_owned(),
+        };
+        let result = build(&SpecInput {
+            id: ID,
+            config: &Config::default(),
+            host_config: &host,
+            path: "sleep",
+            args: &[],
+            kernel: None,
+            network: SpecNetwork::Host(&paths),
+        });
+        assert_eq!(
+            result.map_err(|error| error.to_string()),
+            Err(r#"sysctl "net.ipv4.ip_forward" not allowed in host network namespace"#.to_owned())
+        );
+    }
+
+    #[test]
+    fn bare_names_unset_variables() {
+        // Moby's TestRunEnvironmentErase: `-e FOO -e HOSTNAME` without values.
+        let config = Config {
+            env: vec!["FOO".to_owned(), "HOSTNAME".to_owned(), "A=1".to_owned()],
+            ..Config::default()
+        };
+        let erased = spec(&config, &HostConfig::default());
+        assert_eq!(erased["process"]["env"], json!([DEFAULT_PATH_ENV, "A=1"]));
+        // A later value sets it again.
+        let config = Config {
+            env: vec!["PATH".to_owned(), "PATH=/x".to_owned()],
+            ..Config::default()
+        };
+        let set = spec(&config, &HostConfig::default());
+        assert_eq!(
+            set["process"]["env"],
+            json!(["PATH=/x", "HOSTNAME=4f2c1a3b5d6e"])
         );
     }
 

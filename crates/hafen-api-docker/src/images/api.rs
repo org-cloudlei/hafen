@@ -132,6 +132,7 @@ pub(crate) async fn handle<I: ImageStore>(
                 .map(|list| json_response(StatusCode::OK, &options.shape(list))),
             Err(error) => Err(error),
         },
+        Route::History(name) => history(store, name, &query, version).await,
         Route::Inspect(name) => match InspectOptions::from_query(&query, version) {
             Ok(options) => store
                 .inspect(name, options)
@@ -169,6 +170,22 @@ pub(crate) async fn handle<I: ImageStore>(
         },
     };
     result.unwrap_or_else(|error| image_error(&error))
+}
+
+/// `GET /images/{name}/history`; Moby reads `platform` from API 1.48 on, as for `save`.
+async fn history<I: ImageStore>(
+    store: &I,
+    name: &str,
+    query: &Query,
+    version: crate::version::ApiVersion,
+) -> Result<ApiResponse, ImageError> {
+    let platform = if version >= super::save::PLATFORM_VERSION {
+        super::save::decode_platforms(query.pairs())?
+    } else {
+        None
+    };
+    let history = store.history(name, platform).await?;
+    Ok(json_response(StatusCode::OK, &history))
 }
 
 async fn save_archive<I: ImageStore>(

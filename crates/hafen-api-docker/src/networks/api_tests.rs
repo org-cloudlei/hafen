@@ -431,7 +431,7 @@ async fn connect_and_disconnect() {
 }
 
 #[tokio::test]
-async fn host_none_and_container_modes() {
+async fn host_and_none_modes() {
     let h = harness();
     let (status, created) = h
         .create(
@@ -475,14 +475,45 @@ async fn host_none_and_container_modes() {
             .get("none")
             .is_some()
     );
+}
 
+#[tokio::test]
+async fn container_mode_follows_moby() {
+    let h = harness();
+    // As in Moby, the container is only looked up at start: a 404 at create would make the CLI
+    // pull the image instead.
     let (status, created) = h
         .create(
-            "joined",
+            "early",
             sleep(json!({"HostConfig": {"NetworkMode": "container:target"}})),
         )
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{created}");
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let early = created["Id"].as_str().expect("Id");
+    let spec = h.runtime.created(early).expect("created").spec;
+    assert!(
+        spec["linux"]["namespaces"]
+            .as_array()
+            .expect("namespaces")
+            .contains(&json!({"type": "network"}))
+    );
+    assert!(!spec.to_string().contains("/containers/target/"));
+    let (status, body) = h.start("early").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        body["message"],
+        "joining network namespace of container: No such container: target"
+    );
+    let (status, created) = h
+        .create(
+            "me",
+            sleep(json!({"HostConfig": {"NetworkMode": "container:me"}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, body) = h.start("me").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["message"], "cannot join own network namespace");
     let (_, target) = h.create("target", sleep(json!({}))).await;
     let target = target["Id"].as_str().expect("Id").to_owned();
     let (status, created) = h
@@ -500,10 +531,35 @@ async fn host_none_and_container_modes() {
             .expect("namespaces")
             .contains(&json!({"type": "network", "path": format!("/run/hafen/netns/{target}")}))
     );
-    let (status, _) = h.start("joined").await;
-    assert_eq!(status, StatusCode::CONFLICT, "target is not running");
+    let (status, body) = h.start("joined").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["message"],
+        "cannot join network namespace of a non running container: container target is created"
+    );
     h.start("target").await;
     let (status, _) = h.start("joined").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // The spec of `early` has no namespace of `target`, which did not exist at its create.
+    let (status, body) = h.start("early").await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    // Along a chain to the container that owns the namespace (Moby joins its process's).
+    let (status, created) = h
+        .create(
+            "chained",
+            sleep(json!({"HostConfig": {"NetworkMode": "container:joined"}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let chained = created["Id"].as_str().expect("Id").to_owned();
+    let spec = h.runtime.created(&chained).expect("created").spec;
+    assert!(
+        spec["linux"]["namespaces"]
+            .as_array()
+            .expect("namespaces")
+            .contains(&json!({"type": "network", "path": format!("/run/hafen/netns/{target}")}))
+    );
+    let (status, _) = h.start("chained").await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(h.net.sandbox(&joined).is_none(), "no sandbox of its own");
     assert_eq!(

@@ -5,7 +5,7 @@
 //! As in Docker, a container gets its addresses when it starts and gives them back when it
 //! stops; connecting a running container to another network adds an interface at once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::config::{Config, HostConfig};
 use super::network_events::NetworkRef;
 use super::spec::SpecNetwork;
-use super::{Container, Containers, Error, Record, names};
+use super::{Container, Containers, Error, Record, Status, names};
 use crate::containers::runtime::ContainerRuntime;
 use crate::networks::driver::{
     EndpointSpec, NetworkDriver, NetworkError, SandboxPaths, SandboxSpec, Uplink,
@@ -332,14 +332,15 @@ pub(crate) fn hosts_file(
         }
         let _ = writeln!(out, "{address}\t{name}");
     }
-    let names = if config.domainname.is_empty() {
-        config.hostname.clone()
-    } else {
-        format!(
-            "{}.{} {}",
-            config.hostname, config.domainname, config.hostname
-        )
-    };
+    // Moby's `makeHostsRecs`: the full name (a FQDN hostname or one split across hostname and
+    // domain name), then the bare hostname if they differ.
+    let mut names = config.hostname.clone();
+    if !config.domainname.is_empty() {
+        names = format!("{names}.{}", config.domainname);
+    }
+    if let Some((bare, _)) = names.split_once('.') {
+        names = format!("{names} {bare}");
+    }
     for address in addresses {
         let _ = writeln!(out, "{address}\t{names}");
     }
@@ -524,11 +525,14 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         }
         let _ops = self.net_ops.lock().await;
         let state = container.net_state();
-        if let Mode::Container(other) = &state.mode {
-            let running = self.get(other).is_ok_and(|c| c.state().running());
-            if !running {
-                return Err(Error::Conflict(format!(
-                    "cannot join network namespace of a non running container: {other}"
+        if let Mode::Container(reference) = &state.mode {
+            let owner = self.networked_container(container.id(), reference)?;
+            // The spec, written at create, already joins the owner's namespace by id. A name kept
+            // at create because no such container existed then has no namespace in the spec.
+            if owner != *reference {
+                return Err(Error::NotImplemented(format!(
+                    "cannot join the network namespace of container {reference}: it was created \
+                     after this container; create this container again"
                 )));
             }
             return Ok(());
@@ -858,13 +862,63 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         Ok(())
     }
 
+    /// Moby's `getNetworkedContainer` when a container with `container:<reference>` starts: the
+    /// id of the running container whose network namespace it joins.
+    fn networked_container(&self, id: &str, reference: &str) -> Result<String, Error> {
+        let other = self.get(reference).map_err(|error| match error {
+            // A system error: the name was only checked at create, as in Moby.
+            Error::NoSuchContainer(_) => {
+                Error::Internal(format!("joining network namespace of container: {error}"))
+            }
+            other => other,
+        })?;
+        if other.id() == id {
+            return Err(Error::InvalidParameter(
+                "cannot join own network namespace".to_owned(),
+            ));
+        }
+        let state = other.state();
+        if !state.active() {
+            return Err(Error::Conflict(format!(
+                "cannot join network namespace of a non running container: container {} is {}",
+                other.record.name.get().trim_start_matches('/'),
+                state.status.as_str()
+            )));
+        }
+        if state.status == Status::Restarting {
+            return Err(Error::Conflict(format!(
+                "cannot join network namespace of container: Container {reference} is restarting, wait \
+                 until the container is running"
+            )));
+        }
+        Ok(other.id().to_owned())
+    }
+
     /// Where the container's network namespace and files are (another container's with
     /// `container:<id>`); `None` without networking.
     pub(crate) fn sandbox_paths(&self, id: &str, state: &NetState) -> Option<SandboxPaths> {
         match &state.mode {
-            Mode::Container(other) => self.driver.paths(other),
+            Mode::Container(other) => self.driver.paths(&self.namespace_owner(other)?),
             _ => self.driver.paths(id),
         }
+    }
+
+    /// The container that owns the network namespace `container:<other>` joins: `other`, or
+    /// the one it shares its own namespace with, along the chain (as Moby joins the namespace
+    /// of `other`'s process, wherever that is).
+    fn namespace_owner(&self, other: &str) -> Option<String> {
+        let mut owner = other.to_owned();
+        let mut visited = HashSet::new();
+        // Only pinned IDs are eligible for guest paths. Unresolved names are kept for
+        // validation at start, never interpolated into a bind mount or namespace path.
+        while visited.insert(owner.clone()) {
+            let container = self.get_by_id(&owner).ok()?;
+            let Mode::Container(next) = container.net_state().mode else {
+                return Some(owner);
+            };
+            owner = next;
+        }
+        None
     }
 
     /// Plans a new container's networking (`POST /containers/create`): checks its network
@@ -884,7 +938,13 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 host,
                 networking_config,
                 &self.networks,
-                |reference| Ok(self.get(reference)?.id().to_owned()),
+                // As Moby's `adaptSharedNamespaceContainer`: an existing container is pinned by
+                // id, any other reference is kept and checked at start.
+                |reference| match self.get(reference) {
+                    Ok(other) => Ok(other.id().to_owned()),
+                    Err(Error::NoSuchContainer(_)) => Ok(reference.to_owned()),
+                    Err(error) => Err(error),
+                },
                 warnings,
             )?
         } else {
@@ -1099,6 +1159,22 @@ mod tests {
         .expect("hosts");
         assert!(
             hosts.ends_with("10.0.0.2\tweb.example.org web\n"),
+            "{hosts}"
+        );
+        // Moby's TestRunHostnameFQDN: a FQDN hostname gets its bare name too.
+        let fqdn = Config {
+            hostname: "foobar.example.com".to_owned(),
+            ..Config::default()
+        };
+        let hosts = hosts_file(
+            &fqdn,
+            &HostConfig::default(),
+            &[Ipv4Addr::new(10, 0, 0, 2)],
+            &Uplink::default(),
+        )
+        .expect("hosts");
+        assert!(
+            hosts.ends_with("10.0.0.2\tfoobar.example.com foobar\n"),
             "{hosts}"
         );
         let bad = host(json!({"ExtraHosts": ["nohost"]}));

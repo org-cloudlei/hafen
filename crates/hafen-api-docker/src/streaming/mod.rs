@@ -37,13 +37,32 @@ fn json_body<T: serde::de::DeserializeOwned + Default>(request: &ApiRequest) -> 
     Ok(crate::read_json(request)?.unwrap_or_default())
 }
 
-/// `h` and `w` of a resize request.
+/// `h` and `w` of a resize request, both required, as Moby's `httputils.Uint32Value` reads
+/// them, with its messages.
 fn terminal_size(query: &Query) -> Result<(u32, u32)> {
-    let dimension = |name: &str| -> Result<u32> {
-        let value = query.int(name).map_err(invalid)?.unwrap_or(0);
-        u32::try_from(value).map_err(|_| invalid(format!("invalid {name}: {value}")))
+    let dimension = |name: &str, what: &str| -> Result<u32> {
+        let raw = query.get(name).unwrap_or_default();
+        uint32(raw).map_err(|cause| invalid(format!("invalid resize {what} {raw:?}: {cause}")))
     };
-    Ok((dimension("h")?, dimension("w")?))
+    Ok((dimension("h", "height")?, dimension("w", "width")?))
+}
+
+/// Moby's `Uint32Value`: decimal digits; a negative or too large number is out of range,
+/// anything else (empty, `+5`, letters) invalid syntax.
+fn uint32(value: &str) -> std::result::Result<u32, &'static str> {
+    const SYNTAX: &str = "invalid syntax";
+    const RANGE: &str = "value out of range";
+    let (digits, negative) = value
+        .strip_prefix('-')
+        .map_or((value, false), |rest| (rest, true));
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SYNTAX);
+    }
+    let number = digits.parse::<u32>().map_err(|_| RANGE)?;
+    if negative {
+        return Err(RANGE);
+    }
+    Ok(number)
 }
 
 impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, I, N> {
@@ -71,7 +90,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
                 OutputStream::Stdout => stdout,
                 OutputStream::Stderr => stderr,
             })
-            .map(|entry| entry.encode(encoder, false))
+            .map(|entry| entry.encode(encoder, false, false))
             .collect();
         let input = attachment.stdin.map(|streams| Input {
             target: StdinTarget::Container(streams),
@@ -102,6 +121,7 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
         let frames = DockerFrames {
             encoder,
             timestamps: options.timestamps,
+            details: options.details,
         };
         tokio::spawn(stream_logs(source, options, frames, sender));
         let mut response = Response::new(response_body);
@@ -176,8 +196,14 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
     }
 
     async fn exec_start(&self, request: &ApiRequest, id: &str) -> Result<ApiResponse> {
-        let start: ExecStart = json_body(request)?;
+        let mut start: ExecStart = json_body(request)?;
+        // As Moby's `postContainerExecStart`: no console without a terminal for this start; the
+        // start's `Tty` (not the instance's) decides whether the output is multiplexed.
+        if !start.tty {
+            start.console_size = None;
+        }
         let exec = self.containers.exec(id)?;
+        self.containers.exec_ready(&exec)?;
         exec.claim().map_err(containers::Error::Conflict)?;
         if start.detach {
             return match self
@@ -190,11 +216,15 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
                     drop(started);
                     Ok(ok())
                 }
+                // A bad command is the client's fault, as in Moby's `setExitCodeFromError`.
+                Err(message) if containers::start_failure_code(&message).is_some() => {
+                    Err(containers::Error::InvalidParameter(message))
+                }
                 Err(message) => Err(containers::Error::Internal(message)),
             };
         }
         let tty = exec.config.tty;
-        let encoder = Encoder::new(tty);
+        let encoder = Encoder::new(start.tty);
         let containers: Arc<Containers<R, N>> = Arc::clone(&self.containers);
         Ok(hijack::respond(
             request.upgrade.as_ref(),
@@ -255,18 +285,20 @@ trait LogEncoding: Copy + Send + 'static {
     fn error(self, message: String) -> Option<Self::Item>;
 }
 
-/// Docker's logs body: stdcopy frames (raw with a terminal), with optional timestamps.
+/// Docker's logs body: stdcopy frames (raw with a terminal), with optional timestamps and
+/// attributes.
 #[derive(Debug, Clone, Copy)]
 struct DockerFrames {
     encoder: Encoder,
     timestamps: bool,
+    details: bool,
 }
 
 impl LogEncoding for DockerFrames {
     type Item = Bytes;
 
     fn encode(self, entry: Entry, push: &mut dyn FnMut(Bytes) -> bool) -> bool {
-        push(entry.encode(self.encoder, self.timestamps))
+        push(entry.encode(self.encoder, self.timestamps, self.details))
     }
 
     fn error(self, _: String) -> Option<Bytes> {

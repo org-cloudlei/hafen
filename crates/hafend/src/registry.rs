@@ -9,9 +9,9 @@
 
 use hafen_api_docker::ImageStore;
 use hafen_api_docker::images::{
-    Archive, CommitRequest, DeleteItem, ImageError, ImageInspect, ImageSummary, ImportRequest,
-    InspectOptions, ListOptions, LoginRequest, PullRequest, PullStream, Reference, SaveRequest,
-    SaveStream,
+    Archive, CommitRequest, DeleteItem, HistoryItem, ImageError, ImageInspect, ImageSummary,
+    ImportRequest, InspectOptions, ListOptions, LoginRequest, Platform, PullRequest, PullStream,
+    Reference, SaveRequest, SaveStream,
 };
 use tokio::sync::mpsc;
 
@@ -95,6 +95,14 @@ impl<I: ImageStore + Clone, U: Uplink> ImageStore for RegistryGate<I, U> {
         self.images.remove(name, force).await
     }
 
+    async fn history(
+        &self,
+        name: &str,
+        platform: Option<Platform>,
+    ) -> Result<Vec<HistoryItem>, ImageError> {
+        self.images.history(name, platform).await
+    }
+
     async fn tag(&self, source: &str, target: Reference) -> Result<(), ImageError> {
         self.images.tag(source, target).await
     }
@@ -173,6 +181,16 @@ mod tests {
         async fn remove(&self, _: &str, _: bool) -> Result<Vec<DeleteItem>, ImageError> {
             Ok(Vec::new())
         }
+        async fn history(
+            &self,
+            name: &str,
+            platform: Option<Platform>,
+        ) -> Result<Vec<HistoryItem>, ImageError> {
+            assert_eq!(name, "busybox:1.37.0");
+            assert_eq!(platform, Some(Platform::guest()));
+            self.log("history");
+            Ok(Vec::new())
+        }
         async fn tag(&self, _: &str, _: Reference) -> Result<(), ImageError> {
             Ok(())
         }
@@ -234,6 +252,9 @@ mod tests {
         tokio::task::yield_now().await;
         // Local requests do not wait.
         gate.list(ListOptions::default()).await.expect("list");
+        gate.history("busybox:1.37.0", Some(Platform::guest()))
+            .await
+            .expect("history");
         let mut load = gate.load(mpsc::channel(1).1);
         let loaded = load.recv().await.expect("load message").expect("loaded");
         assert_eq!(loaded.status, "loaded");
@@ -250,7 +271,10 @@ mod tests {
                 .expect("imported");
             assert_eq!(imported.status, "imported");
         }
-        assert_eq!(store.events(), ["list", "load", "import", "import"]);
+        assert_eq!(
+            store.events(),
+            ["list", "history", "load", "import", "import"]
+        );
 
         ready.send(true).expect("ready");
         let pulled = pull.recv().await.expect("pull message").expect("pulled");
@@ -264,7 +288,9 @@ mod tests {
         events.sort_unstable();
         assert_eq!(
             events,
-            ["import", "import", "list", "load", "login", "pull"]
+            [
+                "history", "import", "import", "list", "load", "login", "pull"
+            ]
         );
     }
 

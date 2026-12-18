@@ -8,6 +8,8 @@
 //!   groups are every group in `/etc/group` that lists the user by name.
 //! - With an explicit group, there are no supplementary groups from `/etc/group`.
 //! - `HostConfig.GroupAdd` adds groups by name or number.
+//! - The additional groups start with the gid itself, as Moby's `getUser` lists them, so an
+//!   `exec` keeps the primary group next to the added ones.
 //! - `home` is the passwd entry's home directory (`/` without one); the runtime sets `HOME` from
 //!   it when the environment has none, as runc does.
 
@@ -28,7 +30,7 @@ impl Default for ProcessUser {
         Self {
             uid: 0,
             gid: 0,
-            additional_gids: Vec::new(),
+            additional_gids: vec![0],
             home: "/".to_owned(),
         }
     }
@@ -154,6 +156,11 @@ pub fn resolve(
     };
 
     let mut additional = Vec::new();
+    let mut add = |gid: i64| {
+        if !additional.contains(&gid) {
+            additional.push(gid);
+        }
+    };
     if !group_arg.is_empty() {
         let found = group_file.and_then(|file| {
             groups(file).find(|group| match gid_arg {
@@ -168,12 +175,12 @@ pub fn resolve(
             id(gid)?;
             gid
         };
-    } else if let (Some(name), Some(file)) = (matched_name, group_file) {
-        additional.extend(
-            groups(file)
-                .filter(|group| group.members.contains(&name))
-                .map(|group| group.gid),
-        );
+    }
+    add(gid);
+    if let (true, Some(name), Some(file)) = (group_arg.is_empty(), matched_name, group_file) {
+        groups(file)
+            .filter(|group| group.members.contains(&name))
+            .for_each(|group| add(group.gid));
     }
     for wanted in group_add {
         let found = group_file.and_then(|file| {
@@ -190,9 +197,7 @@ pub fn resolve(
             id(gid)?;
             gid
         };
-        if !additional.contains(&gid) {
-            additional.push(gid);
-        }
+        add(gid);
     }
 
     Ok(ProcessUser {
@@ -249,11 +254,11 @@ docker:x:999:node
     fn name_takes_uid_gid_home_and_groups_from_the_files() {
         assert_eq!(
             resolve_with("node", &[]),
-            Ok(user(1000, 1000, &[999], "/home/node"))
+            Ok(user(1000, 1000, &[1000, 999], "/home/node"))
         );
         assert_eq!(
             resolve_with("nginx", &[]),
-            Ok(user(101, 101, &[33], "/var/cache/nginx"))
+            Ok(user(101, 101, &[101, 33], "/var/cache/nginx"))
         );
     }
 
@@ -261,29 +266,29 @@ docker:x:999:node
     fn number_with_an_entry_is_that_entry() {
         assert_eq!(
             resolve_with("1000", &[]),
-            Ok(user(1000, 1000, &[999], "/home/node"))
+            Ok(user(1000, 1000, &[1000, 999], "/home/node"))
         );
     }
 
     #[test]
     fn number_without_an_entry_is_used_as_is() {
-        assert_eq!(resolve_with("4242", &[]), Ok(user(4242, 0, &[], "/")));
-        assert_eq!(resolve_with("4242:77", &[]), Ok(user(4242, 77, &[], "/")));
+        assert_eq!(resolve_with("4242", &[]), Ok(user(4242, 0, &[0], "/")));
+        assert_eq!(resolve_with("4242:77", &[]), Ok(user(4242, 77, &[77], "/")));
     }
 
     #[test]
-    fn explicit_group_replaces_the_gid_and_drops_supplementary_groups() {
+    fn explicit_group_replaces_the_gid_and_the_supplementary_groups() {
         assert_eq!(
             resolve_with("node:www-data", &[]),
-            Ok(user(1000, 33, &[], "/home/node"))
+            Ok(user(1000, 33, &[33], "/home/node"))
         );
         assert_eq!(
             resolve_with("nginx:0", &[]),
-            Ok(user(101, 0, &[], "/var/cache/nginx"))
+            Ok(user(101, 0, &[0], "/var/cache/nginx"))
         );
         assert_eq!(
             resolve_with("1000:4242", &[]),
-            Ok(user(1000, 4242, &[], "/home/node"))
+            Ok(user(1000, 4242, &[4242], "/home/node"))
         );
     }
 
@@ -291,7 +296,16 @@ docker:x:999:node
     fn group_add_appends_by_name_or_number_without_duplicates() {
         assert_eq!(
             resolve_with("node", &["www-data", "999", "4242", "wheel", "10"]),
-            Ok(user(1000, 1000, &[999, 33, 4242, 10], "/home/node"))
+            Ok(user(1000, 1000, &[1000, 999, 33, 4242, 10], "/home/node"))
+        );
+    }
+
+    #[test]
+    fn the_gid_leads_the_additional_groups() {
+        // Moby's TestExecWithGroupAdd: `root:root` with added groups keeps group 0 as well.
+        assert_eq!(
+            resolve_with("root:root", &["www-data", "wheel", "777"]),
+            Ok(user(0, 0, &[0, 33, 10, 777], "/root"))
         );
     }
 
@@ -321,7 +335,7 @@ docker:x:999:node
         assert_eq!(resolve("", &[], None, None), Ok(ProcessUser::default()));
         assert_eq!(
             resolve("1000:1000", &["5".to_owned()], None, None),
-            Ok(user(1000, 1000, &[5], "/"))
+            Ok(user(1000, 1000, &[1000, 5], "/"))
         );
         assert_eq!(
             resolve("node", &[], None, None),
@@ -337,7 +351,7 @@ docker:x:999:node
     fn extra_fields_and_colons_are_ignored() {
         assert_eq!(
             resolve_with("node:docker:extra", &[]),
-            Ok(user(1000, 999, &[], "/home/node"))
+            Ok(user(1000, 999, &[999], "/home/node"))
         );
     }
 }

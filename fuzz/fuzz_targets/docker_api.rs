@@ -31,6 +31,8 @@ fn host() -> Host {
 }
 
 fuzz_target!(|data: &[u8]| {
+    // The in-memory runtime has no containerd layer stream for GET /containers/…/changes.
+    hafen_api_docker::fuzzing::diff_headers(data);
     let requests: Vec<_> = split(data, REQUEST_SEPARATOR, MAX_REQUESTS)
         .into_iter()
         .filter_map(parse_request)

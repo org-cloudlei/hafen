@@ -25,6 +25,11 @@ pub const ARCHITECTURE: &str = "arm64";
 /// Largest manifest or config read into memory.
 const MAX_BLOB_BYTES: usize = 16 << 20;
 
+/// Label of a containerd container: the ID of the image (its target digest) it was created
+/// from, as Moby's `Container.ImageID`. `docker rmi` checks it, not the name, which may have
+/// moved to another image since.
+pub const IMAGE_ID_LABEL: &str = "com.hafen.image.id";
+
 /// Snapshotter the images are unpacked with.
 pub const SNAPSHOTTER: &str = "overlayfs";
 

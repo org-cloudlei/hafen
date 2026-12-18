@@ -5,6 +5,22 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+/// One entry of `GET /images/{name}/history` (`image.HistoryResponseItem`), newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct HistoryItem {
+    /// The image ID for the entry of the image itself, `<missing>` for the layers below it.
+    pub id: String,
+    /// Unix seconds; 0 if the image does not say.
+    pub created: i64,
+    pub created_by: String,
+    /// Familiar names of the image, on its own entry; `null` on the others.
+    pub tags: Option<Vec<String>>,
+    /// Bytes of the step's layer in the snapshotter; 0 for a step without a layer.
+    pub size: i64,
+    pub comment: String,
+}
+
 /// One entry of `GET /images/json` (`image.Summary`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]

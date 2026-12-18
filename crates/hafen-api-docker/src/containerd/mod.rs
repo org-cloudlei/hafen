@@ -27,6 +27,9 @@
 //! connection to its archive port ([`Guest::connect_archive`]).
 
 mod archive;
+mod changes;
+#[cfg(fuzzing)]
+pub(crate) use changes::TarHeaders;
 pub mod export;
 pub mod image;
 pub mod images;
@@ -68,8 +71,8 @@ use self::image::SNAPSHOTTER;
 use crate::archive::{CopyError, PathStat, PutOptions, Target};
 use crate::containers::platform::Platform;
 use crate::containers::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Exit, Export, Image, LayerSize, RuntimeContainer,
-    RuntimeError, Started, Stdio, TaskState,
+    Change, ContainerRuntime, CreateRequest, ExecProcess, Exit, Export, Image, LayerSize,
+    RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
 };
 use crate::containers::spec;
 use crate::containers::stats::{GuestStats, NetworkStats, NetworkTarget, TaskStats};
@@ -250,9 +253,11 @@ impl<G: Guest> ContainerdRuntime<G> {
             .into_inner()
             .lease
             .map_or_else(String::new, |lease| lease.id);
+        let mut labels: HashMap<String, String> = labels.into_iter().collect();
+        labels.insert(image::IMAGE_ID_LABEL.to_owned(), image.id.clone());
         let container = Container {
             id: id.clone(),
-            labels: labels.into_iter().collect(),
+            labels,
             image: resolved.name.clone(),
             runtime: Some(Runtime {
                 name: RUNTIME.to_owned(),
@@ -854,6 +859,12 @@ impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
         size::layer_size(&self.containerd, id)
             .await
             .map_err(|status| failed(&status))
+    }
+
+    async fn changes(&self, id: &str, started: bool) -> Result<Vec<Change>, RuntimeError> {
+        changes::changes(&self.containerd, id, started)
+            .await
+            .map_err(|status| convert(&status))
     }
 
     async fn read_files(

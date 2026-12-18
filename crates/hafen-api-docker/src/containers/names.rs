@@ -12,6 +12,26 @@ fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
     Ok(bytes)
 }
 
+/// A random (version 4) UUID, as Moby names its engine (`Info.ID`).
+pub fn random_uuid() -> std::io::Result<String> {
+    let mut bytes = random_bytes::<16>()?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(uuid(&bytes))
+}
+
+fn uuid(bytes: &[u8; 16]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(36);
+    for (i, byte) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 /// A new container ID: 32 random bytes as 64 hex digits (Moby's `stringid.GenerateRandomID`).
 /// Like Moby, IDs whose short form is all digits are skipped: a client could take the short
 /// form for a number.
@@ -272,6 +292,17 @@ mod tests {
 
     #[test]
     fn ids_are_64_hex_digits_and_unique() {
+        let uuid = random_uuid().expect("uuid");
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(&uuid[14..15], "4", "version 4: {uuid}");
+        assert!(
+            matches!(&uuid[19..20], "8" | "9" | "a" | "b"),
+            "variant: {uuid}"
+        );
+        assert_eq!(
+            super::uuid(&[0xab; 16]),
+            "abababab-abab-abab-abab-abababababab"
+        );
         let a = random_id().expect("id");
         let b = random_id().expect("id");
         assert_eq!(a.len(), 64);

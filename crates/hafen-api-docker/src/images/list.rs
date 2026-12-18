@@ -436,7 +436,7 @@ fn escaped(chunk: &[char]) -> Result<(char, &[char]), BadPattern> {
     Ok((c, rest))
 }
 
-fn nanos_of(time: SystemTime) -> UnixNanos {
+pub(crate) fn nanos_of(time: SystemTime) -> UnixNanos {
     match time.duration_since(UNIX_EPOCH) {
         Ok(after) => UnixNanos::try_from(after.as_nanos()).unwrap_or(UnixNanos::MAX),
         Err(before) => -UnixNanos::try_from(before.duration().as_nanos()).unwrap_or(UnixNanos::MAX),
@@ -444,7 +444,7 @@ fn nanos_of(time: SystemTime) -> UnixNanos {
 }
 
 /// `until` as Moby's `GetTimestamp` reads it, relative to `now`.
-fn timestamp(value: &str, now: UnixNanos) -> Result<UnixNanos, ImageError> {
+pub(crate) fn timestamp(value: &str, now: UnixNanos) -> Result<UnixNanos, ImageError> {
     let invalid = || {
         ImageError::InvalidArgument(format!(
             "failed to parse value as time or duration: {value:?}"

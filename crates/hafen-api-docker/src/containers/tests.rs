@@ -335,13 +335,17 @@ async fn users_are_resolved_from_the_containers_files_at_every_start() {
     };
     for (spec, group_add, expected) in [
         ("", json!(null), user(0, 0, &[0], "/root")),
-        ("node", json!(null), user(1000, 1000, &[100], "/home/node")),
+        (
+            "node",
+            json!(null),
+            user(1000, 1000, &[1000, 100], "/home/node"),
+        ),
         (
             "node:root",
             json!(["users", "7"]),
-            user(1000, 0, &[100, 7], "/home/node"),
+            user(1000, 0, &[0, 100, 7], "/home/node"),
         ),
-        ("4242", json!(null), user(4242, 0, &[], "/")),
+        ("4242", json!(null), user(4242, 0, &[0], "/")),
     ] {
         let id = h
             .create(

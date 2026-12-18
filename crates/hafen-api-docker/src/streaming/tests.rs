@@ -156,6 +156,12 @@ impl Harness {
         body
     }
 
+    /// `POST path` with a body that detaches exec starts.
+    async fn post_detached(&self, path: &str) -> (StatusCode, Value) {
+        self.json(ApiRequest::new(Method::POST, path).json(&json!({"Detach": true})))
+            .await
+    }
+
     /// Waits until exec `exec_id` has an exit code.
     async fn exec_exit_code(&self, exec_id: &str) -> i64 {
         let exec = self.api.containers.exec(exec_id).expect("exec");
@@ -468,6 +474,86 @@ async fn detached_exec_keeps_its_exit_code() {
 }
 
 #[tokio::test]
+async fn exec_start_follows_the_container_like_moby() {
+    // Moby's TestExecAPIStart and TestExecAPIStartInvalidCommand.
+    let h = harness();
+    let id = h.run(&["sleep", "inf"], json!({})).await;
+
+    // A bad command is the client's fault: 400, exit code 127, not listed afterwards.
+    let exec_id = h.exec_create(&id, json!({"Cmd": ["missing"]})).await;
+    let (status, body) = h.post_detached(&format!("/exec/{exec_id}/start")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        message(&body).contains("executable file not found"),
+        "{body}"
+    );
+    assert_eq!(h.exec_exit_code(&exec_id).await, 127);
+    let (_, inspect) = h
+        .json(ApiRequest::new(
+            Method::GET,
+            &format!("/containers/{id}/json"),
+        ))
+        .await;
+    assert_eq!(inspect["ExecIDs"], Value::Null, "{inspect}");
+
+    // A paused container refuses the start without using the instance up.
+    let exec_id = h.exec_create(&id, json!({"Cmd": ["true"]})).await;
+    let (status, _) = h.post_detached(&format!("/containers/{id}/pause")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = h.post_detached(&format!("/exec/{exec_id}/start")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        message(&body),
+        format!("Container {id} is paused, unpause the container before exec")
+    );
+    let (status, _) = h.post_detached(&format!("/containers/{id}/unpause")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = h.post_detached(&format!("/exec/{exec_id}/start")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The container's exit ends its exec instances, even if it starts again.
+    let exec_id = h.exec_create(&id, json!({"Cmd": ["true"]})).await;
+    let (status, _) = h.post_detached(&format!("/containers/{id}/stop?t=0")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = h.post_detached(&format!("/exec/{exec_id}/start")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(message(&body), format!("No such exec instance: {exec_id}"));
+    h.start(&id).await;
+    let (status, _) = h.post_detached(&format!("/exec/{exec_id}/start")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_start_decides_the_framing_and_the_console() {
+    // Moby's TestExecConsoleSize: a terminal exec started without `Tty` (as the Go client's
+    // `ContainerExecAttach` does) still has multiplexed output, and the start's console size
+    // counts only with `Tty`; the instance's own size is used then.
+    let h = harness();
+    let id = h.run(&["sleep", "inf"], json!({})).await;
+    let exec_id = h
+        .exec_create(
+            &id,
+            json!({"Cmd": ["echo", "size"], "Tty": true, "ConsoleSize": [57, 123],
+                   "AttachStdout": true}),
+        )
+        .await;
+    let response = h
+        .call(
+            ApiRequest::new(Method::POST, &format!("/exec/{exec_id}/start"))
+                .json(&json!({"ConsoleSize": [1, 2]})),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        frames(&body_bytes(response).await),
+        [(1, "size\n".to_owned())]
+    );
+    let process = h.runtime.exec_process(&exec_id).expect("exec ran");
+    assert!(process.terminal);
+    assert_eq!(process.console_size, Some([57, 123]));
+}
+
+#[tokio::test]
 async fn exec_create_checks_like_moby() {
     let h = harness();
     let id = h
@@ -519,7 +605,7 @@ async fn resizes_reach_the_runtime() {
     let (status, _) = h
         .json(
             ApiRequest::new(Method::POST, &format!("/exec/{exec_id}/start"))
-                .json(&json!({"Detach": true, "ConsoleSize": [10, 20]})),
+                .json(&json!({"Detach": true, "Tty": true, "ConsoleSize": [10, 20]})),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -537,17 +623,49 @@ async fn resizes_reach_the_runtime() {
             (id.clone(), None, 80, 24),
             (id.clone(), None, 120, 40),
             (id.clone(), Some(exec_id.clone()), 20, 10),
-            (id.clone(), Some(exec_id), 90, 30),
+            (id.clone(), Some(exec_id.clone()), 90, 30),
         ]
     );
 
-    let (status, body) = h
-        .json(ApiRequest::new(
-            Method::POST,
-            &format!("/containers/{id}/resize?h=x"),
-        ))
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Moby's `TestResize/invalid size` and `TestExecResize`.
+    for (query, message) in [
+        ("w=100", r#"invalid resize height "": invalid syntax"#),
+        ("h=100", r#"invalid resize width "": invalid syntax"#),
+        ("h=&w=100", r#"invalid resize height "": invalid syntax"#),
+        (
+            "h=not-a-number&w=100",
+            r#"invalid resize height "not-a-number": invalid syntax"#,
+        ),
+        (
+            "h=100&w=not-a-number",
+            r#"invalid resize width "not-a-number": invalid syntax"#,
+        ),
+        (
+            "h=-100&w=100",
+            r#"invalid resize height "-100": value out of range"#,
+        ),
+        (
+            "h=100&w=-100",
+            r#"invalid resize width "-100": value out of range"#,
+        ),
+        (
+            "h=4294967296&w=100",
+            r#"invalid resize height "4294967296": value out of range"#,
+        ),
+        (
+            "h=%2B5&w=100",
+            r#"invalid resize height "+5": invalid syntax"#,
+        ),
+    ] {
+        for target in [
+            format!("/containers/{id}/resize?{query}"),
+            format!("/exec/{exec_id}/resize?{query}"),
+        ] {
+            let (status, body) = h.json(ApiRequest::new(Method::POST, &target)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{target}: {body}");
+            assert_eq!(body["message"], message, "{target}");
+        }
+    }
 }
 
 /// The API served on a socket, for the upgraded connections.

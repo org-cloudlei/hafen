@@ -26,6 +26,7 @@
 
 mod all_tags;
 mod commit;
+mod history;
 mod import;
 mod load;
 mod login;
@@ -44,10 +45,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::images::list::{Bounds, Candidate, UnixNanos};
 use crate::images::types::{GraphDriver, ImageMetadata, RootFs};
 use crate::images::{
-    Archive, CommitRequest, DeleteItem, ImageError, ImageInspect, ImageStore, ImageSummary,
-    ImportRequest, InspectOptions, ListOptions, LoginRequest, ManifestImageData, ManifestSize,
-    ManifestSummary, OciDescriptor, OciPlatform, Platform, PullRequest, PullStream, Reference,
-    SaveRequest, SaveStream, UnpackedSize,
+    Archive, CommitRequest, DeleteItem, HistoryItem, ImageError, ImageInspect, ImageStore,
+    ImageSummary, ImportRequest, InspectOptions, ListOptions, LoginRequest, ManifestImageData,
+    ManifestSize, ManifestSummary, OciDescriptor, OciPlatform, Platform, PullRequest, PullStream,
+    Reference, SaveRequest, SaveStream, UnpackedSize,
 };
 use crate::registry::Dialer;
 use hafen_containerd::Containerd;
@@ -60,7 +61,7 @@ use tonic::{Code, Status};
 
 use self::oci::ImageConfig;
 pub use super::image::SNAPSHOTTER;
-use super::image::{read_blob, resolve_target};
+use super::image::{Selection, read_blob, resolve_target, resolve_target_for};
 
 /// Prefix of the names of images without one (`docker load` of an untagged image).
 pub(crate) const DANGLING_PREFIX: &str = "moby-dangling@";
@@ -80,7 +81,7 @@ pub(crate) struct Resolved {
     pub(crate) index_size: i64,
     /// Bytes of the unpacked layers in the snapshotter; 0 if not unpacked.
     pub(crate) unpacked: i64,
-    /// The manifest of the guest's platform.
+    /// The manifest of the guest's platform, else of the first other platform that is present.
     pub(crate) manifest: oci::Descriptor,
 }
 
@@ -301,6 +302,27 @@ fn short_id(id: &str) -> &str {
     &hex[..hex.len().min(12)]
 }
 
+/// Whether a containerd container uses the image with ID `id` and the record names `names`.
+#[derive(Debug, PartialEq, Eq)]
+enum Claim {
+    Yes,
+    No,
+    /// Unknown from the record: only if the image it names is gone and its root file system is
+    /// a snapshot on this image's layers.
+    BySnapshot,
+}
+
+/// Created by this version, the container carries the image ID, which decides as in Moby
+/// (the name may have moved to another image since). Older containers have only the name.
+fn claim(labels: &HashMap<String, String>, image: &str, id: &str, names: &HashSet<&str>) -> Claim {
+    match labels.get(super::image::IMAGE_ID_LABEL) {
+        Some(label) if label == id => Claim::Yes,
+        Some(_) => Claim::No,
+        None if names.contains(image) => Claim::Yes,
+        None => Claim::BySnapshot,
+    }
+}
+
 impl ContainerdImages {
     /// The images in `containerd`; pulls from `insecure_registries` (`host:port`) use HTTP.
     #[must_use]
@@ -335,7 +357,16 @@ impl ContainerdImages {
         {
             return Ok(Arc::clone(resolved));
         }
-        let found = resolve_target(&self.containerd, image.name.clone(), image.clone()).await?;
+        // As Moby's `getBestPresentImageManifest`: the guest's platform, else the first other
+        // one whose content is here (an image pulled or built for another platform is still
+        // listed and can be inspected).
+        let found = resolve_target_for(
+            &self.containerd,
+            image.name.clone(),
+            image.clone(),
+            Selection::HostOrPresent,
+        )
+        .await?;
         let blob = read_blob(&self.containerd, &found.manifest_digest).await?;
         let manifest: oci::Manifest = serde_json::from_slice(&blob).map_err(|error| {
             Status::data_loss(format!(
@@ -537,9 +568,9 @@ impl ContainerdImages {
         Err(ImageError::no_such_image(name))
     }
 
-    /// Ids of containers created from the image `entries` are the names of: by name, or (if the
-    /// name they were created from is gone) by their root file system, a snapshot on the image's
-    /// unpacked layers.
+    /// Ids of containers created from the image `entries` are the names of: by name, or (if no
+    /// image of the name they were created from is left) by their root file system, a snapshot
+    /// on the image's unpacked layers.
     async fn containers_using(&self, entries: &[Entry]) -> Result<Vec<String>, Status> {
         let containers = self
             .containerd
@@ -555,11 +586,22 @@ impl ContainerdImages {
         let mut users = Vec::new();
         let mut chain = None;
         for container in containers {
-            if names.contains(container.image.as_str()) {
-                users.push(container.id);
-                continue;
+            match claim(
+                &container.labels,
+                &container.image,
+                &entries[0].resolved.id,
+                &names,
+            ) {
+                Claim::Yes => {
+                    users.push(container.id);
+                    continue;
+                }
+                Claim::No => continue,
+                Claim::BySnapshot => {}
             }
-            if container.snapshot_key.is_empty() {
+            // A container of another image that still exists uses that one, even if its
+            // layers are the same (an image built with only metadata changes).
+            if container.snapshot_key.is_empty() || self.get(&container.image).await?.is_some() {
                 continue;
             }
             if chain.is_none() {
@@ -954,6 +996,14 @@ impl ImageStore for ContainerdImages {
         self.remove_image(name, force).await
     }
 
+    async fn history(
+        &self,
+        name: &str,
+        platform: Option<Platform>,
+    ) -> Result<Vec<HistoryItem>, ImageError> {
+        self.history_of(name, platform.as_ref()).await
+    }
+
     async fn tag(&self, source: &str, target: Reference) -> Result<(), ImageError> {
         self.tag_image(source, target).await
     }
@@ -972,6 +1022,41 @@ mod tests {
     use super::*;
 
     const D1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+    #[test]
+    fn containers_are_claimed_by_image_id_first() {
+        let names: HashSet<&str> = HashSet::from(["docker.io/library/app:latest"]);
+        let labelled = |id: &str| {
+            HashMap::from([(
+                super::super::image::IMAGE_ID_LABEL.to_owned(),
+                id.to_owned(),
+            )])
+        };
+        let none = HashMap::new();
+        assert_eq!(
+            claim(&labelled(D1), "docker.io/library/other:1", D1, &names),
+            Claim::Yes,
+            "by id, whatever the name"
+        );
+        assert_eq!(
+            claim(
+                &labelled("sha256:old"),
+                "docker.io/library/app:latest",
+                D1,
+                &names
+            ),
+            Claim::No,
+            "the name moved to another image"
+        );
+        assert_eq!(
+            claim(&none, "docker.io/library/app:latest", D1, &names),
+            Claim::Yes
+        );
+        assert_eq!(
+            claim(&none, "docker.io/library/gone:1", D1, &names),
+            Claim::BySnapshot
+        );
+    }
 
     #[test]
     fn familiar_tags_and_digests() {

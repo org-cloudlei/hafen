@@ -62,7 +62,14 @@ pub(crate) struct ImageConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub(crate) struct History {
+    #[serde(deserialize_with = "crate::serde_util::null_default")]
+    pub(crate) created: String,
+    #[serde(deserialize_with = "crate::serde_util::null_default")]
+    pub(crate) created_by: String,
+    #[serde(deserialize_with = "crate::serde_util::null_default")]
     pub(crate) comment: String,
+    /// The step changed no file: no layer of the image belongs to it.
+    pub(crate) empty_layer: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

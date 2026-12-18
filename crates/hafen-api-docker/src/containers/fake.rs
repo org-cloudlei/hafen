@@ -56,8 +56,9 @@ use tokio::sync::{mpsc, watch};
 
 use super::platform::Platform;
 use super::runtime::{
-    ContainerRuntime, CreateRequest, ExecProcess, Exit, Export, Image, ImageConfig, LayerSize,
-    Output, OutputStream, ProcessIo, RuntimeContainer, RuntimeError, Started, Stdio, TaskState,
+    Change, ChangeKind, ContainerRuntime, CreateRequest, ExecProcess, Exit, Export, Image,
+    ImageConfig, LayerSize, Output, OutputStream, ProcessIo, RuntimeContainer, RuntimeError,
+    Started, Stdio, TaskState,
 };
 use super::signal::SIGKILL;
 use super::stats::{
@@ -910,6 +911,29 @@ impl ContainerRuntime for FakeRuntime {
             rw: FAKE_RW_SIZE,
             root_fs: FAKE_RW_SIZE + FAKE_IMAGE_SIZE,
         })))
+    }
+
+    /// A created container added `/foo/bar`.
+    fn changes(
+        &self,
+        id: &str,
+        _started: bool,
+    ) -> impl Future<Output = Result<Vec<Change>, RuntimeError>> + Send {
+        let known = self.inner().created.contains_key(id);
+        std::future::ready(if known {
+            Ok(vec![
+                Change {
+                    path: "/foo".to_owned(),
+                    kind: ChangeKind::Add,
+                },
+                Change {
+                    path: "/foo/bar".to_owned(),
+                    kind: ChangeKind::Add,
+                },
+            ])
+        } else {
+            Err(RuntimeError::NotFound(format!("no container {id}")))
+        })
     }
 
     fn read_files(
