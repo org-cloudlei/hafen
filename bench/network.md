@@ -303,7 +303,9 @@ and a passing conformance suite.
    CPU and idle wakeups print `n/a` there. Watch the test process with `top -pid <pid> -stats cpu,idlew`.
 2. Run the full path with alternating disposable daemons. Use one stream each way, 1 MiB buffers,
    and 2 s samples. Inline is A and the thread pool is B. The script records `hafend` CPU time and
-   `phys_footprint` per boot. It uses only private sockets, state, and a scratch data disk:
+   `phys_footprint` per boot. The script uses private sockets, state and a scratch data disk.
+   Build the kernel and rootfs first (including the empty data template), or set
+   `HAFEN_KERNEL`, `HAFEN_ROOTFS` and `HAFEN_DATA_TEMPLATE` to equivalent files.
 
    ```sh
    cargo xtask sign --release

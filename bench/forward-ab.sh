@@ -9,9 +9,9 @@
 # "Reproduce the container variant"). HAFEND defaults to target/release/hafend (sign it first with
 # `cargo xtask sign --release`). Each boot is a disposable daemon on private sockets, state and
 # containers directory, console log and MAC file, with a scratch data disk cloned from the
-# template (~/.hafen/vm/data.ext4 or HAFEN_DATA_TEMPLATE) and shared by the boots of this run only;
-# nothing of the user's is touched, and no Docker context is changed (DOCKER_HOST is set for the
-# commands of this script only). Boots alternate ABBA (--boots per side, default 3). Per boot:
+# template (target/rootfs/data.ext4 or HAFEN_DATA_TEMPLATE) and shared by the boots of this run only.
+# Every Docker command uses an explicit private socket and an empty Docker configuration.
+# Boots alternate ABBA (--boots per side, default 3). Per boot:
 # `bench/container-net.py 127.0.0.1` (one stream each way, 1 MiB buffers, --samples after a
 # warm-up pair, --seconds each), hafend's CPU time during all samples (warm-up included) and
 # its phys_footprint after them. Prints one TSV line per boot and the median of the boot medians
@@ -51,6 +51,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# DOCKER_CONTEXT can override DOCKER_HOST. Never run cleanup on a configured engine.
+unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_API_VERSION
+export DOCKER_CONFIG="$work/docker-config"
+mkdir "$DOCKER_CONFIG"
+
 cpu_ms() { # user + system time of $pid in ms, from `ps -o time=` ([[hh:]mm:]ss.cc)
     ps -o time= -p "$pid" | awk -F: '{ s = 0; for (i = 1; i <= NF; i++) s = s * 60 + $i; printf "%d", s * 1000 }'
 }
@@ -77,16 +82,22 @@ boot() {
         --socket "$dir/g.sock" --docker-socket "$dir/d.sock" \
         --containers-dir "$dir/containers" --state "$dir/state/hafen.db" \
         --console-log "$dir/console.log" --mac-file "$work/mac-address" \
+        --kernel "${HAFEN_KERNEL:-target/kernel/Image}" --rootfs "${HAFEN_ROOTFS:-target/rootfs/rootfs.erofs}" \
+        --data-template "${HAFEN_DATA_TEMPLATE:-target/rootfs/data.ext4}" \
         --data-disk "$work/data.img" --no-share >"$dir/hafend.log" 2>&1 &
     pid=$!
-    export DOCKER_HOST=unix://$dir/d.sock
-    for _ in $(seq 600); do
-        docker info >/dev/null 2>&1 && break
+    local -a client=(docker --host "unix://$dir/d.sock")
+    for attempt in $(seq 600); do
+        "${client[@]}" info >/dev/null 2>&1 && break
         kill -0 "$pid" 2>/dev/null || { cat "$dir/hafend.log" >&2; exit 1; }
+        if [[ $attempt -eq 600 ]]; then
+            echo "private hafend failed to become ready" >&2
+            exit 1
+        fi
         sleep 0.1
     done
-    docker image inspect "$image" >/dev/null 2>&1 || docker load -q -i "$image_tar" >&2
-    docker run -d --name netbench -p 127.0.0.1:15001:15001 -p 127.0.0.1:15002:15002 "$image" sh -c '
+    "${client[@]}" image inspect "$image" >/dev/null 2>&1 || "${client[@]}" load -q -i "$image_tar" >&2
+    "${client[@]}" run -d --name netbench -p 127.0.0.1:15001:15001 -p 127.0.0.1:15002:15002 "$image" sh -c '
         socat -u -b 1048576 TCP-LISTEN:15001,reuseaddr,fork OPEN:/dev/null &
         exec socat -u -b 1048576 OPEN:/dev/zero TCP-LISTEN:15002,reuseaddr,fork' >/dev/null
     wait_for_source || { echo "the container's source port did not come up" >&2; exit 1; }
@@ -95,9 +106,8 @@ boot() {
     python3 -I bench/container-net.py 127.0.0.1 --samples "$samples" --seconds "$seconds" >"$dir/net.txt"
     after=$(cpu_ms)
     footprint=$(footprint --format bytes --noCategories "$pid" | awk '/phys_footprint:/ { print $2; exit }')
-    docker rm -f netbench >/dev/null
+    "${client[@]}" rm -f netbench >/dev/null
     stop_daemon
-    unset DOCKER_HOST
     # The last line of container-net.py: "median <upload> <download>".
     read -r _ up down < <(tail -1 "$dir/net.txt")
     printf '%s\t%s\t%s\t%s\t%s\t%d\t%d\n' "$side" "$forward" "$index" "$up" "$down" \

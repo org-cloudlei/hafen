@@ -330,12 +330,19 @@ async fn proxy_tcp(mut client: TcpStream, guest: SocketAddr) {
 struct CopyPool {
     threads: Vec<Handle>,
     next: AtomicUsize,
+    /// Dropping the last owner stops every runtime, including on partial startup failure.
+    _lifetime: tokio::sync::watch::Sender<()>,
 }
 
 impl CopyPool {
     fn start(threads: NonZeroUsize) -> io::Result<Self> {
-        let mut handles = Vec::with_capacity(threads.get());
+        let mut handles = Vec::new();
+        handles
+            .try_reserve_exact(threads.get())
+            .map_err(io::Error::other)?;
+        let (lifetime, _) = tokio::sync::watch::channel(());
         for index in 0..threads.get() {
+            let mut shutdown = lifetime.subscribe();
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             std::thread::Builder::new()
                 .name(format!("hafend-fwd-{index}"))
@@ -351,8 +358,8 @@ impl CopyPool {
                         }
                     };
                     if sender.send(Ok(runtime.handle().clone())).is_ok() {
-                        // Runs the spawned connections for the rest of the process.
-                        runtime.block_on(std::future::pending::<()>());
+                        // The pool owns the only sender. No polling while idle.
+                        let _ = runtime.block_on(shutdown.changed());
                     }
                 })?;
             let handle = receiver
@@ -363,6 +370,7 @@ impl CopyPool {
         Ok(Self {
             threads: handles,
             next: AtomicUsize::new(0),
+            _lifetime: lifetime,
         })
     }
 
@@ -701,6 +709,24 @@ mod tests {
 
     /// How long a test waits for something the forwarder should do right away.
     const PROMPT: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn dropping_the_copy_pool_stops_its_runtimes() {
+        let pool = CopyPool::start(NonZeroUsize::new(2).expect("two")).expect("start");
+        let tasks: Vec<_> = pool
+            .threads
+            .iter()
+            .map(|handle| handle.spawn(std::future::pending::<()>()))
+            .collect();
+        drop(pool);
+        for task in tasks {
+            let error = tokio::time::timeout(PROMPT, task)
+                .await
+                .expect("runtime stopped")
+                .expect_err("task cancelled");
+            assert!(error.is_cancelled());
+        }
+    }
 
     /// Publishes `guest` on an ephemeral loopback port.
     fn publish(copy: TcpCopy, guest: SocketAddr) -> (Forwarder, u16) {
