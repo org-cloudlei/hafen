@@ -9,25 +9,38 @@ gate, ADR-010).
 ```sh
 cargo build -p hafen-cli
 target/debug/hafen bench --list                 # engines found and scenarios
-target/debug/hafen bench                        # every reachable engine, every scenario
+target/debug/hafen bench                        # every reachable engine, latency suite
 target/debug/hafen bench --engine orbstack --scenario run-api -n 100
+target/debug/hafen bench --engine orbstack --suite io --check   # set up and verify only
 target/debug/hafen --json bench -o bench/results/$(date +%s).json
+target/debug/hafen bench versus bench/results/<file>.json        # Hafen vs. the others
+bench/engine-compare.sh --engine orbstack --suite all            # with a private hafend
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `-e, --engine` | all known engines | `docker-desktop`, `orbstack`, `kiri`, `colima`, `podman`, `context:<name>` or `[name=]unix:///path/docker.sock`; repeatable or comma-separated |
-| `-s, --scenario` | all | `run-api`, `run-cli` |
+| `-e, --engine` | all known engines | `hafen`, `docker-desktop`, `orbstack`, `kiri`, `colima`, `podman`, `context:<name>` or `[name=]unix:///path/docker.sock`; repeatable or comma-separated |
+| `--suite` | `latency` | `latency` (`run-api`, `run-cli`), `io` (`read-cold`, `read-warm`, `tcp-upload`, `tcp-download`), `install` (`npm-ci`) or `all` |
+| `-s, --scenario` | the suite's | scenarios instead of a suite (see "Scenarios") |
 | `-n, --iterations` | 30 | measured iterations per engine and scenario |
 | `--warmup` | 5 | unmeasured iterations before measuring |
 | `--order` | `interleaved` | `interleaved` or `sequential` (see below) |
-| `--image` | `alpine:latest` | image for the `run` scenarios |
+| `--image` | `alpine:3.23` (pinned by digest) | image for the `run` scenarios |
 | `--timeout` | 60 | seconds per iteration |
+| `--baseline` | `hafen` | engine the comparison in the result is made against |
+| `--work-dir` | `~/.hafen/bench` | where the run creates its private test data directory `run-<run id>` (or `work-<run id>` in the default) |
+| `--keep-work-dir` | off | keep that directory |
+| `--read-mib` | 1024 | size of the shared read file |
+| `--tcp-mib` | 1024 | bytes per TCP sample |
+| `--npm-project` | `docs` | project whose `package.json`, `package-lock.json` and `.npmrc` `npm-ci` installs |
+| `--settle` | 2 | seconds between removing `node_modules` and a timed `npm-ci` |
+| `--check` | off | pull and verify the images, set up and verify the test data, the TCP server and the npm cache on every engine, then clean up; nothing is measured |
 | `-o, --output` | `~/.hafen/bench/<UTC timestamp>.json` | results file (`bench/results/` is git-ignored) |
 | `--json` | off | print the result document instead of the table |
 
-Exit codes: `0` success, `1` at least one scenario failed (the results file is still written),
-`2` usage error, `3` a requested engine is not available or no engine is reachable.
+Exit codes: `0` success, `1` at least one scenario failed or the run was interrupted (the results
+file is still written), `2` usage error, `3` a requested engine is not available or no engine is
+reachable.
 
 Without `--engine`, engines that are not installed or not running are **skipped**: they appear
 in the result with `status: "skipped"` and a reason, and the run still succeeds. An engine named
@@ -39,22 +52,27 @@ The Docker CLI scenario needs `docker`; it is looked up on `$PATH`, then in
 ### Tests
 
 - `cargo nextest run -p hafen-cli` covers the pure logic (statistics, schema, engine
-  resolution, scheduling) and runs the binary end to end against a fake Docker API.
+  resolution, scheduling, image layer checks, tree manifests, the comparison) and runs the binary
+  end to end against a fake Docker API. The fake runs the container side of the read and TCP
+  scenarios (`guest.py`) as host processes, so these tests need `python3` (3.8 or newer); they
+  check setup, timing, cleanup, the layer check, `--check` and `hafen bench versus`.
 - `cargo nextest run -p hafen-cli --run-ignored only` additionally measures a real engine
   (5 iterations). It uses `orbstack` unless `HAFEN_BENCH_ENGINE` names another engine.
 
 ## Engines
 
 Every engine is measured through its Docker Engine API endpoint (a Unix socket), so the same
-suite can address Docker Desktop, OrbStack, Kiri, Colima, Podman and Hafen. To select a
-running Hafen daemon, pass `--engine "hafen=unix://$HOME/.hafen/run/docker.sock"`.
-Automatic discovery checks the engines below in this order per engine:
+suite can address Docker Desktop, OrbStack, Kiri, Colima, Podman and Hafen. For comparisons,
+measure a private, disposable `hafend` (`bench/engine-compare.sh`, see "Engine comparison")
+rather than the daemon that holds your containers. Automatic discovery checks the engines below
+in this order per engine:
 
 1. a Docker CLI context with the engine's name (`~/.docker/contexts`, or `$DOCKER_CONFIG`),
 2. the engine's well-known socket path.
 
 | Engine | Context | Socket |
 |---|---|---|
+| `hafen` | `hafen` | `~/.hafen/run/docker.sock` |
 | `docker-desktop` | `desktop-linux` | `~/.docker/run/docker.sock` |
 | `orbstack` | `orbstack` | `~/.orbstack/run/docker.sock` |
 | `kiri` | `kiri` | `~/.kiri/run/docker.sock` |
@@ -66,21 +84,37 @@ supported.
 
 ## Scenarios
 
-| Id | What is timed | v1.0 target (PLAN.md, ch. 4) |
-|---|---|---|
-| `run-api` | `run alpine true` via the API: `POST /containers/create`, `POST /containers/{id}/start`, `POST /containers/{id}/wait?condition=not-running`; the timer stops when `wait` returns | p50 ≤ 5 ms, p99 ≤ 10 ms |
-| `run-cli` | wall time of the process `docker --host <endpoint> run --rm alpine true`, from spawn to exit | p50 ≤ 20 ms |
+| Id | What is timed | Clock | v1.0 target (PLAN.md, ch. 4) |
+|---|---|---|---|
+| `run-api` | `run alpine true` via the API: `POST /containers/create`, `POST /containers/{id}/start`, `POST /containers/{id}/wait?condition=not-running`; the timer stops when `wait` returns | host | p50 ≤ 5 ms, p99 ≤ 10 ms |
+| `run-cli` | wall time of the process `docker --host <endpoint> run --rm --label … alpine true`, from spawn to exit | host | p50 ≤ 20 ms |
+| `read-cold` | one sequential read of the shared file (1 GiB) through a read-only bind mount in 1 MiB `read`s, from before `open` to after `close`; before the timer the file's pages are dropped from the guest page cache (`posix_fadvise(DONTNEED)`) | container | ≥ 2 GB/s (bind mount read) |
+| `read-warm` | the same read right after an untimed read of the whole file (guest page cache warm) | container | none (reference) |
+| `tcp-upload` | host → container: 1 GiB through the engine's published port on `127.0.0.1`, from writing the command until the container's byte count arrived | host | ≥ 40 Gbit/s (published-port throughput) |
+| `tcp-download` | container → host: 1 GiB through the same port, from writing the command until the last byte was read | host | ≥ 40 Gbit/s |
+| `npm-ci` | `npm ci --offline --ignore-scripts --no-audit --no-fund` from a warm cache into a bind-mounted private project copy, without network, from spawning npm until it exits (Node's `process.hrtime`, as `bench/npm-install.sh`) | container | ≤ 1.5× native, measured by `bench/npm-install.sh`; here the engines are compared with each other |
+
+"Container" clock: the same program from the same image layers times itself inside the
+container (`time.perf_counter_ns` in Python, `process.hrtime` in Node, both the guest's monotonic
+clock) and prints the nanoseconds; starting and removing the sample container is outside the
+timer on every engine. The container side is `crates/hafen-cli/src/bench/guest.py` (read, TCP)
+and `npm_timer.js`, passed in the container's command, so nothing is built or loaded into an
+engine.
 
 Not timed:
 
-- Pulling the image. Before measuring, each engine is checked for the image and pulls it if it
-  is missing. The image ID is recorded per engine.
+- Pulling the images (by digest, for `linux/arm64`), and checking their layers (see "Engine
+  comparison").
 - Removing the container of a `run-api` iteration (`DELETE /containers/{id}?force=true`).
   `run-cli` uses `--rm`, so removal is part of what the user waits for and is timed.
 - Connecting to the socket: the API client keeps one HTTP/1.1 connection alive across requests,
-  like the Docker CLI and the SDKs.
+  like the Docker CLI and the SDKs. For TCP, opening the connection to the published port.
+- Per-engine setup before the first iteration: writing the read file, the TCP server container,
+  the npm cache. For `npm-ci`, removing the previous `node_modules` (in the sample container)
+  and waiting `--settle` seconds.
 
-Every container the harness creates through the API carries the label `dev.hafen.bench`.
+Every container and volume the harness creates carries the labels `dev.hafen.bench=1` and
+`dev.hafen.bench.run=<run id>` (`<UTC start>-<pid>`); `run-cli` passes them with `--label`.
 
 An iteration fails if a request fails, the container exits non-zero or the timeout is hit. The
 first failure stops that engine/scenario pair (`status: "failed"` with the error), because a
@@ -95,7 +129,6 @@ These SLOs from PLAN.md, chapter 4 get their scenarios with the work that makes 
 |---|---|---|
 | Daemon RAM while the VM sleeps | ≤ 15 MB | #79 |
 | Idle CPU | 0.0 % | #79 |
-| Bind mount read, 1 GB (virtiofs) | ≥ 2 GB/s | #43 |
 | Bind mount, `npm install` on a large repo | ≤ 1.5× native | #43 (`bench/npm-install.sh`, outside `hafen bench`) |
 | Kubernetes cluster ready (warm / cold) | ≤ 10 s / ≤ 20 s | #73 |
 | 10 idle containers, host RAM | ≤ 400 MB | #79 |
@@ -106,6 +139,177 @@ These SLOs from PLAN.md, chapter 4 get their scenarios with the work that makes 
 VM cold start and wake from sleep are measured by `cargo xtask bench-vm`, see the next section.
 Published-port throughput is measured as far as the path exists today by
 `cargo xtask bench-net`, see "Network throughput".
+
+## Engine comparison (`hafen bench versus`, `bench/engine-compare.sh`)
+
+PLAN.md, chapter 12: `hafen bench` runs the same suite against every reachable engine. This
+section is about making that comparison fair and checkable, and about what it may and may not
+claim.
+
+### Same work on every engine
+
+- **Same bytes, not the same tag.** Every image is pinned by its index digest and pulled for
+  `linux/arm64` (`POST /images/create?fromImage=<repo>@sha256:…&platform=linux/arm64`). After
+  pulling, the engine's `GET /images/{ref}/json` must report `Os: linux`, `Architecture: arm64`
+  and exactly the uncompressed layer digests (`RootFS.Layers`) of the registry's arm64 image
+  config. Otherwise that engine's scenarios of that image fail with the difference and are not
+  measured. With a custom `--image` (no known layers) every engine must report the layers of the
+  first engine that has it. The checks are recorded per engine in `engines[].images`.
+
+  | Role | Image | Index digest | arm64 diff IDs |
+  |---|---|---|---|
+  | `run` | `alpine:3.23` | `sha256:469c9ea4…` | `4154419d…` |
+  | `io` | `python:3.13-slim-bookworm` (Python 3.13.18) | `sha256:f0fa218d…` | `dffde27e…`, `29f61ae2…`, `d73f7307…`, `1cbd9333…` |
+  | `install` | `node:26.15.0-bookworm-slim` (as `npm-install.sh`) | `sha256:4a580776…` | `dffde27e…`, `1095c22a…`, `d31c93e0…`, `fb236837…` |
+
+  Full digests: `crates/hafen-cli/src/bench/images.rs` (read from the registry on 2026-12-16).
+  Pulling by digest creates no tag, so no image name on an engine is moved; the harness never
+  removes an image.
+- **Same timer boundaries, same paths.** See the table in "Scenarios": the same program, the
+  same container path (`/data/read.bin`, `/app`, port 5201 published on `127.0.0.1` with a port
+  the engine chooses), the same host-side client for every engine. One Docker CLI (the first
+  found) runs `run-cli` for every engine, each addressed with `--host`; its path and version are
+  in `config.workload.docker_cli`.
+- **CLI vs. API.** `run-cli` is what a user waits for (`docker run --rm`: CLI start, API version
+  negotiation, attach, auto-remove); `run-api` is the engine alone (create, start, wait; removal
+  untimed). The two are separate metrics and never mixed.
+- **Shared read file, warm host cache.** One file of `--read-mib` MiB of incompressible,
+  deterministic data, written once per run into the private work directory, `fsync`ed, mode
+  0644, and read once on the host (SHA-256) so the Mac's page cache holds it. Every engine
+  bind-mounts the same directory read-only. Before measuring, each engine's container reports
+  size, permission bits and SHA-256 of what it sees (`guest.py verify`); a difference fails the
+  engine's read scenarios. Every sample checks the byte count.
+- **TCP per direction over localhost.** One server container per engine (`guest.py serve`,
+  default network, `5201/tcp` published on `127.0.0.1`), one connection per sample, 1 MiB
+  chunks on both sides. Upload ends when the container confirms the exact byte count, download
+  when the host has read every byte; a short transfer fails the sample. On the Linux check below
+  the instrument itself (Python server, host client, loopback) reached 69–83 Gbit/s, above the
+  40 Gbit/s target; this has to be confirmed on the Mac with the same check.
+- **Real offline installs in private directories.** `npm-ci` installs `--npm-project`'s
+  lockfile. The npm cache is filled once, online and untimed, in a container of the first engine
+  into the private work directory; every engine gets a byte-identical copy in a volume of its
+  own (`hafen-bench-<run id>-npm-cache-<n>`, created only if no volume of that name exists).
+  Every sample runs without network in a project copy of its own engine. After every sample the
+  tree in the bind mount is listed **on the Mac** (relative path, type, permission bits, size,
+  link target) and hashed; a tree that differs from the first sample of the run (on any engine)
+  fails that engine's scenario with the first differences.
+- **Interleaving and warm-up** as for every scenario (next section): all engines and scenarios
+  rotate round by round; warm-up rounds run first and are kept apart.
+- **Versions and resources** are recorded per engine: engine version, API version, kernel, OS,
+  storage driver, CPUs and memory of the VM (`/version`, `/info`). Hafen's VM is 2 vCPUs and
+  1 GiB (hafend's default); other engines run with their own settings. Where the product allows
+  it, give it the same size for a like-for-like row (e.g. a Colima profile with `--cpu 2
+  --memory 1`); otherwise the comparison states the difference next to every verdict.
+
+### Isolation and cleanup
+
+- The run writes test data only below its own directory (`<--work-dir>/run-<run id>`, created
+  new; the run aborts if it exists) and removes only that directory.
+- On each engine the run removes exactly what it created: the containers it tracked, any other
+  container carrying its `dev.hafen.bench.run` label (what `docker run --rm` left behind, which
+  also fails `run-cli` on that engine), and its volumes. Ctrl-C stops measuring and still cleans
+  up. If cleanup fails, the result names the engine (`engines[].cleanup`) and the label to look
+  for.
+- The harness never changes a Docker context, never writes the user's Docker configuration and
+  never installs, starts or stops an engine. `bench/engine-compare.sh` points `DOCKER_CONFIG` to an
+  empty private directory, so not even the contexts are read; engines are named explicitly.
+- Hafen is measured as a private, disposable daemon: `bench/engine-compare.sh` starts its own
+  signed `hafend` with private sockets, state, logs, MAC file, a scratch data disk cloned from
+  the template and one share, the test data directory, as `npm-install.sh` does.
+- For the other engines, prefer a disposable instance where the product has one (a separate
+  Colima profile, a separate Podman machine), created by you beforehand; OrbStack and Docker
+  Desktop have a single engine per user, which the harness then shares with your own containers
+  (it touches only its labeled resources).
+
+### The comparison
+
+`hafen bench` adds a `comparison` object to the result whenever the baseline (`--baseline`,
+default `hafen`) was measured, and prints it after the table; `hafen bench versus <files…>`
+computes it from saved results (several runs on one machine are pooled).
+
+One row per metric and other engine:
+
+| Metric | Statistic | Better | Target |
+|---|---|---|---|
+| `run-api p50` | median latency | lower | ≤ 5 ms |
+| `run-api p99` | 99th percentile | lower | ≤ 10 ms (descriptive only) |
+| `run-cli p50` | median latency | lower | ≤ 20 ms |
+| `read-cold p50` | median throughput, GB/s | higher | ≥ 2 GB/s |
+| `read-warm p50` | median throughput, GB/s | higher | – |
+| `tcp-upload p50`, `tcp-download p50` | median throughput, Gbit/s | higher | ≥ 40 Gbit/s |
+| `npm-ci p50` | median duration, s | lower | ≤ 1.5× native (`npm-install.sh`) |
+
+Columns: the baseline's value and n, whether it meets the target, the other engine's value and
+n, the **gap** (how many times faster or higher the baseline is; below 1× it is behind), the
+two-sided Mann-Whitney U p-value and Cliff's delta on the durations (negative: the baseline
+tends to be faster), and the **verdict**:
+
+| Verdict | When |
+|---|---|
+| better / worse | comparable samples and p < 0.01 (`--alpha`); the sign of the Hodges–Lehmann shift decides |
+| no significant difference | comparable samples, p ≥ 0.01 |
+| no verdict | the samples are not comparable; the row lists why |
+
+Comparable means: both engines have samples from the same runs, at least 30 each
+(`--min-samples`), **equal sample sizes**, all runs on one machine, and the scenario's image
+verified with identical layers on both engines. A tail percentile (`run-api p99`) is never
+tested. Differing VM resources do not withhold the verdict but are stated next to it. The
+target column judges the baseline's own samples only. There is no overall score or winner:
+each row stands for itself, and a row without a verdict claims nothing.
+
+Results of other products stay local until they are entered in `sources.md` (see "Publishing
+numbers").
+
+### On the Mac, step by step
+
+Each step can be stopped after it; nothing in it changes a context, an image tag or a container
+of yours.
+
+```sh
+cargo build -p hafen-cli && cargo xtask rootfs && cargo xtask sign   # once
+target/debug/hafen bench --list                                      # what is reachable (ping only)
+bench/engine-compare.sh --engine orbstack --suite all --check -n 1   # pull, verify layers and data
+bench/engine-compare.sh --engine orbstack -s run-api -n 3 --warmup 1 # smoke test
+bench/engine-compare.sh --engine orbstack --engine docker-desktop --suite latency -n 100
+bench/engine-compare.sh --engine orbstack --engine docker-desktop --suite io -n 30
+bench/engine-compare.sh --engine orbstack --engine docker-desktop --suite install -n 30
+target/debug/hafen bench versus bench/results/compare-*.json         # one table over all runs
+```
+
+Add `--engine colima`, `--engine podman`, `--engine kiri` (or `name=unix:///…` for a disposable
+instance) for every engine that is installed; one that is not reachable aborts the run with
+exit code 3 and the reason, rather than being dropped silently. Quit engines that are not being
+measured, keep the Mac on power and idle ("Host isolation").
+
+### Checked on Linux (not a Mac result)
+
+`bench/fake-engine.py` is a fake Docker API that runs the container side of the read and TCP
+scenarios as host processes (no VM, no isolation). With it the whole pipeline runs anywhere, and
+it shows the ceiling of the instrument itself:
+
+```sh
+python3 -I bench/fake-engine.py /tmp/hafen-fake.sock &
+target/debug/hafen bench -e fake=unix:///tmp/hafen-fake.sock --baseline fake --suite io \
+    -n 30 --warmup 3 --work-dir target/bench-work
+```
+
+On 2026-12-16, Linux x86_64 development server (16 CPUs, 64 GiB, work directory on an md RAID
+volume, not tmpfs), revision `c320943` plus this change, debug build, 1 GiB per sample, n = 30
+after 3 warm-up rounds:
+
+| Scenario | p50 | p50 throughput |
+|---|---:|---:|
+| `read-cold` | 375.88 ms | 2.86 GB/s |
+| `read-warm` | 71.25 ms | 15.07 GB/s |
+| `tcp-upload` | 124.21 ms | 69.15 Gbit/s |
+| `tcp-download` | 103.67 ms | 82.86 Gbit/s |
+
+`read-cold` falls to the disk's speed while `read-warm` is served from memory, so dropping the
+file's pages with `posix_fadvise(DONTNEED)` works. The TCP client and the Python server move
+well above 40 Gbit/s over loopback, so on this machine they do not cap the metric. Both still
+have to be confirmed on the Mac: run the same check there with `-s read-warm,tcp-upload,tcp-download`
+(macOS has no `posix_fadvise`). `bench/engine-compare.sh` was run on Linux with a mock `hafend`
+serving this fake and a second fake engine. **No engine has been compared on a Mac yet.**
 
 ## VM cold start and wake (`cargo xtask bench-vm`)
 
@@ -586,7 +790,7 @@ the version; renaming, removing or re-typing a field bumps it. Abridged example:
             "model": "Mac14,3", "chip": "Apple M2", "cpus": 8, "memory_bytes": 17179869184 },
   "environment": { "power_source": "AC Power", "low_power_mode": false,
                    "load_average": [1.5, 1.25, 1.0] },
-  "config": { "iterations": 30, "warmup": 5, "order": "interleaved", "image": "alpine:latest",
+  "config": { "iterations": 30, "warmup": 5, "order": "interleaved", "image": "alpine:3.23",
               "timeout_secs": 60, "scenarios": ["run-api", "run-cli"] },
   "engines": [
     { "id": "example", "name": "Example", "status": "available", "reason": null,
@@ -618,6 +822,13 @@ the version; renaming, removing or re-typing a field bumps it. Abridged example:
 | `results[].unit` | always `ns` in v1; applies to `warmup`, `samples` and `summary` |
 | `results[].samples` | every measured iteration in chronological order |
 | `results[].summary` | statistics over `samples`; `null` unless `status` is `ok` |
+| `results[].bytes` | bytes per sample of a throughput scenario (absent otherwise) |
+| `engines[].images[]` | per image role: `reference`, `pulled`, `info` (`id`, `os`, `architecture`, `variant`, `layers`) and `error` if the image cannot be used |
+| `engines[].cleanup` | why removing the run's containers or volumes failed (absent if it worked) |
+| `config.workload` | `run_id`, `platform`, the wanted `images` with their expected layers, `docker_cli` (path, version), `work_dir`, `read` (file name, size, mode, SHA-256), `tcp_bytes`, `npm` (project, lockfile SHA-256, packages), `npm_settle_secs` |
+| `comparison` | the comparison of "Engine comparison" (`baseline`, `alpha`, `min_samples`, `engines`, `notes`, `rows[]` with `metric`, `unit`, `direction`, `target`, `target_met`, `baseline`/`other` (`engine`, `value`, `n`, `status`), `gap` (`factor`, `relative`), `test` (`p_two_sided`, `cliffs_delta`, `magnitude`, `shift_ns`), `verdict` (`baseline_better`, `baseline_worse`, `no_significant_difference`, `withheld`), `reasons`, `notes`) |
+
+These fields were added after the first v1 documents; older documents without them still parse.
 
 ## Publishing numbers
 

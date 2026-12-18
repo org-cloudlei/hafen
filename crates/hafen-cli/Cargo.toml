@@ -23,7 +23,16 @@ hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["net", "process", "rt", "time"] }
+# `hafen bench`: tree manifests and the read file's checksum; already in the workspace.
+sha2.workspace = true
+tokio = { workspace = true, features = [
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "signal",
+    "time",
+] }
 
 [lints]
 workspace = true

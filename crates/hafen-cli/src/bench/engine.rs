@@ -22,10 +22,16 @@ pub(crate) struct KnownEngine {
     pub(crate) sockets: &'static [&'static str],
 }
 
-/// Engines `hafen bench` looks for, in the order they run.
-///
-/// Hafen itself joins this list once its Docker API exists (#37).
+/// Engines `hafen bench` looks for, in the order they run. Hafen comes first: it is the
+/// baseline of `hafen bench versus`. For comparisons, pass an isolated test daemon explicitly
+/// (`--engine hafen=unix:///tmp/…/docker.sock`, see `bench/engine-compare.sh`).
 pub(crate) const KNOWN_ENGINES: &[KnownEngine] = &[
+    KnownEngine {
+        id: "hafen",
+        name: "Hafen",
+        contexts: &["hafen"],
+        sockets: &[".hafen/run/docker.sock"],
+    },
     KnownEngine {
         id: "docker-desktop",
         name: "Docker Desktop",

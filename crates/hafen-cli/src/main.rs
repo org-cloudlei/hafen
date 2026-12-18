@@ -45,7 +45,7 @@ enum Command {
     /// Exit codes: 0 success, 1 a scenario failed, 2 usage error, 3 a requested engine is not
     /// available or no engine is reachable. `hafen bench compare` compares two runs with the
     /// statistical regression gate.
-    Bench(bench::BenchArgs),
+    Bench(Box<bench::BenchArgs>),
 }
 
 #[derive(Debug, Serialize)]

@@ -12,6 +12,8 @@ cargo xtask bench-net                     # host ↔ guest network throughput (N
 python3 bench/container-net.py <guest-ip> # published TCP ports (setup in network.md)
 cargo xtask bench-fs                      # virtiofs bind mounts: 1 GiB read, npm-like workload
 bench/npm-install.sh                      # real `npm ci` on a bind mount vs. native (signed hafend)
+bench/engine-compare.sh --engine orbstack --suite all   # private hafend vs. other engines
+cargo run -p hafen-cli -- bench versus result.json      # Hafen vs. each engine, per metric
 cargo run -p hafen-cli -- bench compare --base a.json --head b.json   # regression gate
 bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, then compare
 ```
@@ -28,6 +30,9 @@ bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, t
 - `fs.md`: virtiofs bind mounts: read throughput, the npm-like workload and a real `npm ci` vs.
   native, where the requests go, metadata caching, the `FSEvents` → inotify bridge
 - `npm-install.sh`, `fuse-trace.js`: the real `npm ci` benchmark and its FUSE trace summary
+- `engine-compare.sh`: `hafen bench` with a private, disposable `hafend` against the engines you
+  name (latency, bind mount read, TCP per direction, offline `npm ci`); `fake-engine.py`: a fake
+  Docker API that checks the harness and its ceiling without any engine
 - `sources.md`: origin of all third-party figures (vendor claims, version, hardware)
 - `hardware.md`: the local baseline Mac all results come from (there are no dedicated benchmark
   hosts or CI runners), how to read its specs and reproduce a baseline run
