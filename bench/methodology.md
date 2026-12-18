@@ -205,9 +205,11 @@ claim.
 
 - The run writes test data only below its own directory (`<--work-dir>/run-<run id>`, created
   new; the run aborts if it exists) and removes only that directory.
-- On each engine the run removes exactly what it created: the containers it tracked, any other
-  container carrying its `dev.hafen.bench.run` label (what `docker run --rm` left behind, which
-  also fails `run-cli` on that engine), and its volumes. Ctrl-C stops measuring and still cleans
+- The run tracks its own container IDs. Cleanup also checks both `dev.hafen.bench=1` and
+  `dev.hafen.bench.run=<run id>` on every container returned by a label search, even if an engine
+  ignores the filter. Leftovers from `docker run --rm` fail `run-cli` on that engine. Cache volumes
+  must match the name and both labels at creation and again before removal.
+  Ctrl-C stops measuring and still cleans
   up. If cleanup fails, the result names the engine (`engines[].cleanup`) and the label to look
   for.
 - The harness never changes a Docker context, never writes the user's Docker configuration and
@@ -288,8 +290,11 @@ scenarios as host processes (no VM, no isolation). With it the whole pipeline ru
 it shows the ceiling of the instrument itself:
 
 ```sh
-python3 -I bench/fake-engine.py /tmp/hafen-fake.sock &
-target/debug/hafen bench -e fake=unix:///tmp/hafen-fake.sock --baseline fake --suite io \
+work=$(mktemp -d /tmp/hafen-fake.XXXXXX)
+python3 -I bench/fake-engine.py "$work/api.sock" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+target/debug/hafen bench -e "fake=unix://$work/api.sock" --baseline fake --suite io \
     -n 30 --warmup 3 --work-dir target/bench-work
 ```
 

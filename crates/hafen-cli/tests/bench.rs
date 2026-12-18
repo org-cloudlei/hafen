@@ -281,6 +281,11 @@ fn start(c: &mut FakeContainer) {
         c.exit = Some(0);
         return;
     }
+    // The test socket must never accept arbitrary programs for execution on the host.
+    assert_eq!(
+        cmd[1..4],
+        ["-I", "-c", include_str!("../src/bench/guest.py")]
+    );
     let data = c.body["HostConfig"]["Binds"]
         .as_array()
         .and_then(|b| b.first())
@@ -638,6 +643,19 @@ fn run_cli_with_fake_docker(name: &str, leave: bool) -> (Option<i32>, Value, Sha
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let socket = temp_path(&format!("{name}.sock"));
     let state = fake_engine(&socket);
+    // This fake ignores the server-side label filter, as some compatible APIs do.
+    let mut engine = state.lock().expect("lock");
+    engine
+        .containers
+        .insert("unrelated".to_owned(), FakeContainer::default());
+    engine.containers.insert(
+        "other-run".to_owned(),
+        FakeContainer {
+            body: json!({"Labels": {"dev.hafen.bench": "1", "dev.hafen.bench.run": "other"}}),
+            ..FakeContainer::default()
+        },
+    );
+    drop(engine);
     let path = format!(
         "{}:{}",
         bin.display(),
@@ -689,7 +707,9 @@ fn run_cli_containers_left_behind_fail_the_scenario() {
         s.created[0]["Labels"]["dev.hafen.bench.scenario"],
         "run-cli"
     );
-    assert!(s.containers.is_empty(), "the leftovers were removed");
+    assert_eq!(s.containers.len(), 2);
+    assert!(s.containers.contains_key("unrelated"));
+    assert!(s.containers.contains_key("other-run"));
 }
 
 #[test]

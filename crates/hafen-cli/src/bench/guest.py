@@ -114,7 +114,8 @@ def serve(port):
     sink = bytearray(CHUNK)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
+        # Port zero is used only by the fake engine running on the host.
+        srv.bind(("127.0.0.1" if port == 0 else "0.0.0.0", port))
         srv.listen(8)
         print(json.dumps({"listening": srv.getsockname()[1]}), flush=True)
         while True:

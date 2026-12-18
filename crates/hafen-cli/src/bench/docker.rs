@@ -265,13 +265,12 @@ impl DockerApi {
         Ok(demux(&r.body))
     }
 
-    /// ID and labels of all containers (running or not) that carry `label=value`.
-    pub(crate) async fn containers_with_label(
+    /// ID and labels of the containers this run owns, including stopped containers.
+    pub(crate) async fn containers_for_run(
         &mut self,
-        label: &str,
-        value: &str,
+        run: &str,
     ) -> anyhow::Result<Vec<(String, Value)>> {
-        let filters = json!({ "label": [format!("{label}={value}")] }).to_string();
+        let filters = json!({ "label": [format!("{RUN_LABEL}={run}")] }).to_string();
         let v: Value = self
             .request(
                 Method::GET,
@@ -281,38 +280,46 @@ impl DockerApi {
             .await?
             .ok("container list")?
             .json()?;
-        Ok(v.as_array().map_or_default(|a| {
-            a.iter()
-                .filter_map(|c| {
-                    let id = c.get("Id").and_then(Value::as_str)?.to_owned();
-                    Some((id, c.get("Labels").cloned().unwrap_or(Value::Null)))
-                })
-                .collect()
-        }))
+        // A Docker-compatible engine can ignore filters. Never treat its entire list as ours.
+        Ok(v.as_array()
+            .context("expected a container list")?
+            .iter()
+            .filter(|c| owned_by_run(c, run))
+            .filter_map(|c| {
+                let id = c.get("Id")?.as_str()?.to_owned();
+                Some((id, c["Labels"].clone()))
+            })
+            .collect())
     }
 
-    /// Whether a volume of that name exists.
-    pub(crate) async fn volume_exists(&mut self, name: &str) -> anyhow::Result<bool> {
+    /// The volume currently using this name, if any.
+    pub(crate) async fn volume(&mut self, name: &str) -> anyhow::Result<Option<Value>> {
         let r = self
             .request(Method::GET, &format!("/volumes/{}", encode(name)), None)
             .await?;
         if r.status == StatusCode::NOT_FOUND {
-            return Ok(false);
+            return Ok(None);
         }
-        r.ok("volume inspect").map(|_| true)
+        r.ok("volume inspect")?.json().map(Some)
     }
 
-    /// Creates a local volume with labels.
-    pub(crate) async fn create_volume(&mut self, name: &str, labels: &Value) -> anyhow::Result<()> {
-        let body = json!({ "Name": name, "Driver": "local", "Labels": labels });
-        self.request(Method::POST, "/volumes/create", Some(&body))
+    /// Docker may return an existing volume if another client claimed the name first.
+    pub(crate) async fn create_volume(&mut self, name: &str, run: &str) -> anyhow::Result<()> {
+        let body = json!({ "Name": name, "Driver": "local", "Labels": labels(run) });
+        let volume: Value = self
+            .request(Method::POST, "/volumes/create", Some(&body))
             .await?
-            .ok("volume create")
-            .map(drop)
+            .ok("volume create")?
+            .json()?;
+        check_volume(&volume, name, run)
     }
 
-    /// Removes a volume.
-    pub(crate) async fn remove_volume(&mut self, name: &str) -> anyhow::Result<()> {
+    /// A volume name can be reused after setup, so verify ownership again at cleanup.
+    pub(crate) async fn remove_volume(&mut self, name: &str, run: &str) -> anyhow::Result<()> {
+        let Some(volume) = self.volume(name).await? else {
+            return Ok(());
+        };
+        check_volume(&volume, name, run)?;
         let r = self
             .request(Method::DELETE, &format!("/volumes/{}", encode(name)), None)
             .await?;
@@ -388,6 +395,18 @@ impl DockerApi {
 /// The labels of everything run `run` creates.
 pub(crate) fn labels(run: &str) -> Value {
     json!({ LABEL: "1", RUN_LABEL: run })
+}
+
+fn owned_by_run(resource: &Value, run: &str) -> bool {
+    let labels = &resource["Labels"];
+    labels[LABEL] == "1" && labels[RUN_LABEL] == run
+}
+
+fn check_volume(volume: &Value, name: &str, run: &str) -> anyhow::Result<()> {
+    if volume["Name"] != name || !owned_by_run(volume, run) {
+        bail!("volume {name} does not belong to this benchmark run, leaving it untouched");
+    }
+    Ok(())
 }
 
 /// Fails with the first in-band error of a pull's JSON progress stream.
@@ -484,6 +503,16 @@ fn encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_name_alone_does_not_prove_ownership() {
+        let volume = json!({"Name": "cache", "Labels": labels("this-run")});
+        assert!(check_volume(&volume, "cache", "this-run").is_ok());
+        assert!(check_volume(&volume, "cache", "other-run").is_err());
+        assert!(check_volume(&volume, "other", "this-run").is_err());
+        let missing = json!({"Name": "cache"});
+        assert!(check_volume(&missing, "cache", "this-run").is_err());
+    }
 
     #[test]
     fn splits_image_references() {

@@ -7,8 +7,9 @@ mount's source and the TCP server on a free port; every other container exits 0 
 report the pinned linux/arm64 layers. No VM, no isolation: the numbers it yields are the ceiling
 of the instrument (Python helper, host client, loopback) on this machine, never an engine result.
 
-    python3 -I bench/fake-engine.py /tmp/hafen-fake.sock &
-    target/debug/hafen bench -e fake=unix:///tmp/hafen-fake.sock --baseline fake \\
+    work=$(mktemp -d /tmp/hafen-fake.XXXXXX)
+    python3 -I bench/fake-engine.py "$work/api.sock" &
+    target/debug/hafen bench -e "fake=unix://$work/api.sock" --baseline fake \\
         -s read-warm,tcp-upload,tcp-download -n 10
 
 `read-cold` needs Linux (`posix_fadvise`); on a tmpfs the page cache cannot be dropped at all.
@@ -23,6 +24,7 @@ import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 
 ALPINE = ["sha256:4154419d13c4db5f2e910214abf684812a6cc507f3e8d77e793da4ce07adedfd"]
 PYTHON = [
@@ -40,8 +42,10 @@ NODE = [
 
 LOCK = threading.Lock()
 CONTAINERS = {}
+VOLUMES = {}
 IMAGES = set()
 COUNTER = [0]
+HELPER = (Path(__file__).resolve().parents[1] / "crates/hafen-cli/src/bench/guest.py").read_text()
 
 
 def layers(ref):
@@ -57,6 +61,10 @@ def start(c):
     if cmd[0] != "python3":
         c["exit"] = 0
         return
+    if cmd[:4] != ["python3", "-I", "-c", HELPER]:
+        c["exit"] = 1
+        c["err"] = b"only the checked-in benchmark helper can run on the host"
+        return
     binds = (c["body"].get("HostConfig") or {}).get("Binds") or []
     data = binds[0].split(":")[0] if binds else None
     serve = len(cmd) > 4 and cmd[4] == "serve"
@@ -67,7 +75,7 @@ def start(c):
         elif serve and a == "5201":
             a = "0"
         args.append(a)
-    proc = subprocess.Popen(["python3", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen([sys.executable, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     c["proc"] = proc
     if serve:
         c["port"] = json.loads(proc.stdout.readline())["listening"]
@@ -122,6 +130,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, [{"Id": i, "Labels": c["body"].get("Labels") or {}}
                                     for i, c in CONTAINERS.items()])
         if p.startswith("/volumes/"):
+            volume = VOLUMES.get(p.split("/")[-1])
+            if volume is not None:
+                return self.reply(200, volume)
             return self.reply(404, {"message": "no such volume"})
         _, action, c = self.container(p)
         if c is None:
@@ -152,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
                 CONTAINERS[cid] = {"body": body}
             return self.reply(201, {"Id": cid})
         if p == "/volumes/create":
-            return self.reply(201, {"Name": body["Name"]})
+            return self.reply(201, VOLUMES.setdefault(body["Name"], body))
         _, action, c = self.container(p)
         if c is None:
             return self.reply(404, {"message": "No such container"})
@@ -170,6 +181,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         p = urllib.parse.urlparse(self.path).path
         if p.startswith("/volumes/"):
+            VOLUMES.pop(p.split("/")[-1], None)
             return self.reply(204)
         cid, _, c = self.container(p)
         CONTAINERS.pop(cid, None)
@@ -187,8 +199,8 @@ def main():
     if len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
         sys.exit(2)
-    if os.path.exists(sys.argv[1]):
-        os.unlink(sys.argv[1])
+    # The helper runs directly on the host. Refuse existing paths and restrict the socket.
+    os.umask(0o077)
     Server(sys.argv[1], Handler).serve_forever()
 
 

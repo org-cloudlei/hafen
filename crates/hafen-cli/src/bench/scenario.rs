@@ -315,7 +315,7 @@ impl Target {
                 errors.push(format!("{e:#}"));
             }
         }
-        let leftovers = match self.api.containers_with_label(RUN_LABEL, run).await {
+        let leftovers = match self.api.containers_for_run(run).await {
             Ok(found) => found,
             Err(e) => {
                 errors.push(format!("{e:#}"));
@@ -332,7 +332,7 @@ impl Target {
             }
         }
         for name in std::mem::take(&mut self.volumes) {
-            if let Err(e) = self.api.remove_volume(&name).await {
+            if let Err(e) = self.api.remove_volume(&name, run).await {
                 errors.push(format!("{e:#}"));
             }
         }
@@ -731,10 +731,10 @@ async fn setup_npm(target: &mut Target, ctx: &Context, shared: &mut Shared) -> a
         .join("app");
     fixture::copy_project(&setup.project.source, &app)?;
     let volume = format!("hafen-bench-{}-npm-cache-{}", ctx.run, target.index);
-    if target.api.volume_exists(&volume).await? {
+    if target.api.volume(&volume).await?.is_some() {
         bail!("volume {volume} exists already; it is not this run's, so it is left alone");
     }
-    target.api.create_volume(&volume, &labels(&ctx.run)).await?;
+    target.api.create_volume(&volume, &ctx.run).await?;
     target.volumes.push(volume.clone());
     let fill = json!({
         "Image": image,
