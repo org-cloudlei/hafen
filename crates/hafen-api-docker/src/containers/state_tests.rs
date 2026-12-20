@@ -255,6 +255,277 @@ async fn reconcile_cleans_up_exited_tasks_and_reports_strangers() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
 
+/// What a runtime that kept its state across a restart of the daemon knows of container `id`.
+fn runtime_record(id: &str) -> CreateRequest {
+    CreateRequest {
+        id: id.to_owned(),
+        image: super::runtime::Image {
+            id: IMAGE_ID.to_owned(),
+            config: super::runtime::ImageConfig::default(),
+            platform: super::platform::Platform::host(),
+            source: None,
+        },
+        image_reference: "alpine".to_owned(),
+        spec: json!({"process": {"args": ["sleep", "60"]}}),
+        labels: std::collections::BTreeMap::new(),
+    }
+}
+
+/// Creates and starts an `AutoRemove` container (`docker run --rm`) that keeps running.
+async fn run_rm(api: &TestApi, name: &str, body: Value) -> String {
+    let id = create(api, name, body).await;
+    let (status, response) = post(api, &format!("/containers/{id}/start")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{response}");
+    id
+}
+
+/// The containers of [`reconcile_removes_started_auto_remove_containers_the_daemon_lost`],
+/// as a first daemon leaves them when it goes away while they run.
+struct Lost {
+    rm: String,
+    fresh: String,
+    unrun: String,
+    plain: String,
+    stray: String,
+    gone: String,
+    named: String,
+    anonymous: String,
+}
+
+async fn lose_containers(dir: &ScratchDir, store: &Arc<Store>, before: &FakeRuntime) -> Lost {
+    let api = daemon(dir, store, before);
+    let rm_body = json!({"Image": "alpine", "Cmd": ["sleep", "60"], "Volumes": {"/scratch": {}},
+                         "HostConfig": {"AutoRemove": true, "Binds": ["keep:/keep"]}});
+    let rm = run_rm(&api, "continuity", rm_body).await;
+    let mounts = inspect(&api, &rm).await["Mounts"].clone();
+    let volume = |named: bool| {
+        mounts
+            .as_array()
+            .expect("mounts")
+            .iter()
+            .find(|m| (m["Name"] == "keep") == named)
+            .and_then(|m| m["Name"].as_str())
+            .expect("volume")
+            .to_owned()
+    };
+    let (named, anonymous) = (volume(true), volume(false));
+    let rm_only = json!({"Image": "alpine", "HostConfig": {"AutoRemove": true}});
+    let fresh = create(&api, "fresh", rm_only.clone()).await;
+    // Never started, and dead after a failed `docker rm`: it has not run, so it is kept.
+    let unrun = create(&api, "unrun", rm_only).await;
+    before.fail_next_remove(&unrun, "the VM is not running");
+    let (status, _) = call(
+        &api,
+        ApiRequest::new(Method::DELETE, &format!("/containers/{unrun}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(inspect(&api, &unrun).await["State"]["Status"], "dead");
+    let plain = run(&api, "plain", &["sleep", "60"]).await;
+    let rm_sleep =
+        json!({"Image": "alpine", "Cmd": ["sleep", "60"], "HostConfig": {"AutoRemove": true}});
+    let stray = run_rm(&api, "stray", rm_sleep.clone()).await;
+    let gone = run_rm(&api, "gone", rm_sleep).await;
+    Lost {
+        rm,
+        fresh,
+        unrun,
+        plain,
+        stray,
+        gone,
+        named,
+        anonymous,
+    }
+}
+
+/// Creates the volumes `names` in `runtime`, as a data disk keeps them.
+async fn keep_volumes(runtime: &FakeRuntime, names: [&String; 2]) {
+    for name in names {
+        crate::volumes::runtime::VolumeRuntime::create_volume(
+            runtime,
+            crate::volumes::runtime::NewVolume {
+                name: name.clone(),
+                driver: "local".to_owned(),
+                options: std::collections::BTreeMap::new(),
+                labels: std::collections::BTreeMap::new(),
+            },
+        )
+        .await
+        .expect("volume");
+    }
+}
+
+/// `docker run --rm` running when the daemon stops (SIGTERM, or lost with the VM): its removal
+/// did not happen. Once the VM is back with the same containerd state, reconcile removes it,
+/// with its anonymous volume but not its named one, and frees its name. Kept: an `AutoRemove`
+/// container that was only created, a started one without `AutoRemove`, one whose task is
+/// still alive in the runtime, and one the runtime does not list.
+#[tokio::test]
+async fn reconcile_removes_started_auto_remove_containers_the_daemon_lost() {
+    let dir = ScratchDir::new();
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    // Kept until the end: dropping it would end the first daemon's waits on its tasks.
+    let before = FakeRuntime::default();
+    let Lost {
+        rm,
+        fresh,
+        unrun,
+        plain,
+        stray,
+        gone,
+        named,
+        anonymous,
+    } = lose_containers(&dir, &store, &before).await;
+
+    // The VM kept containerd's state (a data disk) but not the tasks, except `stray`'s; it
+    // does not have `gone` at all.
+    let after = FakeRuntime::default();
+    for id in [&rm, &fresh, &unrun, &plain] {
+        after.adopt(runtime_record(id), None);
+    }
+    after.adopt_alive(runtime_record(&stray));
+    keep_volumes(&after, [&named, &anonymous]).await;
+    let api = daemon(&dir, &store, &after);
+    assert_eq!(
+        list_all(&api).await,
+        pairs(&[
+            ("/continuity", "exited"),
+            ("/fresh", "created"),
+            ("/gone", "exited"),
+            ("/plain", "exited"),
+            ("/stray", "exited"),
+            ("/unrun", "dead"),
+        ]),
+        "before the VM is back, nothing is removed"
+    );
+
+    let report = api.reconcile().await.expect("reconcile");
+    assert_eq!(report.auto_removed, std::slice::from_ref(&rm));
+    assert_eq!(report.stray_tasks, std::slice::from_ref(&stray));
+    assert_eq!(report.missing, std::slice::from_ref(&gone));
+    assert_eq!(after.removed(), std::slice::from_ref(&rm));
+    assert_eq!(
+        list_all(&api).await,
+        pairs(&[
+            ("/fresh", "created"),
+            ("/gone", "exited"),
+            ("/plain", "exited"),
+            ("/stray", "exited"),
+            ("/unrun", "dead"),
+        ])
+    );
+    assert!(after.has_volume(&named), "a named volume stays");
+    assert!(
+        !after.has_volume(&anonymous),
+        "the anonymous volume went with it"
+    );
+    let (status, _) = call(
+        &api,
+        ApiRequest::new(Method::GET, &format!("/containers/{rm}/json")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Its name is free again.
+    create(&api, "continuity", json!({"Image": "alpine"})).await;
+    // Retry-safe: a second reconcile removes nothing more.
+    let again = api.reconcile().await.expect("reconcile");
+    assert_eq!(again.auto_removed, Vec::<String>::new());
+    assert_eq!(after.removed(), std::slice::from_ref(&rm));
+    // And the removal is stored: the next daemon does not have it either.
+    drop(api);
+    let api = daemon(&dir, &store, &after);
+    let listed: Vec<String> = list_all(&api)
+        .await
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "/continuity",
+            "/fresh",
+            "/gone",
+            "/plain",
+            "/stray",
+            "/unrun"
+        ]
+        .map(str::to_owned)
+    );
+    assert_ne!(inspect(&api, "continuity").await["Id"], rm, "the new one");
+}
+
+/// The VM stops under a running daemon: the `--rm` container's task is lost and its removal
+/// fails ("the VM is not running"), which leaves it dead. Reconcile, once the VM is back,
+/// tries again until the removal succeeds.
+#[tokio::test]
+async fn reconcile_retries_a_failed_auto_remove() {
+    let dir = ScratchDir::new();
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let runtime = FakeRuntime::default();
+    let api = daemon(&dir, &store, &runtime);
+    let id = run_rm(
+        &api,
+        "continuity",
+        json!({"Image": "alpine", "Cmd": ["sleep", "60"],
+                                               "HostConfig": {"AutoRemove": true}}),
+    )
+    .await;
+    runtime.fail_next_remove(&id, "the VM is not running");
+    runtime.lose(&id);
+    let started = std::time::Instant::now();
+    while inspect(&api, &id).await["State"]["Status"] != "dead" {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the auto-remove did not fail"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The first attempt after the VM is back fails too; the container stays.
+    runtime.fail_next_remove(&id, "the VM is not running");
+    let report = api.reconcile().await.expect("reconcile");
+    assert_eq!(report.auto_removed, Vec::<String>::new());
+    assert_eq!(inspect(&api, &id).await["State"]["Status"], "dead");
+    let report = api.reconcile().await.expect("reconcile");
+    assert_eq!(report.auto_removed, std::slice::from_ref(&id));
+    assert_eq!(runtime.removed(), std::slice::from_ref(&id));
+    let (status, _) = call(
+        &api,
+        ApiRequest::new(Method::GET, &format!("/containers/{id}/json")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A lost `--rm` container started again before the reconcile is running then, and stays; it is
+/// removed by its own exit, as any `--rm` container.
+#[tokio::test]
+async fn reconcile_keeps_an_auto_remove_container_started_again() {
+    let dir = ScratchDir::new();
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let api = daemon(&dir, &store, &FakeRuntime::default());
+    let id = run_rm(
+        &api,
+        "continuity",
+        json!({"Image": "alpine", "Cmd": ["sleep", "60"],
+                                               "HostConfig": {"AutoRemove": true}}),
+    )
+    .await;
+    drop(api);
+
+    let runtime = FakeRuntime::default();
+    runtime.adopt(runtime_record(&id), None);
+    let api = daemon(&dir, &store, &runtime);
+    let (status, body) = post(&api, &format!("/containers/{id}/start")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let report = api.reconcile().await.expect("reconcile");
+    assert_eq!(report.auto_removed, Vec::<String>::new());
+    assert_eq!(inspect(&api, &id).await["State"]["Status"], "running");
+    runtime.exit(&id, 0);
+    let (status, _) = post(&api, &format!("/containers/{id}/wait?condition=removed")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(runtime.removed(), std::slice::from_ref(&id));
+}
+
 #[tokio::test]
 async fn unreadable_rows_are_skipped() {
     let dir = ScratchDir::new();

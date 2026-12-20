@@ -141,6 +141,8 @@ struct Inner {
     fail_start: HashMap<String, String>,
     /// Simulate a runtime signal failure independently of the task's exit.
     fail_signal: HashMap<String, String>,
+    /// The error the next removal of a container fails with, once (e.g. the VM is not running).
+    fail_remove: HashMap<String, String>,
     /// Results of `check NAME`: exit code and output.
     checks: HashMap<String, (i64, String)>,
     /// Signals sent to exec'd processes: exec ID, signal.
@@ -258,6 +260,13 @@ impl FakeRuntime {
     pub(crate) fn fail_next_start(&self, id: &str, message: &str) {
         self.inner()
             .fail_start
+            .insert(id.to_owned(), message.to_owned());
+    }
+
+    /// Makes the next removal of container `id` fail with `message`, once.
+    pub(crate) fn fail_next_remove(&self, id: &str, message: &str) {
+        self.inner()
+            .fail_remove
             .insert(id.to_owned(), message.to_owned());
     }
 
@@ -418,6 +427,22 @@ impl FakeRuntime {
             finish(&mut task, code);
             inner.tasks.insert(request.id.clone(), task);
         }
+        inner.created.insert(request.id.clone(), request);
+    }
+
+    /// Adds a container the daemon did not start in this runtime, with a task that is alive.
+    pub(crate) fn adopt_alive(&self, request: CreateRequest) {
+        let mut inner = self.inner();
+        inner.tasks.insert(
+            request.id.clone(),
+            Task {
+                exit: Arc::new(watch::Sender::new(None)),
+                ignores_term: false,
+                output: None,
+                paused: false,
+                pending: Vec::new(),
+            },
+        );
         inner.created.insert(request.id.clone(), request);
     }
 
@@ -880,6 +905,9 @@ impl FakeRuntime {
 
     fn remove_now(&self, id: &str) -> Result<(), RuntimeError> {
         let mut inner = self.inner();
+        if let Some(message) = inner.fail_remove.remove(id) {
+            return Err(RuntimeError::Failed(message));
+        }
         assert!(!inner.tasks.contains_key(id), "removed with a task");
         inner.created.remove(id);
         inner.removed.push(id.to_owned());
