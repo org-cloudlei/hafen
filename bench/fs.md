@@ -65,9 +65,10 @@ More workload runs (5 samples each unless noted, same day, separate VMs):
 
 **Large reads are fast.** A 1 MiB `read` becomes few virtio-fs requests that Apple's server
 answers from the host's page cache: 4.4–5.5 GB/s, more than twice the target. The guest does not
-keep the file in its own page cache between reads (warm ≈ cold): without DAX the FUSE client
-apparently drops the cached pages when the file is opened again (Apple's server gives it no
-cache lifetime to rely on). That costs nothing against the SLO.
+keep the file in its own page cache between reads (warm ≈ cold). The FUSE client drops a file's
+pages on every open without `FOPEN_KEEP_CACHE`. `mincore` on the Mac shows exactly that, so
+Apple's server evidently does not set the flag (inferred, see "Read-ahead for virtiofs shares"
+below). That costs nothing against the SLO.
 
 **Small-file work pays a round trip per operation.** Each file of the workload is a lookup (a
 miss), `create`, `write`, `setattr` (`fchmod`), `flush` and `release`: six requests to the host.
@@ -335,11 +336,316 @@ One sample per transport on battery cannot establish a performance advantage.
   less time. Cutting a quarter to a third of the requests is unlikely to reach it, unless one
   vsock round trip costs much less than one request to Apple's server. Only the Mac run
   answers that.
-- **Reading faster than OrbStack:** not reached, and not reachable with this transport (above).
-  Reads stay on virtiofs. Guest-side readahead (`read_ahead_kb` of the virtiofs mount) is the
-  read lead prepared for the Mac run.
+- **Reading faster:** not reachable with this transport (above). Reads stay on virtiofs. The
+  guest-side read-ahead window is now the default (512 KiB), see the next section.
 - **Default unchanged:** virtiofs stays the default. The transport exists only behind
   `hafend --experimental-fuse-shares` (profile `lean` only; see RFC 0001).
+
+## Read-ahead for virtiofs shares (#79)
+
+`hafend` asks the guest to raise the read-ahead window of every virtiofs share from the
+kernel's 128 KiB to **512 KiB** (`--share-read-ahead-kb`, default 512; `0` keeps the kernel's
+window). `hafen-init` sets `/sys/class/bdi/<major>:<minor>/read_ahead_kb` of the mount after
+the mount. That BDI belongs to the mount alone and disappears with it. Nothing on the host and
+no global guest setting changes.
+
+### Why the window limits virtiofs reads
+
+Kernel 6.18.68, `fs/fuse` and `mm/readahead.c`:
+
+- FUSE gives each mount a BDI with the kernel's default window, 128 KiB. The `INIT` reply can
+  only lower it (`process_init_reply`: `min(ra_pages, max_readahead)`), and a large `read(2)`
+  does not raise it, because `io_pages` is also 128 KiB. So a reader using 1 MiB chunks gets
+  128 KiB of read-ahead.
+- `fuse_readahead` turns the window into `READ` requests of at most `max_pages`. With an
+  asynchronous-read server they go out in the background, up to `max_background` at a time.
+  A wider window keeps several requests in flight to the host instead of about one.
+- **Reopening:** `fuse_open` calls `invalidate_inode_pages2` on every open whose reply lacks
+  `FOPEN_KEEP_CACHE` (`fs/fuse/file.c`). That Apple's server does not set it is an
+  **inference** for this macOS version (27.3), not observed wire traffic. On the Mac, `mincore`
+  showed 100 % of a file resident after a full read and 0 % after reopening it. That is the
+  behavior of an open without the flag. In the same diagnostic (256 MiB file, kernel window
+  128 KiB), a second pass over the same descriptor ran at 25.1 GB/s, against 4.8 GB/s after
+  reopening. "Warm" reads in a new process therefore come from the host every time, and the
+  window speeds them up as much as cold ones.
+- **Ordering:** virtiofs sends `INIT` in the background (`virtio_fs_fill_super` →
+  `fuse_send_init`). A window written right after `mount(2)` could be lowered again when the
+  reply arrives. `hafen-init` first calls `statfs`, which waits for `INIT`, then writes the
+  window, then reads it back. It only raises: a window already at least as large is kept. If
+  setting it fails, the share stays mounted with the kernel's window and the guest logs a
+  warning. The window changes only speed, never what a read returns. The `share mounted` log
+  line shows the window in effect.
+
+**What it does not change:** what is cached, for how long and when it is invalidated. The
+entry and attribute timeouts and the invalidation on every open stay with Apple's server. No
+write-back cache, no `FOPEN_KEEP_CACHE`, no host setting. Read-ahead only fetches data
+earlier for the open file. A file the host changes is read again at the next open, as
+before.
+
+### Mac measurements (2026-12-18)
+
+#### This change against stock
+
+Measured by a second session on the baseline Mac17,9 (M5 Pro), macOS 27.3, **on battery**,
+with each Hafen VM at 2 vCPUs and 1 GiB:
+
+- **Stock:** release `hafend` of `69c3e7d`.
+- **Patched:** release `hafend` with this change (ad hoc signed, SHA-256 `598d0943ce85…`) and
+  a freshly built rootfs with the new `hafen-init` (`9e498c50d473…`).
+- **Shared by both:** the same guest kernel and the unmodified `hafen bench`, run as
+  `hafen bench -s read-cold,read-warm --order interleaved -n 30 --warmup 3` on 1 GiB, with the
+  digest-pinned arm64 Python image.
+
+| Scenario | Stock (128 KiB) | This change (512 KiB) | Change |
+|---|---:|---:|---:|
+| `read-cold` | 4.83 GB/s | **7.21 GB/s** | +49.4 % |
+| `read-warm` (after reopening) | 4.31 GB/s | **6.68 GB/s** | +55.1 % |
+
+Medians of 30. p = 3.0 × 10⁻¹¹ for each. `hafend`'s CPU time: 0.27 s stock, 0.28 s with the
+change. Both sysfs and the `hafen-init` log line showed 512 KiB. With
+`--share-read-ahead-kb 0` the window stayed at 128 KiB.
+
+Both builds passed the same 11 coherence checks on the bind mount:
+
+- host writes of the same size with the mtime set back;
+- truncation and append;
+- replace by rename: visible after 696 ms with the change, 636 ms stock;
+- unlink: visible after 959 ms with the change, 941 ms stock;
+- re-creation;
+- a guest write seen on the host;
+- a read-only share.
+
+The visibility times stay within the 1 s timeouts of Apple's server.
+
+#### Window sweep and first comparison (stock build, window set by hand)
+
+Measured by the same second session on the baseline Mac17,9 (M5 Pro), macOS 27.3, **on battery**.
+These runs used the release `hafend` of `69c3e7d` (main, with #200–#205), the stock VM
+(2 vCPUs, 1 GiB) and the stock guest kernel. The window was changed **by hand** through the
+mount's sysfs file in the VM, not by this change. The sweep ran `hafen bench`'s guest script
+directly (`guest.py read`: 1 MiB `read`s, Python, digest-pinned arm64 image), on data already
+in the host's page cache. `read-cold` drops the file's guest pages with `POSIX_FADV_DONTNEED`
+first. `read-warm` reads it once, then again after reopening.
+
+Window sweep, median GB/s of 7 per window, order rotated:
+
+| `read_ahead_kb` | 1 GiB cold | 1 GiB warm | 256 MiB cold | 256 MiB warm |
+|---:|---:|---:|---:|---:|
+| 128 (kernel) | 4.85 | 4.44 | 4.97 | 4.48 |
+| 256 | 6.11 | 5.51 | 6.29 | 5.52 |
+| 384 | 7.10 | 6.27 | | |
+| **512** | **7.66** | **6.72** | **7.90** | **6.74** |
+| 640 | 7.50 | 6.54 | | |
+| 768 | 7.22 | 6.45 | | |
+| 1024 | 7.25 | 6.50 | 7.53 | 6.51 |
+| 1536 | 6.39 | 5.67 | | |
+| 2048 | 6.45 | 5.75 | 7.01 | 6.08 |
+| 4096 | | | 5.49 | 4.92 |
+| 8192 | | | 4.05 | 3.75 |
+
+Controlled comparison with the window set by hand: `hafen bench -s read-cold,read-warm --order
+interleaved -n 30 --warmup 3`, 1 GiB, 128 against 512 KiB:
+
+| Scenario | 128 KiB | 512 KiB | Change |
+|---|---:|---:|---:|
+| `read-cold` | 4.85 GB/s | **7.20 GB/s** | +48.6 % |
+| `read-warm` (after reopening) | 4.42 GB/s | **6.59 GB/s** | +48.8 % |
+
+p = 3.0 × 10⁻¹¹ for each. `hafend`'s CPU time was 0.27 s with both windows. Larger windows
+lose again. A plausible cause is more pages in flight than the server and a 1 GiB guest
+handle well. This is not measured. 512 KiB is the best measured value and the default.
+
+**Moby subset on the Mac:** Moby v28.5.2's integration tests selected by the names `bind`,
+`mount` and published ports (64 tests). They ran against a `hafend` with this guest (and
+the adaptive port forwarder of a parallel change) and against `69c3e7d`. Every test had the
+same outcome on both: 27 passed, 14 failed (failures that already exist on `69c3e7d`) and 23
+were skipped. This is a no-regression check on that subset, not a green full suite.
+
+### Linux control (machine-1, not a Mac)
+
+**Linux results only:** Linux 6.12.121 x86_64, Ryzen 7 PRO 8700GE, no VM, no virtiofs, no
+Apple server. The FUSE server of `crates/hafen-fuse` played an Apple-like server: profile
+`apple` (no `FOPEN_KEEP_CACHE`, 1 s timeouts), `READ`s limited to 128 KiB, 8 workers and
+optionally a delay before each reply. The host file was on tmpfs. The window was raised as
+`hafen-init` does it (`statfs`, then the mount's BDI). The reader was the same Python loop
+with 1 MiB reads, for the second of two opens of a 1 GiB file. 7 rounds, interleaved, load
+average 2.9–3.8 (2026-12-18, 13:42 UTC):
+
+```sh
+cargo build --release -p hafen-fuse --example mount
+sudo unshare --mount --propagation private target/release/examples/mount --profile apple \
+    --max-request-kib 128 --reply-delay-us 30 --read-ahead-kb 512 SHARE MNT -- READER
+```
+
+| Reply delay | 128 KiB | 512 KiB | 1024 KiB | 4096 KiB |
+|---|---:|---:|---:|---:|
+| none | 3.37 GB/s | 4.12 | 3.96 | 3.88 |
+| 30 µs | 1.65 GB/s | **3.48** | 3.93 | 3.96 |
+
+The server counted 16 384 `READ`s of 128 KiB per sample, which is 2 GiB for two opens of
+1 GiB. The reopen read everything again, as on the Mac. The longer each reply takes, the
+more the window gains (2.1× at 30 µs), because it keeps more requests in flight. These times
+do not carry over to the Mac.
+
+**Tests:**
+
+- `hafen-init`: the window is validated (virtiofs only, a multiple of 4 up to 16 384), mapped
+  to the mount's own BDI, raised and read back, never lowered.
+- `hafend`: default 512, `0` and explicit values.
+- `crates/hafen-fuse/tests/mount.rs`, `a_raised_read_ahead_window_keeps_host_changes_visible`:
+  with an Apple-like server and a 512 KiB window, a reopen reads from the host again. A host
+  change in place is visible at once. A replace by rename, a truncation and an extension
+  become visible within the 1 s timeouts, as without the window. A second mount keeps 128 KiB.
+  The window needs real root, so under `cargo test` (user namespace) the test runs with the
+  kernel's window. It passed both ways on machine-1.
+
+### The warm path
+
+A real warm read, from the guest's page cache across opens, needs `FOPEN_KEEP_CACHE` and an
+invalidation that is still coherent. Apple's server sets neither. Two ways remain, and
+neither is part of this change:
+
+- A guest kernel change: keep the pages on open only if a fresh `GETATTR` (ignoring the
+  attribute timeout) shows the same inode, size, mtime and ctime as when they were read.
+  That is close-to-open coherence, as NFS has it. It needs protection against changes within
+  the timestamp granularity (keep nothing for files changed in the last seconds, like Git's
+  "racily clean" check). It would be our first kernel patch.
+- Our own server (RFC 0001), which can decide `FOPEN_KEEP_CACHE` with `FSEvents`. Its vsock
+  transport reads more slowly than virtiofs cold.
+
+Either way, a 1 GiB file does not fit in the page cache of the default 1 GiB VM. A warm read
+across opens can only help files that fit. `hafend --memory-mib` (default 1024, unchanged)
+makes 1024 vs 2048 MiB comparisons reproducible. More memory is not a default.
+
+### Experimental: a validated cache in our own server
+
+`hafend --experimental-fuse-shares=validated` tries the second way with no events, delays
+or timeouts. It is off by default, only on the experimental FUSE transport, and makes no
+claims about latency. The decision is in `crates/hafen-fuse/src/cache.rs`:
+
+- The validator is APFS's data generation (`ATTR_CMN_GEN_COUNT`), read with `fgetattrlist` on
+  the open descriptor (`crates/hafen-fs/src/generation.rs`). It changes with every data change
+  through any descriptor or hard link, also with restored timestamps. It stays the same on
+  `chmod` and is unknown (0) while the file is mapped writable.
+- An open keeps the guest's pages only if its descriptor's (device, inode, generation)
+  equals a *confirmed* version. A version is confirmed only by a read whose `pread` saw the
+  same generation before and after. That read must come on the handle of the open that
+  dropped the pages, because only then is the drop known to be done. Any other version,
+  unknown generation, guest write or writable open withholds `FOPEN_KEEP_CACHE` until the
+  next confirmation. Without a validator nothing is kept.
+- The profile caches no entries or attributes (timeouts 0, no negative entries). Every open
+  looks the path up again and sees a replacement or a new size at once.
+
+The first version (`hafen-cache-01`) confirmed a version at the open itself. On the Mac, 148 of
+2001 synchronized reopens after a hidden 256-byte change returned stale bytes. A parallel
+open's keep reply could reach the guest before another open's drop. A replacement behind a
+hard-linked alias, and a regrow within the 1 s attribute timeout, were also stale. The
+current version fixes all three. Mac measurements of it are pending. The Linux tests
+(`tests/mount.rs`, `validated_cache_*`) use a test-controlled generation source. On a local
+mount the parallel-open race window is too narrow to hit, so the unit test
+`only_a_read_on_the_pending_handle_confirms` checks the rule deterministically.
+
+Limits: the FUSE transport reads cold at ≈ 0.75 GB/s on the Mac, against ≈ 7 GB/s for
+virtiofs. The guest only sees virtiofs's own inode numbers, so it cannot cross-check against
+the host. A writable mapping on the Mac changes neither mtime nor ctime. A 1 GiB file does not
+fit in a 1 GiB VM.
+
+### Experimental: verified backing reads for cold data (`validated+backing`)
+
+The validated cache answers reopens from the guest's pages. A cold read still crosses the
+vsock stream, and VZ's vsock carries ≈ 6 Gbit/s from host to guest on one connection and
+≈ 7.5 Gbit/s on four (`bench/network.md`). The FUSE transport's cold read of ≈ 0.74 GB/s is
+exactly that limit, so more read-ahead, pipelining or more vsock channels cannot get past
+≈ 1 GB/s. The bytes need another way into the guest.
+
+`hafend --experimental-fuse-shares=validated+backing` (off by default) adds a second,
+read-only virtiofs device per share (`hafenb<N>`). The guest mounts it with the new mount API
+(`fsopen`/`fsmount`, read-only, `nosuid`, `nodev`, `noexec`) and attaches the mount to no
+path, so only the relay's descriptor reaches it (`crates/hafen-fuse/src/backing.rs`). The
+host stays authoritative for every byte:
+
+1. For a `READ` of 64 KiB or more, the host reads the data from the guest's own handle as
+   before, inside the validated cache's generation bracket. It then sends a hint instead of
+   the data. The hint holds the file's path in the share, the number of bytes read, the
+   descriptor's size, mtime and ctime after the read, and an XXH3-128 digest with a fresh
+   seed.
+2. The host sends a hint only if each component of the path, looked up again now without
+   following symbolic links, is still the node it knows, and the last one is the handle's
+   file. A file that was renamed, replaced or unlinked, or reached through a moved directory,
+   is answered over the stream.
+3. The relay opens the path below its backing root with `openat2(RESOLVE_BENEATH |
+   RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)` and `O_NOFOLLOW`, using
+   `O_DIRECT` where possible so the backing's data does not fill the guest's page cache. The
+   file must be regular, and its size and times must equal the host's exactly, before and
+   after the read. Only then are the bytes compared with the digest. The digest is a second,
+   independent check, not the only one.
+4. On any difference, the relay asks for the data with `HAFEN_READ_DIRECT` and the host sends
+   it over the stream. Differences include a stale lookup in the backing, another file,
+   different times, a short read or a digest mismatch. So the guest always gets the host's
+   bytes, or the read fails exactly as it did before.
+
+Negotiation fails closed. The relay offers backing reads once, with a version, and only if it
+mounted the backing. The host sends hints only after accepting that exact version, and only
+if it was configured for them. A guest without a backing, or an older guest, never sees a
+hint. The relay reads the backing with up to 16 threads per share, started with the first
+hint, so an idle share has none. The window is 16 MiB, enough for 16 `READ`s of 1 MiB in
+flight. A Mac probe of Apple's server with `O_DIRECT` reads grew with concurrency up to about
+12 to 16 reads of 0.5 to 1 MiB. Reopens answered from the validated cache read nothing and
+digest nothing.
+
+The second version (`hafen-transport-02`) keeps every check and shortens each `READ`:
+
+- **Early reads.** Once a hint has named a handle's file, the relay starts reading a later
+  large `READ` on that handle from the backing as soon as the request goes to the host. The
+  host's read and the guest's read then overlap instead of following each other. The early
+  bytes are delivered only if the handle, offset and path equal the hint's, the identity
+  before and after the read equals the host's, enough bytes were read and the digest matches.
+  Otherwise the hint is served by a fresh read, as before. No thread waits for another: the
+  hint waits in the request's slot, and whichever side comes second finishes it. A reply
+  other than a hint frees the slot. At most 16 early reads are pending per share.
+- **XXH3 with SIMD.** Without its `std` feature, `twox-hash` never chooses NEON (or
+  AVX2/SSE2) and always runs its scalar code. The feature adds no dependency. On x86-64 here
+  it doubled the digest speed for 1 MiB; on arm64 the gain is unmeasured.
+- **No allocation per `READ`.** The host's hinted reads use one buffer per worker thread. The
+  relay's reads use a pool of at most 32 buffers, freed when the share has no backed file
+  open.
+- **`O_NONBLOCK` on backing opens.** A FIFO put at the path after the host's checks cannot
+  block the open; it is refused as before. Reads of regular files ignore the flag.
+
+Two teardown races, both present before this change, were fixed with it. A reply the host
+could no longer deliver because the guest had closed the connection counted as a session
+error; it now ends the session like the end of the stream. And a host that went away after
+taking `INIT` left the relay waiting in `/dev/fuse` forever; the relay now also wakes when
+the host's stream ends, and the mount fails with `ENOTCONN`
+(`a_host_lost_after_init_fails_requests_instead_of_hanging`).
+
+When the host session ends it logs, at debug level, the `READ`s, hints and fallbacks
+(`backing reads of the session`). The relay logs what became of its hints, including how
+many were early (`backing reads of the FUSE relay`).
+
+What it does not change: writes, metadata, `mmap` and the cache decisions all go through our
+server as before. The backing device is read-only, and a privileged container could already
+read the share through the FUSE mount.
+
+Assumptions still to check on the Mac:
+
+- VZ's virtiofs reports the same size and nanosecond mtime and ctime as the host's `fstat`.
+  If it does not, every hint falls back to the stream. The relay logs its counts when the
+  share disconnects (`backing reads of the FUSE relay`).
+- `O_DIRECT` keeps the backing's pages out of the guest.
+
+Linux tests (`tests/mount.rs`, `backed_reads_*`, with a local directory as the backing) check
+matching reads, refusal of everything else (other bytes, a symbolic link, a missing file, a
+directory, identical bytes in another file), renamed open files, hidden changes with
+concurrent reopens, and concurrent host writes. No Linux throughput figures: a local backing
+says nothing about Apple's server. Mac measurements are pending.
+
+The alternative, considered and not built: an APFS clone (`fclonefileat`) of the open
+descriptor into a private directory, read through its own virtiofs device. It would bind
+the bytes to the descriptor without digests, but it needs a host directory outside the
+share, cleanup after crashes, and space for each clone's metadata. The clone also reads from
+the SSD rather than the host's page cache. It stays a fallback if the backing reads above
+reach a ceiling.
 
 ## Leads to reach the `npm install` target
 

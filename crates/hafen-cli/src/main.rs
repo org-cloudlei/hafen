@@ -70,6 +70,9 @@ struct StatusReport {
     vm_state: Option<&'static str>,
     /// Why the VM failed.
     vm_error: Option<String>,
+    /// CPUs and memory the daemon gives the VM; unknown from older daemons and without a VM.
+    vm_cpus: Option<u32>,
+    vm_memory_bytes: Option<u64>,
     /// Version of containerd in the guest, if it answered.
     containerd_version: Option<String>,
     /// Why containerd did not answer while the VM runs.
@@ -199,6 +202,8 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
             vm_state: Some(vm_state_name(&info)),
             docker_socket: Some(info.docker_socket).filter(|path| !path.is_empty()),
             vm_error: Some(info.vm_error).filter(|e| !e.is_empty()),
+            vm_cpus: Some(info.vm_cpus).filter(|&n| n > 0),
+            vm_memory_bytes: Some(info.vm_memory_bytes).filter(|&n| n > 0),
             containerd_version: Some(info.containerd_version).filter(|v| !v.is_empty()),
             containerd_error: Some(info.containerd_error).filter(|e| !e.is_empty()),
             containerd: info.containerd.as_ref().map(ServiceReport::from_api),
@@ -215,6 +220,8 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
             vm_running: None,
             vm_state: None,
             vm_error: None,
+            vm_cpus: None,
+            vm_memory_bytes: None,
             containerd_version: None,
             containerd_error: None,
             containerd: None,
@@ -230,9 +237,13 @@ fn status(json: bool) -> anyhow::Result<ExitCode> {
             println!("Docker:  unix://{path}");
         }
         let vm = report.vm_state.unwrap_or("unknown");
+        let size = match (report.vm_cpus, report.vm_memory_bytes) {
+            (Some(cpus), Some(bytes)) => format!(" ({cpus} CPUs, {} MiB)", bytes >> 20),
+            _ => String::new(),
+        };
         match &report.vm_error {
-            Some(error) => println!("VM:      ❌ {vm}: {error}"),
-            None => println!("VM:      {vm}"),
+            Some(error) => println!("VM:      ❌ {vm}{size}: {error}"),
+            None => println!("VM:      {vm}{size}"),
         }
         let supervision = report.containerd.as_ref().and_then(ServiceReport::suffix);
         match (&report.containerd_version, &report.containerd_error) {

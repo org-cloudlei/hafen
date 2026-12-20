@@ -2028,6 +2028,8 @@ async fn mount_users(mut control: ControlClient<VsockStream>) -> ControlClient<V
                 mount_point: USERS.to_owned(),
                 read_only: false,
                 transport: 0,
+                read_ahead_kb: 0,
+                backing_tag: String::new(),
             }])
             .expect("mount /Users");
         control

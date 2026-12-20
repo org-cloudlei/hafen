@@ -1168,6 +1168,8 @@ mod tests {
             mount_point: mount_point.into(),
             read_only: false,
             transport: 0,
+            read_ahead_kb: 0,
+            backing_tag: String::new(),
         };
         let mount = |shares| request::Kind::MountShares(MountSharesRequest { shares });
 

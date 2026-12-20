@@ -15,18 +15,26 @@
 //!   symlinks;
 //! - [`relay`]: the guest side, `/dev/fuse` ↔ a stream to the host;
 //! - [`session`]: transports (`/dev/fuse`, a byte stream such as vsock) and the worker pool;
-//! - [`stats`]: request counts per opcode, the figure that carries over from Linux to the Mac.
+//! - [`stats`]: request counts per opcode, the figure that carries over from Linux to the Mac;
+//! - [`cache`]: when the guest may keep a file's pages across opens, from the host's data
+//!   generation (`--experimental-fuse-shares=validated`, #79);
+//! - [`backing`] (Linux, the guest): large reads from a private read-only virtiofs mount of the
+//!   same share, delivered only if they match the host's digest (#79).
 //!
 //! The server is portable Rust over `rustix`: it runs on macOS (production) and on Linux, where
 //! `tests/mount.rs` mounts it through the real kernel client in a user namespace.
 
 pub mod abi;
+#[cfg(target_os = "linux")]
+pub mod backing;
+pub mod cache;
 mod host;
 pub mod relay;
 pub mod server;
 pub mod session;
 pub mod stats;
 
+pub use cache::{Generations, Stamp};
 pub use server::{Config, Notifier, Profile, Server};
 pub use session::{MessageFd, Sink, Source, StreamSink, StreamSource, serve};
 pub use stats::Stats;

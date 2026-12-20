@@ -151,10 +151,16 @@ and the same machine and session for both sides.
    also answers the ownership question below, by the `SETATTR` count and by `stat` in the
    container.
 4. Reads: in a container on each daemon, `dd if=/app/1g of=/dev/null bs=1M` on a fresh 1 GiB
-   file, and `cargo xtask bench-fs -s virtiofs-read-cold,virtiofs-read-warm -n 10`. For the
-   virtiofs read lead, repeat the `dd` on the baseline daemon after raising `read_ahead_kb` of
-   the virtiofs mount's BDI (`/sys/class/bdi/<major:minor of the mount>/read_ahead_kb`, from a
-   `--privileged` container). This is a guest setting and needs no new transport.
+   file, and `cargo xtask bench-fs -s virtiofs-read-cold,virtiofs-read-warm -n 10`. The
+   virtiofs read-ahead lead is done (#79): `hafend` now raises the window of virtiofs shares
+   to 512 KiB (`bench/fs.md`, "Read-ahead for virtiofs shares"). Compare against
+   `--share-read-ahead-kb 0` for the old behavior. For warm reads across opens, the
+   experimental profile `--experimental-fuse-shares=validated` keeps pages only when the
+   APFS data generation proves a file unchanged (`bench/fs.md`, "Experimental: a validated
+   cache in our own server"). `--experimental-fuse-shares=validated+backing` adds verified
+   backing reads for cold data through a private read-only virtiofs mount (`bench/fs.md`,
+   "Experimental: verified backing reads for cold data"). `--memory-mib` sets the VM's
+   memory for such comparisons.
 5. Semantics: `cargo xtask moby run`, bind mount tests, against a `hafend` started with the
    flag and private `--socket`, `--docker-socket`, `--state` and `--containers-dir`. Check
    host edits in both directions while a container watches with inotify, and idle RAM

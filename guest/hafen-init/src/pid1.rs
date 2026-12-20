@@ -1067,14 +1067,41 @@ impl Mounter for Virtiofs {
             flags,
             None::<&str>,
         )?;
+        // Only speed depends on the window, not what the share returns: a failure keeps the
+        // share with the kernel's window and says so.
+        let read_ahead_kb = share
+            .read_ahead_kb
+            .and_then(|kb| match read_ahead(&share.mount_point, kb) {
+                Ok(now) => Some(now),
+                Err(error) => {
+                    warn!(%error, tag = share.tag, kb, "cannot raise the share's read-ahead window");
+                    None
+                }
+            });
         info!(
             tag = share.tag,
             mount_point = %share.mount_point.display(),
             read_only = share.read_only,
+            read_ahead_kb,
             "share mounted"
         );
         Ok(())
     }
+}
+
+/// Raises the read-ahead window of a freshly mounted virtiofs or FUSE share at `mount_point`
+/// to `kb` KiB and returns the window in effect.
+///
+/// `statfs` is the barrier for the FUSE `INIT` exchange: virtiofs sends `INIT` in the
+/// background (and the FUSE transport once the host connected), and every other request waits
+/// until its reply was processed, which lowers the window to the server's `max_readahead`.
+/// Setting the window before that would be undone.
+pub(crate) fn read_ahead(mount_point: &std::path::Path, kb: u32) -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    nix::sys::statfs::statfs(mount_point)?;
+    let dev = fs::metadata(mount_point)?.dev();
+    let dev = (nix::sys::stat::major(dev), nix::sys::stat::minor(dev));
+    crate::shares::set_read_ahead(std::path::Path::new("/sys"), dev, kb)
 }
 
 /// Whether `path` lies on the same file system as `/` (nothing is mounted on it).

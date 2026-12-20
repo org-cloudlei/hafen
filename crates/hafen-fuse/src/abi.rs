@@ -234,6 +234,202 @@ pub fn barrier_id(message: &[u8]) -> Option<u64> {
         .then(|| c.u64().ok())?
 }
 
+/// Version of the verified backing reads ([`ReadHint`]) this code speaks. Host and relay only
+/// use them if both name exactly this version.
+pub const BACKING_VERSION: u32 = 2;
+
+/// The relay's offer of verified backing reads (an opcode no kernel uses), sent once right
+/// after the connection, and only if the host configured a backing for the share: a request
+/// header with `unique == 0` and [`BACKING_VERSION`] as the body. Without it the host never
+/// sends a [`ReadHint`], so a relay that does not know hints never sees one.
+pub const HAFEN_BACKING_READY: u32 = 0x4846_0002;
+
+/// The host's answer to a `READ` instead of the data (code in the reply's error field, which
+/// is negative or 0 in every reply the kernel accepts): the relay reads the bytes from its
+/// private read-only mount of the same share and delivers them only if their digest equals
+/// the one in the hint. See [`ReadHint`].
+pub const HAFEN_READ_HINT: i32 = 0x4846_0003;
+
+/// The relay's request for the data of a `READ` it could not serve from its backing (an opcode
+/// no kernel uses): a `READ` request with this opcode, answered with an ordinary reply.
+pub const HAFEN_READ_DIRECT: u32 = 0x4846_0004;
+
+/// Longest path in a [`ReadHint`].
+pub const MAX_HINT_PATH: usize = 4096;
+
+/// A bare request header with `opcode`, `unique` and `nodeid`, plus `body`.
+fn request(opcode: u32, unique: u64, nodeid: u64, body: &[u8]) -> Vec<u8> {
+    let len = IN_HEADER_LEN + body.len();
+    let mut out = Out::with_capacity(len);
+    out.u32(u32::try_from(len).unwrap_or(u32::MAX))
+        .u32(opcode)
+        .u64(unique)
+        .u64(nodeid)
+        .u32(0)
+        .u32(0)
+        .u32(0)
+        .u16(0)
+        .u16(0)
+        .raw(body);
+    out.bytes
+}
+
+/// The relay's [`HAFEN_BACKING_READY`] message.
+#[must_use]
+pub fn backing_ready(version: u32) -> Vec<u8> {
+    request(HAFEN_BACKING_READY, 0, 0, &u64::from(version).to_ne_bytes())
+}
+
+/// The version offered by a [`HAFEN_BACKING_READY`] message, if `message` is exactly one.
+#[must_use]
+pub fn backing_ready_version(message: &[u8]) -> Option<u32> {
+    let header = InHeader::parse(message).ok()?;
+    if header.opcode != HAFEN_BACKING_READY
+        || header.unique != 0
+        || message.len() != IN_HEADER_LEN + 8
+        || header.len as usize != message.len()
+    {
+        return None;
+    }
+    let mut c = Cursor {
+        bytes: &message[IN_HEADER_LEN..],
+    };
+    u32::try_from(c.u64().ok()?).ok()
+}
+
+/// A [`HAFEN_READ_DIRECT`] request: `READ` of `size` bytes at `offset` of handle `fh`.
+#[must_use]
+pub fn read_direct(unique: u64, fh: u64, offset: u64, size: u32) -> Vec<u8> {
+    let mut body = Out::with_capacity(40);
+    // `struct fuse_read_in`: fh, offset, size, read_flags, lock_owner, flags, padding.
+    body.u64(fh)
+        .u64(offset)
+        .u32(size)
+        .u32(0)
+        .u64(0)
+        .u32(0)
+        .u32(0);
+    request(HAFEN_READ_DIRECT, unique, 0, &body.bytes)
+}
+
+/// What a hint's file must look like in the backing, besides its bytes: the attributes of the
+/// host's descriptor after the read. The relay compares them exactly with `fstat` of its
+/// backing file, so a different file (a replacement, a stale lookup) is refused even before
+/// its bytes are compared; the digest is the second, independent check, not the only one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Identity {
+    /// Size in bytes.
+    pub size: u64,
+    /// Modification time: seconds and nanoseconds.
+    pub mtime: (i64, u32),
+    /// Status change time: seconds and nanoseconds (no process sets it at will).
+    pub ctime: (i64, u32),
+}
+
+/// [`HAFEN_READ_HINT`]: where the relay finds the bytes of a `READ`, and their digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadHint<'a> {
+    /// The `READ`'s request id.
+    pub unique: u64,
+    /// The `READ`'s handle (the relay keeps one backing descriptor per handle).
+    pub fh: u64,
+    /// The `READ`'s offset.
+    pub offset: u64,
+    /// The size the `READ` asked for (for [`read_direct`]).
+    pub requested: u32,
+    /// The bytes the host read: the reply carries exactly this many.
+    pub len: u32,
+    /// Seed of the digest, fresh for every hint.
+    pub seed: u64,
+    /// [`digest`] of the host's bytes.
+    pub digest: u128,
+    /// The attributes the backing file must have.
+    pub identity: Identity,
+    /// The file relative to the share's root, `/`-separated, without `.`, `..` or empty
+    /// components.
+    pub path: &'a [u8],
+}
+
+/// Fixed part of a hint's body.
+const HINT_FIXED: usize = 8 + 8 + 4 + 4 + 8 + 16 + 8 + 8 + 4 + 8 + 4;
+
+impl<'a> ReadHint<'a> {
+    /// The whole message.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut body = Out::with_capacity(HINT_FIXED + self.path.len());
+        body.u64(self.fh)
+            .u64(self.offset)
+            .u32(self.requested)
+            .u32(self.len)
+            .u64(self.seed)
+            .raw(&self.digest.to_ne_bytes())
+            .u64(self.identity.size)
+            .u64(self.identity.mtime.0.cast_unsigned())
+            .u32(self.identity.mtime.1)
+            .u64(self.identity.ctime.0.cast_unsigned())
+            .u32(self.identity.ctime.1)
+            .raw(self.path);
+        reply(self.unique, HAFEN_READ_HINT, &body.bytes)
+    }
+
+    /// The hint in `message`, if it is exactly one with a valid path.
+    #[must_use]
+    pub fn parse(message: &'a [u8]) -> Option<Self> {
+        let mut c = Cursor { bytes: message };
+        let len = c.u32().ok()? as usize;
+        let code = i32::from_ne_bytes(c.u32().ok()?.to_ne_bytes());
+        let unique = c.u64().ok()?;
+        if len != message.len() || code != HAFEN_READ_HINT || unique == 0 {
+            return None;
+        }
+        let fh = c.u64().ok()?;
+        let offset = c.u64().ok()?;
+        let requested = c.u32().ok()?;
+        let len = c.u32().ok()?;
+        let seed = c.u64().ok()?;
+        let digest = u128::from_ne_bytes(c.take(16).ok()?.try_into().ok()?);
+        let identity = Identity {
+            size: c.u64().ok()?,
+            mtime: (c.u64().ok()?.cast_signed(), c.u32().ok()?),
+            ctime: (c.u64().ok()?.cast_signed(), c.u32().ok()?),
+        };
+        let path = c.rest();
+        (len <= requested && valid_hint_path(path)).then_some(Self {
+            unique,
+            fh,
+            offset,
+            requested,
+            len,
+            seed,
+            digest,
+            identity,
+            path,
+        })
+    }
+}
+
+/// Whether `path` is a relative path of normal components: not empty, at most
+/// [`MAX_HINT_PATH`] bytes, no NUL, no leading or doubled `/`, no `.` or `..`.
+#[must_use]
+pub fn valid_hint_path(path: &[u8]) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_HINT_PATH
+        && !path.contains(&0)
+        && path
+            .split(|&b| b == b'/')
+            .all(|c| !c.is_empty() && c != b"." && c != b"..")
+}
+
+/// The digest of a hint: XXH3-128 of `data` with `seed`. It detects a difference between the
+/// host's bytes and the relay's (a change in between, a torn read) that the [`Identity`] and
+/// the path did not; it is not a cryptographic binding and never the only check. The seed
+/// changes with every hint and only the host and the relay see it.
+#[must_use]
+pub fn digest(seed: u64, data: &[u8]) -> u128 {
+    twox_hash::XxHash3_128::oneshot_with_seed(seed, data)
+}
+
 /// The input does not have the layout its opcode requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("malformed FUSE message")]
@@ -920,6 +1116,62 @@ pub fn in_len(bytes: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hints_and_the_backing_offer_parse_strictly() {
+        let hint = ReadHint {
+            unique: 7,
+            fh: 3,
+            offset: 1 << 20,
+            requested: 1 << 20,
+            len: 1000,
+            seed: 11,
+            digest: digest(11, b"data"),
+            identity: Identity {
+                size: 5000,
+                mtime: (-2, 999_999_999),
+                ctime: (1_700_000_000, 1),
+            },
+            path: b"dir/file",
+        };
+        let message = hint.encode();
+        assert_eq!(ReadHint::parse(&message), Some(hint));
+        // A wrong length, a short message, a bad path, more than was asked for, request id 0.
+        let mut longer = message.clone();
+        longer.push(b'x');
+        assert_eq!(ReadHint::parse(&longer), None);
+        assert_eq!(ReadHint::parse(&message[..message.len() - 1]), None);
+        for path in [&b""[..], b"/abs", b"a/../b", b"a//b", b".", b"a\0b"] {
+            assert_eq!(
+                ReadHint::parse(&ReadHint { path, ..hint }.encode()),
+                None,
+                "{path:?}"
+            );
+        }
+        let more = ReadHint {
+            len: hint.requested + 1,
+            ..hint
+        };
+        assert_eq!(ReadHint::parse(&more.encode()), None);
+        assert_eq!(
+            ReadHint::parse(&ReadHint { unique: 0, ..hint }.encode()),
+            None
+        );
+        // An ordinary reply is never a hint.
+        assert_eq!(ReadHint::parse(&reply(7, 0, &message[16..])), None);
+
+        let offer = backing_ready(BACKING_VERSION);
+        assert_eq!(backing_ready_version(&offer), Some(BACKING_VERSION));
+        assert_eq!(backing_ready_version(&offer[..offer.len() - 1]), None);
+        let mut other = offer.clone();
+        other[8] = 1;
+        assert_eq!(backing_ready_version(&other), None, "unique 0 only");
+        assert_eq!(
+            backing_ready_version(&read_direct(1, 2, 3, 4)),
+            None,
+            "another opcode"
+        );
+    }
 
     fn message(opcode: u32, body: &[u8]) -> Vec<u8> {
         let len = u32::try_from(IN_HEADER_LEN + body.len()).expect("small");

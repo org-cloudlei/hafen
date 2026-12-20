@@ -139,11 +139,51 @@ struct Args {
     #[arg(long)]
     no_file_events: bool,
 
+    /// Read-ahead window of the virtiofs shares in the guest, in KiB: a multiple of 4 up to
+    /// 16384. The guest only raises the kernel's window (128 KiB), never lowers it. `0` keeps
+    /// the kernel's default. It changes how far the guest reads ahead of a sequential reader,
+    /// not what it caches or for how long (bench/fs.md, issue #79).
+    #[arg(
+        long,
+        value_name = "KIB",
+        default_value_t = DEFAULT_SHARE_READ_AHEAD_KB,
+        value_parser = clap::value_parser!(u32).range(0..=16_384)
+    )]
+    share_read_ahead_kb: u32,
+
+    /// Memory of the guest VM in MiB. Default: 1024. Checked against what
+    /// Virtualization.framework supports on this Mac before anything else starts; reported by
+    /// Docker's `/info` and `GetInfo`. More memory lets the guest cache more of the shared
+    /// files' data; it is not a performance default (bench/fs.md, issue #79).
+    #[arg(
+        long,
+        value_name = "MIB",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    memory_mib: Option<u64>,
+
+    /// Virtual CPUs of the guest VM. Default: 2. Checked against what Virtualization.framework
+    /// supports on this Mac before anything else starts; reported by Docker's `/info` and
+    /// `GetInfo`. For measurements of how the guest scales (bench/methodology.md); not a
+    /// performance default.
+    #[arg(
+        long,
+        value_name = "COUNT",
+        value_parser = clap::value_parser!(u32).range(1..),
+        conflicts_with = "no_vm"
+    )]
+    cpus: Option<u32>,
+
     /// EXPERIMENTAL, off by default (RFC 0001, issue #43): serve the shares with Hafen's own
     /// FUSE file server over vsock instead of Virtualization.framework's virtiofs server.
-    /// PROFILE is `lean` (the only one so far): entries, attributes and failed lookups cached
-    /// for 1 s like virtiofs, host changes additionally invalidated through the file change
-    /// bridge. For measurements, not for daily use.
+    /// PROFILE is `lean` (default): entries, attributes and failed lookups cached for 1 s like
+    /// virtiofs, host changes additionally invalidated through the file change bridge; or
+    /// `validated`: no entry or attribute caching, and a file's pages stay cached across opens
+    /// while its APFS data generation proves it unchanged (never without one); or
+    /// `validated+backing`: `validated`, plus a second, read-only virtiofs device per share
+    /// that the guest mounts privately and reads large blocks from, each only after the host
+    /// confirmed path, size and times and the guest the digest of the host's bytes, with a
+    /// 16 MiB read-ahead window (issue #79). For measurements, not for daily use.
     #[arg(
         long,
         value_name = "PROFILE",
@@ -221,6 +261,14 @@ struct VmFiles {
     shares: Vec<HostShare>,
     /// The experimental FUSE transport for the shares instead of virtiofs; `None`: virtiofs.
     fuse: Option<hafen_fuse::Profile>,
+    /// With `fuse`: verified backing reads through a read-only virtiofs device per share.
+    fuse_backing: bool,
+    /// Read-ahead window of the virtiofs shares in KiB; 0 keeps the guest kernel's default.
+    read_ahead_kb: u32,
+    /// Guest memory in MiB; `None`: [`VmConfig`]'s default.
+    memory_mib: Option<u64>,
+    /// Virtual CPUs; `None`: [`VmConfig`]'s default.
+    cpus: Option<u32>,
     /// The prepared data disk image ([`data_disk::prepare`]), attached writable after the root.
     data_disk: Option<PathBuf>,
 }
@@ -266,6 +314,11 @@ impl HostShare {
     fn tag(index: usize) -> String {
         format!("hafen{index}")
     }
+
+    /// The tag of the `index`-th share's read-only backing device (`validated+backing`).
+    fn backing_tag(index: usize) -> String {
+        format!("hafenb{index}")
+    }
 }
 
 impl VmFiles {
@@ -295,13 +348,29 @@ impl VmFiles {
             .as_deref()
             .map(fuse_profile)
             .transpose()?;
+        let fuse_backing = fuse.as_ref().is_some_and(|(_, backing)| *backing);
+        let fuse = fuse.map(|(profile, _)| profile);
+        let read_ahead_kb = args.share_read_ahead_kb;
+        if !read_ahead_kb.is_multiple_of(4) {
+            bail!("--share-read-ahead-kb: {read_ahead_kb} is not a multiple of 4");
+        }
         Ok(Self {
             kernel: or_default(&args.kernel, paths::kernel_path)?,
             root,
             console_log: or_default(&args.console_log, paths::console_log_path)?,
             mac_file: or_default(&args.mac_file, paths::mac_address_path)?,
             shares,
+            // The experimental transport reads through its own server, not Apple's; with a
+            // backing, the window keeps enough reads in flight for its concurrent reads.
+            read_ahead_kb: match (&fuse, fuse_backing) {
+                (None, _) => read_ahead_kb,
+                (Some(_), false) => 0,
+                (Some(_), true) => BACKED_READ_AHEAD_KB,
+            },
             fuse,
+            fuse_backing,
+            memory_mib: args.memory_mib,
+            cpus: args.cpus,
             data_disk: None,
         })
     }
@@ -326,10 +395,17 @@ impl VmFiles {
                 mount_point: share.path.display().to_string(),
                 read_only: share.read_only,
                 transport: transport.into(),
+                read_ahead_kb: self.read_ahead_kb,
+                backing_tag: if self.fuse_backing {
+                    HostShare::backing_tag(index)
+                } else {
+                    String::new()
+                },
             })
             .collect();
         let fuse = self.fuse.clone().map(|profile| vm::FuseSetup {
             profile,
+            backing: self.fuse_backing,
             shares: self
                 .shares
                 .iter()
@@ -361,17 +437,40 @@ impl VmFiles {
     }
 }
 
-/// The server profile for `--experimental-fuse-shares[=PROFILE]`. Only `lean`: its 1 s
-/// timeouts bound staleness like virtiofs even where no invalidation arrives (paths excluded
-/// from `FSEvents`, dropped events, `--no-file-events`). `notified` (10 s, coherent only with
-/// complete invalidation) and the write-back cache (never coherent with host changes) stay
-/// benchmark-only in `hafen-fuse`.
-fn fuse_profile(name: &str) -> anyhow::Result<hafen_fuse::Profile> {
+/// Read-ahead window of virtiofs shares in KiB unless `--share-read-ahead-kb` says otherwise.
+/// The guest kernel's default is 128 KiB, and virtiofs requests are not pipelined with it.
+/// With 512 KiB the guest keeps several reads in flight to Apple's file server. On the Mac
+/// (`bench/fs.md`, #79) this change raised a 1 GiB bind-mount read from 4.83 to 7.21 GB/s, and
+/// the read after reopening from 4.31 to 6.68 GB/s. 768 KiB and above were slower again.
+const DEFAULT_SHARE_READ_AHEAD_KB: u32 = 512;
+
+/// The server profile for `--experimental-fuse-shares[=PROFILE]`: `lean`, whose 1 s timeouts
+/// bound staleness like virtiofs even where no invalidation arrives (paths excluded from
+/// `FSEvents`, dropped events, `--no-file-events`), or `validated`, which caches no entries
+/// or attributes and keeps file pages across opens only as validated by the host file's data
+/// generation (`hafen_fuse::cache`); it relies on neither events nor timeouts. `notified`
+/// (10 s, coherent only with complete invalidation) and the write-back cache (never coherent
+/// with host changes) stay benchmark-only in `hafen-fuse`.
+///
+/// `validated+backing` adds verified backing reads (`hafen_fuse::backing`): returned as
+/// `true`.
+fn fuse_profile(name: &str) -> anyhow::Result<(hafen_fuse::Profile, bool)> {
     match name {
-        "auto" | "lean" => Ok(hafen_fuse::Profile::lean()),
-        _ => bail!("--experimental-fuse-shares: unknown profile {name:?} (lean)"),
+        "auto" | "lean" => Ok((hafen_fuse::Profile::lean(), false)),
+        "validated" => Ok((hafen_fuse::Profile::validated(), false)),
+        "validated+backing" => Ok((hafen_fuse::Profile::validated(), true)),
+        _ => bail!(
+            "--experimental-fuse-shares: unknown profile {name:?} (lean, validated, \
+             validated+backing)"
+        ),
     }
 }
+
+/// Read-ahead window of FUSE shares with verified backing reads, in KiB: sixteen 1 MiB
+/// `READ`s in flight, as many as the relay reads concurrently from its backing
+/// (`hafen_fuse::backing::WORKERS`). Apple's virtiofs server delivered the most with 12 to 16
+/// concurrent reads of 0.5 to 1 MiB in the Mac measurements of #79.
+const BACKED_READ_AHEAD_KB: u32 = 16_384;
 
 /// Host paths whose changes are not forwarded: macOS and apps write there all the time, and
 /// no container watches them. Excluded at the `FSEvents` level, so they do not even wake the
@@ -392,6 +491,8 @@ struct System {
     /// Asks `hafen-init` for its state (containerd's supervision, the data disk).
     link: containerd::GuestLink,
     data_disk: data_disk::Attachment,
+    /// CPUs and memory (bytes) of the VM; zero without one.
+    resources: (u32, u64),
 }
 
 impl System {
@@ -472,6 +573,8 @@ impl SystemService for System {
                 .as_ref()
                 .and_then(|g| g.containerd.as_ref())
                 .map(containerd::api_service),
+            vm_cpus: self.resources.0,
+            vm_memory_bytes: self.resources.1,
         }))
     }
 }
@@ -712,6 +815,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         .or_else(paths::docker_socket_path)
         .ok_or_else(home)?;
     let (vm_files, data_attachment) = vm_files(&args)?;
+    let resources = vm_resources(vm_files.as_ref());
     let (vm_status, vm_status_rx) = watch::channel(VmStatus::disabled());
     // One containerd connection for the whole daemon; it dials through the VM while it runs.
     let guest_link = containerd::GuestLink::default();
@@ -723,7 +827,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
         host.clone(),
         Docker {
             vm: vm_status_rx.clone(),
-            resources: vm_resources(vm_files.as_ref()),
+            resources,
         },
         ContainerdRuntime::new(containerd.clone(), guest_link.clone()),
         guest_network(&args, guest_link.clone())?,
@@ -779,6 +883,7 @@ async fn run(reexec_error: Option<std::io::Error>) -> anyhow::Result<()> {
             containerd,
             link: info_link,
             data_disk: data_attachment,
+            resources,
         }))
         .add_service(EventServiceServer::new(Events {
             bus: events,
@@ -818,9 +923,27 @@ fn vm_files(args: &Args) -> anyhow::Result<(Option<VmFiles>, data_disk::Attachme
     if args.no_vm {
         return Ok((None, data_disk::Attachment::Disabled));
     }
-    let mut files = VmFiles::from_args(args)?;
+    let files = VmFiles::from_args(args)?;
+    // Before the data disk is touched: a configuration the hypervisor refuses stops here.
+    #[cfg(target_os = "macos")]
+    {
+        use hafen_vmm::Hypervisor as _;
+        check_vm_config(&files, &hafen_vmm::vz::VzHypervisor::new()?.limits())?;
+    }
+    let mut files = files;
     let attachment = attach_data_disk(args, &mut files)?;
     Ok((Some(files), attachment))
+}
+
+/// Checks the VM configuration of `files` against the hypervisor's `limits` (CPUs, memory).
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "only the macOS VM backend has limits")
+)]
+fn check_vm_config(files: &VmFiles, limits: &hafen_vmm::Limits) -> anyhow::Result<()> {
+    vm_config(files)
+        .validate(limits)
+        .context("the VM configuration is not supported (--cpus, --memory-mib)")
 }
 
 /// Prepares the data disk ([`data_disk::prepare`]) and adds it to `files`. A disk that cannot
@@ -1020,18 +1143,33 @@ fn vm_config(files: &VmFiles) -> VmConfig {
     let mut boot = BootConfig::new(&files.kernel);
     // Among others, a kernel panic ends the VM at once (reported as an unexpected stop).
     boot.cmdline = KernelCmdline::guest_defaults();
-    // With the experimental FUSE transport, the shares need no virtiofs devices.
-    let shares = files
-        .shares
-        .iter()
-        .filter(|_| files.fuse.is_none())
-        .enumerate()
-        .map(|(index, share)| SharedDirectory {
-            tag: HostShare::tag(index),
-            path: share.path.clone(),
-            read_only: share.read_only,
-        })
-        .collect();
+    // With the experimental FUSE transport, the shares need no virtiofs devices, except the
+    // read-only backing devices of `validated+backing`.
+    let shares = if files.fuse.is_none() {
+        files
+            .shares
+            .iter()
+            .enumerate()
+            .map(|(index, share)| SharedDirectory {
+                tag: HostShare::tag(index),
+                path: share.path.clone(),
+                read_only: share.read_only,
+            })
+            .collect()
+    } else if files.fuse_backing {
+        files
+            .shares
+            .iter()
+            .enumerate()
+            .map(|(index, share)| SharedDirectory {
+                tag: HostShare::backing_tag(index),
+                path: share.path.clone(),
+                read_only: true,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut config = VmConfig {
         console: ConsoleOutput::File(files.console_log.clone()),
         shares,
@@ -1039,6 +1177,12 @@ fn vm_config(files: &VmFiles) -> VmConfig {
         network: Network::Nat { mac: None },
         ..VmConfig::new(boot)
     };
+    if let Some(memory_mib) = files.memory_mib {
+        config.memory_mib = memory_mib;
+    }
+    if let Some(cpus) = files.cpus {
+        config.cpus = cpus;
+    }
     // The erofs image as `/dev/vda` (plus `root=`), or the initramfs.
     files.root.apply(&mut config);
     // The data disk after the root, named for hafen-init on the command line.
@@ -1225,6 +1369,133 @@ mod tests {
     }
 
     #[test]
+    fn vm_memory_is_1_gib_unless_told_otherwise() {
+        let plain = files(&["--kernel", "/vm/Image"]).expect("valid arguments");
+        assert_eq!(plain.memory_mib, None);
+        let default = VmConfig::new(BootConfig::new("/vm/Image"));
+        assert_eq!(vm_config(&plain).memory_mib, default.memory_mib);
+        assert_eq!(vm_config(&plain).memory_mib, 1024);
+        assert_eq!(vm_resources(Some(&plain)), (default.cpus, 1024 << 20));
+        assert_eq!(vm_resources(None), (0, 0), "--no-vm");
+
+        let more = files(&["--kernel", "/vm/Image", "--memory-mib", "2048"]).expect("valid");
+        assert_eq!(vm_config(&more).memory_mib, 2048);
+        assert_eq!(
+            vm_config(&more).cpus,
+            default.cpus,
+            "only the memory changes"
+        );
+        assert_eq!(vm_resources(Some(&more)), (default.cpus, 2048 << 20));
+
+        for bad in ["0", "-1", "1.5", "lots"] {
+            assert!(
+                files(&["--kernel", "/vm/Image", "--memory-mib", bad]).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn vm_cpus_are_2_unless_told_otherwise() {
+        let plain = files(&["--kernel", "/vm/Image"]).expect("valid arguments");
+        assert_eq!(plain.cpus, None);
+        assert_eq!(vm_config(&plain).cpus, 2);
+
+        let more = files(&["--kernel", "/vm/Image", "--cpus", "4"]).expect("valid");
+        assert_eq!(vm_config(&more).cpus, 4);
+        assert_eq!(vm_config(&more).memory_mib, 1024, "only the CPUs change");
+        assert_eq!(vm_resources(Some(&more)), (4, 1024 << 20), "reported");
+
+        for bad in ["0", "-1", "1.5", "many"] {
+            assert!(
+                files(&["--kernel", "/vm/Image", "--cpus", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            files(&["--no-vm", "--cpus", "4"]).is_err(),
+            "no VM, no CPUs"
+        );
+    }
+
+    #[test]
+    fn vm_cpus_are_checked_against_the_hypervisor_limits() {
+        let limits = hafen_vmm::Limits {
+            min_cpus: 1,
+            max_cpus: 8,
+            min_memory_mib: 128,
+            max_memory_mib: 4096,
+        };
+        for ok in ["1", "4", "8"] {
+            let files = files(&["--kernel", "/vm/Image", "--cpus", ok]).expect("valid");
+            check_vm_config(&files, &limits).expect("within the limits");
+        }
+        let files = files(&["--kernel", "/vm/Image", "--cpus", "9"]).expect("parses");
+        let error = check_vm_config(&files, &limits).expect_err("too many");
+        assert!(format!("{error:#}").contains("CPUs requested"), "{error:#}");
+    }
+
+    #[test]
+    fn vm_memory_is_checked_against_the_hypervisor_limits() {
+        let limits = hafen_vmm::Limits {
+            min_cpus: 1,
+            max_cpus: 8,
+            min_memory_mib: 128,
+            max_memory_mib: 4096,
+        };
+        for ok in [None, Some("128"), Some("2048"), Some("4096")] {
+            let mut args = vec!["--kernel", "/vm/Image"];
+            args.extend(ok.iter().flat_map(|mib| ["--memory-mib", mib]));
+            let files = files(&args).expect("valid arguments");
+            check_vm_config(&files, &limits).expect("within the limits");
+        }
+        for too_much in ["64", "4097", "65536"] {
+            let files =
+                files(&["--kernel", "/vm/Image", "--memory-mib", too_much]).expect("parses");
+            let error = check_vm_config(&files, &limits).expect_err(too_much);
+            assert!(
+                format!("{error:#}").contains("MiB of memory requested"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn virtiofs_shares_read_ahead_512_kib_unless_told_otherwise() {
+        let window = |args: &[&str]| -> anyhow::Result<Vec<u32>> {
+            let mut all = vec![
+                "--kernel",
+                "/vm/Image",
+                "--share",
+                "/Users",
+                "--share",
+                "/tmp:ro",
+            ];
+            all.extend_from_slice(args);
+            let setup = files(&all)?.guest_setup(true);
+            Ok(setup.shares.iter().map(|s| s.read_ahead_kb).collect())
+        };
+        assert_eq!(window(&[]).expect("default"), [512, 512]);
+        assert_eq!(
+            window(&["--share-read-ahead-kb", "0"]).expect("opt-out"),
+            [0, 0],
+            "0 keeps the kernel's window"
+        );
+        assert_eq!(
+            window(&["--share-read-ahead-kb", "1024"]).expect("explicit"),
+            [1024, 1024]
+        );
+        for bad in ["130", "16388", "-4", "x"] {
+            assert!(window(&["--share-read-ahead-kb", bad]).is_err(), "{bad}");
+        }
+        // The experimental transport is not Apple's server; the guest refuses a window there.
+        assert_eq!(
+            window(&["--experimental-fuse-shares"]).expect("fuse"),
+            [0, 0]
+        );
+    }
+
+    #[test]
     fn the_fuse_transport_is_experimental_and_off_by_default() {
         let plain = files(&["--kernel", "/vm/Image"]).expect("valid arguments");
         assert!(plain.fuse.is_none());
@@ -1250,9 +1521,64 @@ mod tests {
         ])
         .expect("valid arguments");
         assert_eq!(lean.fuse, Some(hafen_fuse::Profile::lean()));
+        assert!(
+            !hafen_fuse::Profile::lean().validated_cache,
+            "lean keeps nothing"
+        );
+
+        let validated = files(&[
+            "--kernel",
+            "/vm/Image",
+            "--experimental-fuse-shares=validated",
+        ])
+        .expect("valid arguments");
+        assert_eq!(validated.fuse, Some(hafen_fuse::Profile::validated()));
+        assert!(!validated.fuse_backing);
+        assert!(
+            vm_config(&validated).shares.is_empty(),
+            "no virtiofs device"
+        );
+        assert_eq!(validated.guest_setup(true).shares[0].backing_tag, "");
+
+        let backed = files(&[
+            "--kernel",
+            "/vm/Image",
+            "--share",
+            "/Users",
+            "--share",
+            "/tmp/x",
+            "--experimental-fuse-shares=validated+backing",
+        ])
+        .expect("valid arguments");
+        assert_eq!(backed.fuse, Some(hafen_fuse::Profile::validated()));
+        let devices = vm_config(&backed).shares;
+        assert_eq!(
+            devices
+                .iter()
+                .map(|d| (d.tag.as_str(), d.path.as_path(), d.read_only))
+                .collect::<Vec<_>>(),
+            [
+                ("hafenb0", Path::new("/Users"), true),
+                ("hafenb1", Path::new("/tmp/x"), true)
+            ],
+            "read-only backing devices only"
+        );
+        let setup = backed.guest_setup(true);
+        assert_eq!(
+            setup
+                .shares
+                .iter()
+                .map(|s| (s.tag.as_str(), s.backing_tag.as_str(), s.read_ahead_kb))
+                .collect::<Vec<_>>(),
+            [("hafen0", "hafenb0", 16_384), ("hafen1", "hafenb1", 16_384)]
+        );
+        assert!(setup.fuse.expect("fuse").backing);
         for bad in [
-            &["--experimental-fuse-shares=notified"][..],
+            &["--experimental-fuse-shares=validated+writeback"][..],
+            &["--experimental-fuse-shares=notified"],
             &["--experimental-fuse-shares=lean+writeback"],
+            &["--experimental-fuse-shares=lean+backing"],
+            &["--experimental-fuse-shares=backing"],
             &["--experimental-fuse-shares=apple"],
             &["--no-share", "--experimental-fuse-shares"],
         ] {

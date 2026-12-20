@@ -78,6 +78,10 @@ lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", 
 # `docker commit` (hafen-api-docker): the chain ID of the new layer, which names its snapshot;
 # already in the graph through lzma-rust2.
 sha2 = "0.11.3"
+# `hafen-fuse`: digest of verified backing reads (XXH3-128), pure Rust, no dependencies with
+# these features. `std` only enables the run-time choice of NEON (aarch64) or AVX2/SSE2:
+# without it XXH3 always takes its scalar path.
+twox-hash = { version = "2.1.5", default-features = false, features = ["std", "xxhash3_128"] }
 # Desktop app (PLAN.md 8.3): GPUI pinned to an exact release, reached only through hafen-ui.
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit"] }

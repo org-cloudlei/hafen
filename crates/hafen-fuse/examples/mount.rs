@@ -4,8 +4,15 @@
 //! ```text
 //! unshare --user --map-root-user --mount --propagation private \
 //!     target/release/examples/mount [--profile apple|lean|notified] [--relay] [--threads N] \
+//!     [--max-request-kib N] [--reply-delay-us N] [--read-ahead-kb N] \
 //!     [--stats FILE] HOST_DIR MOUNT_POINT -- COMMAND [ARGS...]
 //! ```
+//!
+//! For the read-ahead control of #79 (`bench/fs.md`): `--max-request-kib 128` limits `READ`s
+//! to 128 KiB, as without `FUSE_MAX_PAGES`. `--reply-delay-us` holds every reply in its worker,
+//! to stand in for the round trip to a remote server. `--read-ahead-kb` raises the mount's BDI
+//! window after `INIT`, as `hafen-init` does for virtiofs shares. That needs real root for
+//! sysfs, e.g. `sudo unshare --mount --propagation private …` instead of a user namespace.
 //!
 //! `--relay` goes through `hafen_fuse::relay` and a socket pair, the path `hafen-init` and
 //! `hafend` take over vsock, instead of serving `/dev/fuse` directly. The command's exit status
@@ -37,9 +44,50 @@ mod linux {
     use std::sync::Arc;
     use std::thread;
 
-    use hafen_fuse::{Config, MessageFd, Profile, Server, StreamSink, StreamSource, serve};
+    use std::time::Duration;
+
+    use hafen_fuse::{Config, MessageFd, Profile, Server, Sink, StreamSink, StreamSource, serve};
+
+    /// Holds every reply for a fixed time in the worker that sends it.
+    struct Delayed<S> {
+        inner: S,
+        delay: Duration,
+    }
+
+    impl<S: Sink> Sink for Delayed<S> {
+        fn send(&self, message: &[u8]) -> std::io::Result<()> {
+            thread::sleep(self.delay);
+            self.inner.send(message)
+        }
+
+        fn synchronous(&self) -> bool {
+            self.inner.synchronous()
+        }
+    }
+
+    fn sink<S: Sink + 'static>(inner: S, delay: Duration) -> Arc<dyn Sink> {
+        if delay.is_zero() {
+            Arc::new(inner)
+        } else {
+            Arc::new(Delayed { inner, delay })
+        }
+    }
 
     type Error = Box<dyn std::error::Error>;
+
+    /// Largest `--read-ahead-kb`: the bound `hafen-init` accepts for shares.
+    const MAX_READ_AHEAD_KB: u32 = 16_384;
+    /// Largest `--max-request-kib`: the server's largest `WRITE`/`READ`, 1 MiB
+    /// (`hafen_fuse::session::MAX_MESSAGE` leaves room for the headers only).
+    const MAX_REQUEST_KIB: u32 = 1024;
+
+    /// `text` as a multiple of 4 from 4 to `max`, or why not.
+    fn bounded(text: &str, max: u32, flag: &str) -> Result<u32, Error> {
+        match text.parse::<u32>() {
+            Ok(n) if (4..=max).contains(&n) && n.is_multiple_of(4) => Ok(n),
+            _ => Err(format!("{flag}: {text:?} is not a multiple of 4 from 4 to {max}").into()),
+        }
+    }
 
     pub(super) fn run() -> Result<ExitCode, Error> {
         let mut args = std::env::args().skip(1);
@@ -47,6 +95,9 @@ mod linux {
         let mut relay = false;
         let mut threads = 8;
         let mut stats = None;
+        let mut delay = Duration::ZERO;
+        let mut read_ahead_kb = None;
+        let mut max_request = None;
         let mut dirs = Vec::new();
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -57,9 +108,24 @@ mod linux {
                 "--relay" => relay = true,
                 "--threads" => threads = args.next().ok_or("--threads needs N")?.parse()?,
                 "--stats" => stats = Some(PathBuf::from(args.next().ok_or("--stats FILE")?)),
+                "--reply-delay-us" => {
+                    let us = args.next().ok_or("--reply-delay-us needs N")?.parse()?;
+                    delay = Duration::from_micros(us);
+                }
+                "--read-ahead-kb" => {
+                    let kb = args.next().ok_or("--read-ahead-kb N")?;
+                    read_ahead_kb = Some(bounded(&kb, MAX_READ_AHEAD_KB, "--read-ahead-kb")?);
+                }
+                "--max-request-kib" => {
+                    let kib = args.next().ok_or("--max-request-kib N")?;
+                    max_request = Some(bounded(&kib, MAX_REQUEST_KIB, "--max-request-kib")? * 1024);
+                }
                 "--" => break,
                 _ => dirs.push(PathBuf::from(arg)),
             }
+        }
+        if let Some(bytes) = max_request {
+            profile.max_write = bytes;
         }
         let [host, mount] = <[PathBuf; 2]>::try_from(dirs).map_err(|_| "HOST_DIR MOUNT_POINT")?;
         let command: Vec<String> = args.collect();
@@ -97,7 +163,7 @@ mod linux {
                     let result = serve(
                         &server,
                         StreamSource::requests(reader),
-                        Arc::new(StreamSink::new(host_end)),
+                        sink(StreamSink::new(host_end), delay),
                         threads,
                     );
                     let _ = relay.join();
@@ -106,20 +172,53 @@ mod linux {
             } else {
                 thread::spawn(move || {
                     let source = MessageFd::new(dev);
-                    let sink = Arc::new(source.sink());
+                    let sink = sink(source.sink(), delay);
                     serve(&server, source, sink, threads)
                 })
             }
         };
-        let exit = Command::new(program).args(rest).status();
-        rustix::mount::unmount(&mount, rustix::mount::UnmountFlags::DETACH)?;
-        let _ = session.join();
+        let exit = run_mounted(&mount, read_ahead_kb, session, || {
+            Command::new(program).args(rest).status()
+        })?;
         let json = server.stats().to_json();
         match stats {
             Some(path) => std::fs::write(path, json + "\n")?,
             None => eprintln!("{json}"),
         }
-        let code = exit?.code().unwrap_or(1);
+        let code = exit.code().unwrap_or(1);
         Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+    }
+
+    /// Sets the read-ahead window (if asked), runs `command` on the mount, then always unmounts
+    /// and waits for the session. A failed setting skips the command but never leaves the mount
+    /// behind: its error is reported after the cleanup.
+    fn run_mounted<T>(
+        mount: &std::path::Path,
+        read_ahead_kb: Option<u32>,
+        session: thread::JoinHandle<std::io::Result<()>>,
+        command: impl FnOnce() -> std::io::Result<T>,
+    ) -> Result<T, Error> {
+        let prepared = read_ahead_kb.map_or(Ok(()), |kb| read_ahead(mount, kb));
+        let ran = prepared.is_ok().then(command);
+        let unmounted = rustix::mount::unmount(mount, rustix::mount::UnmountFlags::DETACH);
+        let _ = session.join();
+        prepared?;
+        unmounted?;
+        Ok(ran.ok_or("the command was skipped")??)
+    }
+
+    /// Sets the mount's BDI read-ahead window after `INIT`, as `hafen-init` does for virtiofs
+    /// (`guest/hafen-init/src/shares.rs`, `set_read_ahead`): `statfs` waits for the `INIT`
+    /// reply, which lowers the window to the server's `max_readahead`.
+    fn read_ahead(mount: &std::path::Path, kb: u32) -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt as _;
+        rustix::fs::statfs(mount)?;
+        let dev = std::fs::metadata(mount)?.dev();
+        let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+        let path = format!("/sys/class/bdi/{major}:{minor}/read_ahead_kb");
+        std::fs::write(&path, format!("{kb}\n"))?;
+        let now = std::fs::read_to_string(&path)?;
+        eprintln!("mount: {path} = {}", now.trim());
+        Ok(())
     }
 }

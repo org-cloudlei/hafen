@@ -399,6 +399,8 @@ fn boot(
             mount_point: MOUNT_POINT.into(),
             read_only: false,
             transport: 0,
+            read_ahead_kb: 0,
+            backing_tag: String::new(),
         }])
         .context("mounting the share")?;
     eprintln!(

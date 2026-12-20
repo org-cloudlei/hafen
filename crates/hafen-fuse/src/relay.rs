@@ -3,13 +3,20 @@
 //!
 //! Three threads, each blocking in a `read` or `write` (no polling, no CPU while idle):
 //!
-//! - **requests**: `/dev/fuse` → stream, one whole request per `read`;
+//! - **requests**: `/dev/fuse` → stream, one whole request per `read`. It waits in `poll` on
+//!   `/dev/fuse` and on the end of the replies thread, so a host gone before answering ends
+//!   the relay even while no request can come;
 //! - **replies**: stream → `/dev/fuse`, one whole reply per `write`;
 //! - **notifications**: stream messages with `unique == 0` (cache invalidations) go to their
 //!   own thread. The kernel may block a notification until a pending request in the same
 //!   directory is answered; written by the replies thread, that reply could never arrive.
 //!   After the notifications before a barrier ([`crate::abi::HAFEN_BARRIER`]) are written, this
 //!   thread confirms the barrier to the host.
+//!
+//! With a [`Backing`](crate::backing::Backing) (Linux), the relay offers verified backing reads
+//! once ([`crate::abi::HAFEN_BACKING_READY`]) and serves the host's
+//! [`ReadHint`](crate::abi::ReadHint)s on [`WORKERS`](crate::backing::WORKERS) more threads; a
+//! hint it cannot serve goes back to the host as [`crate::abi::HAFEN_READ_DIRECT`].
 //!
 //! When the host closes the stream, the relay closes its descriptors of `/dev/fuse`; the last
 //! close aborts the FUSE connection, so processes in the guest get `ENOTCONN` instead of hanging.
@@ -25,7 +32,10 @@ use std::thread;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::abi::{barrier_ack, barrier_id};
+use crate::abi::{
+    BACKING_VERSION, HAFEN_READ_HINT, IN_HEADER_LEN, InHeader, ReadHint, backing_ready,
+    barrier_ack, barrier_id, opcode, read_direct,
+};
 use crate::session::{MessageFd, Sink as _, Source as _, StreamSource};
 
 /// Stack of a relay thread: buffers are on the heap.
@@ -39,7 +49,37 @@ const STACK_SIZE: usize = 128 * 1024;
 ///
 /// The stream cannot be cloned or a thread could not be started.
 pub fn relay(dev: File, stream: UnixStream) -> io::Result<()> {
+    relay_with(dev, stream, None)
+}
+
+/// [`relay`] with verified backing reads from `backing`.
+///
+/// # Errors
+///
+/// As [`relay`].
+#[cfg(target_os = "linux")]
+pub fn relay_backed(
+    dev: File,
+    stream: UnixStream,
+    backing: crate::backing::Backing,
+) -> io::Result<()> {
+    relay_with(dev, stream, Some(backing))
+}
+
+#[cfg(target_os = "linux")]
+type BackingOption = Option<crate::backing::Backing>;
+#[cfg(not(target_os = "linux"))]
+type BackingOption = Option<std::convert::Infallible>;
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the relay's threads and their wiring in one place"
+)]
+fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Result<()> {
     let from_host = stream.try_clone()?;
+    // Closed when the replies thread ends (the host closed the stream): wakes the requests
+    // thread, which may wait in `/dev/fuse` for a request that only the host could unblock.
+    let (host_gone, host_gone_tx) = UnixStream::pair()?;
     // Requests and barrier acknowledgements share the way to the host, one message at a time.
     let to_host = Arc::new(Mutex::new(stream));
     let ack_to_host = Arc::clone(&to_host);
@@ -51,6 +91,18 @@ pub fn relay(dev: File, stream: UnixStream) -> io::Result<()> {
     let replies = requests.sink();
     let notifications = requests.sink();
     let (notify_tx, notify_rx) = mpsc::channel::<Vec<u8>>();
+    #[cfg(target_os = "linux")]
+    let hints = backing.map(|backing| {
+        Arc::new(hints::Hints::new(
+            requests.sink(),
+            Arc::clone(&to_host),
+            backing,
+        ))
+    });
+    #[cfg(not(target_os = "linux"))]
+    let hints: Option<Arc<hints::Hints>> = backing.map(|backing| match backing {});
+    let hints_from_host = hints.clone();
+    let fallback_to_host = Arc::clone(&to_host);
 
     let notifier = thread::Builder::new()
         .name("fuse-notify".into())
@@ -73,6 +125,7 @@ pub fn relay(dev: File, stream: UnixStream) -> io::Result<()> {
         .name("fuse-replies".into())
         .stack_size(STACK_SIZE)
         .spawn(move || {
+            let _host_gone = host_gone_tx;
             let mut source = StreamSource::replies(from_host);
             let mut buf = Vec::new();
             loop {
@@ -84,29 +137,72 @@ pub fn relay(dev: File, stream: UnixStream) -> io::Result<()> {
                         break;
                     }
                 }
-                // unique is at bytes 8..16 of the reply header.
-                let unique = buf
-                    .get(8..16)
-                    .map_or(1, |b| u64::from_ne_bytes(b.try_into().unwrap_or([0xff; 8])));
+                // A message too short to name a request is a reply the kernel rejects, not a
+                // notification.
+                let unique = if buf.len() < 16 { 1 } else { unique_of(&buf) };
                 if unique == 0 {
                     if notify_tx.send(std::mem::take(&mut buf)).is_err() {
                         break;
                     }
-                } else if let Err(error) = replies.send(&buf) {
-                    tracing::debug!(%error, "cannot deliver a FUSE reply");
-                    break;
+                } else if is_hint(&buf) {
+                    // Only after our offer; without a backing, ask for the data.
+                    let hint = std::mem::take(&mut buf);
+                    let unserved = match &hints_from_host {
+                        Some(hints) => hints.submit(hint).err(),
+                        None => Some(hint),
+                    };
+                    if let Some(hint) = unserved
+                        && let Err(error) = send(&fallback_to_host, &direct_request(&hint))
+                    {
+                        tracing::debug!(%error, "cannot ask the host for a READ's data");
+                        break;
+                    }
+                } else {
+                    if let Some(hints) = &hints_from_host {
+                        hints.answered(unique);
+                    }
+                    if let Err(error) = replies.send(&buf) {
+                        tracing::debug!(%error, "cannot deliver a FUSE reply");
+                        break;
+                    }
                 }
             }
             // Dropping `replies` and `notify_tx` releases this thread's descriptors.
         })?;
 
+    if hints.is_some()
+        && let Err(error) = send(&to_host, &backing_ready(BACKING_VERSION))
+    {
+        tracing::warn!(%error, "cannot offer backing reads");
+    }
     let mut buf = Vec::new();
     loop {
+        match wait_for_request(requests.fd(), &host_gone) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                tracing::warn!(%error, "cannot wait for /dev/fuse");
+                break;
+            }
+        }
         match requests.next(&mut buf) {
             Ok(true) => {
+                // An early read's slot exists before the request reaches the host.
+                if let Some(hints) = &hints
+                    && let Some((unique, fh, offset, size)) = read_request(&buf)
+                {
+                    hints.requested(unique, fh, offset, size);
+                }
                 if let Err(error) = send(&to_host, &buf) {
                     tracing::warn!(%error, "FUSE stream to the host failed");
                     break;
+                }
+                // After forwarding: closing the backing file (and maybe freeing the buffers)
+                // does not delay the host's answer.
+                if let Some(hints) = &hints
+                    && let Some(fh) = released_handle(&buf)
+                {
+                    hints.released(fh);
                 }
             }
             Ok(false) => break,
@@ -126,5 +222,453 @@ pub fn relay(dev: File, stream: UnixStream) -> io::Result<()> {
     drop(requests);
     let _ = from_host.join();
     let _ = notifier.join();
+    if let Some(hints) = hints {
+        hints.finish();
+    }
     Ok(())
+}
+
+/// Waits until `/dev/fuse` has a request (or an error, such as an unmount) to read: `true`;
+/// or until the host is gone (`host_gone` readable: its other end closed): `false`. Blocks
+/// without a timeout, so an idle relay never wakes.
+fn wait_for_request(dev: std::os::fd::BorrowedFd<'_>, host_gone: &UnixStream) -> io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    loop {
+        let mut fds = [
+            PollFd::from_borrowed_fd(dev, PollFlags::IN),
+            PollFd::new(host_gone, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+        if !fds[1].revents().is_empty() {
+            return Ok(false);
+        }
+        if !fds[0].revents().is_empty() {
+            return Ok(true);
+        }
+    }
+}
+
+/// Whether a message from the host is a [`ReadHint`] (by its code; parsed by the worker).
+fn is_hint(message: &[u8]) -> bool {
+    message
+        .get(4..8)
+        .is_some_and(|code| code == HAFEN_READ_HINT.to_ne_bytes())
+}
+
+/// The [`HAFEN_READ_DIRECT`](crate::abi::HAFEN_READ_DIRECT) request for a hint the relay does
+/// not serve. A hint too malformed to name its request gets a request for nothing, which the
+/// host answers with an error the kernel never sees.
+fn direct_request(hint: &[u8]) -> Vec<u8> {
+    if let Some(hint) = ReadHint::parse(hint) {
+        return read_direct(hint.unique, hint.fh, hint.offset, hint.requested);
+    }
+    let unique = hint
+        .get(8..16)
+        .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap_or([0; 8])));
+    read_direct(unique, 0, 0, 0)
+}
+
+/// The request id of a message from the host (bytes 8..16 of the reply header).
+fn unique_of(message: &[u8]) -> u64 {
+    message
+        .get(8..16)
+        .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap_or([0; 8])))
+}
+
+/// Request id, handle, offset and size of a `READ` request.
+fn read_request(request: &[u8]) -> Option<(u64, u64, u64, u32)> {
+    let header = InHeader::parse(request).ok()?;
+    if header.opcode != opcode::READ {
+        return None;
+    }
+    let body = request.get(IN_HEADER_LEN..IN_HEADER_LEN + 20)?;
+    let fh = u64::from_ne_bytes(body[0..8].try_into().ok()?);
+    let offset = u64::from_ne_bytes(body[8..16].try_into().ok()?);
+    let size = u32::from_ne_bytes(body[16..20].try_into().ok()?);
+    Some((header.unique, fh, offset, size))
+}
+
+/// The handle of a `RELEASE` request.
+fn released_handle(request: &[u8]) -> Option<u64> {
+    let header = InHeader::parse(request).ok()?;
+    if header.opcode != opcode::RELEASE {
+        return None;
+    }
+    let fh = request.get(IN_HEADER_LEN..IN_HEADER_LEN + 8)?;
+    Some(u64::from_ne_bytes(fh.try_into().ok()?))
+}
+
+/// The threads serving hints from a backing, started with the first hint.
+///
+/// Once a handle's file is known from a hint, a later large `READ` on it is read from the
+/// backing *while* the host reads it ([`Backing::read_early`]): the request gets a slot by its
+/// id before it goes to the host, a worker reads into the slot, and the hint, whenever it
+/// arrives, is checked against the slot's bytes ([`Backing::finish_early`]) or waits in the
+/// slot for them. No thread waits for another: the worker that completes the slot's read
+/// finishes a waiting hint itself. A reply other than a hint frees the slot.
+#[cfg(target_os = "linux")]
+mod hints {
+    use std::collections::HashMap;
+    use std::io::{self, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::thread::{self, JoinHandle};
+
+    use crate::abi::ReadHint;
+    use crate::backing::{Backing, Early, WORKERS};
+    use crate::session::{MessageSink, Sink as _};
+
+    use super::{STACK_SIZE, direct_request};
+
+    /// Work for the backing's threads.
+    enum Job {
+        /// A hint without an early read.
+        Hint(Vec<u8>),
+        /// Read early for the request with this id.
+        Early {
+            unique: u64,
+            fh: u64,
+            offset: u64,
+            size: u32,
+        },
+        /// A hint and the early read of its request.
+        Finish(Vec<u8>, Early),
+    }
+
+    /// An early read by request id.
+    enum Slot {
+        /// Queued for a worker, or being read; holds the hint if it came first.
+        Pending {
+            reading: bool,
+            hint: Option<Vec<u8>>,
+        },
+        /// Read; waiting for the hint.
+        Done(Early),
+    }
+
+    type Workers = (SyncSender<Job>, Vec<JoinHandle<()>>);
+
+    pub(super) struct Hints {
+        backing: Arc<Backing>,
+        replies: MessageSink,
+        to_host: Arc<Mutex<UnixStream>>,
+        workers: Mutex<Option<Workers>>,
+        slots: Arc<Mutex<HashMap<u64, Slot>>>,
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl Hints {
+        pub(super) fn new(
+            replies: MessageSink,
+            to_host: Arc<Mutex<UnixStream>>,
+            backing: Backing,
+        ) -> Self {
+            Self {
+                backing: Arc::new(backing),
+                replies,
+                to_host,
+                workers: Mutex::new(None),
+                slots: Arc::new(Mutex::new(HashMap::new())),
+            }
+        }
+
+        fn sender(&self) -> Option<SyncSender<Job>> {
+            let mut workers = lock(&self.workers);
+            if workers.is_none() {
+                match self.start() {
+                    Ok(started) => *workers = Some(started),
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot start the backing readers");
+                        return None;
+                    }
+                }
+            }
+            workers.as_ref().map(|(sender, _)| sender.clone())
+        }
+
+        /// Queues a hint for the workers (started now if this is the first), or hands it to its
+        /// early read. Returns the hint if no worker can take it.
+        pub(super) fn submit(&self, hint: Vec<u8>) -> Result<(), Vec<u8>> {
+            let unique = super::unique_of(&hint);
+            let job = {
+                let mut slots = lock(&self.slots);
+                match slots.remove(&unique) {
+                    Some(Slot::Pending {
+                        reading,
+                        hint: None,
+                    }) => {
+                        slots.insert(
+                            unique,
+                            Slot::Pending {
+                                reading,
+                                hint: Some(hint),
+                            },
+                        );
+                        return Ok(());
+                    }
+                    Some(Slot::Done(early)) => Job::Finish(hint, early),
+                    // A second hint for one request is never sent; serve it alone.
+                    Some(Slot::Pending { hint: Some(_), .. }) | None => Job::Hint(hint),
+                }
+            };
+            let Some(sender) = self.sender() else {
+                return Err(job_hint(job));
+            };
+            sender.send(job).map_err(|e| job_hint(e.0))
+        }
+
+        /// A large `READ` on to the host: read it early if the handle's file is known and a
+        /// worker is free. Called before the request is sent, so its hint finds the slot.
+        pub(super) fn requested(&self, unique: u64, fh: u64, offset: u64, size: u32) {
+            if !self.backing.knows(fh, size) {
+                return;
+            }
+            let Some(sender) = lock(&self.workers).as_ref().map(|(s, _)| s.clone()) else {
+                return;
+            };
+            let mut slots = lock(&self.slots);
+            if slots.len() >= WORKERS || slots.contains_key(&unique) {
+                return;
+            }
+            slots.insert(
+                unique,
+                Slot::Pending {
+                    reading: false,
+                    hint: None,
+                },
+            );
+            let job = Job::Early {
+                unique,
+                fh,
+                offset,
+                size,
+            };
+            match sender.try_send(job) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                    slots.remove(&unique);
+                }
+            }
+        }
+
+        /// The host answered request `unique` with something other than a hint: its early read
+        /// is not needed.
+        pub(super) fn answered(&self, unique: u64) {
+            let mut slots = lock(&self.slots);
+            if slots.is_empty() {
+                return;
+            }
+            if let Some(Slot::Done(early)) = slots.remove(&unique) {
+                drop(slots);
+                self.backing.recycle(early.into_buffer());
+            }
+        }
+
+        pub(super) fn released(&self, fh: u64) {
+            self.backing.released(fh);
+        }
+
+        /// Ends the workers after the hints queued so far.
+        pub(super) fn finish(&self) {
+            let workers = lock(&self.workers).take();
+            if let Some((sender, threads)) = workers {
+                drop(sender);
+                for thread in threads {
+                    let _ = thread.join();
+                }
+            }
+            lock(&self.slots).clear();
+            let counts = self.backing.counts();
+            tracing::info!(
+                served = counts.served,
+                early = counts.early,
+                no_file = counts.open,
+                identity = counts.identity,
+                unreadable = counts.read,
+                digest = counts.digest,
+                "backing reads of the FUSE relay"
+            );
+        }
+
+        fn start(&self) -> io::Result<Workers> {
+            let (sender, receiver) = sync_channel::<Job>(2 * WORKERS);
+            let receiver = Arc::new(Mutex::new(receiver));
+            let mut threads = Vec::with_capacity(WORKERS);
+            for index in 0..WORKERS {
+                let worker = Worker {
+                    backing: Arc::clone(&self.backing),
+                    replies: self.replies.clone(),
+                    to_host: Arc::clone(&self.to_host),
+                    slots: Arc::clone(&self.slots),
+                };
+                let receiver = Arc::clone(&receiver);
+                threads.push(
+                    thread::Builder::new()
+                        .name(format!("fuse-backing-{index}"))
+                        .stack_size(STACK_SIZE)
+                        .spawn(move || {
+                            loop {
+                                let job = lock(&receiver).recv();
+                                let Ok(job) = job else { return };
+                                worker.run(job);
+                            }
+                        })?,
+                );
+            }
+            Ok((sender, threads))
+        }
+    }
+
+    /// The hint in a job that could not be queued.
+    fn job_hint(job: Job) -> Vec<u8> {
+        match job {
+            Job::Hint(hint) | Job::Finish(hint, _) => hint,
+            // Never returned by `submit`.
+            Job::Early { .. } => Vec::new(),
+        }
+    }
+
+    struct Worker {
+        backing: Arc<Backing>,
+        replies: MessageSink,
+        to_host: Arc<Mutex<UnixStream>>,
+        slots: Arc<Mutex<HashMap<u64, Slot>>>,
+    }
+
+    impl Worker {
+        fn run(&self, job: Job) {
+            match job {
+                Job::Hint(hint) => self.hint(&hint),
+                Job::Finish(hint, early) => self.finish(&hint, early),
+                Job::Early {
+                    unique,
+                    fh,
+                    offset,
+                    size,
+                } => self.early(unique, fh, offset, size),
+            }
+        }
+
+        fn early(&self, unique: u64, fh: u64, offset: u64, size: u32) {
+            match lock(&self.slots).get_mut(&unique) {
+                Some(Slot::Pending { reading, .. }) => *reading = true,
+                // Answered before a worker got to it.
+                _ => return,
+            }
+            let read = self
+                .backing
+                .read_early(fh, offset, size, self.backing.buffer());
+            let mut slots = lock(&self.slots);
+            let hint = match slots.remove(&unique) {
+                Some(Slot::Pending { hint, .. }) => hint,
+                // Answered without a hint meanwhile.
+                other => {
+                    if let Some(other) = other {
+                        slots.insert(unique, other);
+                    }
+                    drop(slots);
+                    if let Ok(early) = read {
+                        self.backing.recycle(early.into_buffer());
+                    }
+                    return;
+                }
+            };
+            match (hint, read) {
+                (Some(hint), Ok(early)) => {
+                    drop(slots);
+                    self.finish(&hint, early);
+                }
+                (Some(hint), Err(buf)) => {
+                    drop(slots);
+                    self.backing.recycle(buf);
+                    self.hint(&hint);
+                }
+                (None, Ok(early)) => {
+                    slots.insert(unique, Slot::Done(early));
+                }
+                // The hint, when it comes, is served without an early read.
+                (None, Err(buf)) => {
+                    drop(slots);
+                    self.backing.recycle(buf);
+                }
+            }
+        }
+
+        fn hint(&self, message: &[u8]) {
+            let mut buf = self.backing.buffer();
+            let served =
+                ReadHint::parse(message).and_then(|hint| self.backing.serve(&hint, &mut buf));
+            let result = match served {
+                Some(reply) => self.replies.send(reply),
+                None => self.direct(message),
+            };
+            self.backing.recycle(buf);
+            if let Err(error) = result {
+                tracing::debug!(%error, "cannot answer a READ hint");
+            }
+        }
+
+        fn finish(&self, message: &[u8], early: Early) {
+            let Some(hint) = ReadHint::parse(message) else {
+                self.backing.recycle(early.into_buffer());
+                if let Err(error) = self.direct(message) {
+                    tracing::debug!(%error, "cannot answer a READ hint");
+                }
+                return;
+            };
+            let (buf, range) = self.backing.finish_early(&hint, early);
+            let result = match range {
+                Some(range) => self.replies.send(&buf[range]),
+                None => self.direct(message),
+            };
+            self.backing.recycle(buf);
+            if let Err(error) = result {
+                tracing::debug!(%error, "cannot answer a READ hint");
+            }
+        }
+
+        /// Asks the host for the data of a hint's `READ`.
+        fn direct(&self, message: &[u8]) -> io::Result<()> {
+            let mut stream = lock(&self.to_host);
+            stream
+                .write_all(&direct_request(message))
+                .and_then(|()| stream.flush())
+        }
+    }
+}
+
+/// No backings outside Linux (the relay runs in the guest).
+#[cfg(not(target_os = "linux"))]
+mod hints {
+    pub(super) enum Hints {}
+
+    impl Hints {
+        pub(super) fn submit(&self, _hint: Vec<u8>) -> Result<(), Vec<u8>> {
+            match *self {}
+        }
+
+        pub(super) fn released(&self, _fh: u64) {
+            match *self {}
+        }
+
+        pub(super) fn requested(&self, _unique: u64, _fh: u64, _offset: u64, _size: u32) {
+            match *self {}
+        }
+
+        pub(super) fn answered(&self, _unique: u64) {
+            match *self {}
+        }
+
+        pub(super) fn finish(&self) {
+            match *self {}
+        }
+    }
 }

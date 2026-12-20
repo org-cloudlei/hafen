@@ -11,12 +11,19 @@
 //!
 //! The mount options are those Linux's virtiofs uses for every mount: `default_permissions`
 //! (the guest kernel checks permissions against the attributes) and `allow_other`.
+//!
+//! Experimental (issue #79): a share with a backing tag also gets a private read-only mount of
+//! that virtiofs device (`hafen_fuse::backing::Backing::private_virtiofs`), attached to no
+//! path, which the relay offers the host for verified bulk reads. If it cannot be mounted the
+//! share works as before, over the stream alone. A read-ahead window is set once the host
+//! connected, on a thread of its own: the kernel only accepts it after the `INIT` exchange.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -134,20 +141,74 @@ pub fn mount(
 ) -> io::Result<()> {
     let dev = File::options().read(true).write(true).open("/dev/fuse")?;
     mount(share, &mount_options(dev.as_raw_fd()))?;
+    let backing = backing(share);
     let connection = pending.register(&share.tag);
     let tag = share.tag.clone();
+    let read_ahead = share
+        .read_ahead_kb
+        .map(|kb| (share.mount_point.clone(), kb));
     thread::Builder::new()
         .name(format!("fuse-{tag}"))
         .stack_size(128 * 1024)
-        .spawn(move || wait_and_relay(&tag, dev, &connection))?;
+        .spawn(move || wait_and_relay(&tag, dev, &connection, backing, read_ahead))?;
     Ok(())
 }
 
-fn wait_and_relay(tag: &str, dev: File, connection: &Receiver<UnixStream>) {
+#[cfg(target_os = "linux")]
+type Backing = hafen_fuse::backing::Backing;
+#[cfg(not(target_os = "linux"))]
+type Backing = std::convert::Infallible;
+
+/// The share's private backing mount, if it has a backing tag and the device mounts.
+fn backing(share: &Share) -> Option<Backing> {
+    let tag = share.backing_tag.as_deref()?;
+    #[cfg(target_os = "linux")]
+    match Backing::private_virtiofs(tag) {
+        Ok(root) => {
+            info!(
+                tag = share.tag,
+                backing = tag,
+                "private backing mount for the FUSE share"
+            );
+            Some(Backing::new(root))
+        }
+        Err(error) => {
+            warn!(tag = share.tag, backing = tag, %error, "cannot mount the backing; the share works without it");
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        warn!(tag = share.tag, backing = tag, "backing mounts need Linux");
+        None
+    }
+}
+
+fn wait_and_relay(
+    tag: &str,
+    dev: File,
+    connection: &Receiver<UnixStream>,
+    backing: Option<Backing>,
+    read_ahead: Option<(PathBuf, u32)>,
+) {
     match connection.recv_timeout(CONNECT_TIMEOUT) {
         Ok(stream) => {
-            info!(tag, "FUSE share connected to the host");
-            if let Err(error) = hafen_fuse::relay::relay(dev, stream) {
+            info!(
+                tag,
+                backed = backing.is_some(),
+                "FUSE share connected to the host"
+            );
+            if let Some((mount_point, kb)) = read_ahead {
+                raise_read_ahead(tag, mount_point, kb);
+            }
+            let relayed = match backing {
+                #[cfg(target_os = "linux")]
+                Some(backing) => hafen_fuse::relay::relay_backed(dev, stream, backing),
+                #[cfg(not(target_os = "linux"))]
+                Some(never) => match never {},
+                None => hafen_fuse::relay::relay(dev, stream),
+            };
+            if let Err(error) = relayed {
                 warn!(tag, %error, "FUSE relay failed");
             }
             info!(tag, "FUSE share disconnected");
@@ -156,6 +217,27 @@ fn wait_and_relay(tag: &str, dev: File, connection: &Receiver<UnixStream>) {
             // Dropping `dev` closes the last descriptor: the kernel aborts the connection.
             warn!(tag, "the host did not connect the FUSE share; aborting it");
         }
+    }
+}
+
+/// Sets the share's read-ahead window on a short-lived thread, once the relay's `INIT` exchange
+/// let `statfs` through. Only speed depends on it: a failure is logged.
+fn raise_read_ahead(tag: &str, mount_point: PathBuf, kb: u32) {
+    let tag = tag.to_owned();
+    let spawned = thread::Builder::new()
+        .name(format!("fuse-ra-{tag}"))
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            #[cfg(target_os = "linux")]
+            match crate::pid1::read_ahead(&mount_point, kb) {
+                Ok(now) => info!(tag, read_ahead_kb = now, "FUSE share read-ahead window"),
+                Err(error) => warn!(tag, kb, %error, "cannot raise the share's read-ahead window"),
+            }
+            #[cfg(not(target_os = "linux"))]
+            warn!(tag, kb, mount_point = %mount_point.display(), "read-ahead windows need Linux");
+        });
+    if let Err(error) = spawned {
+        warn!(%error, "cannot start the read-ahead thread");
     }
 }
 

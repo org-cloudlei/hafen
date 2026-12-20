@@ -1744,6 +1744,8 @@ mod tests {
                 mount_point: "/Users".to_owned(),
                 read_only: false,
                 transport: 0,
+                read_ahead_kb: 0,
+                backing_tag: String::new(),
             }])
             .expect("mount");
         let error = client.mount_shares(Vec::new()).expect_err("no shares");

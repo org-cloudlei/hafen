@@ -10,7 +10,7 @@ Every command accepts the global `--json` flag and then prints machine-readable 
 |---|---|---|
 | `hafen version` | Print the CLI version. | `0` |
 | `hafen doctor` | Check whether this system can run Hafen (macOS version, architecture) and the [data disk](../storage/). | `0` supported, `1` not supported or the data disk is broken |
-| `hafen status` | Show whether `hafend` is running, its version and Docker socket, the VM state, containerd version and restarts, and [data disk](../storage/) usage. | `0` running, `1` not reachable |
+| `hafen status` | Show whether `hafend` is running, its version and Docker socket, the VM state with its CPUs and memory, containerd version and restarts, and [data disk](../storage/) usage. | `0` running, `1` not reachable |
 | `hafen bench` | Benchmark container engines through their Docker Engine API. | `0` success, `1` a scenario failed, `2` usage error, `3` a requested engine is not available or no engine is reachable |
 | `hafen bench compare` | Compare two benchmark runs with the statistical regression gate (Mann-Whitney U test plus effect size). Prints Markdown. | `0` no regression (warnings included), `1` regression, `2` usage error, `3` a result file is unreadable or invalid |
 
@@ -27,6 +27,12 @@ Until there is a release, run the CLI from a source checkout with
 | `HAFEN_DATA_SIZE` | Size of the data disk (read by `hafend`). Default: `64G`. |
 | `HAFEN_STATE` | Path of the daemon's state database (read by `hafend`; SQLite, with `-wal` and `-shm` files next to it). Default: `~/.hafen/state/hafen.db`. |
 | `HAFEN_LOG` | Log filter, for example `HAFEN_LOG=debug`. |
+
+The VM gets 2 CPUs and 1024 MiB of memory. `hafend --memory-mib MIB` changes the memory, for
+example `--memory-mib 2048`, and `hafend --cpus COUNT` the number of virtual CPUs, for example
+`--cpus 4` (for measurements; the default stays 2). `hafend` checks both against what
+Virtualization.framework supports on the Mac before it starts anything else. `docker info`,
+`hafen status` and `GetInfo` report the values in use.
 
 Give the gRPC and Docker sockets separate paths in a private directory. At startup,
 `hafend` replaces a stale socket only if it refuses connections. It leaves regular files,
