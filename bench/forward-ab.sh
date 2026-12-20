@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # A/B of the published-port forwarder on localhost (#79): `hafend --forward-threads` 0 (the
 # default, copying on the daemon's main thread) against N, through the full path
-# 127.0.0.1:<port> → hafend → guest IP → DNAT → container.
+# 127.0.0.1:<port> → hafend → guest IP → DNAT → container. With --offload the candidate is
+# `hafend --forward-offload N` instead (the forward_threads column then holds that N); the
+# offload tunables (HAFEN_FORWARD_ENGINE, *_CHUNK_KIB, *_CHUNKS, *_OFFLOAD_AFTER_KIB) in the
+# environment then apply to the candidate only, as the inline side does not read them.
 #
-#   bench/forward-ab.sh --image-tar FILE [--threads N] [--boots N] [--samples N] [--seconds N] [HAFEND]
+#   bench/forward-ab.sh --image-tar FILE [--threads N] [--offload] [--boots N] [--samples N] [--seconds N] [HAFEND]
 #
 # FILE is `docker save` of an arm64 Alpine image with socat, tagged h142bench:local (network.md,
 # "Reproduce the container variant"). HAFEND defaults to target/release/hafend (sign it first with
@@ -19,6 +22,7 @@
 set -euo pipefail
 
 threads=2 boots=3 samples=3 seconds=2 image_tar= hafend=target/release/hafend
+candidate=HAFEN_FORWARD_THREADS # the variable that gets the candidate's N
 image=h142bench:local
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -27,7 +31,8 @@ while [[ $# -gt 0 ]]; do
         --samples) samples=$2; shift 2 ;;
         --seconds) seconds=$2; shift 2 ;;
         --image-tar) image_tar=$2; shift 2 ;;
-        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --offload) candidate=HAFEN_FORWARD_OFFLOAD; shift ;;
+        -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) hafend=$1; shift ;;
     esac
 done
@@ -78,7 +83,10 @@ sys.exit(0 if s.recv(1) else 1)' 2>/dev/null; then
 boot() {
     local side=$1 forward=$2 index=$3 dir=$work/$3
     mkdir -p "$dir"
-    HAFEN_FORWARD_THREADS=$forward HAFEN_LOG=${HAFEN_LOG:-info} env -u MallocNanoZone "$hafend" \
+    # Explicit for both sides, so neither inherits a copy mode from the environment.
+    local -a mode=(HAFEN_FORWARD_THREADS=0 HAFEN_FORWARD_OFFLOAD=0)
+    if [[ $side == candidate ]]; then mode+=("$candidate=$forward"); fi
+    env "${mode[@]}" HAFEN_LOG="${HAFEN_LOG:-info}" env -u MallocNanoZone "$hafend" \
         --socket "$dir/g.sock" --docker-socket "$dir/d.sock" \
         --containers-dir "$dir/containers" --state "$dir/state/hafen.db" \
         --console-log "$dir/console.log" --mac-file "$work/mac-address" \

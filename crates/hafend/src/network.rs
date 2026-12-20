@@ -54,7 +54,7 @@ impl GuestNetwork {
         }
     }
 
-    /// Copies forwarded TCP connections as `copy` says (`--forward-threads`).
+    /// Copies forwarded TCP connections as `copy` says (`--forward-threads`, `--forward-offload`).
     pub(crate) fn with_tcp_copy(mut self, copy: TcpCopy) -> Self {
         self.forwarder = Arc::new(Forwarder::new(copy));
         self

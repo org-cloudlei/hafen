@@ -229,7 +229,8 @@ chunk overlaps writing the previous one.
   can be bound again. Bind addresses, port allocation, routes and UDP are unchanged.
 - The connect to the guest and the accept loop stay on the daemon's runtime.
 
-Tests (`cargo test -p hafend forward::`, both modes each): echo and port release after stop,
+Tests (`cargo test -p hafend forward::`, every copy mode each, including `--forward-offload`
+below): echo and port release after stop,
 8 parallel connections with 3 MiB of patterned data each way, half-close in both orders, reset
 on either side, stop with open connections, an unreachable guest port, and a guest that does not
 read (backpressure, then every byte arrives).
@@ -303,9 +304,290 @@ The median of the two boot medians rose from 51.11 to 52.53 Gbit/s on upload and
 of all four boots. CPU time during the samples, including warm-up, was 4.59–4.72 seconds
 inline and 5.80–7.20 seconds with two threads.
 
-**Status.** Threading stays opt-in. To switch the default, Mac
-results must show, for the configured thread count, every boot median ahead of the inline boots
-in both directions, at least 40 Gbit/s, no idle CPU or wakeups, a footprint within the SLO,
+### Candidate: `hafend --forward-offload <n>`
+
+`--forward-threads` moves every connection to the pool, including short and interactive ones,
+and starts its threads with the first published port. `--forward-offload <n>` (or
+`HAFEN_FORWARD_OFFLOAD`; 0, the default, keeps the inline copy; not together with a non-zero
+`--forward-threads`) targets the overlap to the transfers that need it:
+
+- Every connection starts on the inline path: one task on the daemon's runtime, 256 KiB per
+  direction, as the default. Requests, responses and interactive traffic stay there, without a
+  thread handoff per message.
+- A connection moves to a pool of `n` threads (as with `--forward-threads`) once its download
+  (guest → client, the container → Mac direction) has read 4 MiB in consecutive reads of at least
+  64 KiB each. Data was waiting at every read, so the single thread is what limits the transfer.
+  A smaller read resets the count. Uploads never trigger the move, however large: the threads
+  gave uploads no repeatable gain on the Mac (below). After a move, both directions of the
+  connection run on the threads. The move
+  happens between two system calls: bytes read but not yet written are written first by the
+  destination's pool thread, then the source is read again. A direction that already reached EOF
+  is not read again, and a write side that is already shut down is not shut down twice.
+  Backpressure stays as in both other modes: at most 2 chunks per direction.
+- The pool starts with the first moved connection and stops when the last moved connection
+  has closed. Daemons whose ports carry no bulk transfer run no forwarding threads.
+- Each move is logged at debug level (`moving a bulk connection to the forwarding threads`).
+
+Also fixed for the pooled copy (both modes): tokio can report a socket readable right after
+it is registered, without data. Before, every idle connection then allocated its buffer: 1 MiB
+per direction with threads, 256 KiB with offload. Once the allocator reuses memory (after a bulk
+transfer), calloc has to zero that memory, and it counts as resident. A one-byte `peek` now comes
+before the first buffer of a direction.
+
+Tests: every forwarder test above also runs with offload twice. With a threshold of 0, every
+connection moves at its first read from the guest, with that read's data not yet written, so
+echo, 8 parallel connections, half-close in both orders, resets and stop cross the handover. The
+other run uses a threshold of 256 KiB. The tests assert how many connections moved: a guest that
+does not read (backpressure on the upload) moves none, and a client that does not read
+(backpressure on the download, every byte arrives afterwards) moves its connection. Also tested:
+
+- a pure 32 MiB upload stays inline, and a pure 32 MiB download moves, at the default threshold
+  and at 0;
+- a download moves the connection while the upload is backed up, with bytes read from the client
+  and not yet written to the guest. These arrive first and intact, both with the client sending
+  on after the move and with its EOF before it (half-close). A variant of the code that drops
+  them fails this test;
+- the client's EOF passed on inline before the download moves; the guest's EOF before an upload,
+  which then stays inline;
+- at the default threshold, 200 small echo messages stay inline and a 64 MiB echo moves, and the
+  threads stop after the last moved connection.
+
+`hafend --forward-offload` and `--forward-threads` together are rejected.
+
+**Linux results (forwarder only, not the Mac path).** Same machine and benchmark as above,
+release profile, `69c3e7d` plus this change, 2026-12-18, load average 2.2–3.9 from other jobs.
+1 stream, 2 s samples, 10 rounds ABBA after a warm-up pair, two configurations per process
+(`FWD_CONFIGS`). Medians in Gbit/s, forwarder CPU and context switches per GB moved:
+
+| Run | Configuration | Up | Down | CPU s/GB up / down | Wakeups/GB up / down |
+|---|---|---:|---:|---:|---:|
+| 1 | inline | 44.48 | 52.31 | 0.160 / 0.153 | 2996 / 10 |
+| 1 | `offload2` | **75.95** | **75.55** | 0.171 / 0.173 | 7632 / 9049 |
+| 2 | inline | 44.77 | 52.89 | 0.159 / 0.151 | 3043 / 11 |
+| 2 | `threads2` | 75.93 | 76.68 | 0.171 / 0.171 | 8438 / 8395 |
+
+The bench holds the offload pool open while it runs, because `/proc/self/task` drops the CPU
+time of exited threads. Thread start-up per moved connection (two threads, tens of µs) is
+therefore not in these numbers. Offload's lowest samples were 73.95 Gbit/s up and 64.14 Gbit/s
+down. In a run with all three configurations in one process, four pool threads existed. Both
+pooled modes then showed the known bimodal download (threads 32–77, offload 30–73 Gbit/s; see
+the caveats above).
+
+Idle check, 256 open connections without data, the configuration measured first in its process:
+offload +172 KiB RSS (inline +5.4 MiB, threads +2.2 MiB including the pool), 0 forwarder
+wakeups in 5 s in every mode. After one round of transfers (the case the `peek` fix is for):
+offload +12 KiB, threads +1.4 MiB, inline +5.0 MiB. Before the fix, the same check gave
++60 MiB for offload.
+
+Where the pooled copy spends its extra CPU, Linux: during an upload sample, the thread that
+writes to the destination switched context about 34,000 times per second, the reading thread
+about 150 times. The overhead is the writer waiting for space in the destination's send buffer,
+not the reader waiting for data. A reader that batched partly filled chunks while the writer was
+busy did not lower the wakeups or the CPU per GB in an A/B on Linux, so it was dropped.
+
+**Mac results with the earlier symmetric trigger, 2026-12-18.** This version moved a connection
+when either direction backed up; it is not the one kept. M5 Pro on battery, macOS 27.3, signed release daemon, VM with 2 vCPUs
+and 1 GiB. `hafen bench` scenarios `tcp-upload`/`tcp-download` (1 GiB through
+`127.0.0.1:<port>`, `methodology.md`), 30 measured iterations after 3 warm-ups per setup. The
+Hafen setups were interleaved in one run with another setup that is not reported here. Then a
+fresh boot ran the setups in reverse order. Medians in Gbit/s and `hafend` CPU time for the
+series:
+
+| Boot | Setup | Upload | Download | `hafend` CPU |
+|---|---|---:|---:|---:|
+| 1 | inline (default) | 53.33 | 59.51 | 7.8 s |
+| 1 | `--forward-threads 2` | 50.57 | 63.96 | 8.93 s |
+| 1 | `--forward-offload 2` | **63.91** | **63.80** | 10.2 s (+31 %) |
+| 2 | inline (default) | 52.52 | 59.79 | 7.77 s |
+| 2 | `--forward-threads 2` | 50.24 | 64.14 | not reported |
+| 2 | `--forward-offload 2` | 50.19 | **63.57** | 8.99 s (+16 %) |
+
+All 66 bulk transfers per offload series moved to the threads (debug log). Download gained 6–7 %
+over inline on both boots: boot 1 at p = 3·10⁻¹¹, and the upload gain on boot 1 at p = 0.00045.
+The upload gain did not repeat on boot 2. CPU per byte went up by 16–31 %. In the same session:
+
+- 192 open idle sockets, close after shutdown, and 4 parallel full-duplex connections with
+  backpressure passed, as did a SHA-256 check of uploaded data.
+- A selected Moby v28.5.2 smoke run (64 cases: volumes, mounts, binds, published ports) gave the
+  same status for every case on the default and on offload (27 passed, 14 failed, 23 skipped).
+
+A later run (n = 30) of the symmetric trigger measured upload 43.90 Gbit/s against 54.00
+inline, with download 63.45 against 59.35. That upload loss is why only the download triggers
+the move now.
+
+**Mac results with the download-only trigger, 2026-12-18** (this change). Same machine and VM.
+
+- `hafen bench`, one mixed session, 30 measured iterations after 3 warm-ups per setup: 33 of the
+  66 transfers per series moved, exactly the downloads. Download 59.02 Gbit/s inline, 63.27 with
+  the download-only trigger (p = 3.0·10⁻¹¹ against inline) and 62.90 with the symmetric one.
+  `hafend` CPU for the session: 9.06 s inline, 8.64 s download-only, 10.81 s symmetric. Upload
+  was 63.30 inline, 51.82 download-only and 63.30 symmetric. Uploads do not move with the
+  download-only trigger, so that gap points at where the VM's interrupt landed, checked next.
+- Controlled, exploratory: the stand-in server confined to guest vCPU 1, 1 GiB per transfer from
+  a minimal client on the Mac, 9 paired samples per setup, the guest's `eth0` interrupt put on
+  vCPU 0 or vCPU 1 in turn (restored afterwards; no product setting). Medians, upload / download
+  in Gbit/s:
+
+  | Interrupt on | Inline | Download-only | Symmetric |
+  |---|---:|---:|---:|
+  | vCPU 0 | 63.22 / 60.28 | 63.51 / **66.32** | 62.80 / 65.56 |
+  | vCPU 1 | 51.21 / 60.78 | 51.37 / **66.38** | 49.50 / 65.92 |
+
+  At matched interrupt placement, upload is unchanged by the download-only trigger, and
+  download gains about 9–10 %. The placement alone moves upload by about 12 Gbit/s in every
+  setup, which explains the upload spread between boots above.
+- `bench/forward-ab.sh --threads 2 --offload --boots 3 --samples 3 --seconds 1` (socat in the
+  container, placement not fixed), median of 3 boots per variant: inline 52.02 / 60.07, download-only
+  49.94 / 68.08 Gbit/s. `hafend` CPU per timed boot, warm-up included: 6230 ms inline, 7360 ms
+  download-only (+18 %).
+
+Risks that keep it opt-in: more CPU per downloaded byte when the transfer moves (the
+`forward-ab.sh` boots), upload results that depend on interrupt placement and so need matched
+runs to compare, and a pool of threads that runs while a moved download does. Short and
+interactive connections and uploads take the default path unchanged.
+
+**Socket buffers (not kept).** Fixed `SO_SNDBUF`/`SO_RCVBUF` on both sockets of a forwarded
+connection, instead of the kernel's autotuning, were tried on the Mac with the inline copy
+(256 KiB to 4 MiB), exploratory (n = 9 + 2, concurrent host load). No size beat autotuning in
+both directions. 256 KiB to 1 MiB lost up to half the throughput, and 2–4 MiB came out equal
+within noise. With `--forward-threads 2`, 1, 2 and 4 MiB did not improve download either. Linux
+caps unprivileged sizes at `net.core.rmem_max`/`wmem_max` (208 KiB by default), so it gives no
+reference for this.
+
+**Next lead.** On Linux, the pooled writer's wait for send-buffer space is where the extra CPU
+goes. On macOS, a socket counts as writable once 2 KiB of its send buffer are free (the default
+`SO_SNDLOWAT`), so the writer can wake for small amounts of space; whether that dominates there
+is not measured. A larger send low-water mark or `TCP_NOTSENT_LOWAT` on the destination socket
+could cut these wakeups. Neither `socket2` nor `rustix`
+exposes `SO_SNDLOWAT`, and the project allows no unsafe code here, so this needs a dependency
+decision first.
+
+### Offload tunables and the blocking engine (experimental)
+
+For Mac A/B runs, `hafend --forward-offload <n>` reads five more variables from its environment.
+Each is checked against its bounds at start (an invalid value stops the daemon with a message).
+They have no effect without offload, so `bench/forward-ab.sh --offload` passes them to the
+candidate only. Unset, everything stays as above.
+
+| Variable | Values (default) | What it changes |
+|---|---|---|
+| `HAFEN_FORWARD_ENGINE` | `pool` (default), `blocking` | how a moved connection is copied, below |
+| `HAFEN_FORWARD_CHUNK_KIB` | 64–8192 (1024) | buffer size per chunk of a moved connection, both directions |
+| `HAFEN_FORWARD_UP_CHUNK_KIB` | 64–8192 (as `CHUNK_KIB`) | the same for the upload (client → guest) only |
+| `HAFEN_FORWARD_CHUNKS` | 2–4 (2) | chunks per direction: what is held back is at most size × count |
+| `HAFEN_FORWARD_OFFLOAD_AFTER_KIB` | 0–1048576 (4096) | backed-up download that moves a connection |
+
+**The blocking engine** (`crates/hafend/src/forward/bulk.rs`): a moved connection gets four
+threads of its own, a reader and a writer per direction, with blocking sockets. The copies still
+overlap as on the pool. The difference is where a thread waits: a blocking `write` that does not
+fit the send buffer waits for space in the kernel and goes on there, and a blocking `read` sleeps
+until data is there. The pool returns to user space and the event queue (`epoll`/`kqueue`) for
+every wakeup. On macOS a socket counts as writable once 2 KiB of its send buffer are free
+(`SO_SNDLOWAT`), so the pool's writer may wake for small amounts. That is the Mac cost this engine
+targets; it is not measured yet.
+
+- The same semantics as the pool, and the same tests: every forwarder test runs with this engine
+  at the thresholds 0 and 256 KiB (half-close in both orders, resets, stop with open connections,
+  backpressure each way, the handover of bytes read but not yet written).
+- EOF becomes a write shutdown of the other socket while the other direction continues. The
+  first error, or the connection's end or abort (the container stops), shuts both sockets down,
+  which wakes every blocked thread, and the threads exit.
+- Bounds: at most 64 connections at once on blocking threads (256 threads with 128 KiB stacks).
+  Further bulk connections move to the pool. A direction allocates its first chunk only after a
+  1-byte `peek` returns, so an idle direction holds no buffer.
+
+**Memory bounds (HFTCP02).** Chunks up to 8 MiB raise no bound:
+
+- Per connection, `count × (download chunk + upload chunk)` may be at most 32 MiB, what 4 chunks
+  of 4 MiB per direction allowed before. A chunk smaller than the inline copy's 256 KiB buffer
+  counts as 256 KiB, because that buffer is handed over. 8 MiB chunks need a count of 2, or a
+  smaller upload chunk: `HAFEN_FORWARD_CHUNK_KIB=8192 HAFEN_FORWARD_UP_CHUNK_KIB=256` allows a
+  count of up to 3. Larger combinations stop the daemon at start.
+- All moved connections of the daemon together, both engines, may reserve at most 256 MiB: 64
+  connections at the default chunks, 16 at 4 MiB × 2, 15 at 8 MiB down and 256 KiB up × 2. A
+  connection reserves its maximum before it moves. One that finds no room stays on the inline
+  copy, correct and bounded, and asks again after its next backlog of `…_OFFLOAD_AFTER_KIB`.
+  `--forward-threads` is not affected.
+- A handed-over inline buffer is freed before its replacement is allocated, so a direction never
+  holds more than `count` buffers.
+
+**Lifecycle (HFTCP02).** In HFTCP01, the blocking engine's place among the 64 was given back when
+the connection's task ended or was aborted. Its threads could still be running then, with their
+buffers, until they noticed the shutdown, so churn could exceed the bound for a moment. A panic
+in a copy thread neither closed the sockets nor reported, so its partner could see a closed
+channel, end quietly and leave one direction dead while the other ran on. Now:
+
+- The reservation (the bytes and the place) belongs to the connection's shared state, which every
+  copy thread holds. It is given back when the last thread has ended. With the pool, both of the
+  connection's tasks hold it until the runtime drops them, also after an abort.
+- Every copy thread ends through a guard that also runs while unwinding from a panic. On an
+  error or a panic it shuts both sockets down, waking the threads blocked on them, and reports.
+  The connection then ends with an error. A thread that ends because its partner in the same
+  direction is gone also reports an error instead of success.
+- Tests: an aborted connection whose download writer is blocked gives its reservation back only
+  after all four threads have ended (`an_aborted_copy_keeps_its_lease_until_its_threads_end`). A
+  panicking thread wakes a sibling blocked in `read` and the client sees EOF
+  (`a_panicking_copy_thread_closes_the_connection`). That test fails, by timing out, when the
+  guard does not close the sockets on a panic. A used-up budget keeps a 16 MiB echo inline and
+  intact for both engines, and frees room for the next connection to move
+  (`offload_waits_inline_while_the_budget_is_used_up`). Every behavior test also runs both
+  engines with 8 MiB download chunks and 64 KiB upload chunks.
+
+**Linux results (forwarder only, not the Mac path).** AMD Ryzen 7 PRO 8700GE (8 cores, 16
+threads), Linux 6.12, release profile, `69c3e7d` plus the offload candidate plus this change,
+2026-12-20, load average 1.7–5.6 from other jobs. One process, `FWD_CONFIGS=inline,offload2,
+offload2-blocking`, 1 stream, 2 s samples, 10 rounds ABBA after a warm-up. The CPU and wakeups
+of copy threads that exit are counted as they exit. Medians:
+
+| Configuration | Up (Gbit/s) | Down (Gbit/s) | CPU s/GB down | Wakeups/GB down |
+|---|---:|---:|---:|---:|
+| inline | 37.97 | 39.19 | 0.204 | 11 |
+| `offload2` (pool) | 37.92 | **60.03** | 0.222 | 9734 |
+| `offload2`, `HAFEN_FORWARD_ENGINE=blocking` | 37.87 | 56.40 | **0.210** | **1104** |
+
+Upload stays inline in both offload variants. On download, the blocking engine had 89 % fewer
+forwarder wakeups and 5 % less CPU per GB. Its median was 6 % slower, faster than the pool in 4
+of 10 paired rounds. Both offload variants had slow outliers of 35 Gbit/s, from host load. So on
+Linux the engine is no throughput gain, and only the Mac can show whether fewer wakeups pay off
+there.
+
+Where the time goes on Linux, from per-thread CPU over 4 s of a pooled download: the pool thread
+that reads the guest's socket ran at 100 % with few context switches. The stand-in source ran at
+100 % too, and the writer at 69 % with 74,000 context switches per second. So the single copy out
+of the source socket bounds a stream, and Linux loopback also bills the receive processing of
+both ends to these threads. A per-direction proxy cannot split that copy.
+
+Chunk sweeps on Linux, pool engine, 4 rounds each (medians down, Gbit/s): 128 KiB × 16: 41.7;
+256 KiB × 8: 47.2; 512 KiB × 4: 53.2; 1 MiB × 2: 59.8; 1 MiB × 3: 58.0; 2 MiB × 2: 58.2;
+4 MiB × 2: 51.9. A blocking prototype with a single thread per direction (read, then write,
+no overlap) reached 45.2 against 39.5 inline. The overlap matters more than the system calls.
+
+**Mac feedback on HFTCP01 (parent's runs, M5 Pro, 2 vCPUs, 1 GiB, published ports; not
+reproduced here).** Blocking at 1 MiB × 2 matched the pool at about 63–64 Gbit/s download, with less
+CPU. Blocking at 4096 KiB × 2 reached 65–69 Gbit/s with 12–18 % less daemon CPU than the pool;
+3072 KiB was not as good. The threshold (128 vs 4096 KiB) changed little.
+
+**Linux, HFTCP02** (same machine, release, load average 3–7 from other jobs; one process, 10
+rounds ABBA, 1 stream, 2 s samples). Medians, download:
+
+| Configuration | Down (Gbit/s) | CPU s/GB | Wakeups/GB |
+|---|---:|---:|---:|
+| `offload2` (pool, 1 MiB × 2) | 59.33 | 0.223 | 8609 |
+| `offload2-blocking` (1 MiB × 2) | 58.88 | 0.203 | 973 |
+| `offload2-blocking+chunk=4096+count=2` | 47.09 | 0.175 | 685 |
+| `offload2-blocking+chunk=8192+up=256+count=2` | 47.25 | 0.175 | 709 |
+
+On Linux loopback, chunks of 4 and 8 MiB cost about 20 % throughput and save about 22 % CPU per GB
+against the pool. The throughput trend is the opposite of the Mac's, so the defaults stay at
+1 MiB × 2 and the Mac decides. The 1 MiB engines are within 1 % of each other. Uploads stay
+inline in every offload configuration (about 38 Gbit/s).
+
+Still not possible without a decision: `SO_SNDLOWAT`/`TCP_NOTSENT_LOWAT` on the client socket.
+`socket2` and `rustix` do not expose them, and `hafend` may not use `unsafe` (see "Next lead").
+
+**Status.** Threading and offload (download-only trigger) stay opt-in. To switch the default, Mac
+results must show, for the configured mode and thread count, every boot median ahead of the
+inline boots in both directions, at least 40 Gbit/s, no idle CPU or wakeups, a footprint within the SLO,
 and a passing conformance suite.
 
 ### Mac acceptance (to do)
@@ -317,7 +599,13 @@ and a passing conformance suite.
      FWD_THREADS=$t FWD_ROUNDS=10 cargo test --release -p hafend -- --ignored --nocapture forward_throughput
    done
    FWD_STREAMS=4 FWD_THREADS=4 cargo test --release -p hafend -- --ignored --nocapture forward_throughput
+   FWD_CONFIGS=inline,offload2 FWD_ROUNDS=10 cargo test --release -p hafend -- --ignored --nocapture forward_throughput
+   FWD_CONFIGS=inline,offload2,offload2-blocking FWD_ROUNDS=10 cargo test --release -p hafend -- --ignored --nocapture forward_throughput
    ```
+
+   `offload<N>-blocking` and `offload<N>-pool` pick the engine; the other `HAFEN_FORWARD_*`
+   tunables apply to every `offload` configuration of the run, unless a configuration sets its
+   own: `offload2-blocking+chunk=8192+up=256+count=2` (`chunk`, `up`, `after` in KiB).
 
    CPU and idle wakeups print `n/a` there. Watch the test process with `top -pid <pid> -stats cpu,idlew`.
 2. Run the full path with alternating disposable daemons. Use one stream each way, 1 MiB buffers,
@@ -331,14 +619,21 @@ and a passing conformance suite.
    docker save h142bench:local -o /tmp/h142bench.tar   # from a daemon that has the image
    caffeinate -dims bench/forward-ab.sh --image-tar /tmp/h142bench.tar --threads 2 --boots 3 --samples 5
    caffeinate -dims bench/forward-ab.sh --image-tar /tmp/h142bench.tar --threads 4 --boots 3 --samples 5
+   caffeinate -dims bench/forward-ab.sh --image-tar /tmp/h142bench.tar --offload --threads 2 --boots 3 --samples 5
+   HAFEN_FORWARD_ENGINE=blocking caffeinate -dims bench/forward-ab.sh --image-tar /tmp/h142bench.tar --offload --threads 2 --boots 3 --samples 5
    ```
+
+   The engine comparison (`bench/engine-compare.sh`) passes the environment on to its `hafend`,
+   so `HAFEN_FORWARD_OFFLOAD=2 bench/engine-compare.sh …` measures offload with `hafen bench`.
 
 3. Check the idle cost of a started pool. `bench/idle-memory.sh` publishes no port, so the pool
    never starts there. By hand: a disposable daemon with `HAFEN_FORWARD_THREADS=2`, a container
    with `-p 127.0.0.1:8080:80`, then 60 s of `top -pid <hafend> -stats cpu,idlew` and
-   `footprint <hafend>`. Compare this with the same steps at `HAFEN_FORWARD_THREADS=0`.
+   `footprint <hafend>`. Compare this with the same steps at `HAFEN_FORWARD_THREADS=0`. With
+   `HAFEN_FORWARD_OFFLOAD=2` no forwarding thread exists while no bulk transfer runs: check
+   that the `hafend-fwd-*` threads are gone after one (`sample <hafend>`).
 4. Run the conformance suites as for any default change (PLAN.md, chapter 9) with
-   `HAFEN_FORWARD_THREADS` set.
+   `HAFEN_FORWARD_THREADS` or `HAFEN_FORWARD_OFFLOAD` set.
 
 ## What the final path adds (#18)
 
