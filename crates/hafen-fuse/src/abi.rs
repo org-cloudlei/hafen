@@ -148,6 +148,7 @@ pub mod init {
 /// `FOPEN_*` flags of an open reply.
 #[allow(missing_docs, reason = "names as in fuse.h")]
 pub mod fopen {
+    pub const DIRECT_IO: u32 = 1 << 0;
     pub const KEEP_CACHE: u32 = 1 << 1;
     pub const CACHE_DIR: u32 = 1 << 3;
 }
