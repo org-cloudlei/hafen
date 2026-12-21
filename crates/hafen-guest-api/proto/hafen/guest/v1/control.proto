@@ -287,6 +287,18 @@ message Share {
   // How the share reaches the guest. Experimental (RFC 0001, issue #43): only `hafend
   // --experimental-fuse-shares` asks for anything but virtiofs.
   ShareTransport transport = 4;
+  // Read-ahead window of the mount in KiB (`/sys/class/bdi/<dev>/read_ahead_kb`), set after the
+  // mount and the FUSE `INIT` exchange. 0 keeps the kernel's default (128 KiB for virtiofs).
+  // Only for virtiofs shares, a multiple of 4 up to 16384. It changes how much the guest reads
+  // ahead of a sequential reader, not what it caches or for how long (`bench/fs.md`, issue #79).
+  uint32 read_ahead_kb = 5;
+  // Experimental (issue #79): tag of a second, read-only virtiofs device of the same host
+  // directory, only for `SHARE_TRANSPORT_HAFEN_FUSE` shares. The guest mounts it privately
+  // (never attached to a path) and the relay offers the host verified backing reads from it
+  // (`hafen-fuse` crate, `backing` module). Empty: none. A guest that cannot mount it keeps the
+  // share working over the stream alone. For FUSE shares `read_ahead_kb` is set after the host
+  // connected.
+  string backing_tag = 6;
 }
 
 // The transport of a share.

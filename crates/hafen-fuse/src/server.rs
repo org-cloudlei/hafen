@@ -41,6 +41,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, Timespec, Timestamps};
 use rustix::io::Errno;
 
 use crate::abi::{self, Attr, Op, Out, Request, fattr, fopen, init};
+use crate::cache::{Cache, Generations, Stamp};
 use crate::host::{self, linux};
 use crate::stats::Stats;
 
@@ -75,6 +76,10 @@ pub struct Profile {
     /// `FOPEN_KEEP_CACHE`/`FOPEN_CACHE_DIR`: the guest keeps file pages and directory listings
     /// across opens. Only coherent with invalidation from `FSEvents`.
     pub keep_cache: bool,
+    /// `FOPEN_KEEP_CACHE` per open, only while the host proves the file's data unchanged by its
+    /// data generation ([`crate::cache`], [`Config::generations`]). Without a generation source
+    /// nothing is kept. Experimental (#79).
+    pub validated_cache: bool,
     /// `FUSE_DO_READDIRPLUS`: directory listings carry attributes.
     pub readdirplus: bool,
     /// Largest `WRITE` (and `READ`) in bytes.
@@ -96,6 +101,7 @@ impl Profile {
             killpriv_v2: false,
             flush: true,
             keep_cache: false,
+            validated_cache: false,
             readdirplus: false,
             max_write: 1 << 20,
         }
@@ -128,17 +134,36 @@ impl Profile {
         }
     }
 
-    /// The profile named `name`: `apple`, `lean` or `notified`; a `+writeback` suffix adds
-    /// the (incoherent) write-back cache for experiments.
+    /// [`lean`](Self::lean) whose opens keep the guest's pages only while the host's data
+    /// generation proves the file unchanged ([`crate::cache`]). Entries and attributes are not
+    /// cached at all and misses answer `ENOENT`: every open looks the path up again, sees a
+    /// replacement or a new size at once, and checks permissions on fresh attributes, without
+    /// relying on invalidation from `FSEvents` or on a timeout. Experimental (#79).
+    #[must_use]
+    pub fn validated() -> Self {
+        Self {
+            entry_timeout: Duration::ZERO,
+            attr_timeout: Duration::ZERO,
+            negative_timeout: None,
+            validated_cache: true,
+            ..Self::lean()
+        }
+    }
+
+    /// The profile named `name`: `apple`, `lean`, `validated` or `notified`; a `+writeback`
+    /// suffix adds the (incoherent) write-back cache for experiments, except to `validated`,
+    /// whose cache it would defeat.
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
         let (base, writeback) = match name.strip_suffix("+writeback") {
+            Some("validated") => return None,
             Some(base) => (base, true),
             None => (name, false),
         };
         let mut profile = match base {
             "apple" => Self::apple(),
             "lean" => Self::lean(),
+            "validated" => Self::validated(),
             "notified" => Self::notified(),
             _ => return None,
         };
@@ -158,6 +183,12 @@ pub struct Config {
     pub gid: u32,
     /// Refuse every change.
     pub read_only: bool,
+    /// The host's data generations, for [`Profile::validated_cache`]. `None` keeps nothing.
+    pub generations: Option<Arc<dyn Generations>>,
+    /// The guest's relay has a private read-only mount of the same directory and may offer
+    /// verified backing reads ([`abi::ReadHint`]). Used only after the relay's
+    /// [`abi::HAFEN_BACKING_READY`]; experimental (#79).
+    pub backing: bool,
 }
 
 impl Default for Config {
@@ -167,6 +198,8 @@ impl Default for Config {
             uid: 0,
             gid: 0,
             read_only: false,
+            generations: None,
+            backing: false,
         }
     }
 }
@@ -217,7 +250,13 @@ struct Table {
 /// An open file or directory.
 #[derive(Debug)]
 enum Handle {
-    File(File),
+    File {
+        file: File,
+        /// The node the file was opened as.
+        node: u64,
+        /// Device and inode number of `file` (fixed for an open descriptor).
+        key: Key,
+    },
     Dir {
         node: u64,
         entries: Mutex<Option<Vec<DirEntry>>>,
@@ -245,6 +284,43 @@ pub struct Server {
     flags: AtomicU64,
     notifier: OnceLock<Arc<dyn Notifier>>,
     stats: Stats,
+    /// Which versions the guest's page cache holds ([`Profile::validated_cache`]).
+    cache: Cache,
+    /// Verified backing reads, once the relay offered them.
+    backing: Backing,
+}
+
+/// State of the verified backing reads ([`Config::backing`]).
+#[derive(Debug, Default)]
+struct Backing {
+    /// The relay offered [`abi::BACKING_VERSION`] and [`Config::backing`] is set.
+    active: std::sync::atomic::AtomicBool,
+    /// Secret the digest seeds derive from; 0 if none could be drawn (no hints then).
+    secret: u64,
+    /// Hints sent.
+    seeds: AtomicU64,
+    /// `READ`s answered with data after a hint (the relay's [`abi::HAFEN_READ_DIRECT`]).
+    direct: AtomicU64,
+}
+
+/// Smallest `READ` answered with a hint: below it, the data over the stream costs less than
+/// the relay's read from its backing.
+const MIN_HINT_LEN: usize = 64 * 1024;
+
+/// The finalizer of `SplitMix64`: spreads a counter into a seed.
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// A secret from the system's random source; 0 if there is none.
+fn random_secret() -> u64 {
+    use std::io::Read as _;
+    let mut bytes = [0; 8];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_or(0, |()| u64::from_ne_bytes(bytes))
 }
 
 impl std::fmt::Debug for dyn Notifier {
@@ -337,14 +413,46 @@ impl Server {
         table.by_key.insert(node.key, ROOT_ID);
         table.nodes.insert(ROOT_ID, (node, 1));
         Ok(Self {
-            config,
             table: Mutex::new(table),
             handles: Mutex::new(HashMap::new()),
             next_handle: AtomicU64::new(1),
             flags: AtomicU64::new(0),
             notifier: OnceLock::new(),
             stats: Stats::default(),
+            cache: Cache::default(),
+            backing: Backing {
+                secret: if config.backing { random_secret() } else { 0 },
+                ..Backing::default()
+            },
+            config,
         })
+    }
+
+    /// The relay offered verified backing reads in `version` ([`abi::HAFEN_BACKING_READY`]).
+    /// Accepted only for [`abi::BACKING_VERSION`], with [`Config::backing`] and a secret;
+    /// returns whether hints are used from now on.
+    pub fn accept_backing(&self, version: u32) -> bool {
+        let accepted =
+            self.config.backing && version == abi::BACKING_VERSION && self.backing.secret != 0;
+        if accepted {
+            self.backing.active.store(true, Ordering::SeqCst);
+        }
+        accepted
+    }
+
+    /// Whether the relay's backing reads were accepted.
+    #[must_use]
+    pub fn backing_active(&self) -> bool {
+        self.backing.active.load(Ordering::Relaxed)
+    }
+
+    /// Hints sent and `READ`s the relay asked to be answered with data after a hint.
+    #[must_use]
+    pub fn backing_counts(&self) -> (u64, u64) {
+        (
+            self.backing.seeds.load(Ordering::Relaxed),
+            self.backing.direct.load(Ordering::Relaxed),
+        )
     }
 
     /// Request counters.
@@ -374,12 +482,36 @@ impl Server {
     #[must_use]
     pub fn handle(&self, message: &[u8]) -> Option<Vec<u8>> {
         let started = Instant::now();
+        let header = abi::InHeader::parse(message).ok()?;
+        if header.opcode == abi::HAFEN_READ_DIRECT {
+            // The relay could not use a hint: answer the `READ` with its data.
+            if !self.backing.active.load(Ordering::SeqCst) {
+                return Some(abi::reply(header.unique, -linux::EINVAL, &[]));
+            }
+            self.backing.direct.fetch_add(1, Ordering::Relaxed);
+            let mut read = message.to_vec();
+            read[4..8].copy_from_slice(&abi::opcode::READ.to_ne_bytes());
+            return self.handle_with(&read, started, false);
+        }
+        self.handle_with(message, started, true)
+    }
+
+    fn handle_with(&self, message: &[u8], started: Instant, hints: bool) -> Option<Vec<u8>> {
         let Ok(request) = Request::parse(message) else {
             let header = abi::InHeader::parse(message).ok()?;
             return Some(abi::reply(header.unique, -linux::EINVAL, &[]));
         };
         let unique = request.header.unique;
         let opcode = request.header.opcode;
+        if let Op::Read { fh, offset, size } = request.op
+            && hints
+            && self.backing.active.load(Ordering::SeqCst)
+        {
+            let result = self.read_or_hint(unique, fh, offset, size);
+            self.stats
+                .record(opcode, started.elapsed(), result.is_err());
+            return Some(result.unwrap_or_else(|code| abi::reply(unique, -code, &[])));
+        }
         let result = self.dispatch(&request);
         self.stats
             .record(opcode, started.elapsed(), matches!(result, Some(Err(_))));
@@ -464,7 +596,12 @@ impl Server {
             } => self.write(*fh, *offset, *write_flags, data),
             Op::StatFs => self.statfs(),
             Op::Release { fh } | Op::ReleaseDir { fh } => {
-                lock(&self.handles).remove(fh);
+                let handle = lock(&self.handles).remove(fh);
+                if let (Some(cache), Some(handle)) = (self.cache(), handle)
+                    && let Handle::File { node, .. } = &*handle
+                {
+                    cache.release(*node, *fh);
+                }
                 Ok(Vec::new())
             }
             Op::Fsync { fh, datasync } => self.fsync(*fh, *datasync),
@@ -688,6 +825,9 @@ impl Server {
         let Some((node, _)) = table.nodes.remove(&id) else {
             return;
         };
+        if let Some(cache) = self.cache() {
+            cache.forget(id);
+        }
         if table.by_key.get(&node.key) == Some(&id) {
             table.by_key.remove(&node.key);
         }
@@ -708,7 +848,7 @@ impl Server {
     fn file_of(&self, fh: u64) -> Result<Arc<Handle>, i32> {
         let handle = self.handle_of(fh)?;
         match *handle {
-            Handle::File(_) => Ok(handle),
+            Handle::File { .. } => Ok(handle),
             Handle::Dir { .. } => Err(linux::EISDIR),
         }
     }
@@ -716,7 +856,7 @@ impl Server {
     fn getattr(&self, id: u64, fh: Option<u64>) -> Reply {
         let st = match fh.map(|fh| self.handle_of(fh)) {
             Some(Ok(handle)) => match &*handle {
-                Handle::File(file) => rustix::fs::fstat(file).map_err(errno)?,
+                Handle::File { file, .. } => rustix::fs::fstat(file).map_err(errno)?,
                 Handle::Dir { .. } => self.stat_node(&*self.node(id)?)?,
             },
             _ => self.stat_node(&*self.node(id)?)?,
@@ -734,14 +874,14 @@ impl Server {
         } else {
             match self.handle_of(set.fh) {
                 Ok(handle) => match &*handle {
-                    Handle::File(_) => Some(handle),
+                    Handle::File { .. } => Some(handle),
                     Handle::Dir { .. } => None,
                 },
                 Err(_) => None,
             }
         };
         let file = handle.as_deref().and_then(|h| match h {
-            Handle::File(file) => Some(file),
+            Handle::File { file, .. } => Some(file),
             Handle::Dir { .. } => None,
         });
         let location = if node.dir.is_none() {
@@ -759,6 +899,9 @@ impl Server {
             }
         }
         if set.valid & fattr::SIZE != 0 {
+            if let Some(cache) = self.cache() {
+                cache.written(id);
+            }
             if file_type(&before) != FileType::RegularFile {
                 return Err(if file_type(&before) == FileType::Directory {
                     linux::EISDIR
@@ -1003,9 +1146,21 @@ impl Server {
         self.created(&parent, new_parent, name)
     }
 
-    fn open_reply(&self, fh: u64) -> Vec<u8> {
+    /// The page cache bookkeeping, only under [`Profile::validated_cache`].
+    fn cache(&self) -> Option<&Cache> {
+        self.config.profile.validated_cache.then_some(&self.cache)
+    }
+
+    /// The version of the open host file `key`: `None` without a generation source, or if the
+    /// host has none for the file right now.
+    fn stamp(&self, file: &File, (dev, ino): Key) -> Option<Stamp> {
+        let generation = self.config.generations.as_ref()?.generation(file)?;
+        Some((dev, ino, generation))
+    }
+
+    fn open_reply(&self, fh: u64, keep: bool) -> Vec<u8> {
         let mut out = Out::with_capacity(16);
-        let flags = if self.config.profile.keep_cache {
+        let flags = if self.config.profile.keep_cache || keep {
             fopen::KEEP_CACHE
         } else {
             0
@@ -1057,8 +1212,24 @@ impl Server {
                 }
             }
         }
-        let fh = self.insert_handle(Handle::File(File::from(fd)));
-        Ok(self.open_reply(fh))
+        let file = File::from(fd);
+        let stamp = self.cache().and_then(|_| self.stamp(&file, node.key));
+        let fh = self.insert_handle(Handle::File {
+            file,
+            node: id,
+            key: node.key,
+        });
+        // Only read-only opens may keep pages. A writable one drops them and anything known,
+        // so the next open reads again after whatever it wrote.
+        let keep = self.cache().is_some_and(|cache| {
+            if host_flags.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::TRUNC) {
+                cache.written(id);
+                false
+            } else {
+                cache.open(id, fh, stamp)
+            }
+        });
+        Ok(self.open_reply(fh, keep))
     }
 
     fn create(
@@ -1094,22 +1265,152 @@ impl Server {
             st
         };
         let id = self.remember(&parent, parent_id, name, &st)?;
-        let fh = self.insert_handle(Handle::File(File::from(fd)));
+        // Never kept: a new file, or one opened for writing.
+        if let Some(cache) = self.cache() {
+            cache.written(id);
+        }
+        let fh = self.insert_handle(Handle::File {
+            file: File::from(fd),
+            node: id,
+            key: key_of(&st),
+        });
         let mut body = self.entry(id, &st);
-        body.extend_from_slice(&self.open_reply(fh));
+        body.extend_from_slice(&self.open_reply(fh, false));
         Ok(body)
     }
 
     fn read(&self, fh: u64, offset: u64, size: u32) -> Reply {
+        let mut data = Vec::new();
+        self.read_node(fh, offset, size, &mut data)?;
+        Ok(data)
+    }
+
+    /// A `READ` with a backing: a [`abi::ReadHint`] with the digest of the bytes read (the
+    /// relay delivers its own bytes only if they match), or the reply with the data if the read
+    /// is short or the file has no path in the share.
+    fn read_or_hint(&self, unique: u64, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+        thread_local! {
+            /// The bytes of a hinted `READ` only feed the digest: one buffer per worker, not
+            /// an allocation (zeroed, page-faulted) per `READ`.
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        SCRATCH.with_borrow_mut(|data| self.read_or_hint_with(unique, fh, offset, size, data))
+    }
+
+    fn read_or_hint_with(
+        &self,
+        unique: u64,
+        fh: u64,
+        offset: u64,
+        size: u32,
+        data: &mut Vec<u8>,
+    ) -> Result<Vec<u8>, i32> {
+        let node = self.read_node(fh, offset, size, data)?;
+        let data = &data[..];
+        if data.len() < MIN_HINT_LEN {
+            return Ok(abi::reply(unique, 0, data));
+        }
+        let Some((path, identity)) = self.hint_target(fh, node) else {
+            return Ok(abi::reply(unique, 0, data));
+        };
+        let seed = mix(self
+            .backing
+            .secret
+            .wrapping_add(self.backing.seeds.fetch_add(1, Ordering::Relaxed)));
+        Ok(abi::ReadHint {
+            unique,
+            fh,
+            offset,
+            requested: size,
+            len: u32::try_from(data.len()).map_err(|_| linux::EIO)?,
+            seed,
+            digest: abi::digest(seed, data),
+            identity,
+            path: &path,
+        }
+        .encode())
+    }
+
+    /// Where the relay finds the file of handle `fh` (opened as `node`) and what it must look
+    /// like there: its path in the share and the attributes of the handle's descriptor, read
+    /// after the data. `None` (no hint) unless the file is regular and every component of the
+    /// path, looked up now without following symbolic links, is the very node the server
+    /// knows: a file renamed, replaced, unlinked or reached through a changed directory is
+    /// never hinted, whatever the relay's view of the share.
+    fn hint_target(&self, fh: u64, node: u64) -> Option<(Vec<u8>, abi::Identity)> {
+        let handle = self.file_of(fh).ok()?;
+        let Handle::File { file, key, .. } = &*handle else {
+            return None;
+        };
+        let st = rustix::fs::fstat(file).ok()?;
+        if file_type(&st) != FileType::RegularFile || key_of(&st) != *key {
+            return None;
+        }
+        let attr = self.attr(&st);
+        let identity = abi::Identity {
+            size: attr.size,
+            mtime: attr.mtime,
+            ctime: attr.ctime,
+        };
+        let path = self.share_path(node, *key)?;
+        Some((path, identity))
+    }
+
+    /// The path of `node` relative to the share's root, as the guest's backing mount names it,
+    /// if each of its components still names its node on the host (the last one `key`);
+    /// `None` for the root, an unlinked or moved node, or a path too long for a hint.
+    fn share_path(&self, node: u64, key: Key) -> Option<Vec<u8>> {
+        let mut names = Vec::new();
+        let mut id = node;
+        let mut length = 0;
+        while id != ROOT_ID {
+            let this = self.node(id).ok()?;
+            let (parent, name) = lock(&this.loc).clone()?;
+            let st = rustix::fs::statat(
+                Self::dir_of(&*self.node(parent).ok()?).ok()?,
+                &name,
+                AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .ok()?;
+            let expected = if id == node { key } else { this.key };
+            if key_of(&st) != expected || (id != node && this.dir.is_none()) {
+                return None;
+            }
+            length += name.len() + 1;
+            if length > abi::MAX_HINT_PATH + 1 || names.len() > abi::MAX_HINT_PATH {
+                return None;
+            }
+            names.push(name);
+            id = parent;
+        }
+        let mut path = Vec::with_capacity(length);
+        for name in names.iter().rev() {
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(name.as_bytes());
+        }
+        abi::valid_hint_path(&path).then_some(path)
+    }
+
+    /// The bytes of a `READ` and the node the handle belongs to.
+    /// Reads into `buf` (resized to the bytes read); returns the node of the handle.
+    fn read_node(&self, fh: u64, offset: u64, size: u32, buf: &mut Vec<u8>) -> Result<u64, i32> {
         let handle = self.file_of(fh)?;
-        let Handle::File(file) = &*handle else {
+        let Handle::File { file, node, key } = &*handle else {
             return Err(linux::EISDIR);
         };
+        let cache = self.cache();
+        let before = cache.and_then(|_| self.stamp(file, *key));
         let size = size.min(self.config.profile.max_write.max(4096));
-        let mut buf = vec![0; size as usize];
+        // Only grows: a reused buffer is not zeroed again.
+        if buf.len() < size as usize {
+            buf.resize(size as usize, 0);
+        }
+        let want = size as usize;
         let mut done = 0;
-        while done < buf.len() {
-            match file.read_at(&mut buf[done..], offset + done as u64) {
+        while done < want {
+            match file.read_at(&mut buf[done..want], offset + done as u64) {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1117,16 +1418,27 @@ impl Server {
             }
         }
         buf.truncate(done);
-        Ok(buf)
+        if let Some(cache) = cache {
+            cache.read(*node, fh, before, self.stamp(file, *key));
+        }
+        Ok(*node)
     }
 
     fn write(&self, fh: u64, offset: u64, write_flags: u32, data: &[u8]) -> Reply {
         let handle = self.file_of(fh)?;
-        let Handle::File(file) = &*handle else {
+        let Handle::File { file, node, .. } = &*handle else {
             return Err(linux::EISDIR);
         };
-        file.write_all_at(data, offset)
-            .map_err(|e| errno(host::errno_of(&e)))?;
+        // Before and after: an open racing this write must not be confirmed by either side.
+        let cache = self.cache();
+        if let Some(cache) = cache {
+            cache.written(*node);
+        }
+        let written = file.write_all_at(data, offset);
+        if let Some(cache) = cache {
+            cache.written(*node);
+        }
+        written.map_err(|e| errno(host::errno_of(&e)))?;
         if write_flags & abi::WRITE_KILL_SUIDGID != 0 {
             let st = rustix::fs::fstat(file).map_err(errno)?;
             let mode = mode_of(&st) & 0o7777;
@@ -1167,7 +1479,7 @@ impl Server {
 
     fn fsync(&self, fh: u64, datasync: bool) -> Reply {
         let handle = self.file_of(fh)?;
-        let Handle::File(file) = &*handle else {
+        let Handle::File { file, .. } = &*handle else {
             return Err(linux::EISDIR);
         };
         if datasync {
@@ -1618,5 +1930,26 @@ mod tests {
         assert!(!Profile::lean().writeback_cache);
         assert!(!Profile::notified().writeback_cache);
         assert_eq!(Profile::named("fast"), None);
+    }
+
+    #[test]
+    fn only_the_validated_profile_validates_and_caches_no_names() {
+        let v = Profile::named("validated").expect("profile");
+        assert_eq!(v, Profile::validated());
+        assert!(v.validated_cache && !v.keep_cache && !v.writeback_cache);
+        assert_eq!(
+            (v.entry_timeout, v.attr_timeout),
+            (Duration::ZERO, Duration::ZERO)
+        );
+        assert_eq!(v.negative_timeout, None);
+        assert_eq!(Profile::named("validated+writeback"), None);
+        for other in [Profile::apple(), Profile::lean(), Profile::notified()] {
+            assert!(!other.validated_cache);
+        }
+        // Unchanged defaults of the other profiles.
+        let lean = Profile::lean();
+        assert_eq!(lean.entry_timeout, Duration::from_secs(1));
+        assert_eq!(lean.attr_timeout, Duration::from_secs(1));
+        assert_eq!(lean.negative_timeout, Some(Duration::from_secs(1)));
     }
 }

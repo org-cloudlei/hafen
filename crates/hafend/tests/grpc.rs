@@ -291,6 +291,21 @@ async fn reports_a_vm_that_cannot_boot() {
     expect_vm_failure("novm", &args, "/nonexistent/hafen/Image").await;
 }
 
+/// Checking requested VM resources must also leave `GetInfo` available on hosts without VMs.
+#[tokio::test]
+async fn reports_a_boot_failure_with_explicit_vm_resources() {
+    let args = [
+        "--kernel",
+        "/nonexistent/hafen/Image",
+        "--cpus",
+        "2",
+        "--memory-mib",
+        "1024",
+    ]
+    .map(std::ffi::OsStr::new);
+    expect_vm_failure("sized", &args, "/nonexistent/hafen/Image").await;
+}
+
 /// The default boot needs the root file system image; a missing one is reported, too.
 #[tokio::test]
 async fn reports_a_missing_rootfs() {

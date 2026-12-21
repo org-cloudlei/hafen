@@ -18,6 +18,7 @@ under your home directory can be bind-mounted. Change it with:
 | `--share PATH:ro` | Share `PATH` read-only. |
 | `--no-share` | Share nothing. |
 | `--no-file-events` | Do not forward file changes into the VM (see below). |
+| `--share-read-ahead-kb KIB` | How far the VM reads ahead of a sequential reader in a share (default 512; `0` keeps the Linux default of 128). It does not change what is cached or for how long. |
 
 ## Volumes, bind mounts and tmpfs
 
@@ -106,7 +107,9 @@ forwards the changed paths into the VM, where each one raises an inotify event:
 
 ## Performance
 
-Reading large files from a share is fast (over 4 GB/s on an M5 Pro). Work with many small files
+Reading large files from a share is fast: about 7 GB/s on an M5 Pro with the default
+read-ahead window (4.8 GB/s with the Linux default, `--share-read-ahead-kb 0`). The VM still
+reads a file from the Mac again each time it is opened, so a second read is not faster. Work with many small files
 is several times slower than on the Mac itself, because every file operation crosses into
 macOS: a real `npm ci` (394 packages, about 11 700 files) took **7.8 s with `node_modules` on
 the bind mount against 1.6 s on the Mac** (5×; median of 10 on a busy M5 Pro, December 2026).

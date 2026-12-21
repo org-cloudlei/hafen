@@ -36,6 +36,10 @@ message GetInfoResponse {
   // or if the path cannot be represented as UTF-8. Clients can connect to a custom gRPC
   // endpoint, so they cannot infer this path from their own environment.
   string docker_socket = 9;
+  // CPUs and memory the daemon gives the guest VM (`hafend --memory-mib`), as Docker's
+  // `/info` reports them; 0 without a VM (`--no-vm`) and from daemons older than these fields.
+  uint32 vm_cpus = 10;
+  uint64 vm_memory_bytes = 11;
 }
 
 // The data disk image on the host and the file system on it in the guest.

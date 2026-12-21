@@ -10,6 +10,9 @@
 //! guest ([`paths`]), without echoes ([`debounce`]) and coalesced, to a notifier; `hafend` sends
 //! them to `hafen-init`, which turns each into an `IN_ATTRIB` event (`NotifyFileChanges` in
 //! `control.proto`).
+//!
+//! [`generation`] reads a file's APFS data generation, the validator of the experimental cache
+//! of `hafen-fuse` shares (#79).
 
 #![cfg_attr(target_os = "macos", allow(unsafe_code))]
 #![warn(clippy::undocumented_unsafe_blocks)]
@@ -18,6 +21,7 @@ pub mod bridge;
 pub mod debounce;
 #[cfg(target_os = "macos")]
 pub mod fsevents;
+pub mod generation;
 pub mod paths;
 
 pub use bridge::{Bridge, BridgeConfig, Change};

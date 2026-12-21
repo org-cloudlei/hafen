@@ -670,6 +670,8 @@ fn shares_a_directory_over_virtiofs_and_forwards_host_changes_to_inotify() {
             mount_point: MOUNT_POINT.into(),
             read_only: false,
             transport: 0,
+            read_ahead_kb: 0,
+            backing_tag: String::new(),
         }])
         .unwrap_or_else(|e| fail("mount the share", &e));
 

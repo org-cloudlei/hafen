@@ -148,6 +148,8 @@ pub(crate) struct GuestSetup {
 pub(crate) struct FuseSetup {
     /// Caching and features, the same for every share.
     pub(crate) profile: hafen_fuse::Profile,
+    /// Offer verified backing reads to relays with a backing (`hafen_fuse::Config::backing`).
+    pub(crate) backing: bool,
     /// One server per share.
     pub(crate) shares: Vec<FuseShare>,
 }
@@ -160,6 +162,18 @@ pub(crate) struct FuseShare {
     /// Canonical host directory (as `FSEvents` reports paths).
     pub(crate) root: std::path::PathBuf,
     pub(crate) read_only: bool,
+}
+
+/// The validator of `--experimental-fuse-shares=validated`: APFS's data generation of the open
+/// host file. Unknown (no cache kept) on volumes without one and while a file is mapped
+/// writable.
+#[derive(Debug)]
+struct ApfsGenerations;
+
+impl hafen_fuse::Generations for ApfsGenerations {
+    fn generation(&self, file: &std::fs::File) -> Option<std::num::NonZeroU64> {
+        hafen_fs::generation::generation(file)
+    }
 }
 
 /// Number of threads answering requests per FUSE share.
@@ -182,6 +196,11 @@ fn connect_fuse_shares<V: VsockConnect + ?Sized>(
                 hafen_fuse::Config {
                     profile: setup.profile.clone(),
                     read_only: share.read_only,
+                    generations: setup
+                        .profile
+                        .validated_cache
+                        .then(|| Arc::new(ApfsGenerations) as Arc<dyn hafen_fuse::Generations>),
+                    backing: setup.backing,
                     ..hafen_fuse::Config::default()
                 },
             )
@@ -840,6 +859,8 @@ mod tests {
                 mount_point: "/Users".into(),
                 read_only: false,
                 transport: 0,
+                read_ahead_kb: 0,
+                backing_tag: String::new(),
             }],
             bridge: None,
             fuse: None,

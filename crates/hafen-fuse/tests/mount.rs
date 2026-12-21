@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use std::os::unix::net::UnixStream;
 
-use hafen_fuse::{Config, MessageFd, Profile, Server, StreamSink, StreamSource, serve};
+use hafen_fuse::{
+    Config, Generations, MessageFd, Profile, Server, StreamSink, StreamSource, serve,
+};
 
 const IN_NAMESPACE: &str = "HAFEN_FUSE_TEST_IN_USERNS";
 
@@ -92,26 +94,56 @@ impl Mounted {
     }
 
     fn new_with(profile: Profile, relay: bool) -> Self {
+        Self::new_config(
+            Config {
+                profile,
+                ..Config::default()
+            },
+            relay,
+            4,
+        )
+    }
+
+    fn new_config(config: Config, relay: bool, workers: usize) -> Self {
         let scratch = scratch();
         let host = scratch.join("host/share");
         let guest = scratch.join("guest/deep/mnt");
         fs::create_dir_all(&host).unwrap();
         fs::create_dir_all(&guest).unwrap();
-        Self::mount_with(scratch, host, guest, profile, relay)
+        Self::mount_config(scratch, host, guest, config, relay, workers, None)
+    }
+
+    /// Through the relay with a backing: `backing(host)` names the directory the relay reads
+    /// from (the share itself, or something else to test what it refuses).
+    fn new_config_backed(config: Config, backing: impl FnOnce(&Path) -> PathBuf) -> Self {
+        let scratch = scratch();
+        let host = scratch.join("host/share");
+        let guest = scratch.join("guest/deep/mnt");
+        fs::create_dir_all(&host).unwrap();
+        fs::create_dir_all(&guest).unwrap();
+        let backing = backing(&host);
+        fs::create_dir_all(&backing).unwrap();
+        Self::mount_config(scratch, host, guest, config, true, 8, Some(backing))
     }
 
     fn mount(scratch: PathBuf, host: PathBuf, guest: PathBuf, profile: Profile) -> Self {
-        Self::mount_with(scratch, host, guest, profile, false)
+        let config = Config {
+            profile,
+            ..Config::default()
+        };
+        Self::mount_config(scratch, host, guest, config, false, 4, None)
     }
 
     /// `relay`: through `hafen_fuse::relay` and a socket pair, as `hafen-init` and `hafend`
     /// do over vsock, instead of serving `/dev/fuse` directly.
-    fn mount_with(
+    fn mount_config(
         scratch: PathBuf,
         host: PathBuf,
         guest: PathBuf,
-        profile: Profile,
+        config: Config,
         relay: bool,
+        workers: usize,
+        backing: Option<PathBuf>,
     ) -> Self {
         let dev = OpenOptions::new()
             .read(true)
@@ -131,19 +163,21 @@ impl Mounted {
             data.as_c_str(),
         )
         .unwrap();
-        let server = Arc::new(
-            Server::new(
-                &host,
-                Config {
-                    profile,
-                    ..Config::default()
-                },
-            )
-            .unwrap(),
-        );
+        let server = Arc::new(Server::new(&host, config).unwrap());
         let thread = if relay {
             let (guest_end, host_end) = UnixStream::pair().unwrap();
-            let relay = thread::spawn(move || hafen_fuse::relay::relay(dev, guest_end).unwrap());
+            let relay = thread::spawn(move || match backing {
+                Some(dir) => {
+                    let root = std::os::fd::OwnedFd::from(File::open(dir).unwrap());
+                    hafen_fuse::relay::relay_backed(
+                        dev,
+                        guest_end,
+                        hafen_fuse::backing::Backing::new(root),
+                    )
+                    .unwrap();
+                }
+                None => hafen_fuse::relay::relay(dev, guest_end).unwrap(),
+            });
             let server = Arc::clone(&server);
             thread::spawn(move || {
                 let reader = host_end.try_clone().unwrap();
@@ -151,7 +185,7 @@ impl Mounted {
                     &server,
                     StreamSource::requests(reader),
                     Arc::new(StreamSink::new(host_end)),
-                    4,
+                    workers,
                 )
                 .unwrap();
                 relay.join().unwrap();
@@ -160,7 +194,7 @@ impl Mounted {
             let source = MessageFd::new(dev);
             let sink = Arc::new(source.sink());
             let server = Arc::clone(&server);
-            thread::spawn(move || serve(&server, source, sink, 4).unwrap())
+            thread::spawn(move || serve(&server, source, sink, workers).unwrap())
         };
         Self {
             host,
@@ -551,6 +585,836 @@ fn large_sequential_reads() {
     });
 }
 
+/// Raises the mount's BDI read-ahead window after `INIT`, as `hafen-init` does for virtiofs
+/// shares (#79). Writing sysfs needs real root: in an unprivileged user namespace this returns
+/// `None` and the caller runs with the kernel's window (run the test binary under `sudo` for
+/// the raised one).
+fn raise_read_ahead(mount: &Path, kb: u32) -> Option<PathBuf> {
+    rustix::fs::statfs(mount).unwrap();
+    let dev = fs::metadata(mount).unwrap().dev();
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    let path = PathBuf::from(format!("/sys/class/bdi/{major}:{minor}/read_ahead_kb"));
+    match fs::write(&path, format!("{kb}\n")) {
+        Ok(()) => {
+            assert_eq!(fs::read_to_string(&path).unwrap().trim(), kb.to_string());
+            Some(path)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!(
+                "NOTE: no real root, {} stays at the kernel's default",
+                path.display()
+            );
+            None
+        }
+        Err(e) => panic!("{}: {e}", path.display()),
+    }
+}
+
+fn read_all(path: &Path) -> Vec<u8> {
+    let mut f = File::open(path).unwrap();
+    let mut buf = vec![0; 1 << 20];
+    let mut got = Vec::new();
+    loop {
+        let n = f.read(&mut buf).unwrap();
+        if n == 0 {
+            return got;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// Issue #79: a larger read-ahead window only changes how far the guest reads ahead of a
+/// sequential reader. What stays cached across opens is still the server's decision. With an
+/// Apple-like server (no `FOPEN_KEEP_CACHE`, 1 s timeouts, 128 KiB `READ`s), every open reads
+/// from the host again. So host changes are seen exactly as with the kernel's window: changed
+/// in place, replaced by rename, truncated, extended. Another mount keeps its own window.
+#[test]
+fn a_raised_read_ahead_window_keeps_host_changes_visible() {
+    in_userns(
+        "a_raised_read_ahead_window_keeps_host_changes_visible",
+        || {
+            let apple = Profile {
+                max_write: 128 << 10,
+                ..Profile::apple()
+            };
+            let m = Mounted::new(apple.clone());
+            let other = Mounted::new(apple);
+            let raised = raise_read_ahead(&m.guest, 512);
+            let reads = |m: &Mounted| {
+                m.server
+                    .stats()
+                    .snapshot()
+                    .get("READ")
+                    .map_or(0, |s| s.count)
+            };
+            let len = 4 << 20;
+            let mut data: Vec<u8> = (0..len).map(|i: u32| (i % 253) as u8).collect();
+            fs::write(m.h("f"), &data).unwrap();
+            assert_eq!(read_all(&m.g("f")), data);
+
+            // A reopen reads from the host again: the window fills no cache across opens.
+            let before = reads(&m);
+            assert_eq!(read_all(&m.g("f")), data);
+            assert!(
+                reads(&m) - before >= u64::from(len >> 17),
+                "a reopen without FOPEN_KEEP_CACHE reads the whole file again"
+            );
+
+            // Changed in place, same size and name: visible on the next open, no waiting.
+            let mut f = OpenOptions::new().write(true).open(m.h("f")).unwrap();
+            f.seek(SeekFrom::Start(1 << 20)).unwrap();
+            f.write_all(&[0xee; 4096]).unwrap();
+            drop(f);
+            data[1 << 20..(1 << 20) + 4096].fill(0xee);
+            assert_eq!(read_all(&m.g("f")), data, "changed in place");
+
+            // Replaced by rename (editors, `git checkout`), within the 1 s entry timeout.
+            let replaced: Vec<u8> = (0..len).map(|i: u32| (i % 241) as u8).collect();
+            fs::write(m.h(".f.tmp"), &replaced).unwrap();
+            fs::rename(m.h(".f.tmp"), m.h("f")).unwrap();
+            assert!(
+                eventually(Duration::from_secs(3), || read_all(&m.g("f")) == replaced),
+                "replaced by rename"
+            );
+
+            // Truncated and extended, within the 1 s attribute timeout.
+            File::options()
+                .write(true)
+                .open(m.h("f"))
+                .unwrap()
+                .set_len(1 << 20)
+                .unwrap();
+            assert!(
+                eventually(Duration::from_secs(3), || read_all(&m.g("f"))
+                    == replaced[..1 << 20]),
+                "truncated"
+            );
+            let mut f = OpenOptions::new().append(true).open(m.h("f")).unwrap();
+            f.write_all(&replaced[1 << 20..]).unwrap();
+            drop(f);
+            assert!(
+                eventually(Duration::from_secs(3), || read_all(&m.g("f")) == replaced),
+                "extended"
+            );
+
+            // Isolation: the other mount keeps the kernel's window and reads its own files.
+            if let Some(path) = raised {
+                let dev = fs::metadata(&other.guest).unwrap().dev();
+                let theirs = format!(
+                    "/sys/class/bdi/{}:{}/read_ahead_kb",
+                    rustix::fs::major(dev),
+                    rustix::fs::minor(dev)
+                );
+                assert_ne!(Path::new(&theirs), path);
+                assert_eq!(fs::read_to_string(&theirs).unwrap().trim(), "128");
+            }
+            fs::write(other.h("f"), b"other").unwrap();
+            assert_eq!(read_all(&other.g("f")), b"other");
+            assert_eq!(read_all(&m.g("f")), replaced);
+        },
+    );
+}
+
+/// A test-controlled data generation per inode, standing in for APFS's (`hafen_fs::generation`
+/// on the Mac): the test bumps it after every host change, as APFS does on every write. Values
+/// are unique across files, like APFS's `(inode, generation)` pairs. 0 means unknown (a
+/// writable mapping on the Mac).
+#[derive(Debug, Default)]
+struct FakeGenerations {
+    by_ino: std::sync::Mutex<std::collections::HashMap<u64, u64>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl FakeGenerations {
+    fn bump(&self, path: &Path) {
+        let ino = fs::metadata(path).unwrap().ino();
+        let next = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        self.by_ino.lock().unwrap().insert(ino, next);
+    }
+
+    fn unknown(&self, path: &Path) {
+        let ino = fs::metadata(path).unwrap().ino();
+        self.by_ino.lock().unwrap().insert(ino, 0);
+    }
+}
+
+impl Generations for FakeGenerations {
+    fn generation(&self, file: &File) -> Option<std::num::NonZeroU64> {
+        let ino = file.metadata().ok()?.ino();
+        std::num::NonZeroU64::new(*self.by_ino.lock().unwrap().get(&ino)?)
+    }
+}
+
+/// A `validated` mount with `generations`, on 8 workers like `hafend`. Its profile caches no
+/// entries or attributes, so no host change needs an invalidation or a wait to be seen.
+fn validated(generations: Option<Arc<FakeGenerations>>) -> Mounted {
+    Mounted::new_config(
+        Config {
+            profile: Profile::validated(),
+            generations: generations.map(|g| g as Arc<dyn Generations>),
+            ..Config::default()
+        },
+        false,
+        8,
+    )
+}
+
+/// Writes `data` at `offset` of the host file and restores its timestamps, as a tool that
+/// hides its change would.
+fn write_hidden(path: &Path, offset: u64, data: &[u8]) {
+    let meta = fs::metadata(path).unwrap();
+    let f = OpenOptions::new().write(true).open(path).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&f, data, offset).unwrap();
+    f.set_times(
+        fs::FileTimes::new()
+            .set_modified(meta.modified().unwrap())
+            .set_accessed(meta.accessed().unwrap()),
+    )
+    .unwrap();
+}
+
+/// Sets `stop` when dropped, so that helper threads end even if an assertion fails.
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn reads(m: &Mounted) -> u64 {
+    m.server
+        .stats()
+        .snapshot()
+        .get("READ")
+        .map_or(0, |s| s.count)
+}
+
+/// Reads `rel` in the guest; returns its data and whether that took `READ`s from the host.
+fn read_counted(m: &Mounted, rel: &str) -> (Vec<u8>, bool) {
+    let before = reads(m);
+    let data = read_all(&m.g(rel));
+    (data, reads(m) > before)
+}
+
+/// Issue #79, experimental: the guest keeps a file's pages across opens only while the host
+/// file's data generation proves it unchanged. Every kind of host change a bind mount must show
+/// is visible on the next open, with no waiting; metadata changes keep the cache.
+#[test]
+fn validated_cache_keeps_pages_only_while_the_generation_holds() {
+    in_userns(
+        "validated_cache_keeps_pages_only_while_the_generation_holds",
+        || {
+            let gens = Arc::new(FakeGenerations::default());
+            let m = validated(Some(Arc::clone(&gens)));
+            let len: u32 = 1 << 20;
+            let mut data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            fs::write(m.h("f"), &data).unwrap();
+            gens.bump(&m.h("f"));
+
+            assert_eq!(
+                read_counted(&m, "f"),
+                (data.clone(), true),
+                "first open reads"
+            );
+            assert_eq!(
+                read_counted(&m, "f"),
+                (data.clone(), false),
+                "unchanged: kept"
+            );
+
+            // Metadata only: permissions keep the generation and the cache.
+            fs::set_permissions(m.h("f"), fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(read_counted(&m, "f"), (data.clone(), false), "chmod keeps");
+
+            // Same size, in place, timestamps restored: only the generation tells.
+            let mtime = fs::metadata(m.h("f")).unwrap().modified().unwrap();
+            let f = OpenOptions::new().write(true).open(m.h("f")).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(&f, &[0xee; 4096], 4096).unwrap();
+            f.set_modified(mtime).unwrap();
+            drop(f);
+            gens.bump(&m.h("f"));
+            data[4096..8192].fill(0xee);
+            assert_eq!(
+                read_counted(&m, "f"),
+                (data.clone(), true),
+                "same size, old mtime"
+            );
+            assert_eq!(read_counted(&m, "f"), (data.clone(), false), "kept again");
+
+            // Through a hard link.
+            fs::hard_link(m.h("f"), m.h("link")).unwrap();
+            let f = OpenOptions::new().write(true).open(m.h("link")).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(&f, &[0x11; 100], 0).unwrap();
+            drop(f);
+            gens.bump(&m.h("f"));
+            data[..100].fill(0x11);
+            assert_eq!(read_counted(&m, "f").0, data, "written through a hard link");
+
+            // Truncated, then extended again.
+            let half = data.len() / 2;
+            File::options()
+                .write(true)
+                .open(m.h("f"))
+                .unwrap()
+                .set_len(half as u64)
+                .unwrap();
+            gens.bump(&m.h("f"));
+            assert_eq!(read_counted(&m, "f").0, data[..half], "truncated");
+            let mut f = OpenOptions::new().append(true).open(m.h("f")).unwrap();
+            f.write_all(&data[half..]).unwrap();
+            drop(f);
+            gens.bump(&m.h("f"));
+            assert_eq!(read_counted(&m, "f").0, data, "extended");
+
+            // Unknown generation (a writable mapping on the Mac): every open reads.
+            gens.unknown(&m.h("f"));
+            assert_eq!(read_counted(&m, "f"), (data.clone(), true), "unknown: read");
+            assert_eq!(
+                read_counted(&m, "f"),
+                (data.clone(), true),
+                "unknown: read again"
+            );
+            gens.bump(&m.h("f"));
+            assert_eq!(
+                read_counted(&m, "f"),
+                (data.clone(), true),
+                "known again: read once"
+            );
+            assert_eq!(read_counted(&m, "f"), (data.clone(), false), "then kept");
+
+            // Replaced by rename: another inode.
+            let replaced: Vec<u8> = (0..len).map(|i| (i % 241) as u8).collect();
+            fs::write(m.h(".f.tmp"), &replaced).unwrap();
+            gens.bump(&m.h(".f.tmp"));
+            fs::rename(m.h(".f.tmp"), m.h("f")).unwrap();
+            assert_eq!(read_counted(&m, "f"), (replaced.clone(), true), "replaced");
+
+            // Unlinked and created again.
+            fs::remove_file(m.h("f")).unwrap();
+            fs::write(m.h("f"), &data).unwrap();
+            gens.bump(&m.h("f"));
+            assert_eq!(read_counted(&m, "f"), (data.clone(), true), "recreated");
+
+            // Guest writes: the next open reads, even before the host's generation moves.
+            let f = OpenOptions::new().write(true).open(m.g("f")).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(&f, &[0x22; 10], 0).unwrap();
+            drop(f);
+            data[..10].fill(0x22);
+            assert_eq!(
+                read_counted(&m, "f"),
+                (data.clone(), true),
+                "after a guest write"
+            );
+            assert_eq!(fs::read(m.h("f")).unwrap(), data, "on the host");
+            fs::write(m.g("f"), b"short").unwrap();
+            assert_eq!(
+                read_counted(&m, "f"),
+                (b"short".to_vec(), true),
+                "after O_TRUNC"
+            );
+        },
+    );
+}
+
+/// Without a generation source, `validated` keeps nothing: every open reads from the host,
+/// as with Apple's server.
+#[test]
+fn validated_cache_without_generations_keeps_nothing() {
+    in_userns("validated_cache_without_generations_keeps_nothing", || {
+        let m = validated(None);
+        fs::write(m.h("f"), vec![7; 1 << 20]).unwrap();
+        for _ in 0..3 {
+            assert!(read_counted(&m, "f").1, "every open reads");
+        }
+    });
+}
+
+/// Concurrent, overlapping opens on several workers while the host rewrites the file: once a
+/// host change (and its generation) is complete, every open that starts afterwards sees it,
+/// whatever opens and reads overlapped it, including a handle held open throughout.
+#[test]
+fn validated_cache_with_overlapping_opens() {
+    in_userns("validated_cache_with_overlapping_opens", || {
+        let gens = Arc::new(FakeGenerations::default());
+        let m = Arc::new(validated(Some(Arc::clone(&gens))));
+        let len = 256 << 10;
+        fs::write(m.h("f"), vec![0; len]).unwrap();
+        gens.bump(&m.h("f"));
+
+        let mut held = File::open(m.g("f")).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = StopOnDrop(Arc::clone(&stop));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let m = Arc::clone(&m);
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        assert_eq!(read_all(&m.g("f")).len(), len);
+                    }
+                })
+            })
+            .collect();
+        for round in 1..=40_u8 {
+            write_hidden(&m.h("f"), 0, &vec![round; len]);
+            gens.bump(&m.h("f"));
+            let mut buf = vec![0; 4096];
+            held.seek(SeekFrom::Start(0)).unwrap();
+            held.read_exact(&mut buf).unwrap();
+            assert!(
+                read_all(&m.g("f")).iter().all(|&b| b == round),
+                "round {round}"
+            );
+        }
+        drop(guard);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        drop(held);
+        assert!(read_all(&m.g("f")).iter().all(|&b| b == 40), "final");
+        assert!(!read_counted(&m, "f").1, "kept once settled");
+    });
+}
+
+/// The race found on the Mac with the first version: after a small hidden host change, eight
+/// synchronized threads open and read at once. The first open that sees the new generation
+/// drops the pages, but a parallel open's `KEEP_CACHE` reply could reach the guest before that
+/// drop. Now an open keeps only after a read on a handle whose open dropped the pages.
+/// On a local Linux mount the window is too narrow to hit: the first version passes this test
+/// here too. The deterministic check is the unit test
+/// `cache::tests::only_a_read_on_the_pending_handle_confirms`; the Mac reproduces the race
+/// over vsock.
+#[test]
+fn validated_cache_synchronized_reopens_after_a_hidden_change() {
+    in_userns(
+        "validated_cache_synchronized_reopens_after_a_hidden_change",
+        || {
+            const THREADS: usize = 8;
+            let gens = Arc::new(FakeGenerations::default());
+            let m = Arc::new(validated(Some(Arc::clone(&gens))));
+            let len = 64 << 10;
+            fs::write(m.h("f"), vec![0; len]).unwrap();
+            gens.bump(&m.h("f"));
+            let host_fd = OpenOptions::new().write(true).open(m.h("f")).unwrap();
+            let start = Arc::new(std::sync::Barrier::new(THREADS + 1));
+            let done = Arc::new(std::sync::Barrier::new(THREADS + 1));
+            let rounds = 100_u8;
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (m, start, done) = (Arc::clone(&m), Arc::clone(&start), Arc::clone(&done));
+                    thread::spawn(move || {
+                        let mut stale = 0;
+                        for round in 1..=rounds {
+                            start.wait();
+                            let data = read_all(&m.g("f"));
+                            if data[..256].iter().any(|&b| b != round) {
+                                stale += 1;
+                            }
+                            done.wait();
+                        }
+                        stale
+                    })
+                })
+                .collect();
+            for round in 1..=rounds {
+                let meta = fs::metadata(m.h("f")).unwrap();
+                std::os::unix::fs::FileExt::write_all_at(&host_fd, &[round; 256], 0).unwrap();
+                host_fd
+                    .set_times(fs::FileTimes::new().set_modified(meta.modified().unwrap()))
+                    .unwrap();
+                gens.bump(&m.h("f"));
+                start.wait();
+                done.wait();
+            }
+            let stale: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+            assert_eq!(
+                stale,
+                0,
+                "stale opens out of {}",
+                THREADS * usize::from(rounds)
+            );
+        },
+    );
+}
+
+/// Found on the Mac: the guest holds a file open through a hard link, the host replaces the
+/// other name with a file of the same length and old mtime, and the next open of that name
+/// must see the replacement at once, not the linked inode's cached pages. Then the file is
+/// truncated and grown back with the old mtime: the next open sees the full new size and
+/// data. No invalidation is sent (no notifier), no waiting.
+#[test]
+fn validated_cache_replacement_after_an_alias_and_regrow() {
+    in_userns(
+        "validated_cache_replacement_after_an_alias_and_regrow",
+        || {
+            let gens = Arc::new(FakeGenerations::default());
+            let m = validated(Some(Arc::clone(&gens)));
+            let len: usize = 8 << 20;
+            let old = vec![0xaa; len];
+            fs::write(m.h("f"), &old).unwrap();
+            gens.bump(&m.h("f"));
+            fs::hard_link(m.h("f"), m.h("alias")).unwrap();
+            let mtime = fs::metadata(m.h("f")).unwrap().modified().unwrap();
+
+            let held = File::open(m.g("alias")).unwrap();
+            assert_eq!(read_all(&m.g("alias")), old);
+            assert_eq!(read_all(&m.g("f")), old);
+            assert_eq!(read_counted(&m, "f"), (old.clone(), false), "kept");
+
+            // Replaced by a file of the same length and mtime.
+            let new = vec![0x55; len];
+            fs::write(m.h(".f.tmp"), &new).unwrap();
+            File::options()
+                .write(true)
+                .open(m.h(".f.tmp"))
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            gens.bump(&m.h(".f.tmp"));
+            fs::rename(m.h(".f.tmp"), m.h("f")).unwrap();
+            assert_eq!(read_all(&m.g("f")), new, "replacement seen at once");
+            assert_eq!(
+                read_all(&m.g("alias")),
+                old,
+                "the alias is still the old file"
+            );
+            drop(held);
+
+            // Truncated, then grown back, with the old mtime.
+            let f = OpenOptions::new().write(true).open(m.h("f")).unwrap();
+            assert_eq!(read_counted(&m, "f").0, new);
+            f.set_len(8192).unwrap();
+            f.set_modified(mtime).unwrap();
+            gens.bump(&m.h("f"));
+            assert_eq!(read_all(&m.g("f")), new[..8192], "truncated, at once");
+            let grown = vec![0x77; len];
+            std::os::unix::fs::FileExt::write_all_at(&f, &grown, 0).unwrap();
+            f.set_modified(mtime).unwrap();
+            gens.bump(&m.h("f"));
+            assert_eq!(read_all(&m.g("f")), grown, "grown back, full size at once");
+        },
+    );
+}
+
+/// Guest writers through an alias, and through the same name, while other threads open and
+/// read: whatever was kept, after the writers finish every open reads what the host has.
+#[test]
+fn validated_cache_with_guest_writers_and_aliases() {
+    in_userns("validated_cache_with_guest_writers_and_aliases", || {
+        let gens = Arc::new(FakeGenerations::default());
+        let m = Arc::new(validated(Some(Arc::clone(&gens))));
+        let len = 128 << 10;
+        fs::write(m.h("f"), vec![0; len]).unwrap();
+        gens.bump(&m.h("f"));
+        fs::hard_link(m.h("f"), m.h("alias")).unwrap();
+        assert!(read_counted(&m, "f").1, "a miss first");
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = StopOnDrop(Arc::clone(&stop));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (m, stop) = (Arc::clone(&m), Arc::clone(&stop));
+                thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        assert_eq!(read_all(&m.g("f")).len(), len);
+                    }
+                })
+            })
+            .collect();
+        let writers: Vec<_> = ["f", "alias"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let m = Arc::clone(&m);
+                thread::spawn(move || {
+                    let f = OpenOptions::new().write(true).open(m.g(name)).unwrap();
+                    for round in 0..50_u8 {
+                        let offset = (i * len / 2) as u64;
+                        std::os::unix::fs::FileExt::write_all_at(&f, &vec![round; len / 2], offset)
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        // The host's generation moves with the guest's writes on the Mac; here the test does.
+        gens.bump(&m.h("f"));
+        drop(guard);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        let host = fs::read(m.h("f")).unwrap();
+        assert!(host.iter().all(|&b| b == 49));
+        assert_eq!(read_all(&m.g("f")), host);
+        assert_eq!(read_all(&m.g("alias")), host);
+    });
+}
+
+fn random_bytes(len: usize) -> Vec<u8> {
+    let mut data = vec![0; len];
+    File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut data)
+        .unwrap();
+    data
+}
+
+/// A `validated` mount through the relay with a backing (`backing(host)`), 8 workers.
+fn backed(generations: &Arc<FakeGenerations>, backing: impl FnOnce(&Path) -> PathBuf) -> Mounted {
+    Mounted::new_config_backed(
+        Config {
+            profile: Profile::validated(),
+            generations: Some(Arc::clone(generations) as Arc<dyn Generations>),
+            backing: true,
+            ..Config::default()
+        },
+        backing,
+    )
+}
+
+/// Issue #79, experimental: with a backing, large reads come from the relay's private mount
+/// (here the shared directory itself), checked against the host's digest; the validated cache
+/// still keeps them across opens. Random data, a size that is no multiple of a page.
+#[test]
+fn backed_reads_come_from_the_backing_and_match() {
+    in_userns("backed_reads_come_from_the_backing_and_match", || {
+        let gens = Arc::new(FakeGenerations::default());
+        let m = backed(&gens, Path::to_path_buf);
+        let data = random_bytes((5 << 20) + 123);
+        fs::create_dir(m.h("dir")).unwrap();
+        fs::write(m.h("dir/f"), &data).unwrap();
+        gens.bump(&m.h("dir/f"));
+        let _ = raise_read_ahead(&m.guest, 4096);
+        assert_eq!(read_counted(&m, "dir/f"), (data.clone(), true));
+        let (hints, direct) = m.server.backing_counts();
+        assert!(hints > 0, "large reads were hinted");
+        assert_eq!(direct, 0, "and all served from the backing");
+        assert_eq!(read_counted(&m, "dir/f"), (data.clone(), false), "kept");
+
+        // A hidden same-size change: the next open reads the new bytes, again from the backing.
+        write_hidden(&m.h("dir/f"), 1 << 20, &random_bytes(4096));
+        gens.bump(&m.h("dir/f"));
+        let new = fs::read(m.h("dir/f")).unwrap();
+        assert_eq!(read_counted(&m, "dir/f"), (new, true));
+        assert_eq!(m.server.backing_counts().1, 0);
+    });
+}
+
+/// Whatever the backing holds that is not the host's bytes is refused, and the data comes over
+/// the stream: other contents at the same path, a symbolic link to the right contents, a
+/// missing file, a directory.
+#[test]
+fn backed_reads_refuse_everything_that_is_not_the_hosts_bytes() {
+    in_userns(
+        "backed_reads_refuse_everything_that_is_not_the_hosts_bytes",
+        || {
+            let gens = Arc::new(FakeGenerations::default());
+            let m = backed(&gens, |host| host.parent().unwrap().join("other"));
+            let other = m.host.parent().unwrap().join("other");
+            let len = 1 << 20;
+            let cases = ["different", "link", "missing", "dir"];
+            for name in cases {
+                let data = random_bytes(len);
+                fs::write(m.h(name), &data).unwrap();
+                gens.bump(&m.h(name));
+            }
+            fs::write(other.join("different"), random_bytes(len)).unwrap();
+            fs::write(other.join("target"), fs::read(m.h("link")).unwrap()).unwrap();
+            symlink("target", other.join("link")).unwrap();
+            fs::create_dir(other.join("dir")).unwrap();
+            for name in cases {
+                let before = m.server.backing_counts();
+                assert_eq!(read_all(&m.g(name)), fs::read(m.h(name)).unwrap(), "{name}");
+                let after = m.server.backing_counts();
+                assert!(after.0 > before.0, "{name}: hinted");
+                assert_eq!(
+                    after.0 - before.0,
+                    after.1 - before.1,
+                    "{name}: all refused"
+                );
+            }
+        },
+    );
+}
+
+/// The host hints only a path that still leads to the open file: after a rename on the host
+/// (and with another file now at the old path, with the same bytes) reads of the open
+/// descriptor come over the stream, and still return the open file's bytes.
+#[test]
+fn backed_reads_are_never_hinted_for_a_moved_file() {
+    in_userns("backed_reads_are_never_hinted_for_a_moved_file", || {
+        let gens = Arc::new(FakeGenerations::default());
+        let m = backed(&gens, Path::to_path_buf);
+        let data = random_bytes(2 << 20);
+        fs::write(m.h("f"), &data).unwrap();
+        gens.bump(&m.h("f"));
+        let mut file = File::open(m.g("f")).unwrap();
+        let mut first = vec![0; 1 << 20];
+        file.read_exact(&mut first).unwrap();
+        assert_eq!(first, data[..1 << 20]);
+        fs::rename(m.h("f"), m.h("moved")).unwrap();
+        fs::write(m.h("f"), &data).unwrap();
+        let before = m.server.backing_counts();
+        let mut rest = Vec::new();
+        file.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, data[1 << 20..]);
+        assert_eq!(m.server.backing_counts(), before, "nothing hinted");
+        close_and_wait(&m, file);
+    });
+}
+
+/// Closes `file` and waits until the server handled its `RELEASE` (sent in the background), so
+/// the reply does not meet a relay already gone with the unmount.
+fn close_and_wait(m: &Mounted, file: File) {
+    let released = || {
+        m.server
+            .stats()
+            .snapshot()
+            .get("RELEASE")
+            .map_or(0, |op| op.count)
+    };
+    let before = released();
+    drop(file);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while released() == before {
+        assert!(Instant::now() < deadline, "no RELEASE");
+        thread::sleep(Duration::from_millis(1));
+    }
+    // The reply follows the count; one more round trip lets it through.
+    let _ = fs::metadata(&m.guest);
+}
+
+/// Negotiation: hints only when the host configured a backing *and* the relay offered one.
+#[test]
+fn backed_reads_need_both_sides() {
+    in_userns("backed_reads_need_both_sides", || {
+        let gens = Arc::new(FakeGenerations::default());
+        // The relay offers, the host does not want it.
+        let m = Mounted::new_config_backed(
+            Config {
+                profile: Profile::validated(),
+                generations: Some(Arc::clone(&gens) as Arc<dyn Generations>),
+                ..Config::default()
+            },
+            Path::to_path_buf,
+        );
+        let data = random_bytes(1 << 20);
+        fs::write(m.h("f"), &data).unwrap();
+        assert_eq!(read_all(&m.g("f")), data);
+        assert_eq!(m.server.backing_counts(), (0, 0));
+        drop(m);
+        // The host wants it, the relay (an older guest) does not offer.
+        let m = Mounted::new_config(
+            Config {
+                profile: Profile::validated(),
+                backing: true,
+                ..Config::default()
+            },
+            true,
+            8,
+        );
+        fs::write(m.h("f"), &data).unwrap();
+        assert_eq!(read_all(&m.g("f")), data);
+        assert_eq!(m.server.backing_counts(), (0, 0));
+    });
+}
+
+/// Hidden host changes while eight threads reopen and read, through the backing: every open
+/// that starts after a change (and its generation) is complete reads exactly that version;
+/// a backing read that races a change is refused, never delivered.
+#[test]
+fn backed_reads_with_hidden_changes_and_concurrent_reopens() {
+    in_userns(
+        "backed_reads_with_hidden_changes_and_concurrent_reopens",
+        || {
+            const THREADS: usize = 8;
+            let gens = Arc::new(FakeGenerations::default());
+            let m = Arc::new(backed(&gens, Path::to_path_buf));
+            let len = 512 << 10;
+            fs::write(m.h("f"), vec![0; len]).unwrap();
+            gens.bump(&m.h("f"));
+            let start = Arc::new(std::sync::Barrier::new(THREADS + 1));
+            let done = Arc::new(std::sync::Barrier::new(THREADS + 1));
+            let rounds = 30_u8;
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (m, start, done) = (Arc::clone(&m), Arc::clone(&start), Arc::clone(&done));
+                    thread::spawn(move || {
+                        let mut stale = 0;
+                        for round in 1..=rounds {
+                            start.wait();
+                            if read_all(&m.g("f")).iter().any(|&b| b != round) {
+                                stale += 1;
+                            }
+                            done.wait();
+                        }
+                        stale
+                    })
+                })
+                .collect();
+            for round in 1..=rounds {
+                write_hidden(&m.h("f"), 0, &vec![round; len]);
+                gens.bump(&m.h("f"));
+                start.wait();
+                done.wait();
+            }
+            let stale: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+            assert_eq!(stale, 0);
+            assert!(m.server.backing_counts().0 > 0);
+        },
+    );
+}
+
+/// A writer on the host while the guest reads through the backing, with no generation
+/// source (nothing cached across opens): every read returns bytes the host had, and once the
+/// writer is done, an open reads the final contents.
+#[test]
+fn backed_reads_while_the_host_writes() {
+    in_userns("backed_reads_while_the_host_writes", || {
+        let m = Arc::new(Mounted::new_config_backed(
+            Config {
+                profile: Profile::validated(),
+                backing: true,
+                ..Config::default()
+            },
+            Path::to_path_buf,
+        ));
+        let len = 1 << 20;
+        fs::write(m.h("f"), vec![0; len]).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = StopOnDrop(Arc::clone(&stop));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (m, stop) = (Arc::clone(&m), Arc::clone(&stop));
+                thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let data = read_all(&m.g("f"));
+                        // Whole 4 KiB blocks of one round each: writes are block-sized.
+                        for block in data.chunks(4096) {
+                            assert!(block.iter().all(|&b| b == block[0]), "torn block");
+                        }
+                    }
+                })
+            })
+            .collect();
+        let f = OpenOptions::new().write(true).open(m.h("f")).unwrap();
+        for round in 1..=200_u32 {
+            let offset = u64::from(round % 256) * 4096;
+            std::os::unix::fs::FileExt::write_all_at(&f, &[round.to_le_bytes()[0]; 4096], offset)
+                .unwrap();
+        }
+        f.set_len(len as u64 / 2).unwrap();
+        drop(guard);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        assert_eq!(read_all(&m.g("f")), fs::read(m.h("f")).unwrap());
+    });
+}
+
 /// Documents why the write-back cache stays off: with it, the guest kernel keeps its own size
 /// of a cached regular file and ignores the host's, even after `INVAL_INODE`. A host append
 /// stays invisible while the guest holds the inode (here: an open file).
@@ -717,4 +1581,54 @@ fn a_lost_host_fails_requests_instead_of_hanging() {
         rustix::mount::unmount(&guest, rustix::mount::UnmountFlags::DETACH).unwrap();
         let _ = fs::remove_dir_all(&scratch);
     });
+}
+
+/// The host takes `INIT` and goes away without answering: the relay, waiting in `/dev/fuse`
+/// for a request that cannot come (everything waits for `INIT`), still ends and aborts the
+/// mount.
+#[test]
+fn a_host_lost_after_init_fails_requests_instead_of_hanging() {
+    in_userns(
+        "a_host_lost_after_init_fails_requests_instead_of_hanging",
+        || {
+            let scratch = scratch();
+            let guest = scratch.join("mnt");
+            fs::create_dir_all(&guest).unwrap();
+            let dev = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/fuse")
+                .unwrap();
+            let data = format!(
+                "fd={},rootmode=40000,user_id=0,group_id=0,default_permissions,allow_other",
+                dev.as_raw_fd()
+            );
+            rustix::mount::mount(
+                "hafen-test",
+                &guest,
+                "fuse.hafen",
+                rustix::mount::MountFlags::empty(),
+                std::ffi::CString::new(data).unwrap().as_c_str(),
+            )
+            .unwrap();
+            let (guest_end, mut host_end) = UnixStream::pair().unwrap();
+            let relay = thread::spawn(move || hafen_fuse::relay::relay(dev, guest_end).unwrap());
+            // The relay forwarded `INIT`: then the host goes away.
+            let mut header = [0; 8];
+            host_end.read_exact(&mut header).unwrap();
+            assert_eq!(
+                u32::from_ne_bytes(header[4..8].try_into().unwrap()),
+                26,
+                "INIT"
+            );
+            drop(host_end);
+            let started = Instant::now();
+            let error = fs::metadata(guest.join("x")).unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(5), "did not hang");
+            assert_eq!(error.raw_os_error(), Some(107), "ENOTCONN: {error}");
+            relay.join().unwrap();
+            rustix::mount::unmount(&guest, rustix::mount::UnmountFlags::DETACH).unwrap();
+            let _ = fs::remove_dir_all(&scratch);
+        },
+    );
 }

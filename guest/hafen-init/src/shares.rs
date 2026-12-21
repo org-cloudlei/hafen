@@ -44,6 +44,11 @@ pub const MAX_NOTIFY_PATHS: usize = 4096;
 /// Longest virtiofs tag in bytes (as in `hafen_vmm::MAX_SHARE_TAG_LEN`).
 pub const MAX_TAG_LEN: usize = 35;
 
+/// Largest read-ahead window a share may ask for, in KiB. The Mac measurements of #79 peaked at
+/// 512–1024 KiB and fell below the kernel's default from 8192 KiB on (`bench/fs.md`); the bound
+/// keeps a mistyped value from pinning megabytes of a small VM's memory per sequential reader.
+pub const MAX_READ_AHEAD_KB: u32 = 16_384;
+
 /// Mount points that belong to PID 1 itself. Shares cannot be mounted on or below them.
 const RESERVED: &[&str] = &["/proc", "/sys", "/dev", "/run"];
 
@@ -67,6 +72,20 @@ pub struct Share {
     pub read_only: bool,
     /// virtiofs or the experimental FUSE transport.
     pub transport: Transport,
+    /// Read-ahead window in KiB, set after the mount (FUSE: after the host connected); `None`
+    /// keeps the kernel's default.
+    pub read_ahead_kb: Option<u32>,
+    /// Experimental: tag of the read-only virtiofs device of the same directory that the
+    /// FUSE relay reads verified bulk data from (`hafen_fuse::backing`). FUSE shares only.
+    pub backing_tag: Option<String>,
+}
+
+/// Whether `tag` is a valid virtiofs tag (1 to [`MAX_TAG_LEN`] bytes, no whitespace or control
+/// characters).
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= MAX_TAG_LEN
+        && !tag.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 impl Share {
@@ -77,10 +96,7 @@ impl Share {
     /// A description of what is wrong with the tag or the mount point.
     pub fn from_wire(share: &v1::Share) -> Result<Self, String> {
         let tag = &share.tag;
-        if tag.is_empty()
-            || tag.len() > MAX_TAG_LEN
-            || tag.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
+        if !valid_tag(tag) {
             return Err(format!(
                 "invalid share tag {tag:?}: needs 1 to {MAX_TAG_LEN} bytes without whitespace"
             ));
@@ -102,11 +118,35 @@ impl Share {
             Ok(v1::ShareTransport::HafenFuse) => Transport::HafenFuse,
             Err(_) => return Err(format!("unknown share transport {}", share.transport)),
         };
+        let read_ahead_kb = match share.read_ahead_kb {
+            0 => None,
+            // The experimental transport's `INIT` completes only after `MountShares` (the host
+            // connects later), so the window is set once it did (`crate::fuse`).
+            kb if !kb.is_multiple_of(4) || kb > MAX_READ_AHEAD_KB => {
+                return Err(format!(
+                    "invalid read-ahead window {kb} KiB: needs a multiple of 4 up to \
+                     {MAX_READ_AHEAD_KB}"
+                ));
+            }
+            kb => Some(kb),
+        };
+        let backing_tag = match share.backing_tag.as_str() {
+            "" => None,
+            _ if transport != Transport::HafenFuse => {
+                return Err("a backing device is only supported for FUSE shares".into());
+            }
+            backing if !valid_tag(backing) || backing == tag => {
+                return Err(format!("invalid backing tag {backing:?}"));
+            }
+            backing => Some(backing.to_owned()),
+        };
         Ok(Self {
             tag: tag.clone(),
             mount_point,
             read_only: share.read_only,
             transport,
+            read_ahead_kb,
+            backing_tag,
         })
     }
 }
@@ -144,6 +184,53 @@ pub fn tmpfs_base(mount_point: &Path, exists: impl Fn(&Path) -> bool) -> Option<
         .iter()
         .any(|base| ancestor == Path::new(base))
         .then(|| ancestor.to_path_buf())
+}
+
+/// The `read_ahead_kb` file of the backing device info of the file system with device number
+/// `dev`, the major and minor number of `st_dev` of the mount point: FUSE and virtiofs name their BDI `<major>:<minor>` of
+/// their anonymous device, so it is per mount and disappears with it.
+#[must_use]
+pub fn read_ahead_path(sys: &Path, (major, minor): (u64, u64)) -> PathBuf {
+    sys.join(format!("class/bdi/{major}:{minor}/read_ahead_kb"))
+}
+
+/// Raises the read-ahead window of the file system with device number `dev` (major, minor) to
+/// `kb` KiB and
+/// returns the window in effect afterwards. A window that is already at least `kb` (set by an
+/// administrator or a newer kernel default) is kept. `sys` is `/sys` in the guest.
+///
+/// Call it only after the file system answered a request: the kernel lowers the window to the
+/// server's `max_readahead` when the FUSE `INIT` reply arrives, which virtiofs processes in the
+/// background after `mount(2)` returned (`fs/fuse/inode.c`, `process_init_reply`).
+///
+/// # Errors
+///
+/// Reading or writing the sysfs file failed, or the kernel kept a smaller value.
+pub fn set_read_ahead(sys: &Path, dev: (u64, u64), kb: u32) -> io::Result<u32> {
+    let path = read_ahead_path(sys, dev);
+    let read = |path: &Path| -> io::Result<u32> {
+        let text = fs::read_to_string(path)?;
+        text.trim().parse().map_err(|_| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("{}: not a number: {text:?}", path.display()),
+            )
+        })
+    };
+    let current = read(&path)?;
+    if current >= kb {
+        return Ok(current);
+    }
+    fs::write(&path, format!("{kb}\n"))?;
+    let now = read(&path)?;
+    if now >= kb {
+        Ok(now)
+    } else {
+        Err(io::Error::other(format!(
+            "{} is {now} after writing {kb}",
+            path.display()
+        )))
+    }
 }
 
 /// Mounts virtiofs devices. The real one is a `mount(2)` call (`pid1`); tests use a fake.
@@ -370,6 +457,8 @@ mod tests {
             mount_point: mount_point.to_owned(),
             read_only: false,
             transport: 0,
+            read_ahead_kb: 0,
+            backing_tag: String::new(),
         }
     }
 
@@ -387,6 +476,116 @@ mod tests {
             wire("other", "/Users/me/lib/x"),
         ]);
         assert_eq!(table.mounter.mounted, ["users", "deep", "other"]);
+    }
+
+    #[test]
+    fn read_ahead_is_bounded() {
+        let with = |kb, transport: v1::ShareTransport| {
+            Share::from_wire(&v1::Share {
+                read_ahead_kb: kb,
+                transport: transport.into(),
+                ..wire("t", "/Users")
+            })
+            .map(|s| s.read_ahead_kb)
+        };
+        let virtiofs = v1::ShareTransport::Virtiofs;
+        assert_eq!(with(0, virtiofs), Ok(None), "the kernel's default");
+        for kb in [4, 512, 1024, MAX_READ_AHEAD_KB] {
+            assert_eq!(with(kb, virtiofs), Ok(Some(kb)));
+        }
+        for kb in [1, 130, MAX_READ_AHEAD_KB + 4, u32::MAX] {
+            assert!(with(kb, virtiofs).is_err(), "{kb}");
+        }
+        let fuse = v1::ShareTransport::HafenFuse;
+        assert_eq!(
+            with(16_384, fuse),
+            Ok(Some(16_384)),
+            "set once the host connected"
+        );
+        assert!(with(130, fuse).is_err());
+        assert_eq!(with(0, fuse), Ok(None));
+    }
+
+    #[test]
+    fn backing_tags_are_only_for_fuse_shares() {
+        let with = |backing: &str, transport: v1::ShareTransport| {
+            Share::from_wire(&v1::Share {
+                backing_tag: backing.to_owned(),
+                transport: transport.into(),
+                ..wire("t", "/Users")
+            })
+            .map(|s| s.backing_tag)
+        };
+        let fuse = v1::ShareTransport::HafenFuse;
+        assert_eq!(with("", fuse), Ok(None));
+        assert_eq!(with("tb", fuse), Ok(Some("tb".into())));
+        assert!(with("tb", v1::ShareTransport::Virtiofs).is_err());
+        for bad in ["t", "a b", &"b".repeat(MAX_TAG_LEN + 1)] {
+            assert!(with(bad, fuse).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn read_ahead_path_names_the_mounts_own_bdi() {
+        let sys = Path::new("/sys");
+        // Anonymous devices of FUSE and virtiofs mounts: major 0.
+        assert_eq!(
+            read_ahead_path(sys, (0, 27)),
+            Path::new("/sys/class/bdi/0:27/read_ahead_kb")
+        );
+        assert_eq!(
+            read_ahead_path(sys, (0, 300)),
+            Path::new("/sys/class/bdi/0:300/read_ahead_kb")
+        );
+        assert_eq!(
+            read_ahead_path(sys, (8, 1)),
+            Path::new("/sys/class/bdi/8:1/read_ahead_kb")
+        );
+        assert_eq!(
+            read_ahead_path(sys, (300, 1 << 20)),
+            Path::new("/sys/class/bdi/300:1048576/read_ahead_kb"),
+            "large minor numbers"
+        );
+    }
+
+    #[test]
+    fn set_read_ahead_raises_verifies_and_never_lowers() {
+        let root = std::env::temp_dir().join(format!("hafen-init-bdi-{}", std::process::id()));
+        let sys = Sys(root);
+        let file = read_ahead_path(sys.path(), (0, 27));
+        fs::create_dir_all(file.parent().expect("parent")).expect("bdi dir");
+        fs::write(&file, "128\n").expect("default");
+        assert_eq!(set_read_ahead(sys.path(), (0, 27), 512).expect("set"), 512);
+        assert_eq!(fs::read_to_string(&file).expect("read"), "512\n");
+        // Never lowered: a larger window set by someone else stays.
+        fs::write(&file, "2048\n").expect("admin");
+        assert_eq!(
+            set_read_ahead(sys.path(), (0, 27), 512).expect("kept"),
+            2048
+        );
+        assert_eq!(fs::read_to_string(&file).expect("read"), "2048\n");
+        // A kernel that keeps a smaller value is an error, not a silent no-op. (A regular file
+        // stands in for sysfs here, so write garbage the parser must reject.)
+        fs::write(&file, "x\n").expect("garbage");
+        assert!(set_read_ahead(sys.path(), (0, 27), 512).is_err());
+        // Another mount's BDI: not there, nothing is created.
+        assert!(set_read_ahead(sys.path(), (0, 28), 512).is_err());
+        assert!(!read_ahead_path(sys.path(), (0, 28)).exists());
+    }
+
+    /// A scratch `/sys`, removed at the end of the test.
+    struct Sys(PathBuf);
+
+    impl Sys {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Sys {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -415,6 +614,8 @@ mod tests {
                 mount_point: "/Users".into(),
                 read_only: false,
                 transport: Transport::Virtiofs,
+                read_ahead_kb: None,
+                backing_tag: None,
             })
         );
         let fuse = Share::from_wire(&v1::Share {
