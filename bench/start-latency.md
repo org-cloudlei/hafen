@@ -34,7 +34,8 @@ longer run on external power below before accepting #79.
 ## The path, call by call
 
 Every line is one round trip from `hafend` to containerd (gRPC over vsock) or to `hafen-init`
-(a control connection per request, or the stdio port). Before: c320943. After: this change.
+(a control request, or the stdio port). Before: c320943. After: #204 (change 7 below removes the
+connection setup in front of each control request, not a request).
 
 | Step | Calls before | After |
 |---|---|---|
@@ -76,6 +77,18 @@ special-cased for an image or a command, and no v1.x fast path is involved.
    info,hafen_phase=debug` logs, per container, `start` (network and user, task) and `exit`
    (drain, task and network, state) with `step_us` and `total_us`. Off by default; a disabled
    mark costs a clock read.
+
+7. **Control connections are reused** (`hafend/src/containerd.rs`, after `93e37be`): every
+   control request (`GetInfo`, `ConfigureNetworks`, `ConfigureSandbox`, `ReadRootfsFiles`,
+   `MakeWorkdir`, `RemoveSandbox`) opened its own vsock connection and waited for the guest's
+   `Hello` first: five or six connections per `run alpine true`, four of them one after the
+   other. `GuestLink` now keeps up to two idle control connections to the attached VM. The
+   requests themselves, their order and their errors are unchanged. A connection is kept only
+   after its request succeeded (never after a timeout, an error or a cancelled caller), is
+   checked locally (no round trip) for an end of file or unread bytes before it is reused, and
+   is closed when a VM is attached or detached, including a connection that was in use during
+   the change. `hafen-init` already served several requests
+   per connection (the file-change bridge keeps one open).
 
 Not changed (would change behavior or needs Mac data first): see "Next steps".
 
@@ -129,11 +142,38 @@ The same file checks the calls and their order, exit codes, output, failed start
 user, task) and their cleanup, 12 parallel runs, a restart after an exit and `AutoRemove` with
 `wait?condition=removed`; the behavior tests pass on both revisions.
 
+### Control connections per run (change 7)
+
+`containerd::tests::control_cost` in `hafend` sends the guest requests of one start and exit
+on the default bridge (`uplink`, `configure_networks`, `configure_sandbox` while
+`read_rootfs_files` runs, `remove_sandbox`) through the real `GuestNetwork` and `GuestLink`.
+The fake guest runs in the same process and uses socket pairs, with one thread per connection.
+`HAFEN_CONNECT_DELAY_US` adds a fixed delay to each connect. That delay is a model, not a
+measured vsock connect time. Use the same test source on both sides:
+
+```sh
+cargo test -p hafend --release --bin hafend -- --ignored --nocapture control_cost
+```
+
+Linux development server (AMD Ryzen 7 PRO 8700GE, 16 threads, shared with other jobs),
+2026-12-21. Base `93e37be`, ABBA order, 500 runs after 20 warm-ups, two passes per cell:
+
+| Connect delay | Base: connects per run | Base p50 / p99 | Head: connects per run | Head p50 / p99 |
+|---|---:|---:|---:|---:|
+| 0 µs | 5.00 | 207–223 µs / 325–328 µs | 0.00 | 76–77 µs / 126–146 µs |
+| 1000 µs (model) | 5.00 | 4702–4773 µs / 4988–5007 µs | 0.00 | 76 µs / 108–116 µs |
+
+The base pays four connects in a row per run (two run concurrently during the start). The head
+pays none after its first two. The Mac's saving per run is therefore about four times the
+vsock connect and `Hello` time. That time is not measured yet, and the guest work behind the
+requests stays.
+
 ## Acceptance on the Mac
 
-Use two sibling checkouts, `base` at c320943 and `head` at the candidate. Prepare the guest
-kernel in `head/target/kernel/Image`. Build a root file system for each guest and sign both
-release daemons. Use the same CLI from `head` for both.
+Use two sibling checkouts, `base` at c320943 and `head` at the candidate. To measure change 7
+alone, put `base` at `93e37be` instead. Prepare the guest kernel in
+`head/target/kernel/Image`. Build a root file system for each guest and sign both release
+daemons. Use the same CLI from `head` for both.
 
 ```sh
 set -e
@@ -185,10 +225,6 @@ path's semantics without a conformance run:
   batch, or (with #55, which owns Moby semantics) changing the state before the sandbox is gone
   while the operation lock keeps `start` and `rm` waiting, if Moby's `handleContainerExit` order
   allows it.
-- **One control connection per guest request.** `GetInfo`, `ConfigureNetworks`,
-  `ConfigureSandbox` and `ReadRootfsFiles` each dial vsock and wait for the greeting. A small
-  pool of control connections (dropped when the VM detaches) would save a handshake per call;
-  `hafen-init` serves control connections on one thread, so the guest work itself stays serial.
 - **`GetInfo` per start** only reads the uplink (subnet, gateway, name servers) for the sandbox
   files; caching it needs an invalidation when DHCP changes the uplink.
 - **Overlay mount per start.** `ReadRootfsFiles` mounts and unmounts an overlay for the user's

@@ -436,6 +436,33 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
         Ok(())
     }
 
+    /// Whether another request may go out on this idle connection: no earlier error broke it,
+    /// nothing is left over from an earlier response, and the guest has neither closed its end
+    /// nor sent anything since. Checked locally, without blocking or a round trip.
+    ///
+    /// A connection kept for reuse can die while it is idle (the guest dropped it). Checking
+    /// before the next request keeps a request that is not idempotent from going out on such a
+    /// connection: its failure would not tell whether the guest carried it out.
+    #[must_use]
+    pub fn is_reusable(&self) -> bool {
+        if self.broken || self.decoder.buffered() > 0 {
+            return false;
+        }
+        if self.socket.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut byte = [0; 1];
+        // `WouldBlock`: open and nothing unread. End of file, an error or unexpected bytes
+        // (a late response) all rule the connection out; bytes read here are lost, which does
+        // not matter for a connection that is not used again.
+        let idle = matches!(
+            (&self.socket).read(&mut byte),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        );
+        // The descriptor shares its flags with `stream`, which expects blocking I/O.
+        self.socket.set_nonblocking(false).is_ok() && idle
+    }
+
     /// Checks that the guest answers.
     pub fn ping(&mut self) -> Result<(), ClientError> {
         match self.call(request::Kind::Ping(PingRequest {}))? {
@@ -1497,6 +1524,72 @@ mod tests {
         // The stale response to request 1 is skipped; request 2 gets its own.
         client.ping().expect("ping after timeout");
         client.get_info().expect("get_info");
+        drop(client);
+        guest.join().expect("guest thread");
+    }
+
+    #[test]
+    fn an_idle_open_connection_is_reusable_and_stays_blocking() {
+        let (host, guest) = spawn_guest(|guest| {
+            guest.hello(PROTOCOL_VERSION);
+            guest.serve();
+        });
+        let mut client = handshake(host).expect("handshake");
+        assert!(client.is_reusable(), "fresh connection");
+        client.ping().expect("ping");
+        assert!(client.is_reusable(), "after a response");
+        // The check must not leave the socket non-blocking: a slow answer still arrives.
+        client.get_info().expect("get_info");
+        drop(client);
+        guest.join().expect("guest thread");
+    }
+
+    #[test]
+    fn a_connection_the_guest_closed_is_not_reusable() {
+        let (host, guest) = spawn_guest(|guest| {
+            guest.hello(PROTOCOL_VERSION);
+            let ping = guest.request().expect("ping");
+            guest.respond(ping.id, response::Kind::Ping(PingResponse {}));
+            // Then drop the connection while the host keeps it idle.
+        });
+        let mut client = handshake(host).expect("handshake");
+        client.ping().expect("ping");
+        guest.join().expect("guest thread");
+        assert!(!client.is_reusable());
+    }
+
+    #[test]
+    fn a_pending_late_response_rules_the_connection_out() {
+        let (host, guest) = spawn_guest(|guest| {
+            guest.hello(PROTOCOL_VERSION);
+            let first = guest.request().expect("first request");
+            thread::sleep(SHORT * 2);
+            guest.respond(first.id, response::Kind::Ping(PingResponse {}));
+            // Keep the connection open until the host drops it (reset or end of file).
+            let _ = guest.stream.read(&mut [0; 64]);
+        });
+        let mut client = handshake(host).expect("handshake");
+        client.set_request_timeout(SHORT).expect("timeout");
+        assert!(matches!(client.ping(), Err(ClientError::Timeout(_))));
+        // Wait until the late response is there.
+        thread::sleep(SHORT * 3);
+        assert!(!client.is_reusable());
+        drop(client);
+        guest.join().expect("guest thread");
+    }
+
+    #[test]
+    fn a_broken_connection_is_not_reusable() {
+        let (host, guest) = spawn_guest(|guest| {
+            guest.hello(PROTOCOL_VERSION);
+            // Something the protocol does not allow: a second Hello.
+            let _ = guest.request().expect("request");
+            guest.hello(PROTOCOL_VERSION);
+            let _ = guest.request();
+        });
+        let mut client = handshake(host).expect("handshake");
+        assert!(matches!(client.ping(), Err(ClientError::Protocol(_))));
+        assert!(!client.is_reusable());
         drop(client);
         guest.join().expect("guest thread");
     }

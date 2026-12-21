@@ -3,8 +3,8 @@
 //! address with nftables DNAT; [`crate::forward`] adds the listeners on the Mac. With
 //! `--route-helper`, [`crate::routes`] also routes the container networks from the Mac.
 //!
-//! Every guest request goes over its own control connection, like reading root file system
-//! files ([`GuestLink::control`]).
+//! Guest requests go over the link's control connections, like reading root file system files
+//! ([`GuestLink::control`]), which keeps idle ones open for the next request.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
