@@ -923,14 +923,20 @@ fn vm_files(args: &Args) -> anyhow::Result<(Option<VmFiles>, data_disk::Attachme
     if args.no_vm {
         return Ok((None, data_disk::Attachment::Disabled));
     }
-    let files = VmFiles::from_args(args)?;
-    // Before the data disk is touched: a configuration the hypervisor refuses stops here.
+    let mut files = VmFiles::from_args(args)?;
+    // Reject invalid resource requests before preparing the data disk. On a host without
+    // virtualization, keep the supervisor so it can report the boot failure through GetInfo.
     #[cfg(target_os = "macos")]
     {
         use hafen_vmm::Hypervisor as _;
-        check_vm_config(&files, &hafen_vmm::vz::VzHypervisor::new()?.limits())?;
+        match hafen_vmm::vz::VzHypervisor::new() {
+            Ok(host) => check_vm_config(&files, &host.limits())?,
+            Err(hafen_vmm::VmmError::Unsupported(_)) => {
+                return Ok((Some(files), data_disk::Attachment::Disabled));
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
-    let mut files = files;
     let attachment = attach_data_disk(args, &mut files)?;
     Ok((Some(files), attachment))
 }
