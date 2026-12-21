@@ -98,6 +98,10 @@ Commands:
   build  Fetch the pinned Compose source, docker CLI and buildx; build the Compose plugin, the
          example provider and the E2E test binary.
   run    Build, then run the tests against an engine and write the results.
+  verdict <RUN DIR | results.json>
+         Recompute a run's acceptance verdict from its results.json and print it. Exits 0
+         only if it is green: every test of the package ran against Hafen, none failed or
+         was blocked, and every skip is one of upstream's unconditional ones.
 
 Options of `run` (and `--area`/`--filter` for `list`):
   --docker-host <URL>   Engine under test, required: unix:///path or tcp://host:port. Neither
@@ -191,6 +195,12 @@ pub(crate) fn main(args: &[String]) -> Result {
             build(&Dirs::new()?)
         }
         Some("run") => run(&Options::parse(&args[1..])?),
+        Some("verdict") => match &args[1..] {
+            [path] => verdict(Path::new(path)),
+            _ => Err(format!(
+                "`verdict` takes one run directory or results.json\n\n{HELP}"
+            )),
+        },
         Some("-h" | "--help" | "help") | None => {
             print!("{HELP}");
             Ok(())
@@ -487,14 +497,21 @@ fn list(options: &Options) -> Result {
         } else {
             format!("  needs {}", catalog.reasons(&test.test).join("; "))
         };
+        let skip = if test.test.upstream_skip {
+            "  (unconditional upstream skip)"
+        } else {
+            ""
+        };
         println!(
-            "{:<13} {:<48} {}{needs}",
+            "{:<13} {:<48} {}{needs}{skip}",
             test.area, test.test.name, test.test.file
         );
     }
     let with_dependencies = selected.iter().filter(|t| !t.needs.is_empty()).count();
+    let upstream_skips = selected.iter().filter(|t| t.test.upstream_skip).count();
     println!(
-        "\n{} of {} tests selected, {with_dependencies} with a listed dependency",
+        "\n{} of {} tests selected, {with_dependencies} with a listed dependency, \
+         {upstream_skips} skipped unconditionally upstream",
         selected.len(),
         all.len()
     );
@@ -673,10 +690,9 @@ fn run(options: &Options) -> Result {
     } else {
         build(&dirs)?;
     }
-    let selected: Vec<Classified> = classify_all(&dirs, &catalog)?
-        .into_iter()
-        .filter(|t| options.selects(t))
-        .collect();
+    let all = classify_all(&dirs, &catalog)?;
+    let suite_total = all.len();
+    let selected: Vec<Classified> = all.into_iter().filter(|t| options.selects(t)).collect();
     if selected.is_empty() {
         return Err("no tests selected (check --area and --filter)".into());
     }
@@ -737,6 +753,7 @@ fn run(options: &Options) -> Result {
         buildx: BUILDX_VERSION.into(),
         parallel: options.parallel,
         engine,
+        suite_total,
     };
     let summary = report::markdown(&meta, &records);
     write(
@@ -747,6 +764,43 @@ fn run(options: &Options) -> Result {
     println!("{summary}");
     eprintln!("→ {}", out.display());
     Ok(())
+}
+
+/// `cargo xtask compose verdict`: the verdict of a finished run, recomputed from its
+/// `results.json` (a run directory or the file itself). `Ok` only when it is green.
+fn verdict(path: &Path) -> Result {
+    let file = if path.is_dir() {
+        path.join("results.json")
+    } else {
+        path.to_owned()
+    };
+    let text =
+        fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let doc = json::parse(&text).map_err(|e| format!("{}: not JSON: {e}", file.display()))?;
+    let outcome =
+        report::Outcome::from_results(&doc).map_err(|e| format!("{}: {e}", file.display()))?;
+    let verdict = report::judge(&outcome);
+    let stored = doc.get("verdict").and_then(|v| v.get("green"));
+    if stored != Some(&json::Value::Bool(verdict.green)) {
+        return Err(format!(
+            "{}: the stored verdict does not match its tests (edited or truncated file)",
+            file.display()
+        ));
+    }
+    let tests = outcome.tests.len();
+    if verdict.green {
+        println!(
+            "green: {tests} of {} tests against {}; skips only upstream's unconditional ones",
+            outcome.suite_total, outcome.engine
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "not green ({}):\n  {}",
+            file.display(),
+            verdict.reasons.join("\n  ")
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -763,6 +817,7 @@ mod tests {
             test: Test {
                 name: name.into(),
                 file: "x_test.go".into(),
+                upstream_skip: false,
             },
             area: area.into(),
             needs: Vec::new(),
@@ -840,6 +895,78 @@ mod tests {
         ] {
             assert!(!is_trace_line(line), "{line}");
         }
+    }
+
+    #[test]
+    fn verdict_reads_a_run_directory_and_rejects_edits() {
+        let dir = env::temp_dir().join(format!("hafen-compose-verdict-{}", std::process::id()));
+        create_dir(&dir).unwrap();
+        let meta = Meta {
+            engine: Engine {
+                name: "Hafen 0.1.0".into(),
+                ..Engine::default()
+            },
+            suite_total: 1,
+            ..Meta::default()
+        };
+        let mut record = Record {
+            test: classified("TestUp", "lifecycle"),
+            result: gotest::TestResult {
+                name: "TestUp".into(),
+                status: gotest::Status::Pass,
+                duration: 1.0,
+                message: None,
+            },
+        };
+        let file = dir.join("results.json");
+        let save = |record: &Record| {
+            let text = report::results(&meta, std::slice::from_ref(record)).to_pretty();
+            write(&file, &text).unwrap();
+            text
+        };
+        let text = save(&record);
+        assert_eq!(verdict(&dir), Ok(()));
+        // A pass written over a failure without the verdict: refused, not trusted.
+        write(&file, &text.replace("\"pass\"", "\"fail\"")).unwrap();
+        assert!(verdict(&file).unwrap_err().contains("does not match"));
+        record.result.status = gotest::Status::Fail;
+        save(&record);
+        let error = verdict(&file).unwrap_err();
+        assert!(error.contains("not green") && error.contains("1 failed: TestUp"));
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(verdict(&dir).unwrap_err().contains("cannot read"));
+    }
+
+    /// `tests/compose/e2e.sh` writes its machine-readable result on every exit, also when setup
+    /// fails before a daemon starts. Runs a copy in a scratch tree: on Linux it stops at the
+    /// platform check, on a Mac at the missing kernel, before it builds or starts anything.
+    #[cfg(unix)]
+    #[test]
+    fn e2e_script_reports_a_setup_error_as_json() {
+        let dir = env::temp_dir().join(format!("hafen-compose-e2e-{}", std::process::id()));
+        let script = dir.join("tests/compose/e2e.sh");
+        create_dir(script.parent().unwrap()).unwrap();
+        fs::copy(root().join("tests/compose/e2e.sh"), &script).unwrap();
+        let output = Command::new("bash")
+            .arg(&script)
+            .env("HAFEN_KERNEL", dir.join("missing-kernel"))
+            .env("GIT_CEILING_DIRECTORIES", &dir)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let runs: Vec<PathBuf> = fs::read_dir(dir.join("target/compose/runs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(runs.len(), 1);
+        let doc = json::parse(&fs::read_to_string(runs[0].join("e2e.json")).unwrap()).unwrap();
+        assert_eq!(doc.get("exit_code"), Some(&json::Value::from(2usize)));
+        assert_eq!(doc.get("hafen_commit"), Some(&json::Value::Null));
+        assert_eq!(doc.get("exercises"), Some(&json::Value::Array(Vec::new())));
+        let suite = doc.get("suite").unwrap();
+        assert_eq!(suite.str_or_empty("state"), "not-run");
+        assert_eq!(suite.get("results"), Some(&json::Value::Null));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
