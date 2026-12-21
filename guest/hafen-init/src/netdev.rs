@@ -195,7 +195,18 @@ impl NetSystem for LinuxNet {
         self.nft_seq = last.wrapping_add(2);
         debug!(ruleset = %nftables::render_networks(bridges), "applying network rules");
         crate::netlink::apply_batch(&batch, last)
-            .map_err(|error| format!("applying the network rules: {error}"))
+            .map_err(|error| format!("applying the network rules: {error}"))?;
+        // Only now that the loopback guard is in place: bridges accept the loopback source of
+        // connections from the guest to published ports (Docker's hairpin without the proxy).
+        let loopback: Vec<&str> = nftables::loopback_bridges(bridges)
+            .map(|b| b.name.as_str())
+            .collect();
+        for bridge in bridges {
+            let on = loopback.contains(&bridge.name.as_str());
+            crate::netlink::set_route_localnet(&bridge.name, on)
+                .map_err(|error| format!("route_localnet of bridge {}: {error}", bridge.name))?;
+        }
+        Ok(())
     }
 
     fn create_namespace(&mut self, id: &str) -> Result<(), String> {
