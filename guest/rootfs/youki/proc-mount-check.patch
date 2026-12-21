@@ -33,7 +33,7 @@ mounts_into_proc in crates/hafen-api-docker/tests/containerd.rs.
 @@ -654,6 +658,13 @@
          let dest: OwnedFd = root.resolve(container_dest)?.into();
          let dest_fd = dest.as_fd();
- 
+
 +        // runc's checkProcMount on the target as resolved inside the root file system:
 +        // the check in setup_mount sees the destination as written, so a symbolic link in
 +        // the image could lead the mount into /proc. This checks the file the mount goes
@@ -73,7 +73,7 @@ mounts_into_proc in crates/hafen-api-docker/tests/containerd.rs.
              "/proc/cpuinfo",
 @@ -1064,14 +1095,6 @@
          let dest = mount.destination();
- 
+
          let container_proc_path = rootfs.join("proc");
 -        let dest_path = rootfs.join_safely(dest).map_err(|err| {
 -            tracing::error!(
@@ -83,13 +83,13 @@ mounts_into_proc in crates/hafen-api-docker/tests/containerd.rs.
 -            );
 -            MountError::Other(err.into())
 -        })?;
- 
+
          // If path is Ok, it means dest_path is under /proc.
          // - Ok(p) with p.is_empty(): mount target is exactly /proc.
 @@ -2053,6 +2076,41 @@
          Ok(())
      }
- 
+
 +    #[test]
 +    fn test_mount_into_container_checks_the_resolved_target() -> Result<()> {
 +        let rootfs = tempfile::tempdir()?;

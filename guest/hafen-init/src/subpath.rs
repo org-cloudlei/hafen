@@ -18,7 +18,9 @@
 use std::collections::BTreeSet;
 
 use hafen_guest_api::MAX_SUBPATH_MOUNTS;
-use hafen_guest_api::v1::{MountSubpathsRequest, SubpathFailure, SubpathFailureKind};
+#[cfg(any(target_os = "linux", test))]
+use hafen_guest_api::v1::SubpathFailureKind;
+use hafen_guest_api::v1::{MountSubpathsRequest, SubpathFailure};
 
 /// Longest path accepted (Linux's `PATH_MAX`).
 const MAX_PATH_LEN: usize = 4096;
@@ -102,6 +104,7 @@ pub fn check_container_id(id: &str) -> Result<(), String> {
 
 /// A mount point name [`mount`] creates: a decimal index below [`MAX_SUBPATH_MOUNTS`], without
 /// leading zeros.
+#[cfg(any(target_os = "linux", test))]
 fn is_index(name: &str) -> bool {
     name.parse::<u32>()
         .is_ok_and(|index| index < MAX_SUBPATH_MOUNTS && index.to_string() == name)
@@ -126,6 +129,7 @@ pub(crate) fn is_clean_relative(path: &str) -> bool {
 }
 
 /// Moby's `safepath.ErrNotAccessible` for `base/subpath`.
+#[cfg(any(target_os = "linux", test))]
 fn not_accessible(index: u32, entry: &Entry, cause: &str) -> Failure {
     Failure::Subpath(SubpathFailure {
         kind: SubpathFailureKind::NotAccessible.into(),
@@ -139,6 +143,7 @@ fn not_accessible(index: u32, entry: &Entry, cause: &str) -> Failure {
 }
 
 /// Moby's `safepath.ErrEscapesBase`.
+#[cfg(any(target_os = "linux", test))]
 fn escapes_base(index: u32, entry: &Entry) -> Failure {
     Failure::Subpath(SubpathFailure {
         kind: SubpathFailureKind::EscapesBase.into(),
