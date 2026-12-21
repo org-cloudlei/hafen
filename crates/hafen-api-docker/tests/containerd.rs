@@ -36,6 +36,7 @@ use hafen_api_docker::networks::driver::{
 use hafen_api_docker::networks::ipam::{Ipv4Net, parse_cidr};
 use hafen_api_docker::networks::ports::{PortBinding, PortRequest, Protocol};
 use hafen_api_docker::volumes::host::SharedDir;
+use hafen_api_docker::volumes::runtime::SubpathError;
 use hafen_api_docker::{Api, ApiRequest, Engine, SystemState};
 use hafen_containerd::Containerd;
 use hafen_containerd::services::streaming::v1::StreamInit;
@@ -48,9 +49,11 @@ use hafen_guest_api::CONTAINERD_PORT;
 use hafen_guest_api::client::{AttemptError, ClientError, ControlClient, RetryPolicy};
 use hafen_guest_api::v1::{
     BridgeNetwork, Endpoint, PortMapping, PortProtocol, ReadStatsResponse, RootfsMount, Sandbox,
-    Share, ShutdownAction, StatsTarget, WorkdirState,
+    Share, ShutdownAction, StatsTarget, SubpathFailureKind, SubpathMount, WorkdirState,
 };
-use hafen_guest_api::{CONTROL_PORT, EXPORT_PORT, STDIO_PORT, container_file_path, netns_path};
+use hafen_guest_api::{
+    ARCHIVE_PORT, CONTROL_PORT, EXPORT_PORT, STDIO_PORT, container_file_path, netns_path,
+};
 use hafen_vmm::vz::{VzHypervisor, VzVm};
 use hafen_vmm::{
     BootConfig, ConsoleOutput, GuestRoot, Hypervisor, KernelCmdline, Network, SharedDirectory,
@@ -165,6 +168,53 @@ impl Guest for TestGuest {
         .await
     }
 
+    async fn mount_subpaths(
+        &self,
+        container_id: String,
+        mounts: Vec<SubpathMount>,
+    ) -> Result<(), SubpathError> {
+        let answer = self
+            .control(move |client| {
+                client
+                    .mount_subpaths(container_id, mounts)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(SubpathError::Failed)?;
+        match answer {
+            None => Ok(()),
+            Some(failure) => Err(match failure.kind() {
+                SubpathFailureKind::NotAccessible => SubpathError::NotAccessible(failure.message),
+                SubpathFailureKind::EscapesBase => SubpathError::EscapesBase(failure.message),
+                SubpathFailureKind::Unspecified => SubpathError::Failed(failure.message),
+            }),
+        }
+    }
+
+    async fn unmount_subpaths(&self, container_id: String) -> Result<(), String> {
+        self.control(move |client| {
+            client
+                .unmount_subpaths(container_id)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    async fn unmount_all_subpaths(&self) -> Result<(), String> {
+        self.control(|client| {
+            client
+                .unmount_all_subpaths()
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    async fn check_subpaths(&self) -> Result<(), String> {
+        // The guest booted here is built from this tree.
+        self.unmount_subpaths("hafen-subpath-probe".to_owned())
+            .await
+    }
+
     async fn make_workdir(&self, mounts: Vec<Mount>, path: String) -> Result<Workdir, String> {
         let mounts = rootfs_mounts(mounts);
         self.control(move |client| {
@@ -211,6 +261,10 @@ impl Guest for TestGuest {
 
     async fn connect_export(&self) -> Result<tokio::net::UnixStream, String> {
         self.connect(EXPORT_PORT).await
+    }
+
+    async fn connect_archive(&self) -> Result<tokio::net::UnixStream, String> {
+        self.connect(ARCHIVE_PORT).await
     }
 }
 
@@ -1099,6 +1153,221 @@ async fn spec_and_exit_codes(api: &TestApi) {
     }
 }
 
+/// Moby's `TestRunMountVolumeSubdir` and `TestMountIntoProc` in the guest: volume subpaths
+/// resolve inside the volume (links included), never out of it, and nothing is mounted inside
+/// `/proc`.
+async fn volume_subpaths(api: &TestApi) {
+    let delete = |target: String| call(api, ApiRequest::new(Method::DELETE, &target));
+    let code = run_script(
+        api,
+        "subpath-setup",
+        "echo foo > /volume/bar.txt && mkdir /volume/bin /volume/subdir /volume/hack \
+         && echo world > /volume/subdir/hello.txt && ln -s / /volume/hack/root \
+         && ln -s ../subdir /volume/hack/good && ln -s root /volume/hack/bad",
+        json!({"HostConfig": {"Binds": ["vmtest-subpath:/volume"]}}),
+    )
+    .await;
+    assert_eq!(code, 0, "fixture");
+    let mount = |subpath: &str, target: &str| {
+        json!({"HostConfig": {"Mounts": [{"Type": "volume", "Source": "vmtest-subpath",
+            "Target": target, "VolumeOptions": {"Subpath": subpath}}]}})
+    };
+    for (subpath, target, script) in [
+        ("subdir", "/volume", "test \"$(ls /volume)\" = hello.txt"),
+        ("hack/good", "/volume", "test \"$(ls /volume)\" = hello.txt"),
+        ("bar.txt", "/volume", "test \"$(cat /volume)\" = foo"),
+        ("bin", "/bin", "test -x /bin/busybox"),
+    ] {
+        let code = run_script(api, "subpath-ok", script, mount(subpath, target)).await;
+        assert_eq!(code, 0, "{subpath}");
+    }
+    for (subpath, status, wording) in [
+        (
+            "not-existing-path",
+            StatusCode::NOT_FOUND,
+            "cannot access path ",
+        ),
+        (
+            "hack/root",
+            StatusCode::BAD_REQUEST,
+            "path concatenation escapes the base directory",
+        ),
+        (
+            "hack/bad",
+            StatusCode::BAD_REQUEST,
+            "path concatenation escapes the base directory",
+        ),
+    ] {
+        let mut config = mount(subpath, "/volume");
+        config["Cmd"] = json!(["ls", "/volume"]);
+        create(api, "subpath-bad", config).await;
+        let (code, body) = post(api, "/containers/subpath-bad/start").await;
+        assert_eq!(code, status, "{subpath}: {body}");
+        assert!(body.to_string().contains(wording), "{subpath}: {body}");
+        assert_eq!(
+            delete("/containers/subpath-bad".to_owned()).await.0,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    subpath_copies(api, mount).await;
+
+    assert_eq!(
+        delete("/volumes/vmtest-subpath".to_owned()).await.0,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// `docker cp` resolves a subpath as the start does, out of and into the container; one that
+/// leads out of the volume is refused both ways. `mount` gives a container a subpath of
+/// `vmtest-subpath`.
+async fn subpath_copies(api: &TestApi, mount: impl Fn(&str, &str) -> Value) {
+    create(api, "subpath-cp", mount("hack/good", "/volume")).await;
+    let tar = raw_body(api, "/containers/subpath-cp/archive?path=/volume/hello.txt").await;
+    assert_eq!(
+        imports::tar_files(&tar),
+        [("hello.txt".to_owned(), &b"world\n"[..])]
+    );
+    let mut put = ApiRequest::new(Method::PUT, "/containers/subpath-cp/archive?path=/volume");
+    put.content_type = Some("application/x-tar".to_owned());
+    put.body = file_tar("copied.txt", b"in\n").into();
+    let (status, body) = call(api, put).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    remove(api, "subpath-cp").await;
+    let code = run_script(
+        api,
+        "subpath-cp-check",
+        "test \"$(cat /volume/subdir/copied.txt)\" = in",
+        json!({"HostConfig": {"Binds": ["vmtest-subpath:/volume"]}}),
+    )
+    .await;
+    assert_eq!(code, 0, "docker cp wrote into the subpath");
+    // One leading out of the volume is refused, neither read nor written.
+    create(api, "subpath-cp-bad", mount("hack/root", "/volume")).await;
+    let (status, body) = call(
+        api,
+        ApiRequest::new(
+            Method::GET,
+            "/containers/subpath-cp-bad/archive?path=/volume/etc/hostname",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.to_string().contains("escapes the base directory"),
+        "{body}"
+    );
+    let mut put = ApiRequest::new(
+        Method::PUT,
+        "/containers/subpath-cp-bad/archive?path=/volume",
+    );
+    put.content_type = Some("application/x-tar".to_owned());
+    put.body = file_tar("escaped.txt", b"out\n").into();
+    let (status, body) = call(api, put).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    remove(api, "subpath-cp-bad").await;
+}
+
+/// Nothing is mounted inside `/proc` (runc's `checkProcMount`), also when a link in the image
+/// leads the target there.
+async fn mounts_into_proc(api: &TestApi) {
+    let delete = |target: &str| call(api, ApiRequest::new(Method::DELETE, target));
+    create(
+        api,
+        "into-proc",
+        json!({"Cmd": ["true"], "Volumes": {"/proc//sys": {}}}),
+    )
+    .await;
+    let (status, body) = post(api, "/containers/into-proc/start").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("inside /proc"), "{body}");
+    assert_eq!(
+        delete("/containers/into-proc?v=1").await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    // A link in the image that leads the target into `/proc` is caught by youki's check, which
+    // resolves the target inside the root file system.
+    create(
+        api,
+        "proc-link",
+        json!({"Cmd": ["ln", "-s", "/proc", "/myproc"]}),
+    )
+    .await;
+    assert_eq!(
+        post(api, "/containers/proc-link/start").await.0,
+        StatusCode::NO_CONTENT
+    );
+    post(api, "/containers/proc-link/wait").await;
+    let mut commit = ApiRequest::new(
+        Method::POST,
+        "/v1.51/commit?container=proc-link&repo=hafen.test/proc-link&tag=1",
+    );
+    commit.content_type = Some("application/json".to_owned());
+    commit.body = "null".into();
+    let (status, body) = call(api, commit).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    remove(api, "proc-link").await;
+    // The committed image keeps the link (the setup of the case below).
+    let code = run_script(
+        api,
+        "proc-link-kept",
+        "test \"$(readlink /myproc)\" = /proc",
+        json!({"Image": "hafen.test/proc-link:1"}),
+    )
+    .await;
+    assert_eq!(code, 0, "the image links /myproc to /proc");
+    create(
+        api,
+        "into-proc-link",
+        json!({"Image": "hafen.test/proc-link:1", "Cmd": ["true"],
+               "Volumes": {"/myproc/sys": {}}}),
+    )
+    .await;
+    let (status, body) = post(api, "/containers/into-proc-link/start").await;
+    assert_ne!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(
+        body.to_string().contains("not a valid mount under /proc"),
+        "{body}"
+    );
+    assert_ne!(
+        inspect(api, "into-proc-link").await["State"]["Running"],
+        true
+    );
+    assert_eq!(
+        delete("/containers/into-proc-link?v=1").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, body) = call(
+        api,
+        ApiRequest::new(Method::DELETE, "/images/hafen.test/proc-link:1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A tar with one regular file `name`, owned by root, for `docker cp` into a container.
+fn file_tar(name: &str, content: &[u8]) -> Vec<u8> {
+    let mut header = [0_u8; 512];
+    let mut put = |at: usize, value: &[u8]| header[at..at + value.len()].copy_from_slice(value);
+    put(0, name.as_bytes());
+    put(100, b"0000644\0");
+    put(108, b"0000000\0");
+    put(116, b"0000000\0");
+    put(124, format!("{:011o}\0", content.len()).as_bytes());
+    put(136, b"00000000000\0");
+    put(148, b"        ");
+    put(156, b"0");
+    put(257, b"ustar\0");
+    put(263, b"00");
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut tar = header.to_vec();
+    tar.extend_from_slice(content);
+    tar.resize(tar.len().div_ceil(512) * 512 + 1024, 0);
+    tar
+}
+
 /// Failed starts return 400, Moby's exit code and the wording the CLI maps to an exit code.
 async fn failed_starts(api: &TestApi) {
     for (cmd, code, wording) in [
@@ -1585,6 +1854,8 @@ async fn runs_docker_containers_on_containerd() {
     health::healthchecks(&api).await;
     bind_mounts(&api).await;
     volumes(&api).await;
+    volume_subpaths(&api).await;
+    mounts_into_proc(&api).await;
     networking(&api, &Net(Arc::clone(&vm))).await;
     imports::imports(&api, &tar).await;
     commits::commits(&api, &containerd).await;

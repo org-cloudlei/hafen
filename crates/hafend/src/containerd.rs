@@ -25,13 +25,14 @@ use std::time::Duration;
 
 use hafen_api::v1::{GuestService, GuestServiceState};
 use hafen_api_docker::containerd::{Guest, Workdir};
+use hafen_api_docker::volumes::runtime::SubpathError;
 use hafen_buildkit::Buildkit;
 use hafen_containerd::Containerd;
 use hafen_containerd::types::Mount;
 use hafen_guest_api::client::{ClientError, ControlClient, GuestErrorCode};
 use hafen_guest_api::v1::{
     GetInfoResponse, ListProcessesResponse, ReadStatsResponse, RootfsMount, ServiceState,
-    ServiceStatus, StatsTarget, WorkdirState,
+    ServiceStatus, StatsTarget, SubpathFailure, SubpathFailureKind, SubpathMount, WorkdirState,
 };
 use hafen_guest_api::{
     ARCHIVE_PORT, BUILDKIT_PORT, CONTAINERD_PORT, CONTROL_PORT, DOCKER_CONNECTED, DOCKER_PORT,
@@ -192,6 +193,49 @@ fn workdir(state: WorkdirState) -> Workdir {
     }
 }
 
+/// The outcome of `MountSubpaths`: the client's mistakes apart from the engine's failures.
+fn subpath_result(answer: Result<Option<SubpathFailure>, ClientError>) -> Result<(), SubpathError> {
+    match answer {
+        Ok(None) => Ok(()),
+        Ok(Some(failure)) => Err(match failure.kind() {
+            SubpathFailureKind::NotAccessible => SubpathError::NotAccessible(failure.message),
+            SubpathFailureKind::EscapesBase => SubpathError::EscapesBase(failure.message),
+            SubpathFailureKind::Unspecified => SubpathError::Failed(format!(
+                "the guest cannot mount the volume subpath: {}",
+                failure.message
+            )),
+        }),
+        Err(ClientError::Guest(error)) if error.code == GuestErrorCode::Unsupported => {
+            Err(SubpathError::Failed(
+                "the guest is older than volume subpaths; update it (cargo xtask install-vm)"
+                    .to_owned(),
+            ))
+        }
+        Err(error) => Err(SubpathError::Failed(format!(
+            "the guest cannot mount the volume subpath: {error}"
+        ))),
+    }
+}
+
+/// A container ID no container has (Docker's are 64 hex digits): unmounting its subpaths
+/// changes nothing and tells whether the guest knows `UnmountSubpaths` at all.
+const SUBPATH_PROBE_ID: &str = "hafen-subpath-probe";
+
+/// Whether the answer to the probe shows a guest that resolves volume subpaths. Anything but a
+/// plain success refuses, so an older guest never sees a subpath it would ignore.
+fn subpath_support(answer: Result<(), ClientError>) -> Result<(), String> {
+    match answer {
+        Ok(()) => Ok(()),
+        Err(ClientError::Guest(error)) if error.code == GuestErrorCode::Unsupported => Err(
+            "the guest is older than volume subpaths; update it (cargo xtask install-vm)"
+                .to_owned(),
+        ),
+        Err(error) => Err(format!(
+            "the guest cannot confirm that it resolves volume subpaths: {error}"
+        )),
+    }
+}
+
 fn rootfs_mounts(mounts: Vec<Mount>) -> Vec<RootfsMount> {
     mounts
         .into_iter()
@@ -324,6 +368,48 @@ impl Guest for GuestLink {
         .await
     }
 
+    async fn mount_subpaths(
+        &self,
+        container_id: String,
+        mounts: Vec<SubpathMount>,
+    ) -> Result<(), SubpathError> {
+        self.control(READ_FILES_TIMEOUT, move |client| {
+            Ok(subpath_result(client.mount_subpaths(container_id, mounts)))
+        })
+        .await
+        .unwrap_or_else(|error| Err(SubpathError::Failed(error)))
+    }
+
+    async fn unmount_subpaths(&self, container_id: String) -> Result<(), String> {
+        self.control(READ_FILES_TIMEOUT, move |client| {
+            client
+                .unmount_subpaths(container_id)
+                .map_err(|error| format!("the guest cannot unmount volume subpaths: {error}"))
+        })
+        .await
+    }
+
+    async fn unmount_all_subpaths(&self) -> Result<(), String> {
+        self.control(READ_FILES_TIMEOUT, move |client| {
+            match client.unmount_all_subpaths() {
+                // An older guest mounts no subpaths, so none can be left over.
+                Err(ClientError::Guest(error)) if error.code == GuestErrorCode::Unsupported => {
+                    Ok(())
+                }
+                result => result
+                    .map_err(|error| format!("the guest cannot unmount volume subpaths: {error}")),
+            }
+        })
+        .await
+    }
+
+    async fn check_subpaths(&self) -> Result<(), String> {
+        self.control(READ_FILES_TIMEOUT, move |client| {
+            subpath_support(client.unmount_subpaths(SUBPATH_PROBE_ID.to_owned()))
+        })
+        .await
+    }
+
     async fn make_workdir(&self, mounts: Vec<Mount>, path: String) -> Result<Workdir, String> {
         let mounts = rootfs_mounts(mounts);
         self.control(READ_FILES_TIMEOUT, move |client| {
@@ -443,6 +529,60 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+
+    #[test]
+    fn only_a_guest_that_knows_subpaths_passes_the_probe() {
+        assert_eq!(subpath_support(Ok(())), Ok(()));
+        let guest = |code| {
+            Err(ClientError::Guest(hafen_guest_api::client::GuestError {
+                code,
+                message: "no".to_owned(),
+            }))
+        };
+        let old = subpath_support(guest(GuestErrorCode::Unsupported)).expect_err("old guest");
+        assert!(old.contains("older than volume subpaths"), "{old}");
+        assert!(subpath_support(guest(GuestErrorCode::Internal)).is_err());
+        assert!(subpath_support(guest(GuestErrorCode::Invalid)).is_err());
+    }
+
+    #[test]
+    fn subpath_failures_stay_apart_from_engine_errors() {
+        let failure = |kind: SubpathFailureKind| {
+            Ok(Some(SubpathFailure {
+                kind: kind.into(),
+                index: 0,
+                message: "m".to_owned(),
+            }))
+        };
+        assert_eq!(subpath_result(Ok(None)), Ok(()));
+        assert_eq!(
+            subpath_result(failure(SubpathFailureKind::NotAccessible)),
+            Err(SubpathError::NotAccessible("m".to_owned()))
+        );
+        assert_eq!(
+            subpath_result(failure(SubpathFailureKind::EscapesBase)),
+            Err(SubpathError::EscapesBase("m".to_owned()))
+        );
+        assert!(matches!(
+            subpath_result(failure(SubpathFailureKind::Unspecified)),
+            Err(SubpathError::Failed(_))
+        ));
+        let guest = |code| {
+            Err(ClientError::Guest(hafen_guest_api::client::GuestError {
+                code,
+                message: "no".to_owned(),
+            }))
+        };
+        let Err(SubpathError::Failed(old)) = subpath_result(guest(GuestErrorCode::Unsupported))
+        else {
+            panic!("an old guest is an engine error");
+        };
+        assert!(old.contains("update it"), "{old}");
+        assert!(matches!(
+            subpath_result(guest(GuestErrorCode::Internal)),
+            Err(SubpathError::Failed(_))
+        ));
+    }
 
     /// Hands out one end of a socket pair per connect and records the port.
     #[derive(Default)]

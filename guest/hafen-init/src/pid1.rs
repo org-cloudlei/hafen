@@ -89,6 +89,7 @@ use crate::shares::{Mounter, Share, Shares};
 use crate::shutdown::{PowerAction, ShutdownPlan};
 use crate::stats;
 use crate::stdio::Sessions;
+use crate::subpath;
 use crate::supervisor::{self, Supervised};
 use crate::workdir;
 
@@ -959,6 +960,28 @@ fn serve_connection(
         {
             // A few directories in a freshly mounted overlay: answered in place.
             let kind = control::make_workdir_kind(request, workdir::make);
+            connection.send(&control::reply(*id, kind))?;
+            continue;
+        }
+        if let Some(host_message::Message::Request(Request {
+            id,
+            kind: Some(request::Kind::MountSubpaths(request)),
+        })) = &message.message
+        {
+            // A few `openat2` calls and bind mounts: answered in place.
+            let kind = control::mount_subpaths_kind(request, subpath::mount);
+            connection.send(&control::reply(*id, kind))?;
+            continue;
+        }
+        if let Some(host_message::Message::Request(Request {
+            id,
+            kind: Some(request::Kind::UnmountSubpaths(request)),
+        })) = &message.message
+        {
+            let kind = control::unmount_subpaths_kind(request, |what| match what {
+                control::Unmount::Container(id) => subpath::unmount(id),
+                control::Unmount::All => subpath::unmount_all(),
+            });
             connection.send(&control::reply(*id, kind))?;
             continue;
         }

@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
 use super::{ContainerdRuntime, Guest};
-use crate::archive::{CopyError, PathStat, PutOptions, Target};
+use crate::archive::{CopyError, Mount, PathStat, PutOptions, Target};
 use crate::containers::runtime::RuntimeError;
 use crate::images::Archive;
 
@@ -101,6 +101,7 @@ impl<G: Guest> ContainerdRuntime<G> {
             )),
             RuntimeError::Failed(message) => CopyError::Failed(message),
         })?;
+        require_subpaths(&self.guest, &target.mounts).await?;
         let options = options.unwrap_or_default();
         Ok(ArchiveRequest {
             operation: operation.into(),
@@ -123,6 +124,7 @@ impl<G: Guest> ContainerdRuntime<G> {
                     non_recursive: !mount.recursive,
                     mount_point: mount.mount_point,
                     optional: mount.optional,
+                    subpath: mount.subpath,
                 })
                 .collect(),
             path: target.path,
@@ -316,11 +318,88 @@ fn path_stat(stat: ArchivePathStat) -> PathStat {
     }
 }
 
+/// A guest older than volume subpaths ignores `ArchiveMount.subpath` and would show (and
+/// write to) the whole volume: with a subpath among `mounts`, the guest must confirm it resolves
+/// them, or the copy is refused.
+async fn require_subpaths(guest: &impl Guest, mounts: &[Mount]) -> Result<(), CopyError> {
+    if mounts.iter().any(|mount| !mount.subpath.is_empty()) {
+        guest.check_subpaths().await.map_err(CopyError::Failed)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{DuplexStream, duplex};
 
     use super::*;
+
+    /// A guest that answers only the subpath capability check.
+    struct Subpaths(Result<(), String>);
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the fake guest answers at once"
+    )]
+    impl Guest for Subpaths {
+        async fn read_rootfs_files(
+            &self,
+            _: Vec<hafen_containerd::types::Mount>,
+            _: Vec<String>,
+        ) -> Result<Vec<Option<Vec<u8>>>, String> {
+            unreachable!("not read")
+        }
+
+        async fn connect_stdio(&self) -> Result<tokio::net::UnixStream, String> {
+            unreachable!("not connected")
+        }
+
+        async fn copy_up(
+            &self,
+            _: Vec<hafen_containerd::types::Mount>,
+            _: String,
+            _: String,
+        ) -> Result<bool, String> {
+            unreachable!("not copied")
+        }
+
+        async fn make_workdir(
+            &self,
+            _: Vec<hafen_containerd::types::Mount>,
+            _: String,
+        ) -> Result<super::super::Workdir, String> {
+            unreachable!("not made")
+        }
+
+        async fn check_subpaths(&self) -> Result<(), String> {
+            self.0.clone()
+        }
+    }
+
+    /// `docker cp` with a volume subpath never falls back to the whole volume: a guest that
+    /// cannot confirm it resolves subpaths gets no request, for reading and writing alike.
+    #[tokio::test]
+    async fn subpaths_need_a_guest_that_resolves_them() {
+        let mount = |subpath: &str| Mount {
+            source: "/var/lib/v/1/fs".to_owned(),
+            destination: "/data".to_owned(),
+            read_only: false,
+            recursive: true,
+            mount_point: true,
+            optional: false,
+            subpath: subpath.to_owned(),
+        };
+        let old = Subpaths(Err("the guest is older than volume subpaths".to_owned()));
+        assert_eq!(require_subpaths(&old, &[mount("")]).await, Ok(()));
+        assert_eq!(
+            require_subpaths(&old, &[mount(""), mount("conf")]).await,
+            Err(CopyError::Failed(
+                "the guest is older than volume subpaths".to_owned()
+            ))
+        );
+        let current = Subpaths(Ok(()));
+        assert_eq!(require_subpaths(&current, &[mount("conf")]).await, Ok(()));
+    }
 
     /// The guest side of a connection: reads frames of `M` from `stream`.
     async fn read_frame<M: prost::Message + Default>(

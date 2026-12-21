@@ -48,11 +48,12 @@ use crate::v1::{
     AddPortMappingsRequest, BridgeNetwork, ConfigureNetworksRequest, ConfigureSandboxRequest,
     CopyUpRequest, ErrorCode, GetInfoRequest, GetInfoResponse, GuestMessage, Hello, HostMessage,
     ListPortMappingsRequest, ListProcessesRequest, ListProcessesResponse, MakeWorkdirRequest,
-    MountSharesRequest, NotifyFileChangesRequest, NotifyFileChangesResponse, PingRequest,
-    PortMapping, PortMappingKey, ReadRootfsFilesRequest, ReadStatsRequest, ReadStatsResponse,
-    RemovePortMappingsRequest, RemoveSandboxRequest, Request, Response, RootfsMount, Sandbox,
-    Share, ShutdownAction, ShutdownRequest, StatsTarget, WorkdirState, guest_message, host_message,
-    request, response,
+    MountSharesRequest, MountSubpathsRequest, NotifyFileChangesRequest, NotifyFileChangesResponse,
+    PingRequest, PortMapping, PortMappingKey, ReadRootfsFilesRequest, ReadStatsRequest,
+    ReadStatsResponse, RemovePortMappingsRequest, RemoveSandboxRequest, Request, Response,
+    RootfsMount, Sandbox, Share, ShutdownAction, ShutdownRequest, StatsTarget, SubpathFailure,
+    SubpathMount, UnmountSubpathsRequest, WorkdirState, guest_message, host_message, request,
+    response,
 };
 use crate::{FrameDecoder, FrameError, PROTOCOL_VERSION, encode_frame};
 
@@ -633,6 +634,53 @@ impl<S: Read + Write + AsFd> ControlClient<S> {
         }
     }
 
+    /// Bind-mounts the volume subpaths `mounts` of container `container_id`, each resolved inside
+    /// its volume, at [`subpath_mount_point`](crate::subpath_mount_point) (see
+    /// `MountSubpathsRequest`). `Some` failure if a subpath cannot be used; nothing stays mounted
+    /// then. A guest older than this call answers [`ErrorCode::Unsupported`].
+    pub fn mount_subpaths(
+        &mut self,
+        container_id: String,
+        mounts: Vec<SubpathMount>,
+    ) -> Result<Option<SubpathFailure>, ClientError> {
+        match self.call(request::Kind::MountSubpaths(MountSubpathsRequest {
+            container_id,
+            mounts,
+        }))? {
+            response::Kind::MountSubpaths(response) => Ok(response.failure),
+            other => Err(self.unexpected("MountSubpaths", &other)),
+        }
+    }
+
+    /// Unmounts the volume subpaths of container `container_id` (see `UnmountSubpathsRequest`).
+    /// A guest older than this call answers [`ErrorCode::Unsupported`].
+    pub fn unmount_subpaths(&mut self, container_id: String) -> Result<(), ClientError> {
+        self.unmount_subpaths_request(UnmountSubpathsRequest {
+            container_id,
+            all: false,
+        })
+    }
+
+    /// Unmounts the volume subpaths of every container (those a stopped host left behind; see
+    /// `UnmountSubpathsRequest.all`). A guest older than this call answers
+    /// [`ErrorCode::Unsupported`].
+    pub fn unmount_all_subpaths(&mut self) -> Result<(), ClientError> {
+        self.unmount_subpaths_request(UnmountSubpathsRequest {
+            container_id: String::new(),
+            all: true,
+        })
+    }
+
+    fn unmount_subpaths_request(
+        &mut self,
+        request: UnmountSubpathsRequest,
+    ) -> Result<(), ClientError> {
+        match self.call(request::Kind::UnmountSubpaths(request))? {
+            response::Kind::UnmountSubpaths(_) => Ok(()),
+            other => Err(self.unexpected("UnmountSubpaths", &other)),
+        }
+    }
+
     /// The guest's CPU time and the network counters of each target (`docker stats`; see
     /// `ReadStatsRequest`). A guest older than this call answers [`ErrorCode::Unsupported`].
     pub fn read_stats(
@@ -907,6 +955,10 @@ mod tests {
         }
 
         /// Answers every request like hafen-init does.
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one arm per request kind of the protocol"
+        )]
         fn serve(&mut self) {
             while let Some(request) = self.request() {
                 let kind = match request.kind {
@@ -988,6 +1040,21 @@ mod tests {
                     }
                     Some(request::Kind::ListProcesses(list)) => even_processes(list.pids),
                     Some(request::Kind::ReadStats(read)) => fake_read_stats(&read),
+                    // Every subpath but `out` mounts.
+                    Some(request::Kind::MountSubpaths(mount)) => {
+                        response::Kind::MountSubpaths(crate::v1::MountSubpathsResponse {
+                            failure: mount.mounts.iter().find(|m| m.subpath == "out").map(|m| {
+                                SubpathFailure {
+                                    kind: crate::v1::SubpathFailureKind::EscapesBase.into(),
+                                    index: m.index,
+                                    message: "escapes".to_owned(),
+                                }
+                            }),
+                        })
+                    }
+                    Some(request::Kind::UnmountSubpaths(_)) => {
+                        response::Kind::UnmountSubpaths(crate::v1::UnmountSubpathsResponse {})
+                    }
                     Some(request::Kind::ConfigureNetworks(configure)) => {
                         if configure.networks.iter().all(|n| n.bridge.len() <= 15) {
                             response::Kind::ConfigureNetworks(ConfigureNetworksResponse {})
@@ -1123,6 +1190,40 @@ mod tests {
         assert_eq!(policy.hello_timeout(u32::MAX, remaining), remaining);
         assert_eq!(policy.hello_timeout(1, ms(150)), ms(150));
         assert_eq!(policy.hello_timeout(0, Duration::ZERO), ms(1));
+    }
+
+    #[test]
+    fn subpath_calls_against_a_fake_guest() {
+        let (host, guest) = spawn_guest(|guest| {
+            guest.hello(PROTOCOL_VERSION);
+            guest.serve();
+        });
+        let mut client = handshake(host).expect("handshake");
+        let subpath = |subpath: &str| SubpathMount {
+            index: 3,
+            base: "/v".to_owned(),
+            subpath: subpath.to_owned(),
+        };
+        assert_eq!(
+            client
+                .mount_subpaths("c1".to_owned(), vec![subpath("in")])
+                .expect("mount_subpaths"),
+            None
+        );
+        let failure = client
+            .mount_subpaths("c1".to_owned(), vec![subpath("out")])
+            .expect("mount_subpaths")
+            .expect("a failure");
+        assert_eq!(
+            (failure.kind(), failure.index),
+            (crate::v1::SubpathFailureKind::EscapesBase, 3)
+        );
+        client
+            .unmount_subpaths("c1".to_owned())
+            .expect("unmount_subpaths");
+        client.unmount_all_subpaths().expect("unmount_all_subpaths");
+        drop(client);
+        guest.join().expect("guest");
     }
 
     #[test]

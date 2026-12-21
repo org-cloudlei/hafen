@@ -137,6 +137,11 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     recursive,
                     mount_point: true,
                     optional: false,
+                    subpath: if point.subpath_base().is_some() {
+                        point.subpath.clone()
+                    } else {
+                        String::new()
+                    },
                 })
             })
             .collect();
@@ -160,6 +165,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     recursive: true,
                     mount_point: false,
                     optional: true,
+                    subpath: String::new(),
                 });
             }
         }

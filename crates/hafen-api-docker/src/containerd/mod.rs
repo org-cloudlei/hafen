@@ -79,6 +79,7 @@ use crate::containers::stats::{GuestStats, NetworkStats, NetworkTarget, TaskStat
 use crate::containers::top::ProcessTable;
 use crate::containers::user::ProcessUser;
 use crate::images::Archive;
+use crate::volumes::runtime::SubpathError;
 
 /// The shim every container runs under.
 pub const RUNTIME: &str = "io.containerd.runc.v2";
@@ -154,6 +155,44 @@ pub trait Guest: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<ReadStatsResponse>, String>> + Send {
         let _ = targets;
         std::future::ready(Ok(None))
+    }
+
+    /// Mounts volume subpaths of container `container_id` in the guest (`hafen-init`'s
+    /// `MountSubpaths`; see [`VolumeRuntime::mount_subpaths`]). A guest that cannot refuses.
+    ///
+    /// [`VolumeRuntime::mount_subpaths`]: crate::volumes::runtime::VolumeRuntime::mount_subpaths
+    fn mount_subpaths(
+        &self,
+        container_id: String,
+        mounts: Vec<hafen_guest_api::v1::SubpathMount>,
+    ) -> impl Future<Output = Result<(), SubpathError>> + Send {
+        let _ = (container_id, mounts);
+        std::future::ready(Err(SubpathError::Failed(
+            "this guest cannot mount volume subpaths".to_owned(),
+        )))
+    }
+
+    /// Unmounts the volume subpaths of container `container_id` (`hafen-init`'s
+    /// `UnmountSubpaths`). The error text is logged.
+    fn unmount_subpaths(
+        &self,
+        container_id: String,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        let _ = container_id;
+        std::future::ready(Ok(()))
+    }
+
+    /// Unmounts the volume subpaths of every container (`UnmountSubpaths` with `all`). The
+    /// error text is logged.
+    fn unmount_all_subpaths(&self) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    /// Whether the guest resolves volume subpaths itself (`MountSubpaths`, and
+    /// `ArchiveMount.subpath` for `docker cp`, which an older guest ignores). The error text is
+    /// shown to the client; a guest that cannot tell refuses.
+    fn check_subpaths(&self) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Err("this guest cannot resolve volume subpaths".to_owned()))
     }
 
     /// A new connection to `hafen-init`'s `ARCHIVE_PORT`, for one `docker cp` operation

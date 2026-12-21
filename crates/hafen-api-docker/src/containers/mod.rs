@@ -86,6 +86,7 @@ use crate::query::{Filters, Query};
 use crate::version::ApiVersion;
 use crate::volumes::host::Shares;
 use crate::volumes::mounts::{self, MountPoint, MountType};
+use crate::volumes::runtime::SubpathError;
 use crate::volumes::{self, Volumes};
 
 /// Stop timeout when neither the request nor the container sets one (Moby's default).
@@ -745,6 +746,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     /// one whose exited task could not be deleted. A failed removal leaves it `dead` and is
     /// tried again at the next reconcile.
     pub async fn reconcile(&self) -> Result<Reconciled, Error> {
+        // Volume subpaths a daemon left mounted in the guest when it stopped while the VM kept
+        // running; it waits for the creates and starts that use some.
+        self.volumes.unmount_stale_subpaths().await;
         let listed = self.runtime.list().await?;
         let mut report = Reconciled::default();
         let in_runtime: HashSet<&str> = listed.iter().map(|c| c.id.as_str()).collect();
@@ -1105,7 +1109,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             }
         };
 
-        mounts::apply(&mut spec, &mounts);
+        mounts::apply(&mut spec, &id, &mounts);
         let request = CreateRequest {
             id: id.clone(),
             image_reference: config.image.clone(),
@@ -1271,7 +1275,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             None,
             &container.net_state(),
         )?;
-        mounts::apply(&mut spec, &record.mounts);
+        mounts::apply(&mut spec, &record.id, &record.mounts);
         self.runtime
             .create(CreateRequest {
                 id: record.id.clone(),
@@ -1475,11 +1479,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let started = match (network, user) {
             (Err(error), _) => Err(error),
             (Ok(()), Err(message)) => Err(Self::process_failed(container, &message)),
-            (Ok(()), Ok(user)) => self
-                .runtime
-                .start(container.id(), &user, stdio)
-                .await
-                .map_err(|error| Self::process_failed(container, &error.to_string())),
+            (Ok(()), Ok(user)) => self.start_task(container, &user, stdio).await,
         };
         timer.mark("task");
         match started {
@@ -1525,6 +1525,35 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 Err(error)
             }
         }
+    }
+
+    /// Creates and starts the container's task. Its own mounts are checked as runc checks them,
+    /// and its volume subpaths are mounted in the guest for the time it takes to create the task
+    /// (Moby's `safepath` mounts), so the runtime never resolves a subpath itself.
+    async fn start_task(
+        &self,
+        container: &Container,
+        user: &user::ProcessUser,
+        stdio: Stdio,
+    ) -> Result<runtime::Started, Error> {
+        let points = &container.record.mounts;
+        mounts::check_proc(points).map_err(Error::InvalidParameter)?;
+        let subpaths = self
+            .volumes
+            .mount_subpaths(container.id(), points, 0)
+            .await
+            .map_err(|error| match error {
+                SubpathError::NotAccessible(message) => Error::NotFound(message),
+                SubpathError::EscapesBase(message) => Error::InvalidParameter(message),
+                SubpathError::Failed(message) => Error::Internal(message),
+            })?;
+        let started = self
+            .runtime
+            .start(container.id(), user, stdio)
+            .await
+            .map_err(|error| Self::process_failed(container, &error.to_string()));
+        subpaths.release().await;
+        started
     }
 
     /// The error for a process that could not be started, with Moby's exit code for it (`127`:
@@ -1966,6 +1995,15 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     container.id()
                 )));
             }
+        }
+        if container
+            .record
+            .mounts
+            .iter()
+            .any(|point| point.subpath_base().is_some())
+        {
+            // Left over if a daemon stopped while it started the container.
+            self.volumes.unmount_subpaths(container.id()).await;
         }
         {
             let mut index = self.index();

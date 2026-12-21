@@ -43,6 +43,61 @@ pub trait VolumeRuntime: Send + Sync + 'static {
         path: &str,
         target: &str,
     ) -> impl Future<Output = Result<bool, RuntimeError>> + Send;
+
+    /// Mounts the volume subpaths `mounts` of container `id` in the guest, each resolved inside
+    /// its volume, at [`subpath_mount_point`](hafen_guest_api::subpath_mount_point) (Moby's
+    /// `safepath.Join`): the sources of those mounts in the container's OCI spec. Replaces what
+    /// the container had mounted there; nothing stays mounted on an error. A runtime that cannot
+    /// do this refuses, so a subpath is never mounted unchecked.
+    fn mount_subpaths(
+        &self,
+        id: &str,
+        mounts: Vec<SubpathMount>,
+    ) -> impl Future<Output = Result<(), SubpathError>> + Send {
+        let _ = (id, mounts);
+        std::future::ready(Err(SubpathError::Failed(
+            "this runtime cannot mount volume subpaths".to_owned(),
+        )))
+    }
+
+    /// Unmounts what [`mount_subpaths`](Self::mount_subpaths) mounted for container `id`
+    /// (nothing is fine). A started container keeps its own copy of the mounts.
+    fn unmount_subpaths(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        let _ = id;
+        std::future::ready(Ok(()))
+    }
+
+    /// Unmounts what [`mount_subpaths`](Self::mount_subpaths) mounted for any container: those
+    /// a daemon left behind when it stopped while the VM kept running. Only called while no
+    /// create or start of this daemon has subpaths mounted (the volumes' subpath lock).
+    fn unmount_all_subpaths(&self) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+/// A volume subpath to mount for a container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubpathMount {
+    /// Names the mount point ([`subpath_mount_point`](hafen_guest_api::subpath_mount_point)).
+    pub index: u32,
+    /// The volume's directory in the guest.
+    pub base: String,
+    /// Relative and clean, never `..`.
+    pub subpath: String,
+}
+
+/// Why volume subpaths could not be mounted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SubpathError {
+    /// The subpath does not exist (Moby's `safepath.ErrNotAccessible`, a client error).
+    #[error("{0}")]
+    NotAccessible(String),
+    /// The subpath leads outside its volume (Moby's `safepath.ErrEscapesBase`, a client error).
+    #[error("{0}")]
+    EscapesBase(String),
+    /// The engine failed; the text is shown to the client.
+    #[error("{0}")]
+    Failed(String),
 }
 
 /// A volume to create.

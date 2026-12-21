@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 
 use self::host::{BindError, Shares};
 use self::mounts::{Backing, LOCAL_DRIVER, MountPoint, MountType};
-use self::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
+use self::runtime::{NewVolume, SubpathError, VolumeInfo, VolumeRuntime};
 use crate::containers::runtime::RuntimeError;
 use crate::query::{Filters, Query};
 use crate::serde_util::null_default;
@@ -229,7 +229,65 @@ pub struct Volumes<R> {
     /// Serializes creating and removing volumes, so an unused volume cannot gain a user while
     /// it is removed and a volume's `create` event is published once.
     ops: tokio::sync::Mutex<()>,
+    /// Held shared while volume subpaths are mounted in the guest ([`SubpathMounts`]) and
+    /// exclusively while every leftover one is unmounted ([`Volumes::unmount_stale_subpaths`]),
+    /// so that never unmounts what a create or start still uses.
+    subpaths: std::sync::Arc<tokio::sync::RwLock<()>>,
     events: EventBus,
+}
+
+/// Volume subpaths of one container mounted in the guest ([`Volumes::mount_subpaths`]). They
+/// are unmounted by [`Self::release`], or when this is dropped (a cancelled request), so no
+/// mount outlives the operation that needed it.
+#[must_use = "the subpaths stay mounted until released"]
+pub(crate) struct SubpathMounts<R: VolumeRuntime> {
+    runtime: std::sync::Arc<R>,
+    /// The container whose mount points to unmount; `None` once done.
+    id: Option<String>,
+    lock: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl<R: VolumeRuntime> SubpathMounts<R> {
+    /// Unmounts the subpaths. An error is logged: the mounts only stay in the guest, where the
+    /// next start or restart of the daemon unmounts them.
+    pub(crate) async fn release(mut self) {
+        if let Some(id) = self.id.take() {
+            unmount_logged(&*self.runtime, &id).await;
+        }
+        self.lock.take();
+    }
+
+    /// Nothing is mounted (the guest refused before mounting anything).
+    fn disarm(mut self) {
+        self.id.take();
+    }
+}
+
+impl<R: VolumeRuntime> Drop for SubpathMounts<R> {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let runtime = std::sync::Arc::clone(&self.runtime);
+        let lock = self.lock.take();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    unmount_logged(&*runtime, &id).await;
+                    drop(lock);
+                });
+            }
+            Err(_) => {
+                tracing::warn!(container = %id, "volume subpaths left mounted; the next daemon start unmounts them");
+            }
+        }
+    }
+}
+
+async fn unmount_logged<R: VolumeRuntime>(runtime: &R, id: &str) {
+    if let Err(error) = runtime.unmount_subpaths(id).await {
+        tracing::warn!(container = %id, %error, "cannot unmount volume subpaths");
+    }
 }
 
 impl<R: VolumeRuntime> Volumes<R> {
@@ -238,6 +296,7 @@ impl<R: VolumeRuntime> Volumes<R> {
             runtime,
             refs: Mutex::new(HashMap::new()),
             ops: tokio::sync::Mutex::new(()),
+            subpaths: std::sync::Arc::new(tokio::sync::RwLock::new(())),
             events,
         }
     }
@@ -537,12 +596,16 @@ impl<R: VolumeRuntime> Volumes<R> {
                     used.push(volume.name.clone());
                     point.driver.clone_from(&volume.driver);
                     point.source.clone_from(&volume.mountpoint);
-                    point.backing = match backing(&volume, shares)? {
-                        Backing::Path(path) if !point.subpath.is_empty() => {
-                            Backing::Path(format!("{path}/{}", point.subpath))
-                        }
-                        backing => backing,
-                    };
+                    // A subpath stays apart from the volume's directory: the guest resolves it
+                    // inside the volume when the container starts (`mount_subpaths`).
+                    point.backing = backing(&volume, shares)?;
+                    if !point.subpath.is_empty() && !matches!(point.backing, Backing::Path(_)) {
+                        return Err(Error::InvalidParameter(format!(
+                            "volume {}: Hafen supports Subpath only for volumes without \
+                             driver options",
+                            volume.name
+                        )));
+                    }
                 }
             }
         }
@@ -551,29 +614,112 @@ impl<R: VolumeRuntime> Volumes<R> {
 
     /// Copies the image's content into the new container's empty volumes (Docker's copy-up),
     /// for the volume mounts that want it.
+    ///
+    /// A subpath is copied into through the guest's mount of it, resolved inside the volume; a
+    /// missing one or one leading out of the volume is skipped, the start reports it.
     pub(crate) async fn copy_up(&self, id: &str, points: &[MountPoint]) -> Result<(), Error> {
-        for point in points {
+        for (position, point) in points.iter().enumerate() {
             let Backing::Path(target) = &point.backing else {
                 continue;
             };
             if point.kind != MountType::Volume || !point.copy_data {
                 continue;
             }
-            let copied = self
-                .runtime
-                .copy_up(id, &point.destination, target)
-                .await
-                .map_err(|error| {
-                    Error::Internal(format!(
-                        "cannot copy {} into volume {}: {error}",
-                        point.destination, point.name
-                    ))
-                })?;
+            let copied = if point.subpath_base().is_some() {
+                let index = u32::try_from(position)
+                    .map_err(|_| Error::Internal("too many mounts".to_owned()))?;
+                let mounted = self
+                    .mount_subpaths(id, std::slice::from_ref(point), index)
+                    .await;
+                let mounts = match mounted {
+                    Ok(mounts) => mounts,
+                    Err(SubpathError::NotAccessible(_) | SubpathError::EscapesBase(_)) => continue,
+                    Err(SubpathError::Failed(message)) => {
+                        return Err(Error::Internal(format!(
+                            "cannot copy {} into volume {}: {message}",
+                            point.destination, point.name
+                        )));
+                    }
+                };
+                let target = hafen_guest_api::subpath_mount_point(id, index);
+                let copied = self.runtime.copy_up(id, &point.destination, &target).await;
+                mounts.release().await;
+                copied
+            } else {
+                self.runtime.copy_up(id, &point.destination, target).await
+            };
+            let copied = copied.map_err(|error| {
+                Error::Internal(format!(
+                    "cannot copy {} into volume {}: {error}",
+                    point.destination, point.name
+                ))
+            })?;
             if copied {
                 tracing::debug!(container = %id, volume = %point.name, "copied image content");
             }
         }
         Ok(())
+    }
+
+    /// Mounts the volume subpaths of container `id` among `points` in the guest, where its OCI
+    /// spec mounts them from (Moby resolves them when the container starts). `first` is the index
+    /// of `points[0]` among the container's mounts. They stay mounted until the returned
+    /// [`SubpathMounts`] is released or dropped; nothing is mounted on an error.
+    pub(crate) async fn mount_subpaths(
+        &self,
+        id: &str,
+        points: &[MountPoint],
+        first: u32,
+    ) -> Result<SubpathMounts<R>, SubpathError> {
+        let mut subpaths = mounts::subpaths(points).map_err(SubpathError::Failed)?;
+        for subpath in &mut subpaths {
+            subpath.index = subpath
+                .index
+                .checked_add(first)
+                .ok_or_else(|| SubpathError::Failed("too many mounts".to_owned()))?;
+        }
+        let lock = std::sync::Arc::clone(&self.subpaths).read_owned().await;
+        // Armed before the guest is asked: a cancelled request still unmounts what it may have
+        // mounted.
+        let mounts = SubpathMounts {
+            runtime: std::sync::Arc::clone(&self.runtime),
+            id: (!subpaths.is_empty()).then(|| id.to_owned()),
+            lock: Some(lock),
+        };
+        if subpaths.is_empty() {
+            return Ok(mounts);
+        }
+        match self.runtime.mount_subpaths(id, subpaths).await {
+            Ok(()) => Ok(mounts),
+            Err(error @ (SubpathError::NotAccessible(_) | SubpathError::EscapesBase(_))) => {
+                // The guest checks every subpath before it mounts one.
+                mounts.disarm();
+                Err(error)
+            }
+            Err(error) => {
+                // It may have failed half way; the guest also cleans up, this makes sure.
+                mounts.release().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Unmounts what [`mount_subpaths`](Self::mount_subpaths) mounted for container `id`, if
+    /// anything (a daemon that stopped while mounting them). Called under the container's
+    /// operation lock, when it is removed.
+    pub(crate) async fn unmount_subpaths(&self, id: &str) {
+        let _lock = self.subpaths.read().await;
+        unmount_logged(&*self.runtime, id).await;
+    }
+
+    /// Unmounts the volume subpaths that are mounted in the guest although no create or start
+    /// uses them: those a daemon left behind that stopped while the VM kept running. Waits for
+    /// the creates and starts that use some.
+    pub(crate) async fn unmount_stale_subpaths(&self) {
+        let _lock = self.subpaths.write().await;
+        if let Err(error) = self.runtime.unmount_all_subpaths().await {
+            tracing::warn!(%error, "cannot unmount leftover volume subpaths");
+        }
     }
 
     /// Container `id`, loaded from the state database, uses the volumes of its `points` again.

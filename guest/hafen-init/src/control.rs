@@ -11,9 +11,10 @@ use hafen_guest_api::v1::{
     self, AddPortMappingsRequest, AddPortMappingsResponse, CopyUpRequest, CopyUpResponse,
     DataDiskStatus, Error, ErrorCode, GetInfoResponse, GuestMessage, Hello, HostMessage, IpFamily,
     ListPortMappingsResponse, ListProcessesRequest, ListProcessesResponse, MakeWorkdirRequest,
-    MakeWorkdirResponse, MountSharesResponse, NotifyFileChangesResponse, PingResponse,
-    PortProtocol, ReadRootfsFilesRequest, ReadRootfsFilesResponse, RemovePortMappingsRequest,
-    RemovePortMappingsResponse, Response, RootfsFile, ServiceStatus, ShutdownResponse,
+    MakeWorkdirResponse, MountSharesResponse, MountSubpathsRequest, MountSubpathsResponse,
+    NotifyFileChangesResponse, PingResponse, PortProtocol, ReadRootfsFilesRequest,
+    ReadRootfsFilesResponse, RemovePortMappingsRequest, RemovePortMappingsResponse, Response,
+    RootfsFile, ServiceStatus, ShutdownResponse, UnmountSubpathsRequest, UnmountSubpathsResponse,
     UplinkStatus, WorkdirState, guest_message, host_message, request, response,
 };
 
@@ -26,6 +27,7 @@ use crate::rootfs::{self, ReadError};
 use crate::shares::{Mounter, ShareError, Shares};
 use crate::shutdown::ShutdownPlan;
 use crate::stats;
+use crate::subpath;
 use crate::workdir;
 
 /// Version of `hafen-init`, reported in `Hello` and `GetInfo`.
@@ -126,7 +128,9 @@ pub fn handle(
         Some(
             kind @ (request::Kind::MakeWorkdir(_)
             | request::Kind::ListProcesses(_)
-            | request::Kind::ReadStats(_)),
+            | request::Kind::ReadStats(_)
+            | request::Kind::MountSubpaths(_)
+            | request::Kind::UnmountSubpaths(_)),
         ) => (
             error(
                 ErrorCode::Internal,
@@ -192,6 +196,8 @@ fn kind_name(kind: &request::Kind) -> &'static str {
         request::Kind::MakeWorkdir(_) => "MakeWorkdir",
         request::Kind::ListProcesses(_) => "ListProcesses",
         request::Kind::ReadStats(_) => "ReadStats",
+        request::Kind::MountSubpaths(_) => "MountSubpaths",
+        request::Kind::UnmountSubpaths(_) => "UnmountSubpaths",
         _ => "request",
     }
 }
@@ -283,6 +289,62 @@ pub fn make_workdir_kind(
             .into(),
         }),
         Err(failed) => error(ErrorCode::Internal, &failed.to_string()),
+    }
+}
+
+/// Answers a `MountSubpaths` request: checks it and calls `mount` with the plan
+/// (`subpath::mount` in the guest). A subpath the client got wrong is a `failure` in the
+/// response, anything else an error.
+pub fn mount_subpaths_kind(
+    request: &MountSubpathsRequest,
+    mount: impl FnOnce(&subpath::Plan) -> Result<(), subpath::Failure>,
+) -> response::Kind {
+    let plan = match subpath::plan(request) {
+        Ok(plan) => plan,
+        Err(message) => return error(ErrorCode::Invalid, &message),
+    };
+    match mount(&plan) {
+        Ok(()) => response::Kind::MountSubpaths(MountSubpathsResponse { failure: None }),
+        Err(subpath::Failure::Subpath(failure)) => {
+            response::Kind::MountSubpaths(MountSubpathsResponse {
+                failure: Some(failure),
+            })
+        }
+        Err(subpath::Failure::System(message)) => error(ErrorCode::Internal, &message),
+    }
+}
+
+/// What an `UnmountSubpaths` request unmounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unmount<'a> {
+    /// One container's mount points (`subpath::unmount` in the guest).
+    Container(&'a str),
+    /// Every container's (`subpath::unmount_all`).
+    All,
+}
+
+/// Answers an `UnmountSubpaths` request with `unmount`.
+pub fn unmount_subpaths_kind(
+    request: &UnmountSubpathsRequest,
+    unmount: impl FnOnce(Unmount<'_>) -> Result<(), String>,
+) -> response::Kind {
+    let what = if request.all {
+        if !request.container_id.is_empty() {
+            return error(
+                ErrorCode::Invalid,
+                "UnmountSubpaths for all names no container",
+            );
+        }
+        Unmount::All
+    } else {
+        if let Err(message) = subpath::check_container_id(&request.container_id) {
+            return error(ErrorCode::Invalid, &message);
+        }
+        Unmount::Container(&request.container_id)
+    };
+    match unmount(what) {
+        Ok(()) => response::Kind::UnmountSubpaths(UnmountSubpathsResponse {}),
+        Err(message) => error(ErrorCode::Internal, &message),
     }
 }
 
@@ -883,6 +945,92 @@ mod tests {
         let failed = make_workdir_kind(&workdir_request("/srv", ACTIVE), |_| {
             Err(ReadError::System("mount failed: EBUSY".into()))
         });
+        assert_eq!(error_code(&failed), ErrorCode::Internal);
+    }
+
+    fn subpaths_request(subpath: &str) -> MountSubpathsRequest {
+        MountSubpathsRequest {
+            container_id: "c0".repeat(32),
+            mounts: vec![v1::SubpathMount {
+                index: 1,
+                base: "/var/lib/v/1/fs".to_owned(),
+                subpath: subpath.to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn subpath_failures_are_answers_and_engine_errors_are_errors() {
+        let mounted = mount_subpaths_kind(&subpaths_request("a/b"), |plan| {
+            assert_eq!(plan.mounts[0].subpath, "a/b");
+            Ok(())
+        });
+        assert_eq!(
+            mounted,
+            response::Kind::MountSubpaths(MountSubpathsResponse { failure: None })
+        );
+        let failure = v1::SubpathFailure {
+            kind: v1::SubpathFailureKind::EscapesBase.into(),
+            index: 1,
+            message: "path concatenation escapes the base directory".to_owned(),
+        };
+        let escaped = mount_subpaths_kind(&subpaths_request("hack/root"), |_| {
+            Err(subpath::Failure::Subpath(failure.clone()))
+        });
+        assert_eq!(
+            escaped,
+            response::Kind::MountSubpaths(MountSubpathsResponse {
+                failure: Some(failure)
+            })
+        );
+        let never = |_: &subpath::Plan| -> Result<(), subpath::Failure> {
+            panic!("an invalid request must not reach the mounter")
+        };
+        let invalid = mount_subpaths_kind(&subpaths_request("../etc"), never);
+        assert_eq!(error_code(&invalid), ErrorCode::Invalid);
+        let failed = mount_subpaths_kind(&subpaths_request("a"), |_| {
+            Err(subpath::Failure::System(
+                "bind-mounting a subpath failed: EPERM".into(),
+            ))
+        });
+        assert_eq!(error_code(&failed), ErrorCode::Internal);
+
+        let request = |id: &str| UnmountSubpathsRequest {
+            container_id: id.to_owned(),
+            ..UnmountSubpathsRequest::default()
+        };
+        let id = "c0".repeat(32);
+        let unmounted = unmount_subpaths_kind(&request(&id), |what| {
+            assert_eq!(what, Unmount::Container(&id));
+            Ok(())
+        });
+        assert_eq!(
+            unmounted,
+            response::Kind::UnmountSubpaths(UnmountSubpathsResponse {})
+        );
+        let all = UnmountSubpathsRequest {
+            all: true,
+            ..UnmountSubpathsRequest::default()
+        };
+        let swept = unmount_subpaths_kind(&all, |what| {
+            assert_eq!(what, Unmount::All);
+            Ok(())
+        });
+        assert_eq!(
+            swept,
+            response::Kind::UnmountSubpaths(UnmountSubpathsResponse {})
+        );
+        let both = UnmountSubpathsRequest {
+            container_id: id.clone(),
+            all: true,
+        };
+        assert_eq!(
+            error_code(&unmount_subpaths_kind(&both, |_| panic!("never"))),
+            ErrorCode::Invalid
+        );
+        let invalid = unmount_subpaths_kind(&request("../x"), |_| panic!("never"));
+        assert_eq!(error_code(&invalid), ErrorCode::Invalid);
+        let failed = unmount_subpaths_kind(&request(&id), |_| Err("EBUSY".to_owned()));
         assert_eq!(error_code(&failed), ErrorCode::Internal);
     }
 

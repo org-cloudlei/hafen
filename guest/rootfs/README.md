@@ -173,7 +173,7 @@ output):
 | `/var/lib` | Mount point of the writable data file system (data disk or tmpfs, see above); `/var` itself stays read-only |
 | `/usr/bin/containerd` | containerd (ADR-005): image store, snapshots, container lifecycle. Started and restarted by `hafen-init`. Official static arm64 release |
 | `/usr/bin/containerd-shim-runc-v2` | The shim containerd starts per container; it drives the OCI runtime and stays the container's parent. Same release |
-| `/usr/bin/youki` | The OCI runtime (ADR-006). Built from the official 0.8.0 source as upstream builds its static aarch64 musl release, plus three patches (see below) |
+| `/usr/bin/youki` | The OCI runtime (ADR-006). Built from the official 0.8.0 source as upstream builds its static aarch64 musl release, plus four patches (see below) |
 | `/usr/bin/runc` → `youki` | The runc v2 shim runs `runc` from `PATH`. The link makes youki the runtime for every client without per-client options, and there is no other runtime in the image (ADR-006: one runtime path) |
 | `/usr/bin/buildkitd` | BuildKit's daemon (#52): `docker build`, `docker buildx` and Compose builds through the Docker API's `/grpc`, `/session` and `/build`. Started by `hafen-init` on the host's first connection to `BUILDKIT_PORT`, then supervised like containerd. Official static arm64 release; only this binary of it, see "BuildKit" below |
 | `/etc/buildkit/buildkitd.toml` | `buildkitd`'s configuration (`files/etc/buildkit/buildkitd.toml`): the containerd worker in namespace `moby`, root on the data disk, the socket `hafen-init` relays to |
@@ -197,7 +197,7 @@ published ports use nfnetlink directly instead of `nft` (#21).
 |---|---|---|---|---|
 | containerd, containerd-shim-runc-v2 | 2.4.3 | Apache-2.0 | `containerd-static-2.4.3-linux-arm64.tar.gz` from the GitHub release | SHA-256 from the release's `.sha256sum` file, pinned in `rootfs.env` |
 | buildkitd | 0.35.2 | Apache-2.0 | `buildkit-v0.35.2.linux-arm64.tar.gz` from the GitHub release; only `bin/buildkitd` is extracted | SHA-256 of the archive as published with the release (GitHub's asset digest), pinned in `rootfs.env` |
-| youki | 0.8.0 (commit `696ed8c`) + `youki/sigpipe.patch`, `youki/exec-seccomp.patch` and `youki/paused-signal.patch` | Apache-2.0 (including patches) | GitHub's archive of the `v0.8.0` tag; its Rust dependencies from youki's `Cargo.lock` (`--locked`), libbpf from the `libbpf-sys` crate | SHA-256 of the archive and the commit in its pax header, pinned in `rootfs.env`; crates by the lock file's checksums |
+| youki | 0.8.0 (commit `696ed8c`) + `youki/sigpipe.patch`, `youki/exec-seccomp.patch`, `youki/paused-signal.patch` and `youki/proc-mount-check.patch` | Apache-2.0 (including patches) | GitHub's archive of the `v0.8.0` tag; its Rust dependencies from youki's `Cargo.lock` (`--locked`), libbpf from the `libbpf-sys` crate | SHA-256 of the archive and the commit in its pax header, pinned in `rootfs.env`; crates by the lock file's checksums |
 | libseccomp (linked into youki) | 2.6.0 | LGPL-2.1-only | `libseccomp-2.6.0.tar.gz` from the GitHub release | SHA-256 from the release's `.SHA256SUM` file, pinned in `rootfs.env` |
 | libelf of elfutils (linked into youki, for libbpf) | 0.193 | LGPL-3.0-or-later or GPL-2.0-or-later | `elfutils-0.193.tar.bz2` from sourceware.org | SHA-256 of the tarball (its SHA-512 matches the release's `sha512.sum`), pinned in `rootfs.env` |
 | zlib (linked into youki, for libelf and libbpf) | 1.3.1 | Zlib | `zlib-1.3.1.tar.gz` from zlib.net | SHA-256 published by zlib.net, pinned in `rootfs.env` |
@@ -236,6 +236,14 @@ the Docker API.
 can deliver its pending signal after thawing. A dead process is still detected on refresh.
 The VM exercise in `crates/hafen-api-docker/tests/containerd/pause.rs` checks both a normal
 stop and a notification followed by an explicit resume.
+
+**Mounts inside `/proc`.** runc refuses every mount inside `/proc` except a fresh procfs on
+`/proc` and the entries lxcfs emulates (`checkProcMount`); youki 0.8.0 checks only proc and sysfs
+mounts, and only the destination as written. `youki/proc-mount-check.patch` runs youki's own
+`check_proc_mount` for every mount, and again on the target the mount is moved onto, resolved
+inside the root file system, so a symbolic link in the image cannot lead a volume or bind mount
+into `/proc` (Moby's `TestMountIntoProc`). `hafend` refuses such destinations before it creates
+the task as well.
 
 The C libraries come from their release tarballs, built for musl with Debian's `musl-gcc`
 (only libelf of elfutils: its tools need argp, fts and obstack, which musl lacks). Upstream's
@@ -346,6 +354,7 @@ Two drivers boot it:
 | `youki/sigpipe.patch` | Restore the default signal action for container processes |
 | `youki/exec-seccomp.patch` | Retain the container's seccomp profile for exec processes |
 | `youki/paused-signal.patch` | Preserve a frozen container’s paused state when signaling its init process |
+| `youki/proc-mount-check.patch` | Refuse mounts inside `/proc` for every mount type, as runc does |
 | `files/` | Files copied into the image as they are (`/etc/containerd/config.toml`, `/etc/buildkit/buildkitd.toml`, `/etc/hosts`) |
 | `selftest/run` | The container self-test script (on `selftest.erofs` only) |
 | `scripts/oci-image.sh` | Builds the self-test's OCI image reproducibly |

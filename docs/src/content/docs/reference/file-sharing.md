@@ -38,9 +38,23 @@ The `docker` CLI's mount options work as with Docker:
   `hafend --no-data-disk`, which keeps them in memory). An empty volume gets the image's files
   at its mount path on first use (`nocopy` turns that off). `docker volume rm` refuses a volume
   a container still uses.
+- **Volume subpaths** (`--mount type=volume,src=data,dst=/app,volume-subpath=conf`) mount a
+  file or directory inside a volume. The VM resolves the subpath when the container starts:
+  symbolic links are followed only while they stay inside the volume, so a subpath that leads
+  out of it fails with `path concatenation escapes the base directory` and a missing one with
+  `cannot access path …`, as with Docker. Unlike Docker, an absolute link inside the volume is
+  refused even if it points back into it. `docker cp` resolves the subpath the same way. A
+  VM image older than this feature cannot resolve subpaths, so starting such a container and
+  `docker cp` into or out of it are refused until the VM is updated. Containers created with a
+  subpath by an older Hafen must be created again. Subpaths are not supported for volumes with
+  driver options (`--opt type=…`).
 - **Anonymous volumes** come from `VOLUME` in the image and `-v /path`. `docker rm -v` and
   `docker run --rm` remove them with the container; `docker volume prune` removes unused ones
   (`--all` also unused named volumes).
+- Nothing can be mounted inside `/proc` but the files that `lxcfs` emulates
+  (`/proc/cpuinfo`, `/proc/meminfo`, …), and nothing on `/proc` itself; such a container fails
+  to start, as with Docker (runc's check). The check also applies when a symbolic link in the
+  image leads the mount target into `/proc`.
 - **tmpfs mounts** (`--tmpfs /run:size=64m`, `--mount type=tmpfs,tmpfs-size=…,tmpfs-mode=…`) are
   memory-backed and gone when the container stops.
 - `--volumes-from` copies another container's binds and volumes, optionally read-only.

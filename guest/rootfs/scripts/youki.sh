@@ -75,6 +75,7 @@ build_youki() {
         patch --quiet -p1 <"$ROOTFS/youki/sigpipe.patch"
         patch --quiet -p1 <"$ROOTFS/youki/exec-seccomp.patch"
         patch --quiet -p1 <"$ROOTFS/youki/paused-signal.patch"
+        patch --quiet -p1 <"$ROOTFS/youki/proc-mount-check.patch"
         # libseccomp-sys and libbpf-sys link the static libraries from $prefix; vergen reports
         # the pinned commit instead of looking for a .git directory.
         CARGO_HOME="$CACHE/cargo" CARGO_TARGET_DIR="$BUILD/youki-target" \
