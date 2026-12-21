@@ -662,3 +662,315 @@ async fn containers_filter_by_volume() {
         assert_eq!(list[0]["Mounts"][0]["Name"], "data");
     }
 }
+
+/// Moby's `TestRunMountVolumeSubdir` on the API side: the OCI spec never names the joined path,
+/// the guest mounts each subpath for the time the task is created, and what the guest reports
+/// keeps Moby's messages and status codes apart from engine failures.
+#[tokio::test]
+async fn volume_subpaths_are_mounted_by_the_guest_at_start() {
+    use crate::volumes::runtime::SubpathError;
+
+    let h = harness();
+    let subpath = |subpath: &str| {
+        json!({"Image": "alpine", "Cmd": ["ls", "/volume"], "HostConfig": {"Mounts": [{
+            "Type": "volume", "Source": "data", "Target": "/volume",
+            "VolumeOptions": {"Subpath": subpath}}]}})
+    };
+    let id = h
+        .try_create("good", subpath("hack/good"))
+        .await
+        .expect("created");
+    assert_eq!(
+        h.oci_mounts(&id),
+        [json!({"destination": "/volume", "type": "bind",
+                "source": format!("/run/hafen-subpaths/{id}/0"), "options": ["rbind"]})]
+    );
+    // Mounted once at create for copy-up (nothing to copy here), and around the start.
+    let mount = format!("mount {id} 0:/volumes/data:hack/good");
+    assert_eq!(
+        h.runtime.subpath_log(),
+        [mount.clone(), format!("unmount {id}")]
+    );
+    let (status, body) = h.post(&format!("/containers/{id}/start"), &json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        h.runtime.subpath_log()[2..],
+        [mount, format!("start {id}"), format!("unmount {id}")]
+    );
+    let (_, inspect) = h.get(&format!("/containers/{id}/json")).await;
+    assert_eq!(inspect["Mounts"][0]["Source"], "/volumes/data");
+
+    // `relative with backtracks` fails at create, as in Moby.
+    let (status, refused) = h
+        .try_create("backtracks", subpath("../../../../../../etc/passwd"))
+        .await
+        .expect_err("refused");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        refused.contains("subpath must be a relative path within the volume"),
+        "{refused}"
+    );
+
+    // `not existing`, `mount link` and `mount link link` fail at start, with Moby's errors.
+    let cases = [
+        (
+            "missing",
+            "not-existing-path",
+            SubpathError::NotAccessible(
+                "cannot access path /volumes/data/not-existing-path: no such file or directory"
+                    .to_owned(),
+            ),
+            StatusCode::NOT_FOUND,
+            "cannot access path ",
+        ),
+        (
+            "root",
+            "hack/root",
+            SubpathError::EscapesBase(
+                "path concatenation escapes the base directory, base: /volumes/data, \
+                 subpath: hack/root"
+                    .to_owned(),
+            ),
+            StatusCode::BAD_REQUEST,
+            "path concatenation escapes the base directory",
+        ),
+        (
+            "engine",
+            "engine",
+            SubpathError::Failed("bind-mounting a subpath failed: EPERM".to_owned()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bind-mounting a subpath failed",
+        ),
+    ];
+    for (name, path, error, expected, wording) in cases {
+        // Set after create: an engine failure during copy-up fails the create instead.
+        let id = h.try_create(name, subpath(path)).await.expect("created");
+        h.runtime.fail_subpath(path, error);
+        let before = h.runtime.subpath_log().len();
+        let (status, body) = h.post(&format!("/containers/{id}/start"), &json!({})).await;
+        assert_eq!(status, expected, "{name}: {body}");
+        assert!(message(&body).contains(wording), "{name}: {body}");
+        // The guest checks every subpath before mounting one; after an engine failure the
+        // host unmounts whatever it may have left.
+        let mut expected_log = vec![format!("mount {id} 0:/volumes/data:{path}")];
+        if name == "engine" {
+            expected_log.push(format!("unmount {id}"));
+        }
+        assert_eq!(
+            h.runtime.subpath_log()[before..],
+            expected_log,
+            "{name}: no task without its subpaths"
+        );
+        let (_, inspect) = h.get(&format!("/containers/{id}/json")).await;
+        assert_eq!(inspect["State"]["Running"], false, "{name}");
+    }
+}
+
+/// `VOLUME` content is copied into a subpath only through the guest's mount of it; a subpath
+/// that is missing or leads out of the volume is skipped at create and reported at start.
+#[tokio::test]
+async fn image_content_is_copied_into_subpaths_through_their_mount() {
+    use crate::volumes::runtime::SubpathError;
+
+    let h = harness();
+    h.runtime.set_file("/bin/busybox", "binary");
+    let body = |subpath: &str| {
+        json!({"Image": "alpine", "Cmd": ["ls"], "HostConfig": {"Mounts": [{
+            "Type": "volume", "Source": "data", "Target": "/bin",
+            "VolumeOptions": {"Subpath": subpath}}]}})
+    };
+    let id = h.try_create("copy", body("bin")).await.expect("created");
+    assert_eq!(
+        h.runtime.copied(),
+        [(
+            id.clone(),
+            "/bin".to_owned(),
+            format!("/run/hafen-subpaths/{id}/0")
+        )]
+    );
+    assert_eq!(
+        h.runtime.subpath_log(),
+        [
+            format!("mount {id} 0:/volumes/data:bin"),
+            format!("unmount {id}")
+        ]
+    );
+    h.runtime.fail_subpath(
+        "hack/root",
+        SubpathError::EscapesBase("path concatenation escapes the base directory".to_owned()),
+    );
+    h.try_create("escape", body("hack/root"))
+        .await
+        .expect("created, as in Moby");
+    assert_eq!(
+        h.runtime.copied().len(),
+        1,
+        "nothing copied out of the volume"
+    );
+}
+
+/// Moby's `TestMountIntoProc` and `TestMountIntoSys`: runc refuses mounts inside `/proc` when
+/// the container starts, mounts below `/sys` are fine.
+#[tokio::test]
+async fn mounts_inside_proc_fail_at_start() {
+    let h = harness();
+    let id = h
+        .try_create(
+            "proc",
+            json!({"Image": "alpine", "Cmd": ["true"], "Volumes": {"/proc//sys": {}}}),
+        )
+        .await
+        .expect("created, as in Moby");
+    let (status, body) = h.post(&format!("/containers/{id}/start"), &json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        message(&body),
+        "\"/proc/sys\" cannot be mounted because it is inside /proc"
+    );
+    let id = h
+        .try_create(
+            "sys",
+            json!({"Image": "alpine", "Cmd": ["true"], "Volumes": {"/sys/fs/cgroup": {}}}),
+        )
+        .await
+        .expect("created");
+    let (status, body) = h.post(&format!("/containers/{id}/start"), &json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// A volume with its own file system (`type`/`device`/`o`) is not a guest directory the guest
+/// could resolve a subpath in; Hafen refuses rather than mounting the whole volume.
+#[tokio::test]
+async fn subpaths_of_volumes_with_driver_options_are_refused() {
+    let h = harness();
+    let (status, body) = h
+        .post(
+            "/volumes/create",
+            &json!({"Name": "fast", "DriverOpts": {"type": "tmpfs", "device": "tmpfs"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, refused) = h
+        .try_create(
+            "fast",
+            json!({"Image": "alpine", "HostConfig": {"Mounts": [{"Type": "volume",
+                "Source": "fast", "Target": "/v", "VolumeOptions": {"Subpath": "a"}}]}}),
+        )
+        .await
+        .expect_err("refused");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(refused.contains("Subpath"), "{refused}");
+}
+
+/// Removing a container with subpaths unmounts what a stopped daemon may have left mounted for
+/// it, and a reconcile unmounts every leftover; a container without subpaths asks for nothing.
+#[tokio::test]
+async fn leftover_subpath_mounts_are_unmounted_at_rm_and_reconcile() {
+    let h = harness();
+    let id = h
+        .try_create(
+            "sub",
+            json!({"Image": "alpine", "HostConfig": {"Mounts": [{
+                "Type": "volume", "Source": "data", "Target": "/volume",
+                "VolumeOptions": {"Subpath": "dir"}}]}}),
+        )
+        .await
+        .expect("created");
+    let plain = h
+        .try_create(
+            "plain",
+            json!({"Image": "alpine", "HostConfig": {"Mounts": [{
+                "Type": "volume", "Source": "data", "Target": "/volume"}]}}),
+        )
+        .await
+        .expect("created");
+    let before = h.runtime.subpath_log().len();
+    h.api.reconcile().await.expect("reconciled");
+    assert_eq!(h.runtime.subpath_log()[before..], ["unmount all"]);
+
+    let (status, body) = h.delete(&format!("/containers/{plain}")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = h.delete(&format!("/containers/{id}")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        h.runtime.subpath_log()[before + 1..],
+        [format!("unmount {id}")]
+    );
+}
+
+/// Mounted subpaths are unmounted when the operation that mounted them is cancelled (its guard
+/// dropped), and the sweep of leftovers waits for the operations that still use some.
+#[tokio::test]
+async fn subpath_mounts_end_with_their_operation() {
+    use crate::volumes::Volumes;
+    use crate::volumes::mounts::{Backing, MountPoint, MountType};
+    use hafen_core::events::EventBus;
+    use std::sync::Arc;
+
+    let runtime = FakeRuntime::default();
+    let volumes = Arc::new(Volumes::new(Arc::new(runtime.clone()), EventBus::new()));
+    let point = MountPoint {
+        kind: MountType::Volume,
+        name: "data".to_owned(),
+        source: "/volumes/data".to_owned(),
+        destination: "/volume".to_owned(),
+        driver: "local".to_owned(),
+        mode: "z".to_owned(),
+        rw: true,
+        propagation: String::new(),
+        named: true,
+        copy_data: false,
+        non_recursive: false,
+        create_source: false,
+        subpath: "dir".to_owned(),
+        driver_options: std::collections::BTreeMap::new(),
+        labels: std::collections::BTreeMap::new(),
+        tmpfs_options: String::new(),
+        shown: true,
+        backing: Backing::Path("/volumes/data".to_owned()),
+    };
+    let points = [point];
+
+    let mounted = volumes
+        .mount_subpaths("c1", &points, 0)
+        .await
+        .expect("mounted");
+    let sweep = tokio::spawn({
+        let volumes = Arc::clone(&volumes);
+        async move { volumes.unmount_stale_subpaths().await }
+    });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        runtime.subpath_log(),
+        ["mount c1 0:/volumes/data:dir"],
+        "the sweep waits for the mounts in use"
+    );
+    drop(mounted);
+    sweep.await.expect("swept");
+    assert_eq!(
+        runtime.subpath_log(),
+        ["mount c1 0:/volumes/data:dir", "unmount c1", "unmount all"],
+        "a dropped guard unmounts before the sweep runs"
+    );
+
+    // Released explicitly, it unmounts once; no subpaths, nothing is asked of the guest.
+    let mounted = volumes
+        .mount_subpaths("c2", &points, 3)
+        .await
+        .expect("mounted");
+    mounted.release().await;
+    let mut plain = points[0].clone();
+    plain.subpath.clear();
+    volumes
+        .mount_subpaths("c3", &[plain], 0)
+        .await
+        .expect("nothing to mount")
+        .release()
+        .await;
+    assert_eq!(
+        runtime.subpath_log()[3..],
+        ["mount c2 3:/volumes/data:dir", "unmount c2"]
+    );
+}

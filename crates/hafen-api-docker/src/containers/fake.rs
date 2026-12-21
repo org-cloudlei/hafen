@@ -68,7 +68,7 @@ use super::top::ProcessTable;
 use super::user::ProcessUser;
 use crate::archive::{CopyError, PathStat, PutOptions, Target};
 use crate::images::Archive;
-use crate::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
+use crate::volumes::runtime::{NewVolume, SubpathError, SubpathMount, VolumeInfo, VolumeRuntime};
 
 /// Image ID of every image the fake knows.
 /// What [`FakeRuntime`] reports as a container's writable layer and its image's size.
@@ -169,6 +169,11 @@ struct Inner {
     fail_export: Option<String>,
     /// Every `docker cp` operation: what it asked for and what a `PUT` received.
     copies: Vec<Copy>,
+    /// Volume subpath calls in order: `mount <id> <index>:<base>:<subpath>…`, `start <id>`,
+    /// `unmount <id>`.
+    subpath_log: Vec<String>,
+    /// What mounting a subpath fails with, by subpath.
+    subpath_errors: HashMap<String, SubpathError>,
 }
 
 /// A `docker cp` operation the fake ran.
@@ -406,6 +411,18 @@ impl FakeRuntime {
     /// Whether volume `name` exists.
     pub(crate) fn has_volume(&self, name: &str) -> bool {
         self.inner().volumes.contains_key(name)
+    }
+
+    /// Volume subpath mounts, unmounts and the starts between them, in order.
+    pub(crate) fn subpath_log(&self) -> Vec<String> {
+        self.inner().subpath_log.clone()
+    }
+
+    /// Mounting `subpath` fails with `error` from now on.
+    pub(crate) fn fail_subpath(&self, subpath: &str, error: SubpathError) {
+        self.inner()
+            .subpath_errors
+            .insert(subpath.to_owned(), error);
     }
 
     /// The copy-ups that copied: `(container, path, target)`.
@@ -979,6 +996,7 @@ impl ContainerRuntime for FakeRuntime {
         user: &ProcessUser,
         stdio: Stdio,
     ) -> impl Future<Output = Result<Started, RuntimeError>> + Send {
+        self.inner().subpath_log.push(format!("start {id}"));
         std::future::ready(self.start_now(id, user, stdio))
     }
 
@@ -1292,5 +1310,34 @@ impl VolumeRuntime for FakeRuntime {
                 .push((id.to_owned(), path.to_owned(), target.to_owned()));
         }
         std::future::ready(Ok(copied))
+    }
+
+    fn mount_subpaths(
+        &self,
+        id: &str,
+        mounts: Vec<SubpathMount>,
+    ) -> impl Future<Output = Result<(), SubpathError>> + Send {
+        let mut inner = self.inner();
+        let entries: Vec<String> = mounts
+            .iter()
+            .map(|m| format!("{}:{}:{}", m.index, m.base, m.subpath))
+            .collect();
+        inner
+            .subpath_log
+            .push(format!("mount {id} {}", entries.join(" ")));
+        let failed = mounts
+            .iter()
+            .find_map(|m| inner.subpath_errors.get(&m.subpath).cloned());
+        std::future::ready(failed.map_or(Ok(()), Err))
+    }
+
+    fn unmount_subpaths(&self, id: &str) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        self.inner().subpath_log.push(format!("unmount {id}"));
+        std::future::ready(Ok(()))
+    }
+
+    fn unmount_all_subpaths(&self) -> impl Future<Output = Result<(), RuntimeError>> + Send {
+        self.inner().subpath_log.push("unmount all".to_owned());
+        std::future::ready(Ok(()))
     }
 }

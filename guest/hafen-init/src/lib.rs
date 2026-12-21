@@ -13,6 +13,7 @@
 //! (its planning), [`dhcp`], [`dns`], [`mounts`], [`network`], [`nftables`], [`ports`],
 //! [`export`] (its archive format), [`procs`],
 //! [`relay`], [`rootfs`] (its planning), [`rtnetlink`], [`service`], [`shares`], [`shutdown`],
+//! [`subpath`] (its planning; resolving and mounting under `unshare -Ur`),
 //! [`datadisk`]) is tested on the host; the Linux runtime (`pid1`, `data`, `netlink`, `netdev`,
 //! `dns_server`, `stdio`, `supervisor`, `uplink`) only builds for the guest (`cargo xtask guest`).
 
@@ -52,6 +53,7 @@ pub mod shutdown;
 pub mod stats;
 #[cfg(target_os = "linux")]
 pub mod stdio;
+pub mod subpath;
 #[cfg(target_os = "linux")]
 pub mod supervisor;
 #[cfg(target_os = "linux")]

@@ -56,6 +56,9 @@ message ArchiveMount {
   bool mount_point = 5;
   // Skip the mount if `source` does not exist (the network files of a stopped container).
   bool optional = 6;
+  // A volume's `VolumeOptions.Subpath`: a relative, clean path inside `source` (the volume's
+  // directory), resolved as `MountSubpathsRequest` resolves it. Empty: `source` itself.
+  string subpath = 7;
 }
 
 message ArchiveRequest {

@@ -143,6 +143,9 @@ pub struct Mount {
     pub mount_point: bool,
     /// Skipped if the source is missing (the network files of a container that never ran).
     pub optional: bool,
+    /// A volume's subpath, resolved by the guest inside `source` (the volume's directory) as when
+    /// the container starts; empty for `source` itself.
+    pub subpath: String,
 }
 
 /// How `PUT` extracts.

@@ -78,6 +78,9 @@ pub struct MountPlan {
     pub mount_point: bool,
     /// Skip it if the source is missing.
     pub optional: bool,
+    /// A volume's subpath: relative and clean, resolved inside `source` as
+    /// [`subpath::resolve`](crate::subpath) does. Empty for `source` itself.
+    pub subpath: String,
 }
 
 /// A checked request.
@@ -179,6 +182,14 @@ pub fn plan(request: &ArchiveRequest) -> Result<Plan, Failure> {
                     mount.source, mount.destination
                 )));
             }
+            if !mount.subpath.is_empty()
+                && (mount.optional || !crate::subpath::is_clean_relative(&mount.subpath))
+            {
+                return Err(Failure::system(format!(
+                    "invalid subpath {:?} of {:?}",
+                    mount.subpath, mount.source
+                )));
+            }
             Ok(MountPlan {
                 source: mount.source.as_bytes().to_vec(),
                 destination: paths::clean(mount.destination.as_bytes()),
@@ -186,6 +197,7 @@ pub fn plan(request: &ArchiveRequest) -> Result<Plan, Failure> {
                 recursive: !mount.non_recursive,
                 mount_point: mount.mount_point,
                 optional: mount.optional,
+                subpath: mount.subpath.clone(),
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -249,6 +261,7 @@ mod tests {
                 non_recursive: false,
                 mount_point: true,
                 optional: false,
+                subpath: String::new(),
             }],
             path: "/etc/".to_owned(),
             ..ArchiveRequest::default()
@@ -311,6 +324,7 @@ mod tests {
             recursive: true,
             mount_point,
             optional: false,
+            subpath: String::new(),
         }
     }
 

@@ -15,7 +15,7 @@ use tonic::Code;
 use super::image::SNAPSHOTTER;
 use super::{ContainerdRuntime, Guest, convert, failed, system_time};
 use crate::containers::runtime::RuntimeError;
-use crate::volumes::runtime::{NewVolume, VolumeInfo, VolumeRuntime};
+use crate::volumes::runtime::{NewVolume, SubpathError, SubpathMount, VolumeInfo, VolumeRuntime};
 
 /// Snapshot keys of volumes: this prefix and the volume name.
 const KEY_PREFIX: &str = "hafen-volume/";
@@ -199,6 +199,36 @@ impl<G: Guest> VolumeRuntime for ContainerdRuntime<G> {
         let mounts = self.mounts(id).await?;
         self.guest
             .copy_up(mounts, path.to_owned(), target.to_owned())
+            .await
+            .map_err(RuntimeError::Failed)
+    }
+
+    async fn mount_subpaths(
+        &self,
+        id: &str,
+        mounts: Vec<SubpathMount>,
+    ) -> Result<(), SubpathError> {
+        let mounts = mounts
+            .into_iter()
+            .map(|mount| hafen_guest_api::v1::SubpathMount {
+                index: mount.index,
+                base: mount.base,
+                subpath: mount.subpath,
+            })
+            .collect();
+        self.guest.mount_subpaths(id.to_owned(), mounts).await
+    }
+
+    async fn unmount_subpaths(&self, id: &str) -> Result<(), RuntimeError> {
+        self.guest
+            .unmount_subpaths(id.to_owned())
+            .await
+            .map_err(RuntimeError::Failed)
+    }
+
+    async fn unmount_all_subpaths(&self) -> Result<(), RuntimeError> {
+        self.guest
+            .unmount_all_subpaths()
             .await
             .map_err(RuntimeError::Failed)
     }

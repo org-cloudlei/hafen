@@ -110,6 +110,20 @@ pub fn container_file_path(id: &str, name: &str) -> String {
     format!("{CONTAINER_FILES_DIR}/{id}/{name}")
 }
 
+/// Guest directory with the mount points of volume subpaths (`MountSubpathsRequest`), one
+/// directory per container.
+pub const SUBPATH_MOUNT_DIR: &str = "/run/hafen-subpaths";
+
+/// Most entries one `MountSubpathsRequest` may name; indexes stay below it, too.
+pub const MAX_SUBPATH_MOUNTS: u32 = 1024;
+
+/// Where `MountSubpathsRequest` mounts entry `index` of container `id`: the source of that
+/// volume mount in the container's OCI spec.
+#[must_use]
+pub fn subpath_mount_point(id: &str, index: u32) -> String {
+    format!("{SUBPATH_MOUNT_DIR}/{id}/{index}")
+}
+
 /// Size of the length prefix in front of every frame.
 pub const HEADER_LEN: usize = 4;
 

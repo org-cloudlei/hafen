@@ -65,6 +65,9 @@ message Request {
     ReadStatsRequest read_stats = 37;
     // 43 matches the response's number.
     ListProcessesRequest list_processes = 43;
+    // 47 and 48 match the responses' numbers.
+    MountSubpathsRequest mount_subpaths = 47;
+    UnmountSubpathsRequest unmount_subpaths = 48;
   }
 }
 
@@ -88,6 +91,8 @@ message Response {
     MakeWorkdirResponse make_workdir = 20;
     ReadStatsResponse read_stats = 37;
     ListProcessesResponse list_processes = 43;
+    MountSubpathsResponse mount_subpaths = 47;
+    UnmountSubpathsResponse unmount_subpaths = 48;
   }
 }
 
@@ -402,6 +407,70 @@ message CopyUpResponse {
   // False if nothing was copied: `path` is missing or not a directory, or `target` is not empty.
   bool copied = 1;
 }
+
+// --- Volume subpaths -----------------------------------------------------------------------------
+//
+// A volume mount with `VolumeOptions.Subpath` mounts a file or directory inside the volume
+// (Moby's `safepath.Join`). Volumes live in the guest and their content is written by
+// containers, so the guest resolves the subpath: symbolic links are followed only while they stay
+// inside the volume (`openat2` with `RESOLVE_BENEATH`, which also refuses absolute links), and
+// the result is bind-mounted from its file descriptor onto
+// `subpath_mount_point(container_id, index)` (`/run/hafen-subpaths/<container_id>/<index>`).
+// The container's OCI spec mounts that path, so the runtime never resolves the subpath itself and
+// a component swapped for a symbolic link after the check cannot redirect the mount. The host
+// mounts the subpaths before it creates the task (and before copy-up) and unmounts them right
+// after: the container's mount namespace keeps its own copy.
+
+message MountSubpathsRequest {
+  // The container ID ([0-9a-zA-Z_.-], not starting with `.`; Docker uses 64 hex digits).
+  string container_id = 1;
+  // At most 1024 entries with distinct indexes.
+  repeated SubpathMount mounts = 2;
+}
+
+message SubpathMount {
+  // Becomes the last path component of the mount point (below 1024).
+  uint32 index = 1;
+  // The volume's directory in the guest: absolute and clean.
+  string base = 2;
+  // Relative, clean path inside `base` (no `..`, `.` or empty components).
+  string subpath = 3;
+}
+
+message MountSubpathsResponse {
+  // Set if a subpath cannot be used (the client's mistake); nothing stays mounted then. Engine
+  // failures (a refused mount) answer with `Error` instead.
+  SubpathFailure failure = 1;
+}
+
+message SubpathFailure {
+  SubpathFailureKind kind = 1;
+  // `SubpathMount.index` of the failing entry.
+  uint32 index = 2;
+  // Moby's wording (`cannot access path …`, `path concatenation escapes the base directory, …`).
+  string message = 3;
+}
+
+enum SubpathFailureKind {
+  SUBPATH_FAILURE_KIND_UNSPECIFIED = 0;
+  // The subpath does not exist or a component is not a directory (`safepath.ErrNotAccessible`).
+  SUBPATH_FAILURE_KIND_NOT_ACCESSIBLE = 1;
+  // The subpath leads outside the volume, or through an absolute symbolic link
+  // (`safepath.ErrEscapesBase`).
+  SUBPATH_FAILURE_KIND_ESCAPES_BASE = 2;
+}
+
+// Unmounts and removes every subpath mount point of the container (none is fine). Only the
+// entries `MountSubpaths` creates are touched; anything else below the directory stays and is
+// reported as an error.
+message UnmountSubpathsRequest {
+  string container_id = 1;
+  // Instead of one container: every container's mount points (those left behind when the host
+  // stopped while the VM kept running). `container_id` must be empty then.
+  bool all = 2;
+}
+
+message UnmountSubpathsResponse {}
 
 // --- Working directory ----------------------------------------------------------------------------
 //

@@ -1,0 +1,27 @@
+Refuse mounts inside /proc for every mount type, as runc does.
+
+youki 0.8.0 runs check_proc_mount only for proc and sysfs mounts. runc runs
+checkProcMount for every mount, so Docker refuses a volume, bind or tmpfs
+mount inside /proc (Moby's TestMountIntoProc) except the entries lxcfs
+emulates. The check resolves the destination inside the root file system
+while the container is being set up, so a symbolic link in the image cannot
+lead a mount into /proc.
+
+Applied to youki v0.8.0 (696ed8cebac84902ef1bdc2ff1d3a559914971ee), Apache-2.0.
+Remove once upstream checks every mount. Hafen also refuses such destinations
+before it creates the task (volumes::mounts::check_proc); the regression
+exercise is mounts_into_proc in crates/hafen-api-docker/tests/containerd.rs.
+
+--- a/crates/libcontainer/src/rootfs/mount.rs
++++ b/crates/libcontainer/src/rootfs/mount.rs
+@@ -222,6 +222,10 @@
+                     })?;
+             }
+             _ => {
++                // runc runs checkProcMount for every mount: nothing but a fresh procfs
++                // on /proc and the entries lxcfs emulates below it, with the
++                // destination resolved inside the root file system.
++                self.check_proc_mount(options.root, mount)?;
+                 if mount.destination() == Path::new("/dev") {
+                     mount_option_config.flags &= !MsFlags::MS_RDONLY;
+                     self.mount_into_container(

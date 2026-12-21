@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::runtime::SubpathMount;
 use crate::serde_util::null_default;
 
 /// The driver of every volume Hafen creates.
@@ -149,8 +150,22 @@ impl MountPoint {
         view
     }
 
-    /// The OCI mount (`daemon/oci_linux.go`'s `WithMounts`).
-    fn oci(&self) -> Value {
+    /// A volume mount with a subpath whose volume is a guest directory: the guest mounts the
+    /// subpath, resolved inside the volume, before the container starts
+    /// ([`VolumeRuntime::mount_subpaths`](super::runtime::VolumeRuntime::mount_subpaths)).
+    /// Returns the volume's directory.
+    #[must_use]
+    pub fn subpath_base(&self) -> Option<&str> {
+        match &self.backing {
+            Backing::Path(base) if self.kind == MountType::Volume && !self.subpath.is_empty() => {
+                Some(base)
+            }
+            _ => None,
+        }
+    }
+
+    /// The OCI mount (`daemon/oci_linux.go`'s `WithMounts`) of mount `index` of container `id`.
+    fn oci(&self, id: &str, index: u32) -> Value {
         if self.kind == MountType::Tmpfs {
             let mut options = vec![
                 "noexec".to_owned(),
@@ -189,6 +204,8 @@ impl MountPoint {
             });
         }
         let source = match &self.backing {
+            // Never the joined path: links inside the volume could lead out of it.
+            _ if self.subpath_base().is_some() => hafen_guest_api::subpath_mount_point(id, index),
             Backing::Path(path) => path.clone(),
             _ => self.source.clone(),
         };
@@ -709,25 +726,99 @@ pub fn parse(host: &crate::containers::config::HostConfig) -> Result<Vec<MountPo
     Ok(points)
 }
 
-/// Puts the container's mounts into its OCI spec: they replace default mounts at the same
+/// The volume subpaths among the mounts of container `points`, by their index there, for
+/// [`VolumeRuntime::mount_subpaths`](super::runtime::VolumeRuntime::mount_subpaths).
+///
+/// Fails for a container created before Hafen resolved subpaths in the guest: its OCI spec
+/// mounts the joined path, which links inside the volume could lead out of.
+pub fn subpaths(points: &[MountPoint]) -> Result<Vec<SubpathMount>, String> {
+    let mut subpaths = Vec::new();
+    for (index, point) in points.iter().enumerate() {
+        let Some(base) = point.subpath_base() else {
+            continue;
+        };
+        if base != point.source {
+            return Err(format!(
+                "the volume subpath {} of {} was set up by an older Hafen that did not check it; \
+                 recreate the container",
+                point.subpath, point.destination
+            ));
+        }
+        let index = u32::try_from(index).map_err(|_| "too many mounts".to_owned())?;
+        subpaths.push(SubpathMount {
+            index,
+            base: base.to_owned(),
+            subpath: point.subpath.clone(),
+        });
+    }
+    Ok(subpaths)
+}
+
+/// Entries below `/proc` that may be mounted over (runc's `checkProcMount`; what `lxcfs`
+/// emulates). The same list as youki's check in the guest, which also resolves a destination
+/// through the image's links (`guest/rootfs/youki/proc-mount-check.patch`).
+const VALID_PROC_MOUNTS: [&str; 10] = [
+    "/proc/cpuinfo",
+    "/proc/diskstats",
+    "/proc/meminfo",
+    "/proc/stat",
+    "/proc/swaps",
+    "/proc/uptime",
+    "/proc/loadavg",
+    "/proc/slabinfo",
+    "/proc/sys/kernel/ns_last_pid",
+    "/proc/sys/crypto/fips_enabled",
+];
+
+/// runc's `checkProcMount` for the container's own mounts, which Moby runs when the container
+/// starts: nothing may be mounted inside `/proc` but the entries `lxcfs` emulates, and only a
+/// fresh `proc` file system on `/proc` itself (none of Docker's mount types is one). This sees
+/// the destination as written; the guest's youki checks it again resolved inside the image, so
+/// a link in the image cannot lead a mount into `/proc`.
+pub fn check_proc(points: &[MountPoint]) -> Result<(), String> {
+    for point in points {
+        let destination = point.destination.as_str();
+        if destination == "/proc" {
+            return Err(format!(
+                "{destination:?} cannot be mounted because it is not of type proc"
+            ));
+        }
+        if destination.starts_with("/proc/") && !VALID_PROC_MOUNTS.contains(&destination) {
+            return Err(format!(
+                "{destination:?} cannot be mounted because it is inside /proc"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Puts the mounts of container `id` into its OCI spec: they replace default mounts at the same
 /// destination (a mount on `/dev` replaces everything below it), parents before children, and a
 /// shared or slave bind makes the root's propagation match.
-pub fn apply(spec: &mut Value, points: &[MountPoint]) {
+pub fn apply(spec: &mut Value, id: &str, points: &[MountPoint]) {
     if points.is_empty() {
         return;
     }
-    let mut ordered: Vec<&MountPoint> = points.iter().collect();
-    ordered.sort_by_key(|point| point.destination.split('/').count());
-    let destinations: BTreeSet<&str> = ordered.iter().map(|p| p.destination.as_str()).collect();
+    let mut ordered: Vec<(u32, &MountPoint)> = (0..).zip(points).collect();
+    ordered.sort_by_key(|(_, point)| point.destination.split('/').count());
+    let destinations: BTreeSet<&str> = ordered
+        .iter()
+        .map(|(_, p)| p.destination.as_str())
+        .collect();
     let over_dev = destinations.contains("/dev");
     if let Some(mounts) = spec["mounts"].as_array_mut() {
         mounts.retain(|mount| {
             let destination = mount["destination"].as_str().unwrap_or_default();
             !(destinations.contains(destination) || over_dev && destination.starts_with("/dev/"))
         });
-        mounts.extend(ordered.iter().map(|point| point.oci()));
+        mounts.extend(ordered.iter().map(|(index, point)| point.oci(id, *index)));
     }
-    let binds = || ordered.iter().filter(|p| p.kind == MountType::Bind);
+    let binds = || {
+        ordered
+            .iter()
+            .map(|(_, point)| point)
+            .filter(|p| p.kind == MountType::Bind)
+    };
     let root = if binds().any(|p| p.propagation.ends_with("shared")) {
         Some("rshared")
     } else if binds().any(|p| p.propagation.ends_with("slave")) {
@@ -973,7 +1064,7 @@ mod tests {
         volume.backing = Backing::Path("/var/lib/v/1/fs".to_owned());
         let mut shm = MountPoint::new(MountType::Tmpfs, "/dev/shm");
         shm.tmpfs_options = "size=1g,exec".to_owned();
-        apply(&mut spec, &[bind, volume, shm]);
+        apply(&mut spec, "c1", &[bind, volume, shm]);
         assert_eq!(
             spec["mounts"],
             json!([
@@ -993,7 +1084,7 @@ mod tests {
     fn shared_binds_share_the_root() {
         let mut spec = json!({"mounts": [], "linux": {}});
         let bind = parse_bind("/a:/b:rshared", "").expect("bind");
-        apply(&mut spec, &[bind]);
+        apply(&mut spec, "c1", &[bind]);
         assert_eq!(spec["linux"]["rootfsPropagation"], "rshared");
     }
 
@@ -1006,9 +1097,106 @@ mod tests {
             options: vec!["size=1m".to_owned()],
         };
         assert_eq!(
-            volume.oci(),
+            volume.oci("c1", 0),
             json!({"destination": "/v", "type": "tmpfs", "source": "tmpfs",
                    "options": ["size=1m", "ro"]})
         );
+    }
+
+    fn subpath_volume(subpath: &str, destination: &str) -> MountPoint {
+        let host = host(json!({"Mounts": [{"Type": "volume", "Source": "data",
+            "Target": destination, "VolumeOptions": {"Subpath": subpath}}]}));
+        let mut point = parse(&host).expect("mounts").remove(0);
+        point.source = "/var/lib/v/1/fs".to_owned();
+        point.backing = Backing::Path("/var/lib/v/1/fs".to_owned());
+        point
+    }
+
+    /// The runtime never sees the joined path (`<volume>/hack/root` could be a link to `/`), only
+    /// the guest's mount of the subpath it resolved inside the volume.
+    #[test]
+    fn subpaths_mount_from_the_guest_resolved_mount_point() {
+        let id = "ab".repeat(32);
+        let plain = parse_bind("other:/plain", "").expect("volume");
+        let mut plain = plain;
+        plain.source = "/var/lib/v/2/fs".to_owned();
+        plain.backing = Backing::Path("/var/lib/v/2/fs".to_owned());
+        let points = [
+            plain,
+            subpath_volume("hack/root", "/volume"),
+            subpath_volume("bar.txt", "/volume/file"),
+        ];
+        let mut spec = json!({"mounts": [], "linux": {}});
+        apply(&mut spec, &id, &points);
+        let sources: Vec<&str> = spec["mounts"]
+            .as_array()
+            .expect("mounts")
+            .iter()
+            .map(|mount| mount["source"].as_str().expect("source"))
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                "/var/lib/v/2/fs".to_owned(),
+                format!("/run/hafen-subpaths/{id}/1"),
+                format!("/run/hafen-subpaths/{id}/2"),
+            ]
+        );
+        assert!(sources.iter().all(|source| !source.contains("hack")));
+        assert_eq!(
+            subpaths(&points).expect("subpaths"),
+            [
+                SubpathMount {
+                    index: 1,
+                    base: "/var/lib/v/1/fs".to_owned(),
+                    subpath: "hack/root".to_owned(),
+                },
+                SubpathMount {
+                    index: 2,
+                    base: "/var/lib/v/1/fs".to_owned(),
+                    subpath: "bar.txt".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn subpaths_joined_by_an_older_hafen_are_refused() {
+        let mut legacy = subpath_volume("hack/root", "/volume");
+        legacy.backing = Backing::Path("/var/lib/v/1/fs/hack/root".to_owned());
+        let error = subpaths(&[legacy]).expect_err("legacy");
+        assert!(error.contains("recreate the container"), "{error}");
+    }
+
+    /// Moby's `TestMountIntoProc` (`-v /proc//sys`) fails, `TestMountIntoSys` and the entries
+    /// lxcfs emulates do not (runc's `checkProcMount`).
+    #[test]
+    fn mounts_inside_proc_are_refused_as_runc_does() {
+        let anonymous = |destination: &str| vec![MountPoint::anonymous(destination, LOCAL_DRIVER)];
+        // `MountPoint::new` cleans the destination as Moby does.
+        assert_eq!(
+            check_proc(&anonymous("/proc//sys")),
+            Err("\"/proc/sys\" cannot be mounted because it is inside /proc".to_owned())
+        );
+        let bind = parse_bind("/Users/me/fake:/proc/self/status", "").expect("bind");
+        assert!(check_proc(&[bind]).is_err());
+        let tmpfs = MountPoint::new(MountType::Tmpfs, "/proc");
+        assert_eq!(
+            check_proc(&[tmpfs]),
+            Err("\"/proc\" cannot be mounted because it is not of type proc".to_owned())
+        );
+        for allowed in [
+            "/sys/fs/cgroup",
+            "/proc/cpuinfo",
+            "/proc/sys/kernel/ns_last_pid",
+            "/proc/sys/crypto/fips_enabled",
+            "/procfs",
+        ] {
+            assert_eq!(check_proc(&anonymous(allowed)), Ok(()), "{allowed}");
+        }
+        // Not in youki's list, which the guest applies as well.
+        for refused in ["/proc/pressure/cpu", "/proc/net/dev", "/proc/cpuinfo/x"] {
+            assert!(check_proc(&anonymous(refused)).is_err(), "{refused}");
+        }
     }
 }

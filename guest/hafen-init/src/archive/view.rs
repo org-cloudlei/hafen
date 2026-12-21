@@ -176,6 +176,21 @@ fn mount_root(plan: &Plan) -> Result<(), Failure> {
 
 /// The source of `planned` in the guest; `None` if it is optional and missing.
 fn open_source(planned: &MountPlan) -> Result<Option<OwnedFd>, Failure> {
+    if !planned.subpath.is_empty() {
+        // Inside the volume only, as when the container started (`MountSubpaths`).
+        let entry = crate::subpath::Entry {
+            index: 0,
+            base: String::from_utf8_lossy(&planned.source).into_owned(),
+            subpath: planned.subpath.clone(),
+        };
+        return match crate::subpath::resolve(0, &entry) {
+            Ok(fd) => Ok(Some(fd)),
+            Err(crate::subpath::Failure::Subpath(failure)) => {
+                Err(Failure::invalid(failure.message))
+            }
+            Err(crate::subpath::Failure::System(message)) => Err(Failure::system(message)),
+        };
+    }
     let path = CString::new(planned.source.clone())
         .map_err(|_| Failure::system("invalid mount source"))?;
     match open(
