@@ -17,6 +17,11 @@
 //! once ([`crate::abi::HAFEN_BACKING_READY`]) and serves the host's
 //! [`ReadHint`](crate::abi::ReadHint)s on [`WORKERS`](crate::backing::WORKERS) more threads; a
 //! hint it cannot serve goes back to the host as [`crate::abi::HAFEN_READ_DIRECT`].
+//! For a file larger than the guest's memory, it drops the pages a sequential reader left
+//! behind beyond a kept prefix ([`Retention`](crate::backing::Retention)) on one more thread,
+//! started with the first such drop: the invalidation may wait for pages still being read, so
+//! no thread that forwards requests or replies writes it. When the relay ends, it stops that
+//! thread (queued drops are discarded) before it closes its descriptor of `/dev/fuse`.
 //!
 //! When the host closes the stream, the relay closes its descriptors of `/dev/fuse`; the last
 //! close aborts the FUSE connection, so processes in the guest get `ENOTCONN` instead of hanging.
@@ -94,6 +99,7 @@ fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Resu
     #[cfg(target_os = "linux")]
     let hints = backing.map(|backing| {
         Arc::new(hints::Hints::new(
+            requests.sink(),
             requests.sink(),
             Arc::clone(&to_host),
             backing,
@@ -189,9 +195,9 @@ fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Resu
             Ok(true) => {
                 // An early read's slot exists before the request reaches the host.
                 if let Some(hints) = &hints
-                    && let Some((unique, fh, offset, size)) = read_request(&buf)
+                    && let Some((unique, node, fh, offset, size)) = read_request(&buf)
                 {
-                    hints.requested(unique, fh, offset, size);
+                    hints.requested(unique, node, fh, offset, size);
                 }
                 if let Err(error) = send(&to_host, &buf) {
                     tracing::warn!(%error, "FUSE stream to the host failed");
@@ -219,6 +225,11 @@ fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Resu
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .shutdown(Shutdown::Both);
+    // Pending drops are pointless now; the drop thread must not keep writing to /dev/fuse
+    // after our descriptor is closed.
+    if let Some(hints) = &hints {
+        hints.stopping();
+    }
     drop(requests);
     let _ = from_host.join();
     let _ = notifier.join();
@@ -279,8 +290,8 @@ fn unique_of(message: &[u8]) -> u64 {
         .map_or(0, |b| u64::from_ne_bytes(b.try_into().unwrap_or([0; 8])))
 }
 
-/// Request id, handle, offset and size of a `READ` request.
-fn read_request(request: &[u8]) -> Option<(u64, u64, u64, u32)> {
+/// Request id, node, handle, offset and size of a `READ` request.
+fn read_request(request: &[u8]) -> Option<(u64, u64, u64, u64, u32)> {
     let header = InHeader::parse(request).ok()?;
     if header.opcode != opcode::READ {
         return None;
@@ -289,7 +300,7 @@ fn read_request(request: &[u8]) -> Option<(u64, u64, u64, u32)> {
     let fh = u64::from_ne_bytes(body[0..8].try_into().ok()?);
     let offset = u64::from_ne_bytes(body[8..16].try_into().ok()?);
     let size = u32::from_ne_bytes(body[16..20].try_into().ok()?);
-    Some((header.unique, fh, offset, size))
+    Some((header.unique, header.nodeid, fh, offset, size))
 }
 
 /// The handle of a `RELEASE` request.
@@ -315,13 +326,14 @@ mod hints {
     use std::collections::HashMap;
     use std::io::{self, Write as _};
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::thread::{self, JoinHandle};
 
     use crate::abi::ReadHint;
-    use crate::backing::{Backing, Early, WORKERS};
-    use crate::session::{MessageSink, Sink as _};
+    use crate::backing::{Backing, DropRange, Early, WORKERS};
+    use crate::session::{MessageSink, Sink};
 
     use super::{STACK_SIZE, direct_request};
 
@@ -353,12 +365,107 @@ mod hints {
 
     type Workers = (SyncSender<Job>, Vec<JoinHandle<()>>);
 
+    /// Ranges waiting for the drop thread; more are skipped (a skipped drop only costs memory).
+    const DROPS_QUEUED: usize = 16;
+
     pub(super) struct Hints {
         backing: Arc<Backing>,
         replies: MessageSink,
         to_host: Arc<Mutex<UnixStream>>,
         workers: Mutex<Option<Workers>>,
         slots: Arc<Mutex<HashMap<u64, Slot>>>,
+        drops: Dropper<MessageSink>,
+    }
+
+    /// The thread that writes drops (`INVAL_INODE` with a range) to `/dev/fuse`, started with
+    /// the first one. The kernel may hold such a write until pages still being read are
+    /// filled, so no thread that forwards requests or replies writes it.
+    ///
+    /// It ends in order: [`Dropper::stop`] discards what is queued (the relay is ending; a
+    /// skipped drop only costs memory), lets a write in progress finish and joins the thread.
+    /// After a failed write (the connection is gone) the thread ends by itself. Once stopped
+    /// or ended, no drop starts a new thread.
+    pub(super) struct Dropper<S> {
+        sink: S,
+        stopped: Arc<AtomicBool>,
+        state: Mutex<DropperState>,
+    }
+
+    #[derive(Default)]
+    struct DropperState {
+        /// Present while drops are taken.
+        sender: Option<SyncSender<DropRange>>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl<S: Sink + Clone + 'static> Dropper<S> {
+        pub(super) fn new(sink: S) -> Self {
+            Self {
+                sink,
+                stopped: Arc::default(),
+                state: Mutex::default(),
+            }
+        }
+
+        /// Queues `range`; `false` if it was skipped (queue full, stopping or ended, no
+        /// thread).
+        pub(super) fn submit(&self, range: DropRange) -> bool {
+            let mut state = lock(&self.state);
+            if self.stopped.load(Ordering::SeqCst) {
+                return false;
+            }
+            if state.thread.is_none() {
+                let (sender, receiver) = sync_channel::<DropRange>(DROPS_QUEUED);
+                let sink = self.sink.clone();
+                let stopped = Arc::clone(&self.stopped);
+                let spawned = thread::Builder::new()
+                    .name("fuse-drop".into())
+                    .stack_size(STACK_SIZE)
+                    .spawn(move || {
+                        for range in receiver {
+                            if stopped.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if let Err(error) = sink.send(&range.notification()) {
+                                tracing::debug!(%error, "cannot drop pages behind a reader");
+                                stopped.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    });
+                match spawned {
+                    Ok(thread) => {
+                        state.sender = Some(sender);
+                        state.thread = Some(thread);
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "cannot start the drop thread");
+                        self.stopped.store(true, Ordering::SeqCst);
+                        return false;
+                    }
+                }
+            }
+            state
+                .sender
+                .as_ref()
+                .is_some_and(|sender| sender.try_send(range).is_ok())
+        }
+
+        /// Takes no more drops and discards the queued ones; a write in progress finishes.
+        /// Does not wait.
+        pub(super) fn stopping(&self) {
+            self.stopped.store(true, Ordering::SeqCst);
+            lock(&self.state).sender = None;
+        }
+
+        /// [`Self::stopping`], then waits for the thread.
+        pub(super) fn stop(&self) {
+            self.stopping();
+            let thread = lock(&self.state).thread.take();
+            if let Some(thread) = thread {
+                let _ = thread.join();
+            }
+        }
     }
 
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -368,6 +475,7 @@ mod hints {
     impl Hints {
         pub(super) fn new(
             replies: MessageSink,
+            drop_sink: MessageSink,
             to_host: Arc<Mutex<UnixStream>>,
             backing: Backing,
         ) -> Self {
@@ -377,7 +485,18 @@ mod hints {
                 to_host,
                 workers: Mutex::new(None),
                 slots: Arc::new(Mutex::new(HashMap::new())),
+                drops: Dropper::new(drop_sink),
             }
+        }
+
+        /// Hands `range` to the drop thread, or skips it.
+        fn drop_behind(&self, range: DropRange) {
+            let _ = self.drops.submit(range);
+        }
+
+        /// The relay is ending: no more drops (see [`Dropper::stopping`]).
+        pub(super) fn stopping(&self) {
+            self.drops.stopping();
         }
 
         fn sender(&self) -> Option<SyncSender<Job>> {
@@ -397,6 +516,9 @@ mod hints {
         /// Queues a hint for the workers (started now if this is the first), or hands it to its
         /// early read. Returns the hint if no worker can take it.
         pub(super) fn submit(&self, hint: Vec<u8>) -> Result<(), Vec<u8>> {
+            if let Some(parsed) = ReadHint::parse(&hint) {
+                self.backing.sized(parsed.fh, parsed.identity.size);
+            }
             let unique = super::unique_of(&hint);
             let job = {
                 let mut slots = lock(&self.slots);
@@ -425,9 +547,13 @@ mod hints {
             sender.send(job).map_err(|e| job_hint(e.0))
         }
 
-        /// A large `READ` on to the host: read it early if the handle's file is known and a
-        /// worker is free. Called before the request is sent, so its hint finds the slot.
-        pub(super) fn requested(&self, unique: u64, fh: u64, offset: u64, size: u32) {
+        /// A `READ` of `node` on to the host: drop pages behind it if its file is too large
+        /// to keep, and read it early if it is large, the handle's file is known and a worker is
+        /// free. Called before the request is sent, so its hint finds the slot.
+        pub(super) fn requested(&self, unique: u64, node: u64, fh: u64, offset: u64, size: u32) {
+            if let Some(range) = self.backing.requested(fh, node, offset, size) {
+                self.drop_behind(range);
+            }
             if !self.backing.knows(fh, size) {
                 return;
             }
@@ -473,7 +599,9 @@ mod hints {
         }
 
         pub(super) fn released(&self, fh: u64) {
-            self.backing.released(fh);
+            if let Some(range) = self.backing.released(fh) {
+                self.drop_behind(range);
+            }
         }
 
         /// Ends the workers after the hints queued so far.
@@ -486,6 +614,7 @@ mod hints {
                 }
             }
             lock(&self.slots).clear();
+            self.drops.stop();
             let counts = self.backing.counts();
             tracing::info!(
                 served = counts.served,
@@ -494,6 +623,8 @@ mod hints {
                 identity = counts.identity,
                 unreadable = counts.read,
                 digest = counts.digest,
+                drops = counts.drops,
+                dropped_bytes = counts.dropped,
                 "backing reads of the FUSE relay"
             );
         }
@@ -643,6 +774,149 @@ mod hints {
                 .and_then(|()| stream.flush())
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::{Condvar, mpsc};
+        use std::time::Duration;
+
+        use super::*;
+
+        /// A sink that records what it writes, holds its writes while closed (as the kernel
+        /// holds a drop on a page still being read) and can fail.
+        #[derive(Clone, Default)]
+        struct Gate {
+            written: Arc<Mutex<Vec<Vec<u8>>>>,
+            open: Arc<(Mutex<bool>, Condvar)>,
+            fail: Arc<AtomicBool>,
+            entered: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+        }
+
+        impl Gate {
+            fn open(&self) {
+                *lock(&self.open.0) = true;
+                self.open.1.notify_all();
+            }
+
+            fn written(&self) -> usize {
+                lock(&self.written).len()
+            }
+        }
+
+        impl Sink for Gate {
+            fn send(&self, message: &[u8]) -> io::Result<()> {
+                if let Some(entered) = lock(&self.entered).as_ref() {
+                    let _ = entered.send(());
+                }
+                let mut open = lock(&self.open.0);
+                while !*open {
+                    open = self
+                        .open
+                        .1
+                        .wait(open)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                drop(open);
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(io::Error::from_raw_os_error(19)); // ENODEV: aborted
+                }
+                lock(&self.written).push(message.to_vec());
+                Ok(())
+            }
+        }
+
+        fn range(offset: u64) -> DropRange {
+            DropRange {
+                node: 5,
+                offset,
+                len: 8 << 20,
+            }
+        }
+
+        #[test]
+        fn stopping_discards_queued_drops_and_ends_in_order() {
+            let gate = Gate::default();
+            let (entered, inside) = mpsc::channel();
+            *lock(&gate.entered) = Some(entered);
+            let dropper = Dropper::new(gate.clone());
+            assert!(dropper.submit(range(0)));
+            // The first write is held in the "kernel"; more queue up behind it.
+            inside
+                .recv_timeout(Duration::from_secs(10))
+                .expect("writing");
+            for i in 1..=3 {
+                assert!(dropper.submit(range(i << 23)));
+            }
+            dropper.stopping();
+            assert!(!dropper.submit(range(99 << 23)), "no drops once stopping");
+            gate.open();
+            dropper.stop();
+            assert_eq!(
+                gate.written(),
+                1,
+                "the write in progress finished, the queue did not"
+            );
+            assert_eq!(
+                gate.written.lock().expect("written")[0],
+                range(0).notification()
+            );
+            assert!(!dropper.submit(range(0)), "no new thread after the stop");
+            assert!(lock(&dropper.state).thread.is_none());
+        }
+
+        #[test]
+        fn a_failed_write_ends_the_thread() {
+            let gate = Gate::default();
+            gate.fail.store(true, Ordering::SeqCst);
+            gate.open();
+            let dropper = Dropper::new(gate.clone());
+            assert!(dropper.submit(range(0)));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !lock(&dropper.state)
+                .thread
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the thread did not end"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !dropper.submit(range(1 << 23)),
+                "nothing taken after the failure"
+            );
+            dropper.stop();
+            assert_eq!(gate.written(), 0);
+        }
+
+        #[test]
+        fn a_full_queue_skips_drops() {
+            let gate = Gate::default();
+            let (entered, inside) = mpsc::channel();
+            *lock(&gate.entered) = Some(entered);
+            let dropper = Dropper::new(gate.clone());
+            assert!(dropper.submit(range(0)));
+            inside
+                .recv_timeout(Duration::from_secs(10))
+                .expect("writing");
+            let taken = (1..=DROPS_QUEUED as u64 + 4)
+                .filter(|&i| dropper.submit(range(i << 23)))
+                .count();
+            assert_eq!(taken, DROPS_QUEUED, "the rest skipped");
+            gate.open();
+            dropper.stop();
+            assert_eq!(gate.written(), 1, "stopped: the queue was discarded");
+        }
+
+        #[test]
+        fn an_unused_dropper_starts_no_thread() {
+            let dropper = Dropper::new(Gate::default());
+            dropper.stop();
+            assert!(lock(&dropper.state).thread.is_none());
+        }
+    }
 }
 
 /// No backings outside Linux (the relay runs in the guest).
@@ -659,11 +933,22 @@ mod hints {
             match *self {}
         }
 
-        pub(super) fn requested(&self, _unique: u64, _fh: u64, _offset: u64, _size: u32) {
+        pub(super) fn requested(
+            &self,
+            _unique: u64,
+            _node: u64,
+            _fh: u64,
+            _offset: u64,
+            _size: u32,
+        ) {
             match *self {}
         }
 
         pub(super) fn answered(&self, _unique: u64) {
+            match *self {}
+        }
+
+        pub(super) fn stopping(&self) {
             match *self {}
         }
 

@@ -19,7 +19,9 @@
 //! - [`cache`]: when the guest may keep a file's pages across opens, from the host's data
 //!   generation (`--experimental-fuse-shares=validated`, #79);
 //! - [`backing`] (Linux, the guest): large reads from a private read-only virtiofs mount of the
-//!   same share, delivered only if they match the host's digest (#79).
+//!   same share, delivered only if they match the host's digest (#79); for files larger than
+//!   the guest's memory, a kept prefix and pages dropped behind sequential readers
+//!   ([`backing::Retention`], #43).
 //!
 //! The server is portable Rust over `rustix`: it runs on macOS (production) and on Linux, where
 //! `tests/mount.rs` mounts it through the real kernel client in a user namespace.
