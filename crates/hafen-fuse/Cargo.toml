@@ -20,8 +20,9 @@ twox-hash.workspace = true
 rustix = { workspace = true, features = ["fs", "mount", "std"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-# The tests mount the server through the kernel's FUSE client in a user namespace.
-rustix = { workspace = true, features = ["fs", "mount", "process", "std"] }
+# The tests mount the server through the kernel's FUSE client in a user namespace, and stand
+# in for `/dev/fuse` with a `SOCK_SEQPACKET` pair (`net`).
+rustix = { workspace = true, features = ["fs", "mount", "net", "process", "std"] }
 
 [lints]
 workspace = true

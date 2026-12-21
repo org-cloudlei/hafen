@@ -31,7 +31,8 @@ bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, t
 - `fs.md`: virtiofs bind mounts: read throughput, the npm-like workload and a real `npm ci` vs.
   native, where the requests go, metadata caching, the `FSEvents` → inotify bridge
 - `fuse-linux.sh` measures `npm ci` and a 1 GiB read natively and through `crates/hafen-fuse`
-  on Linux. See `fs.md` for the request counts per profile and RFC 0001 for the experiment.
+  on Linux. `--baseline BIN` runs a second build of the server in the same rounds (A/B). See
+  `fs.md` for the request counts per profile and RFC 0001 for the experiment.
 - `npm-install.sh`, `fuse-trace.js`: the real `npm ci` benchmark and its FUSE trace summary
 - `engine-compare.sh`: `hafen bench` with a private, disposable `hafend` against the engines you
   name (latency, bind mount read, TCP per direction, offline `npm ci`); `fake-engine.py`: a fake

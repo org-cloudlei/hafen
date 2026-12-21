@@ -11,6 +11,10 @@
 #   --rev REV         git revision whose docs/package*.json are installed (default c9f7d96)
 #   --profiles LIST   server profiles, space separated (default "apple lean notified")
 #   --relay           also measure each profile through the stream relay (the vsock path)
+#   --direct-off      skip the sides that serve /dev/fuse directly (with --relay: relay only)
+#   --baseline BIN    A/B: also run every FUSE side with this build of the `mount` example
+#                     (sides `base-fuse:P`, `base-relay:P`), alternating with this tree's build
+#                     in every round
 #   -n N              measured rounds (default 10)
 #   --warmup N        unmeasured rounds before them (default 1)
 #   --read-mib N      size of the sequential read file in MiB (default 1024; 0 skips it)
@@ -29,6 +33,8 @@ node_dir=
 rev=c9f7d96
 profiles="apple lean notified"
 relay=
+direct=1
+baseline=
 samples=10
 warmup=1
 read_mib=1024
@@ -40,15 +46,25 @@ while [[ $# -gt 0 ]]; do
         --rev) rev=$2; shift 2 ;;
         --profiles) profiles=$2; shift 2 ;;
         --relay) relay=1; shift ;;
+        --direct-off) direct=; shift ;;
+        --baseline) baseline=$(realpath -m -- "$2"); shift 2 ;;
         -n) samples=$2; shift 2 ;;
         --warmup) warmup=$2; shift 2 ;;
         --read-mib) read_mib=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
         --keep) keep=1; shift ;;
-        -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+# Checked before anything is built or fetched.
+mounter=$PWD/target/release/examples/mount
+same_build() { [[ $baseline == "$(realpath -m -- "$mounter")" || $baseline -ef $mounter ]]; }
+[[ -n $direct || -n $relay ]] || { echo "--direct-off needs --relay" >&2; exit 2; }
+if [[ -n $baseline ]]; then
+    [[ -f $baseline && -x $baseline ]] || { echo "--baseline: $baseline is not executable" >&2; exit 2; }
+    ! same_build || { echo "--baseline: $baseline is the build under test; copy the old build elsewhere" >&2; exit 2; }
+fi
 [[ -n $node_dir ]] && export PATH=$node_dir:$PATH
 command -v node >/dev/null || { echo "needs node and npm" >&2; exit 2; }
 unshare --user --map-root-user --mount true || { echo "needs unshare -rm" >&2; exit 2; }
@@ -56,7 +72,10 @@ log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
 
 log "building the server (release)"
 cargo build --quiet --release -p hafen-fuse --example mount
-mounter=$PWD/target/release/examples/mount
+if [[ -n $baseline ]] && same_build; then
+    echo "--baseline: $baseline is the build under test" >&2
+    exit 2
+fi
 
 root=$(mktemp -d "${TMPDIR:-/tmp}/hafen-fuse-bench.XXXXXX")
 cleanup() { if [[ -z $keep ]]; then rm -rf "$root"; else log "kept $root"; fi; }
@@ -104,8 +123,10 @@ rm -rf "$root/native/app/node_modules"
 
 sides=(native)
 for p in $profiles; do
-    sides+=("fuse:$p")
-    [[ -n $relay ]] && sides+=("relay:$p")
+    for kind in ${direct:+fuse} ${relay:+relay}; do
+        [[ -n $baseline ]] && sides+=("base-$kind:$p")
+        sides+=("$kind:$p")
+    done
 done
 results=$root/samples.jsonl
 : >"$results"
@@ -113,6 +134,8 @@ sample() { # side round → one JSON line
     local side=$1 dir kind profile result tree stats=
     kind=${side%%:*}
     profile=${side#*:}
+    local bin=$mounter
+    if [[ $kind == base-* ]]; then bin=$baseline; kind=${kind#base-}; fi
     if [[ $kind == native ]]; then dir=$root/native/app; else dir=$root/share/app; fi
     rm -rf "$dir/node_modules"
     if [[ $kind == native ]]; then
@@ -121,7 +144,7 @@ sample() { # side round → one JSON line
         local extra=()
         [[ $kind == relay ]] && extra=(--relay)
         stats=$root/stats/$side.json
-        result=$(in_ns "$mounter" --profile "$profile" "${extra[@]}" --stats "$stats" \
+        result=$(in_ns "$bin" --profile "$profile" "${extra[@]}" --stats "$stats" \
             "$root/share" "$root/mnt" -- sh -c 'cd "$1" && shift && exec node -e "$@"' sh \
             "$root/mnt/app" "$timer" "${npm_args[@]}")
     fi
@@ -162,12 +185,14 @@ console.log((mib * 1048576 / ((t1 - t0) / 1e9) / 1e6).toFixed(0))' "$read_mib" "
             head -c $((read_mib * 1048576)) /dev/urandom >"$root/share/big"
             kind=${side%%:*}
             profile=${side#*:}
+            bin=$mounter
+            if [[ $kind == base-* ]]; then bin=$baseline; kind=${kind#base-}; fi
             if [[ $kind == native ]]; then
                 mbs=$(read_once "$root/share/big")
             else
                 extra=()
                 [[ $kind == relay ]] && extra=(--relay)
-                mbs=$(in_ns "$mounter" --profile "$profile" "${extra[@]}" --stats /dev/null \
+                mbs=$(in_ns "$bin" --profile "$profile" "${extra[@]}" --stats /dev/null \
                     "$root/share" "$root/mnt" -- bash -c 'read_once "$1"' sh "$root/mnt/big")
             fi
             [[ $round -gt $warmup ]] && echo "{\"side\":\"$side\",\"mb_s\":$mbs}" >>"$reads"

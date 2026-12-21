@@ -46,7 +46,9 @@ mod linux {
 
     use std::time::Duration;
 
-    use hafen_fuse::{Config, MessageFd, Profile, Server, Sink, StreamSink, StreamSource, serve};
+    use hafen_fuse::{
+        Config, MessageFd, Profile, Server, Sink, StreamSink, StreamSource, serve, serve_socket,
+    };
 
     /// Holds every reply for a fixed time in the worker that sends it.
     struct Delayed<S> {
@@ -159,13 +161,18 @@ mod linux {
                 let (guest_end, host_end) = UnixStream::pair()?;
                 let relay = thread::spawn(move || hafen_fuse::relay::relay(dev, guest_end));
                 thread::spawn(move || {
-                    let reader = host_end.try_clone()?;
-                    let result = serve(
-                        &server,
-                        StreamSource::requests(reader),
-                        sink(StreamSink::new(host_end), delay),
-                        threads,
-                    );
+                    // As in `hafend`; `--reply-delay-us` needs the explicit sink.
+                    let result = if delay.is_zero() {
+                        serve_socket(&server, host_end, threads)
+                    } else {
+                        let reader = host_end.try_clone()?;
+                        serve(
+                            &server,
+                            StreamSource::requests(reader),
+                            sink(StreamSink::new(host_end), delay),
+                            threads,
+                        )
+                    };
                     let _ = relay.join();
                     result
                 })
