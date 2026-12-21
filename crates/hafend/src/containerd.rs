@@ -9,10 +9,14 @@
 //! [`GuestLink`] is how the handle finds the VM: the supervisor ([`crate::vm`]) attaches the VM
 //! when it is running and detaches it when it stops. It also serves the Docker API's other
 //! guest needs ([`Guest`]): reading files from container root file systems, copying image
-//! content into new volumes and reading container processes for `docker top` (one control
-//! connection per request), and connecting containers'
-//! standard streams ([`STDIO_PORT`]), exports ([`EXPORT_PORT`]) and file copies ([`ARCHIVE_PORT`]).
+//! content into new volumes and reading container processes for `docker top` (control requests),
+//! and connecting containers' standard streams ([`STDIO_PORT`]), exports ([`EXPORT_PORT`]) and
+//! file copies ([`ARCHIVE_PORT`]).
 //! [`buildkit`] dials `buildkitd` over [`BUILDKIT_PORT`]. The first connection starts it.
+//!
+//! Control requests reuse up to [`IDLE_CONTROL_CONNECTIONS`] idle control connections to the
+//! attached VM instead of connecting and waiting for `Hello` each time (`GuestLink::control`):
+//! a container's start and exit send up to six of them. Attaching or detaching a VM closes them.
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -44,7 +48,32 @@ pub(crate) trait VsockConnect: Send + Sync + 'static {
 
 /// The VM to dial through, while one is running. Cheap to clone; clones share the slot.
 #[derive(Clone, Default)]
-pub(crate) struct GuestLink(Arc<Mutex<Option<Arc<dyn VsockConnect>>>>);
+pub(crate) struct GuestLink(Arc<Mutex<Slot>>);
+
+/// Most control connections kept open between requests. A `run` sends its guest requests one
+/// after another except for two at once (`ConfigureSandbox` while the user's files are read), so
+/// two cover it. `hafen-init` accepts eight control connections at a time; requests beyond
+/// these two open their own connections as before, and those are closed after use.
+const IDLE_CONTROL_CONNECTIONS: usize = 2;
+
+#[derive(Default)]
+struct Slot {
+    vm: Option<Arc<dyn VsockConnect>>,
+    /// Changes whenever a VM is attached or detached. A control connection is only kept for the
+    /// VM it was opened to: one taken out before the change is closed when it comes back.
+    generation: u64,
+    /// Control connections to `vm` that answered their last request and wait for the next one.
+    idle: Vec<ControlClient<VsockStream>>,
+}
+
+impl Slot {
+    /// Forgets the VM's connections. They are returned so the caller closes them after unlocking.
+    fn replace(&mut self, vm: Option<Arc<dyn VsockConnect>>) -> Vec<ControlClient<VsockStream>> {
+        self.vm = vm;
+        self.generation += 1;
+        std::mem::take(&mut self.idle)
+    }
+}
 
 impl std::fmt::Debug for GuestLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -55,14 +84,18 @@ impl std::fmt::Debug for GuestLink {
 }
 
 impl GuestLink {
-    /// Dial through `vm` from now on.
+    /// Dial through `vm` from now on. Control connections to an earlier VM are closed.
     pub(crate) fn attach(&self, vm: Arc<dyn VsockConnect>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(vm);
+        drop(self.slot().replace(Some(vm)));
     }
 
-    /// No VM to dial through any more.
+    /// No VM to dial through any more. Its idle control connections are closed.
     pub(crate) fn detach(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        drop(self.slot().replace(None));
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Is a VM attached?
@@ -72,10 +105,7 @@ impl GuestLink {
     }
 
     fn current(&self) -> Option<Arc<dyn VsockConnect>> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.slot().vm.clone()
     }
 
     /// Keep a stream ready for PID 1 to pair with the next Docker socket client.
@@ -174,28 +204,93 @@ fn rootfs_mounts(mounts: Vec<Mount>) -> Vec<RootfsMount> {
 }
 
 impl GuestLink {
-    /// Runs `call` on a new control connection to the guest, on tokio's blocking pool.
+    /// Runs `call` on a control connection to the guest, on tokio's blocking pool.
     pub(crate) async fn control<T: Send + 'static>(
         &self,
         timeout: Duration,
         call: impl FnOnce(&mut ControlClient<VsockStream>) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        let vm = self
-            .current()
-            .ok_or_else(|| "the VM is not running".to_owned())?;
-        tokio::task::spawn_blocking(move || {
-            let stream = vm
-                .connect_port(CONTROL_PORT)
-                .map_err(|error| format!("cannot reach the guest: {error}"))?;
-            let mut client = ControlClient::handshake(stream, READ_FILES_TIMEOUT)
-                .map_err(|error| format!("cannot reach the guest: {error}"))?;
-            client
+        self.request(READ_FILES_TIMEOUT, timeout, call).await
+    }
+
+    /// Runs `call` on a control connection with a request timeout of `timeout`, waiting up to
+    /// `handshake` for the guest's `Hello` if a new connection is needed.
+    ///
+    /// An idle connection to the attached VM is reused if [`ControlClient::is_reusable`] still
+    /// finds it open; otherwise a new one is opened. The connection is kept for the next request
+    /// only after `call` succeeded, and only while the same VM is attached: after any error it is
+    /// closed, so a timed-out request's late answer or a broken stream never meets another
+    /// request. `hafen-init` serves its control connections one request at a time either way.
+    async fn request<T: Send + 'static>(
+        &self,
+        handshake: Duration,
+        timeout: Duration,
+        call: impl FnOnce(&mut ControlClient<VsockStream>) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let (vm, generation) = {
+            let slot = self.slot();
+            let vm = slot
+                .vm
+                .clone()
+                .ok_or_else(|| "the VM is not running".to_owned())?;
+            (vm, slot.generation)
+        };
+        let link = self.clone();
+        let (result, client) = tokio::task::spawn_blocking(move || {
+            let mut client = if let Some(client) = link.take_idle(generation) {
+                client
+            } else {
+                let stream = vm
+                    .connect_port(CONTROL_PORT)
+                    .map_err(|error| format!("cannot reach the guest: {error}"))?;
+                ControlClient::handshake(stream, handshake)
+                    .map_err(|error| format!("cannot reach the guest: {error}"))?
+            };
+            let result = client
                 .set_request_timeout(timeout)
-                .map_err(|error| error.to_string())?;
-            call(&mut client)
+                .map_err(|error| error.to_string())
+                .and_then(|()| call(&mut client));
+            Ok::<_, String>((result, client))
         })
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())??;
+        if result.is_ok() {
+            self.keep(generation, client);
+        }
+        result
+    }
+
+    /// An idle control connection to the VM of `generation` that is still open, if there is one.
+    /// Connections the guest closed meanwhile are dropped. Blocking only briefly: the check is
+    /// local.
+    fn take_idle(&self, generation: u64) -> Option<ControlClient<VsockStream>> {
+        loop {
+            let client = {
+                let mut slot = self.slot();
+                if slot.generation != generation {
+                    return None;
+                }
+                slot.idle.pop()?
+            };
+            if client.is_reusable() {
+                return Some(client);
+            }
+        }
+    }
+
+    /// Keeps `client` for the next request if the VM it belongs to is still attached and fewer
+    /// than [`IDLE_CONTROL_CONNECTIONS`] wait; closes it otherwise.
+    fn keep(&self, generation: u64, client: ControlClient<VsockStream>) {
+        let mut slot = self.slot();
+        if slot.generation == generation
+            && slot.vm.is_some()
+            && slot.idle.len() < IDLE_CONTROL_CONNECTIONS
+        {
+            slot.idle.push(client);
+        } else {
+            drop(slot);
+            drop(client);
+        }
     }
 }
 
@@ -295,27 +390,15 @@ impl Guest for GuestLink {
 }
 
 impl GuestLink {
-    /// What `hafen-init` reports (`GetInfo`: containerd's supervision, the data disk), over a
-    /// control connection of its own, within `timeout`.
+    /// What `hafen-init` reports (`GetInfo`: containerd's supervision, the data disk), within
+    /// `timeout`.
     pub(crate) async fn guest_info(&self, timeout: Duration) -> Result<GetInfoResponse, String> {
-        let vm = self
-            .current()
-            .ok_or_else(|| "the VM is not running".to_owned())?;
-        tokio::task::spawn_blocking(move || {
-            let stream = vm
-                .connect_port(CONTROL_PORT)
-                .map_err(|error| format!("cannot reach the guest: {error}"))?;
-            let mut client = ControlClient::handshake(stream, timeout)
-                .map_err(|error| format!("cannot reach the guest: {error}"))?;
-            client
-                .set_request_timeout(timeout)
-                .map_err(|error| error.to_string())?;
+        self.request(timeout, timeout, |client| {
             client
                 .get_info()
                 .map_err(|error| format!("the guest did not report its state: {error}"))
         })
         .await
-        .map_err(|error| error.to_string())?
     }
 }
 
@@ -481,5 +564,472 @@ mod tests {
         let containerd = connect(GuestLink::default());
         let status = containerd.version().await.expect_err("no VM");
         assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    }
+
+    /// A guest that answers control requests like `hafen-init`, one thread per connection,
+    /// counting connections and closing them as told.
+    #[derive(Default)]
+    struct ControlGuest {
+        /// Connections opened to it.
+        connects: AtomicU32,
+        /// Connections it has seen closed by the host.
+        closed: Arc<AtomicU32>,
+        /// Requests it answered.
+        requests: Arc<AtomicU32>,
+        /// Answer every request with an error.
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        /// Close each connection after one answer, like a guest that drops idle connections.
+        close_after_answer: Arc<std::sync::atomic::AtomicBool>,
+        /// Time a connect takes (the vsock connect through the framework).
+        connect_delay: Duration,
+        /// Time the guest takes before it answers a request.
+        answer_delay: Duration,
+    }
+
+    impl VsockConnect for ControlGuest {
+        fn connect_port(&self, port: u32) -> Result<VsockStream, VmmError> {
+            assert_eq!(port, CONTROL_PORT);
+            if !self.connect_delay.is_zero() {
+                std::thread::sleep(self.connect_delay);
+            }
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+            let closed = Arc::clone(&self.closed);
+            let requests = Arc::clone(&self.requests);
+            let fail = Arc::clone(&self.fail);
+            let close = Arc::clone(&self.close_after_answer);
+            let delay = self.answer_delay;
+            std::thread::spawn(move || {
+                serve_control(theirs, &requests, &fail, &close, delay);
+                closed.fetch_add(1, Ordering::SeqCst);
+            });
+            Ok(VsockStream::from_fd(ours.into()))
+        }
+    }
+
+    /// Greets, then answers each request until the host closes its end (or after one answer if
+    /// `close` is set). Returns when the connection is gone.
+    fn serve_control(
+        mut stream: std::os::unix::net::UnixStream,
+        requests: &AtomicU32,
+        fail: &std::sync::atomic::AtomicBool,
+        close: &std::sync::atomic::AtomicBool,
+        delay: Duration,
+    ) {
+        use hafen_guest_api::v1::{
+            ConfigureNetworksResponse, ConfigureSandboxResponse, Error as WireError, GuestMessage,
+            Hello, HostMessage, MakeWorkdirResponse, PingResponse, ReadRootfsFilesResponse,
+            RemoveSandboxResponse, Response, RootfsFile, guest_message, host_message, request,
+            response,
+        };
+        use hafen_guest_api::{FrameDecoder, PROTOCOL_VERSION, encode_frame};
+
+        let send = |stream: &mut std::os::unix::net::UnixStream, message| {
+            let frame = encode_frame::<GuestMessage>(&message).expect("frame");
+            stream.write_all(&frame).is_ok()
+        };
+        let hello = GuestMessage {
+            message: Some(guest_message::Message::Hello(Hello {
+                protocol_version: PROTOCOL_VERSION,
+                init_version: "test".to_owned(),
+            })),
+        };
+        if !send(&mut stream, hello) {
+            return;
+        }
+        let mut decoder = FrameDecoder::new();
+        let mut buf = [0; 4096];
+        loop {
+            let message = loop {
+                if let Some(message) = decoder.next_frame::<HostMessage>().expect("frame") {
+                    break message;
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => decoder.push(&buf[..n]),
+                }
+            };
+            // The probe carries no request.
+            let Some(host_message::Message::Request(request)) = message.message else {
+                continue;
+            };
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let kind = match request.kind {
+                _ if fail.load(Ordering::SeqCst) => response::Kind::Error(WireError {
+                    code: hafen_guest_api::v1::ErrorCode::Internal.into(),
+                    message: "failed on purpose".to_owned(),
+                }),
+                Some(request::Kind::GetInfo(_)) => {
+                    response::Kind::GetInfo(GetInfoResponse::default())
+                }
+                Some(request::Kind::ConfigureNetworks(_)) => {
+                    response::Kind::ConfigureNetworks(ConfigureNetworksResponse {})
+                }
+                Some(request::Kind::ConfigureSandbox(configure)) => {
+                    let id = configure.sandbox.unwrap_or_default().id;
+                    response::Kind::ConfigureSandbox(ConfigureSandboxResponse {
+                        network_namespace: hafen_guest_api::netns_path(&id),
+                    })
+                }
+                Some(request::Kind::ReadRootfsFiles(read)) => {
+                    response::Kind::ReadRootfsFiles(ReadRootfsFilesResponse {
+                        files: read
+                            .paths
+                            .iter()
+                            .map(|_| RootfsFile {
+                                found: true,
+                                content: b"root:x:0:0:root:/root:/bin/sh\n".to_vec(),
+                            })
+                            .collect(),
+                    })
+                }
+                Some(request::Kind::MakeWorkdir(_)) => {
+                    response::Kind::MakeWorkdir(MakeWorkdirResponse {
+                        state: WorkdirState::Exists.into(),
+                    })
+                }
+                Some(request::Kind::RemoveSandbox(_)) => {
+                    response::Kind::RemoveSandbox(RemoveSandboxResponse {})
+                }
+                _ => response::Kind::Ping(PingResponse {}),
+            };
+            requests.fetch_add(1, Ordering::SeqCst);
+            let reply = GuestMessage {
+                message: Some(guest_message::Message::Response(Response {
+                    id: request.id,
+                    kind: Some(kind),
+                })),
+            };
+            if !send(&mut stream, reply) || close.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+    }
+
+    fn attached(guest: &Arc<ControlGuest>) -> GuestLink {
+        let link = GuestLink::default();
+        link.attach(Arc::clone(guest) as Arc<dyn VsockConnect>);
+        link
+    }
+
+    async fn ping(link: &GuestLink) -> Result<(), String> {
+        link.control(Duration::from_secs(5), |client| {
+            client.ping().map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Waits (bounded) until `counter` reaches `expected`: the guest threads notice a closed
+    /// connection on their own time.
+    async fn eventually(counter: &AtomicU32, expected: u32) {
+        for _ in 0..500 {
+            if counter.load(Ordering::SeqCst) == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), expected);
+    }
+
+    #[tokio::test]
+    async fn sequential_control_requests_share_one_connection() {
+        let guest = Arc::new(ControlGuest::default());
+        let link = attached(&guest);
+        link.guest_info(Duration::from_secs(5)).await.expect("info");
+        for _ in 0..4 {
+            ping(&link).await.expect("ping");
+        }
+        assert_eq!(guest.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(guest.requests.load(Ordering::SeqCst), 5);
+        assert_eq!(guest.closed.load(Ordering::SeqCst), 0, "kept open");
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_get_their_own_connections_and_two_are_kept() {
+        let guest = Arc::new(ControlGuest::default());
+        let link = attached(&guest);
+        // Three requests that overlap for sure: each waits until all three run.
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let overlapping = || {
+            let barrier = Arc::clone(&barrier);
+            link.control(Duration::from_secs(5), move |client| {
+                barrier.wait();
+                client.ping().map_err(|error| error.to_string())
+            })
+        };
+        let (a, b, c) = tokio::join!(overlapping(), overlapping(), overlapping());
+        a.and(b).and(c).expect("pings");
+        assert_eq!(guest.connects.load(Ordering::SeqCst), 3);
+        eventually(&guest.closed, 1).await;
+        assert_eq!(link.slot().idle.len(), IDLE_CONTROL_CONNECTIONS);
+
+        // Two at once (sandbox and user files) now find both waiting.
+        let (a, b) = tokio::join!(ping(&link), ping(&link));
+        a.and(b).expect("pings");
+        assert_eq!(guest.connects.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_closes_its_connection() {
+        let guest = Arc::new(ControlGuest::default());
+        let link = attached(&guest);
+        ping(&link).await.expect("ping");
+        guest.fail.store(true, Ordering::SeqCst);
+        let error = ping(&link).await.expect_err("guest error");
+        assert!(error.contains("failed on purpose"), "{error}");
+        eventually(&guest.closed, 1).await;
+        assert!(link.slot().idle.is_empty());
+        guest.fail.store(false, Ordering::SeqCst);
+        ping(&link).await.expect("ping on a new connection");
+        assert_eq!(guest.connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_request_closes_its_connection() {
+        let guest = Arc::new(ControlGuest {
+            answer_delay: Duration::from_millis(200),
+            ..ControlGuest::default()
+        });
+        let link = attached(&guest);
+        let error = link
+            .control(Duration::from_millis(20), |client| {
+                client.ping().map_err(|error| error.to_string())
+            })
+            .await
+            .expect_err("timeout");
+        assert!(error.contains("no reply"), "{error}");
+        assert!(link.slot().idle.is_empty(), "not kept");
+        // The late answer never meets the next request: it goes out on a new connection.
+        ping(&link).await.expect("ping");
+        assert_eq!(guest.connects.load(Ordering::SeqCst), 2);
+        eventually(&guest.closed, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_does_not_return_its_connection() {
+        let guest = Arc::new(ControlGuest::default());
+        let link = attached(&guest);
+        let (entered, wait_entered) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let request = tokio::spawn({
+            let link = link.clone();
+            async move {
+                link.control(Duration::from_secs(5), move |client| {
+                    entered.send(()).expect("entered");
+                    wait_release.recv().expect("release");
+                    client.ping().map_err(|error| error.to_string())
+                })
+                .await
+            }
+        });
+        tokio::task::spawn_blocking(move || wait_entered.recv().expect("entered"))
+            .await
+            .expect("join");
+        // The caller gives up (a client went away); the blocking call still finishes.
+        request.abort();
+        assert!(request.await.expect_err("aborted").is_cancelled());
+        release.send(()).expect("release");
+        eventually(&guest.closed, 1).await;
+        assert!(link.slot().idle.is_empty(), "not kept");
+        ping(&link).await.expect("ping");
+        assert_eq!(guest.connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_connection_the_guest_dropped_is_replaced_before_the_request() {
+        let guest = Arc::new(ControlGuest::default());
+        guest.close_after_answer.store(true, Ordering::SeqCst);
+        let link = attached(&guest);
+        for round in 1..=3 {
+            ping(&link).await.expect("ping");
+            eventually(&guest.closed, round).await;
+        }
+        // Every request went out on an open connection: none failed, each got its own.
+        assert_eq!(guest.connects.load(Ordering::SeqCst), 3);
+        assert_eq!(guest.requests.load(Ordering::SeqCst), 3);
+        // A request that is not idempotent goes out once, on a fresh connection.
+        let network = crate::network::GuestNetwork::new(link.clone());
+        hafen_api_docker::NetworkDriver::remove_sandbox(&network, "c1")
+            .await
+            .expect("remove");
+        assert_eq!(guest.requests.load(Ordering::SeqCst), 4);
+        assert_eq!(guest.connects.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn another_vm_gets_new_connections() {
+        let first = Arc::new(ControlGuest::default());
+        let link = attached(&first);
+        ping(&link).await.expect("ping");
+        assert_eq!(link.slot().idle.len(), 1);
+
+        link.detach();
+        eventually(&first.closed, 1).await;
+        let error = ping(&link).await.expect_err("detached");
+        assert!(error.contains("not running"), "{error}");
+
+        let second = Arc::new(ControlGuest::default());
+        link.attach(Arc::clone(&second) as Arc<dyn VsockConnect>);
+        ping(&link).await.expect("ping");
+        assert_eq!(first.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(first.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(second.connects.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connection_in_use_while_the_vm_changes_is_not_kept() {
+        let first = Arc::new(ControlGuest::default());
+        let second = Arc::new(ControlGuest::default());
+        let link = attached(&first);
+        let (entered, wait_entered) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let request = tokio::spawn({
+            let link = link.clone();
+            async move {
+                link.control(Duration::from_secs(5), move |client| {
+                    entered.send(()).expect("entered");
+                    wait_release.recv().expect("release");
+                    client.ping().map_err(|error| error.to_string())
+                })
+                .await
+            }
+        });
+        tokio::task::spawn_blocking(move || wait_entered.recv().expect("entered"))
+            .await
+            .expect("join");
+        // The VM is replaced while the request runs on a connection to the first one.
+        link.attach(Arc::clone(&second) as Arc<dyn VsockConnect>);
+        release.send(()).expect("release");
+        request.await.expect("join").expect("ping");
+        eventually(&first.closed, 1).await;
+        assert!(link.slot().idle.is_empty());
+        ping(&link).await.expect("ping");
+        assert_eq!(second.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(first.requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// The guest requests of one container's start and exit, as `hafen-api-docker` sends them
+    /// on the default bridge (`ContainerdRuntime` and `Containers::start`): the uplink, the
+    /// networks, the sandbox while the user's files are read, then the sandbox's removal.
+    async fn run_requests(network: &crate::network::GuestNetwork, link: &GuestLink, id: &str) {
+        use hafen_api_docker::NetworkDriver as _;
+        use hafen_api_docker::networks::driver::{BridgeSpec, EndpointSpec, SandboxSpec};
+
+        network.uplink().await.expect("uplink");
+        let bridge = BridgeSpec {
+            bridge: "docker0".to_owned(),
+            subnet: "172.17.0.0/16".parse().expect("subnet"),
+            gateway: std::net::Ipv4Addr::new(172, 17, 0, 1),
+            internal: false,
+            masquerade: true,
+            mtu: 1500,
+        };
+        network
+            .configure_networks(vec![bridge])
+            .await
+            .expect("networks");
+        let sandbox = SandboxSpec {
+            id: id.to_owned(),
+            host_network: false,
+            endpoints: vec![EndpointSpec {
+                bridge: "docker0".to_owned(),
+                interface: "eth0".to_owned(),
+                mac_address: "02:42:ac:11:00:02".to_owned(),
+                address: std::net::Ipv4Addr::new(172, 17, 0, 2),
+                prefix: 16,
+                default_route: true,
+                network_name: "bridge".to_owned(),
+                dns_names: Vec::new(),
+            }],
+            hostname: id[..12].to_owned(),
+            hosts: String::new(),
+            resolv_conf: String::new(),
+            embedded_dns: false,
+            dns_upstream: Vec::new(),
+        };
+        let mounts = vec![Mount {
+            r#type: "overlay".to_owned(),
+            source: "overlay".to_owned(),
+            target: String::new(),
+            options: Vec::new(),
+        }];
+        let (sandbox, files) = tokio::join!(
+            network.configure_sandbox(sandbox),
+            link.read_rootfs_files(
+                mounts,
+                vec!["/etc/passwd".to_owned(), "/etc/group".to_owned()]
+            ),
+        );
+        sandbox.expect("sandbox");
+        files.expect("files");
+        network.remove_sandbox(id).await.expect("remove");
+    }
+
+    #[tokio::test]
+    async fn the_guest_requests_of_a_run_reuse_connections() {
+        let guest = Arc::new(ControlGuest::default());
+        let link = attached(&guest);
+        let network = crate::network::GuestNetwork::new(link.clone());
+        run_requests(&network, &link, &"a".repeat(64)).await;
+        let first = guest.connects.load(Ordering::SeqCst);
+        assert!(first <= 2, "{first} connections for the first run");
+        for _ in 0..5 {
+            run_requests(&network, &link, &"b".repeat(64)).await;
+        }
+        assert_eq!(guest.connects.load(Ordering::SeqCst), first, "no new ones");
+        assert_eq!(guest.requests.load(Ordering::SeqCst), 6 * 5);
+    }
+
+    /// Linux proxy, not a Mac latency: the guest requests of `run alpine true` through the real
+    /// `GuestNetwork` and `GuestLink` against an in-process guest over socket pairs, with each
+    /// connect taking `HAFEN_CONNECT_DELAY_US` (default 0) like a vsock connect would.
+    /// `cargo test -p hafend --release --lib -- --ignored --nocapture control_cost`
+    #[tokio::test]
+    #[ignore = "measurement"]
+    async fn control_cost() {
+        let delay = std::env::var("HAFEN_CONNECT_DELAY_US")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .map_or(Duration::ZERO, Duration::from_micros);
+        let guest = Arc::new(ControlGuest {
+            connect_delay: delay,
+            ..ControlGuest::default()
+        });
+        let link = attached(&guest);
+        let network = crate::network::GuestNetwork::new(link.clone());
+        let id = "c".repeat(64);
+        for _ in 0..20 {
+            run_requests(&network, &link, &id).await;
+        }
+        let connects = guest.connects.load(Ordering::SeqCst);
+        let mut samples = Vec::new();
+        for _ in 0..500 {
+            let started = std::time::Instant::now();
+            run_requests(&network, &link, &id).await;
+            samples.push(started.elapsed());
+        }
+        samples.sort();
+        let at = |q: f64| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss,
+                reason = "an index into 500 samples"
+            )]
+            let index = ((samples.len() - 1) as f64 * q).round() as usize;
+            samples[index].as_secs_f64() * 1e6
+        };
+        println!(
+            "control_cost connect_delay_us={} runs={} p50_us={:.1} p99_us={:.1} max_us={:.1} \
+             connects_per_run={:.2}",
+            delay.as_micros(),
+            samples.len(),
+            at(0.5),
+            at(0.99),
+            at(1.0),
+            f64::from(guest.connects.load(Ordering::SeqCst) - connects) / 500.0,
+        );
     }
 }
