@@ -12,6 +12,7 @@ cargo xtask bench-net                     # host ↔ guest network throughput (N
 python3 bench/container-net.py <guest-ip> # published TCP ports (setup in network.md)
 cargo xtask bench-fs                      # virtiofs bind mounts: 1 GiB read, npm-like workload
 bench/fuse-linux.sh --relay               # Linux only: experimental FUSE server
+bench/fuse-reopen.sh --base A --candidate B   # Linux only: FUSE reopens under a memory limit
 bench/npm-install.sh                      # real `npm ci` on a bind mount vs. native (signed hafend)
 bench/engine-compare.sh --engine orbstack --suite all   # private hafend vs. other engines
 cargo run -p hafen-cli -- bench versus result.json      # Hafen vs. each engine, per metric
@@ -33,6 +34,9 @@ bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, t
 - `fuse-linux.sh` measures `npm ci` and a 1 GiB read natively and through `crates/hafen-fuse`
   on Linux. `--baseline BIN` runs a second build of the server in the same rounds (A/B). See
   `fs.md` for the request counts per profile and RFC 0001 for the experiment.
+- `fuse-reopen.sh` reads files several times through `validated+backing` FUSE mounts of two
+  builds, each run in its own memory cgroup, with a hash check of every pass: how much of a
+  file a reopen reads again and the memory it takes (`fs.md`, issue #43). Linux proxy only.
 - `npm-install.sh`, `fuse-trace.js`: the real `npm ci` benchmark and its FUSE trace summary
 - `engine-compare.sh`: `hafen bench` with a private, disposable `hafend` against the engines you
   name (latency, bind mount read, TCP per direction, offline `npm ci`); `fake-engine.py`: a fake

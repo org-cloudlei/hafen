@@ -816,6 +816,173 @@ Use a quiet Mac, signed releases of both builds and the matching guest for each.
 
 Default virtiofs is not touched by this change and needs no new run.
 
+## Reopening files larger than the guest's memory (`validated+backing`, 2026-12-21)
+
+The validated cache keeps a file's pages across opens, and the 34 GB/s reopen measured above
+needed 4 vCPUs and 2 GiB. The default VM has 2 vCPUs and 1 GiB. There, a 1 GiB file cannot
+stay cached: a sequential pass evicts its own beginning before it reaches the end (LRU). Every
+reopen then reads the whole file again and also pays for the reclaim. More memory is not a
+default (`--memory-mib`), so the change works within the default memory.
+
+### The change
+
+The guest's relay (`crates/hafen-fuse/src/backing.rs`, `Retention`, and `relay.rs`) only acts
+on files that the backing serves (`validated+backing`). When the first hint of an open tells it
+the file's size, and that size is at least 64 MiB and larger than the memory available right
+then, the relay keeps a prefix of half that memory. It drops the pages of a sequential reader
+beyond the prefix once they are 64 MiB behind the furthest `READ`. That is twice the 16 MiB
+read-ahead window of these shares, since asynchronous read-ahead runs up to two windows ahead.
+When the handle is released, it drops what that reader read beyond the prefix. The available
+memory is `MemAvailable`, further limited by each cgroup v2 memory limit of the relay: the
+room left plus its reclaimable page cache. The prefix is fixed per node while the relay
+remembers the node (up to 1024), so reopens keep and drop the same pages.
+
+- Drops use `FUSE_NOTIFY_INVAL_INODE` with a byte range. They run on a thread of their own,
+  started with the first drop, because the kernel waits for pages still being read and no
+  thread that forwards requests or replies may block there. At most 16 ranges wait. A range
+  that does not fit is skipped, which only costs memory.
+- A `READ` more than 64 MiB behind the furthest one, or beyond it, marks the handle as not
+  sequential, and nothing more is dropped for it. Files that fit the memory, files under
+  64 MiB and handles whose size no hint has told are left alone. Without a memory figure,
+  nothing is dropped.
+- Dropping pages never adds or keeps any. What a reader sees is still decided by the host
+  (`cache.rs`: `FOPEN_KEEP_CACHE` only for a confirmed data generation), and no rule depends
+  on a drop arriving. The only side effect of the notification is that the node's cached
+  attributes are dropped too. Under `validated` they are not cached anyway (timeouts 0).
+- The relay logs the drops with its other counts when the share disconnects (`drops`,
+  `dropped_bytes` in `backing reads of the FUSE relay`).
+
+When the relay ends (unmount or host gone), it stops the drop thread before it closes its
+descriptor of `/dev/fuse`. Queued drops are discarded, a write in progress finishes, and the
+thread is joined. A failed write (the connection is gone) ends the thread by itself, and no
+later drop starts another.
+
+Open limit, shared with host invalidations on the notification thread: the kernel holds a
+drop until pages whose `READ` is still in flight are filled. If the host goes away at that
+moment, the write and the relay's join wait with it. Drops only cover ranges at least 64 MiB
+behind the reader, whose `READ`s were answered long ago, unless another reader of the same
+file is reading them again.
+
+Tests:
+
+- `relay.rs` covers the drop thread: stopping discards queued drops and lets a held write
+  finish, a full queue skips drops, a failed write ends the thread, and nothing restarts it.
+- `backing.rs` covers the pure rules: prefix, lag, steps, release, a reopen keeping the same
+  prefix, files that fit, small files, unknown memory, non-sequential readers, the bound on
+  nodes, the notification's layout and the parsing of `/proc/meminfo` and cgroup files.
+- `tests/mount.rs` uses the kernel's FUSE client and a relay told to assume 48 MiB of memory:
+  - `retained_reads_keep_a_prefix_of_a_file_larger_than_memory`: a 128 MiB file reads part
+    again on each reopen, the same amount every time, while one that fits stays cached whole.
+  - `retained_reads_see_every_host_change`: each change is seen on the next open, and the
+    prefix is kept again afterwards. The changes are a hidden write in the prefix, a hidden
+    write beyond it, a hidden write through a hard link, a replacement by rename with the old
+    mtime (an open alias keeps the old file), and a truncation and regrowth with the old
+    mtime. No notifier is installed, so no host invalidation reaches the guest, as if all
+    were lost.
+  - `retained_reads_with_hidden_changes_and_concurrent_reopens`: four threads reopen and read
+    while the host changes the file in hidden ways. Drops race the other readers' `READ`s
+    and replies in flight. No read returned stale bytes.
+
+### Linux proxy measurements
+
+**Linux results only:** Ryzen 7 PRO 8700GE, Linux 6.12.121 (MGLRU on), no VM, no virtiofs,
+no vsock. `bench/fuse-reopen.sh` runs the `reopen` example
+(`crates/hafen-fuse/examples/reopen.rs`) of two builds: `93e37be` unchanged and this change,
+with the identical example. Each run mounts a `validated` server with backing reads through
+the relay. The backing is the tmpfs share itself, and a stand-in generation is used (inode,
+size, mtime, ctime). Each file runs in its own memory cgroup (`MemoryMax=768M`, no swap) as
+the stand-in for a 1 GiB guest, since the page cache is charged to the reader. The relay found
+its limit in the same cgroup. Each run read its file 4 times, in 1 MiB `read`s: the first
+pass cold, then 3 reopens. Only the `read` calls were timed. Every pass hashed its bytes
+against the host file, and all 280 passes matched. 7 rounds, the order alternating. Other
+sessions loaded the machine (load average 6.9–7.2). The kernel's 128 KiB read-ahead applied,
+because sysfs needs real root.
+
+```sh
+bench/fuse-reopen.sh --base <reopen of 93e37be> --candidate target/release/examples/reopen \
+    --memory 768M --sizes "64 256 640 768 1024" --passes 4 -n 7
+```
+
+| File | Reopen, `93e37be` | Reopen, this change | Change | `READ`s per reopen | Cached at open | cgroup peak |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 MiB | 9.89 GB/s | 9.59 GB/s | within noise¹ | 0 → 0 | 64 → 64 MiB | 69 → 69 MiB |
+| 256 MiB | 9.84 GB/s | 9.54 GB/s | within noise¹ | 0 → 0 | 256 → 256 MiB | 262 → 261 MiB |
+| 640 MiB (fits) | 10.43 GB/s | 10.64 GB/s | within noise¹ | 0 → 0 | 640 → 640 MiB | 647 → 646 MiB |
+| 768 MiB (just over) | 2.00 GB/s | **4.02 GB/s** | ×2.01 | 6151 → 3088 | 762 → 446 MiB | 768 → 461 MiB |
+| 1024 MiB | 1.87 GB/s | **3.47 GB/s** | ×1.85 | 8192 → 5136 | 761 → 445 MiB | 768 → 461 MiB |
+
+Medians of 21 reopens per side. ¹ Files that fit take the identical path on both builds,
+with no `READ` at all and no drop. Their interquartile ranges overlap: 64 MiB 8.83–10.11
+against 9.40–9.80 GB/s, 256 MiB 9.25–10.02 against 9.27–10.30. For 1 GiB they do not:
+1.77–1.90 against 3.30–3.58. `READ`s are 128 KiB. Without the change, every reopen of the
+two large files read the whole file again, slower than the first pass (2.29 GB/s for 1 GiB),
+although 761 MiB of it was cached: the pages it reached had already been evicted. With the
+change, the first 382 MiB hit, and the file never fills the cgroup. The first pass did not
+get slower (1 GiB: 2.29 against 2.51 GB/s).
+
+With `MemoryMax=1536M` as a 2 GiB stand-in, a 1 GiB file fits. Both builds kept it whole and
+read nothing on reopen: 9.55 against 9.50 GB/s, interquartile ranges 9.47–9.61 and 9.43–9.65,
+15 reopens each. So the 4 vCPU / 2 GiB result above stays as it was.
+
+What carries over to the Mac: the share of the file a reopen reads again, and the memory. The
+times do not. On the Mac, a hit runs at the guest's page cache speed (≈ 34 GB/s above) and a
+miss at the backing's cold speed. In a 1 GiB VM the prefix will be smaller than here, because
+`MemAvailable` is lower than 768 MiB.
+
+Not tried, and left as levers: a prefix larger than half the available memory, which means
+more hits and less room for everything else, and a lag that follows the mount's actual
+read-ahead window.
+
+### Mac acceptance (open)
+
+On a quiet Mac on external power, use signed release builds of both sides. Each build needs
+its own guest (`cargo xtask rootfs`), because the relay runs in `hafen-init`. Three private
+`hafend`s run with the same CLI and the same resources (`--cpus 2 --memory-mib 1024`) and share
+the same directory:
+
+- `virtiofs`: this change, default virtiofs;
+- `candidate`: this change, `--experimental-fuse-shares=validated+backing`;
+- `base`: `93e37be` with its own guest, `--experimental-fuse-shares=validated+backing`.
+
+```sh
+W=$HOME/.hafen/bench/reopen43; mkdir -p "$W"
+start() { # NAME HAFEND ROOTFS-DIR [EXTRA...]: private sockets, state, disk; one share
+  local r=/tmp/hr43-$1; mkdir -p "$r"
+  "$2" --socket "$r/d.sock" --docker-socket "$r/docker.sock" --state "$r/state/hafen.db" \
+    --containers-dir "$r/containers" --mac-file "$r/mac" --data-disk "$r/data.img" \
+    --data-template "$3/data.ext4" --rootfs "$3/rootfs.erofs" --kernel target/kernel/Image \
+    --console-log "$r/console.log" --cpus 2 --memory-mib 1024 --share "$W" "${@:4}" \
+    >"$r/hafend.log" 2>&1 &
+}
+start virtiofs  target/release/hafend      target/rootfs
+start candidate target/release/hafend      target/rootfs      --experimental-fuse-shares=validated+backing
+start base      ../hafen-93e37be/target/release/hafend ../hafen-93e37be/target/rootfs \
+                --experimental-fuse-shares=validated+backing
+# wait until each /tmp/hr43-*/docker.sock answers /_ping, then per size:
+for mib in 64 256 1024; do
+  target/release/hafen bench --work-dir "$W" -s read-cold,read-warm --read-mib "$mib" \
+    -n 30 --warmup 3 --baseline candidate -o "bench/results/reopen43-$mib.json" \
+    --engine virtiofs=unix:///tmp/hr43-virtiofs/docker.sock \
+    --engine candidate=unix:///tmp/hr43-candidate/docker.sock \
+    --engine base=unix:///tmp/hr43-base/docker.sock
+  target/release/hafen bench versus --baseline candidate "bench/results/reopen43-$mib.json"
+done
+# stop the three hafends, then:
+grep "backing reads of the FUSE relay" /tmp/hr43-candidate/console.log /tmp/hr43-base/console.log
+```
+
+`hafen bench` checks the file's SHA-256 as each container sees it, and interleaves the
+engines. `read-warm` is the reopen. `versus` compares `candidate` with each other engine
+(Mann-Whitney U, α = 0.01, 30 samples). It is accepted when all of the following hold:
+
+1. For 1 GiB, `candidate` beats `base` on `read-warm`.
+2. For 64 and 256 MiB, `versus` gives no verdict that `candidate` is slower than `base`.
+3. The candidate's relay log shows `drops` > 0, `digest` = 0 and `identity` = 0.
+4. `cargo xtask vm-test` passes, including the cache checks of both FUSE profiles.
+
+The gap to `virtiofs` is reported as measured. If two or three VMs cannot run at once, run
+the sides one after another in at least three alternating repeats.
+
 ## Leads to reach the `npm install` target
 
 1. **A file server of our own:** [RFC 0001](../rfcs/0001-own-file-server.md) proposes a FUSE

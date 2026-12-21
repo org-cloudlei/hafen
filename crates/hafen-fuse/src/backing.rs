@@ -21,6 +21,17 @@
 //! and `O_NOFOLLOW` relative to it, and must be regular files. `O_DIRECT` keeps the backing's
 //! data out of the guest's page cache; where the backing cannot do it, the relay drops the
 //! pages it read (`POSIX_FADV_DONTNEED`).
+//!
+//! **Retention of files larger than memory (#43).** The validated cache keeps a file's pages
+//! across opens, but a file larger than the guest's free memory cannot stay: a sequential pass
+//! evicts its own beginning before it ends (LRU), so every reopen reads the whole file again
+//! and pays for the reclaim too. For a file the backing serves ([`Retention`]), whose size
+//! (from the hint) exceeds the memory available when its first hint arrives, the relay keeps a
+//! prefix of half that memory and drops the pages of a sequential reader beyond it once they
+//! are [`LAG`] behind the furthest `READ` (`FUSE_NOTIFY_INVAL_INODE` with a range). The file
+//! then never evicts its own prefix (nor much else), and a reopen kept by the validated cache
+//! hits the prefix. Dropping pages never adds or keeps any: what a reader sees, and every
+//! coherence rule, stays the server's (`cache.rs`). A lost or failed drop only costs memory.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -58,7 +69,8 @@ pub struct Backing {
     /// Read buffers for reuse (no allocation, zeroing or page faults per read); dropped when no
     /// backing file is open any more.
     pool: Mutex<Vec<Vec<u8>>>,
-    counts: [AtomicU64; 6],
+    counts: [AtomicU64; 8],
+    retention: Mutex<Retention>,
 }
 
 /// A read from the backing started when the guest's `READ` went to the host, before the hint
@@ -94,6 +106,10 @@ pub struct Counts {
     pub digest: u64,
     /// Of `served`: read before the hint arrived ([`Early`]).
     pub early: u64,
+    /// Ranges dropped behind sequential readers of files larger than memory ([`Retention`]).
+    pub drops: u64,
+    /// Their bytes.
+    pub dropped: u64,
 }
 
 /// Why a read from the backing was refused.
@@ -129,7 +145,44 @@ impl Backing {
             files: Mutex::new(HashMap::new()),
             pool: Mutex::new(Vec::new()),
             counts: Default::default(),
+            retention: Mutex::new(Retention::default()),
         }
+    }
+
+    /// Judges files by `available` bytes of memory instead of the guest's
+    /// ([`available_memory`]): for tests and benchmarks.
+    #[must_use]
+    pub fn with_memory(self, available: u64) -> Self {
+        self.retention().memory = Some(available);
+        self
+    }
+
+    fn retention(&self) -> std::sync::MutexGuard<'_, Retention> {
+        self.retention
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A `READ` of `len` bytes at `offset` on handle `fh` of `node` goes to the host: the range
+    /// to drop now, if any ([`Retention::read`]).
+    pub fn requested(&self, fh: u64, node: u64, offset: u64, len: u32) -> Option<DropRange> {
+        let range = self.retention().read(fh, node, offset, u64::from(len));
+        self.dropping(range)
+    }
+
+    fn dropping(&self, range: Option<DropRange>) -> Option<DropRange> {
+        if let Some(range) = &range {
+            self.count(6);
+            self.counts[7].fetch_add(range.len, Ordering::Relaxed);
+        }
+        range
+    }
+
+    /// A hint told the size of handle `fh`'s file ([`Retention::sized`]).
+    pub fn sized(&self, fh: u64, size: u64) {
+        let mut retention = self.retention();
+        let fixed = retention.memory;
+        retention.sized(fh, size, || fixed.or_else(available_memory));
     }
 
     /// Mounts the virtiofs device `tag` read-only (and `nosuid`, `nodev`, `noexec`) with the new
@@ -166,7 +219,7 @@ impl Backing {
     /// What became of the hints so far.
     #[must_use]
     pub fn counts(&self) -> Counts {
-        let [served, open, identity, read, digest, early] =
+        let [served, open, identity, read, digest, early, drops, dropped] =
             self.counts.each_ref().map(|c| c.load(Ordering::Relaxed));
         Counts {
             served,
@@ -175,6 +228,8 @@ impl Backing {
             read,
             digest,
             early,
+            drops,
+            dropped,
         }
     }
 
@@ -183,8 +238,10 @@ impl Backing {
     }
 
     /// The guest released handle `fh`: close its backing file. The last one also frees the
-    /// pooled read buffers.
-    pub fn released(&self, fh: u64) {
+    /// pooled read buffers. Returns the range of the handle's file to drop now, if any
+    /// ([`Retention::release`]).
+    pub fn released(&self, fh: u64) -> Option<DropRange> {
+        let range = self.retention().release(fh);
         let mut files = self.files();
         files.remove(&fh);
         if files.is_empty() {
@@ -194,6 +251,7 @@ impl Backing {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
         }
+        self.dropping(range)
     }
 
     /// A read buffer from the pool (empty if there is none).
@@ -484,6 +542,255 @@ fn reply_header(
     buf[start + 4..start + 8].copy_from_slice(&0_u32.to_ne_bytes());
     buf[start + 8..data].copy_from_slice(&unique.to_ne_bytes());
     Some(start..data + len)
+}
+
+/// How far behind the furthest `READ` of a sequential reader its pages are dropped: more than
+/// the read-ahead the guest may have fetched but the reader not yet consumed. `hafend` gives
+/// `validated+backing` shares a 16 MiB window (the most `hafen-init` allows), and an
+/// asynchronous read-ahead runs up to two windows ahead of the reader: twice that.
+pub const LAG: u64 = 64 << 20;
+
+/// Smallest range dropped at once: one notification per 8 MiB read.
+const STEP: u64 = 8 << 20;
+
+/// Smallest file [`Retention`] considers.
+pub const MIN_RETAINED_SIZE: u64 = 64 << 20;
+
+/// Nodes whose kept prefix is remembered; the oldest entries go first beyond this.
+const NODES: usize = 1024;
+
+const MIB: u64 = 1 << 20;
+
+/// A range of a node's pages to drop (`FUSE_NOTIFY_INVAL_INODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropRange {
+    /// The node id.
+    pub node: u64,
+    /// First byte.
+    pub offset: u64,
+    /// Bytes.
+    pub len: u64,
+}
+
+impl DropRange {
+    /// The notification that drops the range (and, as every `INVAL_INODE`, the node's cached
+    /// attributes).
+    #[must_use]
+    pub fn notification(&self) -> Vec<u8> {
+        let mut out = crate::abi::Out::with_capacity(24);
+        out.u64(self.node)
+            .i64(i64::try_from(self.offset).unwrap_or(i64::MAX))
+            .i64(i64::try_from(self.len).unwrap_or(i64::MAX));
+        crate::abi::notification(crate::abi::notify::INVAL_INODE, &out.bytes)
+    }
+}
+
+/// What to do with a handle's pages beyond the prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keeping {
+    /// The file's size is not known yet (no hint).
+    Undecided,
+    /// Keep the first this many bytes, drop behind the reader beyond.
+    Keep(u64),
+    /// Leave every page to the kernel: the file fits, is small, or is not read sequentially.
+    Off,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Stream {
+    node: u64,
+    mode: Keeping,
+    /// End of the furthest `READ`.
+    furthest: u64,
+    /// Everything from the prefix up to here was dropped.
+    dropped: u64,
+}
+
+/// A node's kept prefix, decided once while the node is remembered, so that reopens keep and
+/// drop the same pages.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    prefix: u64,
+    /// Files no larger than this fit: they are not dropped from.
+    available: u64,
+}
+
+/// Which pages of the backing's large files the guest keeps (see the module documentation).
+/// Pure bookkeeping: the relay feeds it the `READ`s it forwards and the sizes its hints tell,
+/// and sends the ranges it returns. Every rule only ever drops pages.
+#[derive(Debug, Default)]
+pub struct Retention {
+    /// Memory to judge by instead of the guest's ([`Backing::with_memory`]).
+    memory: Option<u64>,
+    streams: HashMap<u64, Stream>,
+    nodes: HashMap<u64, Kept>,
+    /// Insertion order of `nodes`, for the bound.
+    order: std::collections::VecDeque<u64>,
+}
+
+impl Retention {
+    /// A `READ` of `len` bytes at `offset` on handle `fh` of `node`. Returns the range to drop
+    /// now: whole MiB from the prefix (or the last drop) up to [`LAG`] behind the furthest
+    /// `READ`, at least `STEP` (8 MiB) at once. A `READ` more than [`LAG`] before the furthest one or
+    /// beyond it ends dropping for the handle: it is not a sequential reader.
+    pub fn read(&mut self, fh: u64, node: u64, offset: u64, len: u64) -> Option<DropRange> {
+        let end = offset.saturating_add(len);
+        let stream = self.streams.entry(fh).or_insert(Stream {
+            node,
+            mode: Keeping::Undecided,
+            furthest: end,
+            dropped: 0,
+        });
+        if stream.node != node {
+            stream.mode = Keeping::Off;
+            return None;
+        }
+        if end.saturating_add(LAG) < stream.furthest || offset > stream.furthest + LAG {
+            stream.mode = Keeping::Off;
+            return None;
+        }
+        stream.furthest = stream.furthest.max(end);
+        let Keeping::Keep(prefix) = stream.mode else {
+            return None;
+        };
+        let start = stream.dropped.max(prefix);
+        let until = stream.furthest.saturating_sub(LAG) / MIB * MIB;
+        if until < start.saturating_add(STEP) {
+            return None;
+        }
+        stream.dropped = until;
+        Some(DropRange {
+            node,
+            offset: start,
+            len: until - start,
+        })
+    }
+
+    /// A hint told that handle `fh`'s file has `size` bytes. Decides the handle's mode once:
+    /// a file of at least [`MIN_RETAINED_SIZE`] larger than the memory `available()` reports
+    /// keeps a prefix of half that memory (in whole MiB); its node keeps that prefix on later
+    /// opens of files of its size. Without a figure from `available()`, nothing is dropped.
+    pub fn sized(&mut self, fh: u64, size: u64, available: impl FnOnce() -> Option<u64>) {
+        let Some(stream) = self.streams.get_mut(&fh) else {
+            return;
+        };
+        if stream.mode != Keeping::Undecided {
+            return;
+        }
+        if size < MIN_RETAINED_SIZE {
+            stream.mode = Keeping::Off;
+            return;
+        }
+        let node = stream.node;
+        let kept = if let Some(kept) = self.nodes.get(&node) {
+            *kept
+        } else {
+            let Some(available) = available() else {
+                stream.mode = Keeping::Off;
+                return;
+            };
+            Kept {
+                prefix: available / 2 / MIB * MIB,
+                available,
+            }
+        };
+        if size <= kept.available {
+            stream.mode = Keeping::Off;
+            return;
+        }
+        stream.mode = Keeping::Keep(kept.prefix);
+        if !self.nodes.contains_key(&node) {
+            if self.order.len() >= NODES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.nodes.remove(&oldest);
+            }
+            self.order.push_back(node);
+            self.nodes.insert(node, kept);
+        }
+    }
+
+    /// The guest released handle `fh`: the range its reader read beyond the prefix and the
+    /// last drop, to drop now. Otherwise each pass would leave its last [`LAG`] behind, and
+    /// the kept pages would grow with every reopen until the file thrashes again.
+    pub fn release(&mut self, fh: u64) -> Option<DropRange> {
+        let stream = self.streams.remove(&fh)?;
+        let Keeping::Keep(prefix) = stream.mode else {
+            return None;
+        };
+        let start = stream.dropped.max(prefix);
+        (stream.furthest > start).then(|| DropRange {
+            node: stream.node,
+            offset: start,
+            len: stream.furthest - start,
+        })
+    }
+}
+
+/// The memory the guest can give a file's pages: `MemAvailable`, and within each memory
+/// cgroup limit of this process (cgroup v2) the room left plus its reclaimable page cache.
+/// `None` if `/proc/meminfo` cannot be read.
+#[must_use]
+pub fn available_memory() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut available = meminfo_available(&meminfo)?;
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    if let Some(path) = cgroup_path(&cgroup) {
+        let root = std::path::Path::new("/sys/fs/cgroup");
+        let mut dir = root.join(path);
+        while dir.starts_with(root) && dir != root {
+            let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+            if let (Some(max), Some(current), Some(stat)) = (
+                read("memory.max"),
+                read("memory.current"),
+                read("memory.stat"),
+            ) && let Some(room) = cgroup_room(&max, &current, &stat)
+            {
+                available = available.min(room);
+            }
+            dir.pop();
+        }
+    }
+    Some(available)
+}
+
+/// `MemAvailable` of `/proc/meminfo`, in bytes.
+fn meminfo_available(meminfo: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| {
+        let kib = line
+            .strip_prefix("MemAvailable:")?
+            .trim()
+            .strip_suffix("kB")?;
+        kib.trim().parse::<u64>().ok()?.checked_mul(1024)
+    })
+}
+
+/// The cgroup v2 path of `/proc/self/cgroup` (`0::/a/b` gives `a/b`).
+fn cgroup_path(cgroup: &str) -> Option<&str> {
+    cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(|path| path.trim().trim_start_matches('/'))
+        .filter(|path| !path.is_empty() && !path.split('/').any(|c| c == ".."))
+}
+
+/// Room for page cache within a cgroup: its limit (`memory.max`) minus what it uses, plus
+/// its reclaimable page cache (`active_file`, `inactive_file`). `None` without a limit.
+fn cgroup_room(max: &str, current: &str, stat: &str) -> Option<u64> {
+    let max: u64 = max.trim().parse().ok()?;
+    let current: u64 = current.trim().parse().ok()?;
+    let field = |name: &str| {
+        stat.lines()
+            .find_map(|line| {
+                line.strip_prefix(name)?
+                    .strip_prefix(' ')?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+    };
+    let file = field("active_file").saturating_add(field("inactive_file"));
+    Some(max.saturating_sub(current).saturating_add(file))
 }
 
 use std::os::unix::ffi::OsStrExt as _;
@@ -811,6 +1118,207 @@ mod tests {
         backing.released(1);
         assert!(backing.files().is_empty());
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    const M: u64 = 1 << 20;
+    const NO_DROPS: [DropRange; 0] = [];
+
+    /// Reads `[from, to)` on `fh` of `node` in `step`-byte `READ`s; returns the drops.
+    fn sweep(
+        r: &mut Retention,
+        fh: u64,
+        node: u64,
+        from: u64,
+        to: u64,
+        step: u64,
+    ) -> Vec<DropRange> {
+        (from..to)
+            .step_by(usize::try_from(step).expect("step"))
+            .filter_map(|offset| r.read(fh, node, offset, step))
+            .collect()
+    }
+
+    /// Checks that `drops` cover `[from, to)` exactly, in order, without gaps or overlap.
+    fn covers(drops: &[DropRange], from: u64, to: u64) {
+        let mut at = from;
+        for d in drops {
+            assert_eq!(d.offset, at, "{drops:?}");
+            assert!(
+                d.len >= STEP && d.offset % M == 0 && d.len % M == 0,
+                "{d:?}"
+            );
+            at += d.len;
+        }
+        assert_eq!(at, to, "{drops:?}");
+    }
+
+    #[test]
+    fn a_file_larger_than_memory_keeps_its_prefix_and_drops_behind_the_reader() {
+        let mut r = Retention::default();
+        let size = 1024 * M;
+        // The first `READ` comes before the first hint tells the size.
+        assert_eq!(r.read(1, 7, 0, 128 << 10), None);
+        r.sized(1, size, || Some(700 * M));
+        let drops = sweep(&mut r, 1, 7, 128 << 10, size, 128 << 10);
+        // Prefix: half the memory. Nothing within `LAG` of the reader is dropped.
+        let last = drops.last().expect("drops").offset + drops.last().expect("drops").len;
+        covers(&drops, 350 * M, last);
+        assert!(last <= size - LAG && last + LAG + STEP > size, "{last}");
+        // The release drops the rest beyond the last drop.
+        assert_eq!(
+            r.release(1),
+            Some(DropRange {
+                node: 7,
+                offset: last,
+                len: size - last
+            })
+        );
+        // A reopen keeps the same prefix whatever the memory now (decided once per node);
+        // its first `READ` is where the kept prefix ends.
+        assert_eq!(r.read(2, 7, 350 * M, M), None);
+        r.sized(2, size, || panic!("not asked again"));
+        let drops = sweep(&mut r, 2, 7, 351 * M, size, M);
+        covers(
+            &drops,
+            350 * M,
+            drops.last().expect("drops").offset + drops.last().expect("drops").len,
+        );
+        assert!(r.release(2).is_some());
+        assert!(r.streams.is_empty());
+    }
+
+    #[test]
+    fn files_that_fit_small_files_and_unknown_memory_keep_everything() {
+        let mut r = Retention::default();
+        // Fits: the file is no larger than the memory.
+        assert_eq!(r.read(1, 7, 0, M), None);
+        r.sized(1, 512 * M, || Some(512 * M));
+        assert_eq!(sweep(&mut r, 1, 7, M, 512 * M, M), NO_DROPS);
+        assert_eq!(r.release(1), None);
+        // Small: memory is not even asked.
+        assert_eq!(r.read(2, 8, 0, M), None);
+        r.sized(2, MIN_RETAINED_SIZE - 1, || panic!("not asked"));
+        assert_eq!(sweep(&mut r, 2, 8, M, MIN_RETAINED_SIZE, M), NO_DROPS);
+        // Unknown memory: nothing dropped.
+        assert_eq!(r.read(3, 9, 0, M), None);
+        r.sized(3, 1024 * M, || None);
+        assert_eq!(sweep(&mut r, 3, 9, M, 1024 * M, M), NO_DROPS);
+        assert_eq!(r.release(3), None);
+        // A hint for a handle without a `READ` seen, or a second hint, changes nothing.
+        r.sized(4, 1024 * M, || panic!("no stream"));
+        assert!(r.nodes.is_empty());
+    }
+
+    #[test]
+    fn a_reader_that_is_not_sequential_is_left_alone() {
+        for jump in [
+            |at: u64| at + LAG + M,                   // forward, past the read-ahead
+            |at: u64| at.saturating_sub(LAG + 2 * M), // back, behind the drops
+        ] {
+            let mut r = Retention::default();
+            assert_eq!(r.read(1, 7, 0, M), None);
+            r.sized(1, 1024 * M, || Some(100 * M));
+            let drops = sweep(&mut r, 1, 7, M, 200 * M, M);
+            assert_ne!(drops, NO_DROPS);
+            assert_eq!(r.read(1, 7, jump(200 * M), M), None);
+            assert_eq!(sweep(&mut r, 1, 7, 200 * M, 1024 * M, M), NO_DROPS, "off");
+            assert_eq!(r.release(1), None);
+        }
+        // Another node on the same handle (never sent by the kernel): off.
+        let mut r = Retention::default();
+        assert_eq!(r.read(1, 7, 0, M), None);
+        r.sized(1, 1024 * M, || Some(100 * M));
+        assert_eq!(r.read(1, 8, M, M), None);
+        assert_eq!(sweep(&mut r, 1, 7, 2 * M, 1024 * M, M), NO_DROPS);
+    }
+
+    #[test]
+    fn a_node_keeps_its_prefix_only_for_files_too_large_for_its_memory() {
+        let mut r = Retention::default();
+        assert_eq!(r.read(1, 7, 0, M), None);
+        r.sized(1, 1024 * M, || Some(600 * M));
+        assert_ne!(sweep(&mut r, 1, 7, M, 1024 * M, M), NO_DROPS);
+        let _ = r.release(1);
+        // Replaced on the host by a file that fits the memory judged then: left alone.
+        assert_eq!(r.read(2, 7, 0, M), None);
+        r.sized(2, 500 * M, || panic!("decided"));
+        assert_eq!(sweep(&mut r, 2, 7, M, 500 * M, M), NO_DROPS);
+    }
+
+    #[test]
+    fn remembered_nodes_are_bounded() {
+        let mut r = Retention::default();
+        for node in 0..(NODES as u64 + 10) {
+            assert_eq!(r.read(node, node, 0, M), None);
+            r.sized(node, 1024 * M, || Some(100 * M));
+            let _ = r.release(node);
+        }
+        assert_eq!(r.nodes.len(), NODES);
+        assert_eq!(r.order.len(), NODES);
+        assert!(!r.nodes.contains_key(&0) && r.nodes.contains_key(&(NODES as u64 + 9)));
+    }
+
+    #[test]
+    fn a_drop_is_an_inval_inode_notification_for_the_range() {
+        let message = DropRange {
+            node: 42,
+            offset: 350 * M,
+            len: 8 * M,
+        }
+        .notification();
+        assert_eq!(out_len(&message), Some(message.len()));
+        assert_eq!(message.len(), OUT_HEADER_LEN + 24);
+        assert_eq!(
+            &message[4..8],
+            &crate::abi::notify::INVAL_INODE.to_ne_bytes()
+        );
+        assert_eq!(&message[8..16], &0_u64.to_ne_bytes(), "a notification");
+        assert_eq!(&message[16..24], &42_u64.to_ne_bytes());
+        assert_eq!(&message[24..32], &(350 * M).to_ne_bytes());
+        assert_eq!(&message[32..40], &(8 * M).to_ne_bytes());
+    }
+
+    #[test]
+    fn the_backing_counts_its_drops() {
+        let dir = dir();
+        let backing = backing(&dir).with_memory(100 * M);
+        assert_eq!(backing.requested(1, 7, 0, 1 << 20), None);
+        backing.sized(1, 1024 * M);
+        let mut dropped = 0;
+        for offset in (M..400 * M).step_by(1 << 20) {
+            if let Some(range) = backing.requested(1, 7, offset, 1 << 20) {
+                dropped += range.len;
+            }
+        }
+        dropped += backing.released(1).expect("rest").len;
+        assert_eq!(dropped, 350 * M, "everything read beyond the prefix");
+        let counts = backing.counts();
+        assert_eq!(counts.dropped, dropped);
+        assert!(counts.drops > 1);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn memory_figures_are_parsed() {
+        let meminfo = "MemTotal:        1000000 kB\nMemFree:          20000 kB\n\
+                       MemAvailable:     700000 kB\nBuffers: 1 kB\n";
+        assert_eq!(meminfo_available(meminfo), Some(700_000 * 1024));
+        assert_eq!(meminfo_available("MemTotal: 1 kB\n"), None);
+        assert_eq!(
+            cgroup_path("0::/user.slice/a.scope\n"),
+            Some("user.slice/a.scope")
+        );
+        assert_eq!(cgroup_path("0::/\n"), None, "the root has no limit file");
+        assert_eq!(cgroup_path("0::/../x\n"), None);
+        assert_eq!(cgroup_path("1:memory:/x\n"), None, "cgroup v1");
+        let stat = "anon 10\nfile 900\nactive_file 300\ninactive_file 500\nshmem 100\n";
+        assert_eq!(cgroup_room("1000\n", "800\n", stat), Some(200 + 800));
+        assert_eq!(cgroup_room("max\n", "800\n", stat), None, "no limit");
+        assert_eq!(
+            cgroup_room("100\n", "800\n", stat),
+            Some(800),
+            "over the limit"
+        );
     }
 
     #[test]

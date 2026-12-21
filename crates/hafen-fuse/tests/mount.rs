@@ -116,6 +116,16 @@ impl Mounted {
     /// Through the relay with a backing: `backing(host)` names the directory the relay reads
     /// from (the share itself, or something else to test what it refuses).
     fn new_config_backed(config: Config, backing: impl FnOnce(&Path) -> PathBuf) -> Self {
+        Self::new_config_backed_memory(config, backing, None)
+    }
+
+    /// As [`Self::new_config_backed`], with the relay judging files by `memory` bytes of
+    /// available memory instead of the machine's (`Backing::with_memory`).
+    fn new_config_backed_memory(
+        config: Config,
+        backing: impl FnOnce(&Path) -> PathBuf,
+        memory: Option<u64>,
+    ) -> Self {
         let scratch = scratch();
         let host = scratch.join("host/share");
         let guest = scratch.join("guest/deep/mnt");
@@ -123,7 +133,15 @@ impl Mounted {
         fs::create_dir_all(&guest).unwrap();
         let backing = backing(&host);
         fs::create_dir_all(&backing).unwrap();
-        Self::mount_config(scratch, host, guest, config, true, 8, Some(backing))
+        Self::mount_config(
+            scratch,
+            host,
+            guest,
+            config,
+            true,
+            8,
+            Some((backing, memory)),
+        )
     }
 
     fn mount(scratch: PathBuf, host: PathBuf, guest: PathBuf, profile: Profile) -> Self {
@@ -143,7 +161,7 @@ impl Mounted {
         config: Config,
         relay: bool,
         workers: usize,
-        backing: Option<PathBuf>,
+        backing: Option<(PathBuf, Option<u64>)>,
     ) -> Self {
         let dev = OpenOptions::new()
             .read(true)
@@ -167,14 +185,13 @@ impl Mounted {
         let thread = if relay {
             let (guest_end, host_end) = UnixStream::pair().unwrap();
             let relay = thread::spawn(move || match backing {
-                Some(dir) => {
+                Some((dir, memory)) => {
                     let root = std::os::fd::OwnedFd::from(File::open(dir).unwrap());
-                    hafen_fuse::relay::relay_backed(
-                        dev,
-                        guest_end,
-                        hafen_fuse::backing::Backing::new(root),
-                    )
-                    .unwrap();
+                    let mut backing = hafen_fuse::backing::Backing::new(root);
+                    if let Some(memory) = memory {
+                        backing = backing.with_memory(memory);
+                    }
+                    hafen_fuse::relay::relay_backed(dev, guest_end, backing).unwrap();
                 }
                 None => hafen_fuse::relay::relay(dev, guest_end).unwrap(),
             });
@@ -1413,6 +1430,194 @@ fn backed_reads_while_the_host_writes() {
         }
         assert_eq!(read_all(&m.g("f")), fs::read(m.h("f")).unwrap());
     });
+}
+
+/// Size of the files the retention tests read: above `MIN_RETAINED_SIZE` (64 MiB), and long
+/// enough that pages are dropped behind the reader (beyond the prefix and `LAG`, 64 MiB), not
+/// only when it closes the file.
+const RETAINED: usize = 128 << 20;
+
+/// What the relay of the retention tests takes for the guest's available memory: a 128 MiB
+/// file does not fit, and the relay keeps a prefix of 24 MiB.
+const SMALL_MEMORY: u64 = 48 << 20;
+
+/// A backed `validated` mount whose relay judges files by `memory` bytes of available memory.
+fn retained(generations: &Arc<FakeGenerations>, memory: u64) -> Mounted {
+    Mounted::new_config_backed_memory(
+        Config {
+            profile: Profile::validated(),
+            generations: Some(Arc::clone(generations) as Arc<dyn Generations>),
+            backing: true,
+            ..Config::default()
+        },
+        Path::to_path_buf,
+        Some(memory),
+    )
+}
+
+/// `READ`s that reading `rel` in the guest took, after checking its bytes against the host's.
+fn reads_for(m: &Mounted, rel: &str) -> u64 {
+    let before = reads(m);
+    assert_eq!(read_all(&m.g(rel)), fs::read(m.h(rel)).unwrap(), "{rel}");
+    reads(m) - before
+}
+
+/// Issue #43: a file larger than the guest's available memory keeps a prefix across opens
+/// instead of evicting itself: the first pass reads everything, every reopen reads the rest
+/// and the same amount again (not more with every pass). A file that fits is left alone.
+#[test]
+fn retained_reads_keep_a_prefix_of_a_file_larger_than_memory() {
+    in_userns(
+        "retained_reads_keep_a_prefix_of_a_file_larger_than_memory",
+        || {
+            let gens = Arc::new(FakeGenerations::default());
+            let m = retained(&gens, SMALL_MEMORY);
+            fs::write(m.h("f"), random_bytes(RETAINED)).unwrap();
+            gens.bump(&m.h("f"));
+            let first = reads_for(&m, "f");
+            let second = reads_for(&m, "f");
+            let third = reads_for(&m, "f");
+            assert!(second > 0, "the part beyond the prefix was dropped");
+            // The prefix is 24 of 128 MiB: at least a tenth of the reads are saved.
+            assert!(10 * second <= 9 * first, "{second} of {first}: prefix kept");
+            assert!(
+                third.abs_diff(second) <= first / 16,
+                "stable across reopens: {second} then {third} of {first}"
+            );
+            assert_eq!(m.server.backing_counts().1, 0, "all from the backing");
+            drop(m);
+
+            // The same file with memory to spare stays cached whole.
+            let m = retained(&gens, 256 << 20);
+            fs::write(m.h("f"), random_bytes(RETAINED)).unwrap();
+            gens.bump(&m.h("f"));
+            assert!(reads_for(&m, "f") > 0);
+            assert_eq!(reads_for(&m, "f"), 0, "fits: kept whole");
+        },
+    );
+}
+
+/// Issue #43: while the relay keeps a prefix of a large file and drops the rest, every host
+/// change is seen on the next open, in the prefix and beyond it: a hidden write (same size,
+/// old mtime), a hidden write through a hard link, a replacement by rename with the old mtime
+/// (an open alias keeps the old file), and a truncation and regrowth with the old mtime. No
+/// notifier is installed, so no invalidation from the host reaches the guest: as if every one
+/// were lost, only the validation on open stands between the guest and stale pages. After each
+/// change, a second open keeps the prefix again and still reads the host's bytes.
+#[test]
+fn retained_reads_see_every_host_change() {
+    in_userns("retained_reads_see_every_host_change", || {
+        let gens = Arc::new(FakeGenerations::default());
+        let m = retained(&gens, SMALL_MEMORY);
+        fs::write(m.h("f"), random_bytes(RETAINED)).unwrap();
+        gens.bump(&m.h("f"));
+        fs::hard_link(m.h("f"), m.h("alias")).unwrap();
+        let mtime = fs::metadata(m.h("f")).unwrap().modified().unwrap();
+        let full = reads_for(&m, "f");
+        let kept = |m: &Mounted, what: &str| {
+            let changed = reads_for(m, "f");
+            let again = reads_for(m, "f");
+            assert!(
+                again < full,
+                "{what}: prefix kept again ({again} of {full})"
+            );
+            changed
+        };
+        kept(&m, "start");
+
+        // Hidden writes: in the kept prefix, beyond it, and through the hard link.
+        for (what, path, offset) in [
+            ("in the prefix", "f", 1 << 20),
+            ("beyond the prefix", "f", 100 << 20),
+            ("through the hard link", "alias", 5 << 20),
+        ] {
+            write_hidden(&m.h(path), offset, &random_bytes(4096));
+            gens.bump(&m.h(path));
+            assert_eq!(fs::metadata(m.h("f")).unwrap().modified().unwrap(), mtime);
+            let changed = kept(&m, what);
+            assert!(changed > 0, "{what}: read again");
+        }
+
+        // Replaced by a file of the same length and mtime, while the alias is open.
+        let held = File::open(m.g("alias")).unwrap();
+        let old = fs::read(m.h("alias")).unwrap();
+        fs::write(m.h(".f.tmp"), random_bytes(RETAINED)).unwrap();
+        File::options()
+            .write(true)
+            .open(m.h(".f.tmp"))
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        gens.bump(&m.h(".f.tmp"));
+        fs::rename(m.h(".f.tmp"), m.h("f")).unwrap();
+        kept(&m, "replaced");
+        assert_eq!(read_all(&m.g("alias")), old, "the alias is the old file");
+        drop(held);
+
+        // Truncated, then grown back with other bytes, with the old mtime.
+        let f = OpenOptions::new().write(true).open(m.h("f")).unwrap();
+        f.set_len(8192).unwrap();
+        f.set_modified(mtime).unwrap();
+        gens.bump(&m.h("f"));
+        assert_eq!(
+            read_all(&m.g("f")),
+            fs::read(m.h("f")).unwrap(),
+            "truncated"
+        );
+        std::os::unix::fs::FileExt::write_all_at(&f, &random_bytes(RETAINED), 0).unwrap();
+        f.set_modified(mtime).unwrap();
+        gens.bump(&m.h("f"));
+        kept(&m, "grown back");
+        assert_eq!(m.server.backing_counts().1, 0);
+    });
+}
+
+/// Issue #43: hidden host changes while four threads reopen and read a file the relay keeps
+/// only a prefix of, so drops behind each reader race the others' `READ`s and their replies
+/// in flight: every open that starts after a change reads exactly that version.
+#[test]
+fn retained_reads_with_hidden_changes_and_concurrent_reopens() {
+    in_userns(
+        "retained_reads_with_hidden_changes_and_concurrent_reopens",
+        || {
+            const THREADS: usize = 4;
+            let gens = Arc::new(FakeGenerations::default());
+            let m = Arc::new(retained(&gens, SMALL_MEMORY));
+            fs::write(m.h("f"), vec![0; RETAINED]).unwrap();
+            gens.bump(&m.h("f"));
+            let start = Arc::new(std::sync::Barrier::new(THREADS + 1));
+            let done = Arc::new(std::sync::Barrier::new(THREADS + 1));
+            let rounds = 3_u8;
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (m, start, done) = (Arc::clone(&m), Arc::clone(&start), Arc::clone(&done));
+                    thread::spawn(move || {
+                        let mut stale = 0;
+                        for round in 1..=rounds {
+                            start.wait();
+                            // Twice: the second open may keep the prefix of the first.
+                            for _ in 0..2 {
+                                if read_all(&m.g("f")).iter().any(|&b| b != round) {
+                                    stale += 1;
+                                }
+                            }
+                            done.wait();
+                        }
+                        stale
+                    })
+                })
+                .collect();
+            for round in 1..=rounds {
+                write_hidden(&m.h("f"), 0, &vec![round; RETAINED]);
+                gens.bump(&m.h("f"));
+                start.wait();
+                done.wait();
+            }
+            let stale: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+            assert_eq!(stale, 0);
+            assert!(m.server.backing_counts().0 > 0);
+        },
+    );
 }
 
 /// Documents why the write-back cache stays off: with it, the guest kernel keeps its own size
