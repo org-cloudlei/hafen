@@ -26,6 +26,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use hafen_api_docker::networks::ports::{PortRequest, Protocol, host_addresses};
 use socket2::{Domain, SockRef, Socket, Type};
-use tokio::io::ReadBuf;
+use tokio::io::{AsyncRead as _, AsyncWrite as _, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -192,7 +193,8 @@ pub(crate) fn bind(request: &PortRequest) -> Result<Bound, String> {
 /// How the data of forwarded TCP connections is copied.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum TcpCopy {
-    /// Both directions in one task on the daemon's runtime (`copy_bidirectional`).
+    /// Both directions in one task on the daemon's runtime, as `copy_bidirectional` with
+    /// [`TCP_BUFFER`] per direction, taken on that direction's first data ([`Pump`]).
     #[default]
     Inline,
     /// Each socket of a connection on its own thread of a pool of this many threads (at least
@@ -349,6 +351,12 @@ impl TcpCopy {
 fn at_least_two(threads: NonZeroUsize) -> NonZeroUsize {
     threads.max(NonZeroUsize::MIN.saturating_add(1))
 }
+
+/// The inline copy reads a direction that has no buffer yet into this many bytes on the stack.
+/// A message this small that the destination takes at once is passed on without a buffer of
+/// [`TCP_BUFFER`] bytes; a read that fills it takes that buffer (bulk data follows). Below
+/// [`BACKLOG_READ`].
+const SMALL_READ: usize = 16 * 1024;
 
 /// [`TcpCopy::Offload`]: a read of at least this many bytes counts as backed up. Below a
 /// typical segment burst, above the messages of interactive protocols.
@@ -537,37 +545,44 @@ async fn connect_guest(client: &TcpStream, guest: SocketAddr) -> Option<TcpStrea
     Some(upstream)
 }
 
+/// [`TcpCopy::Inline`]: both directions on this task until both are done or the first error,
+/// like `copy_bidirectional`, but a direction takes its buffer only once data arrives
+/// ([`Pump`]): a connection that is open without traffic in a direction holds no buffer for it.
 async fn proxy_tcp(mut client: TcpStream, guest: SocketAddr) {
     let Some(mut upstream) = connect_guest(&client, guest).await else {
         return;
     };
-    let _ = tokio::io::copy_bidirectional_with_sizes(
+    if let Err(error) = pump(
         &mut client,
         &mut upstream,
-        TCP_BUFFER,
-        TCP_BUFFER,
+        &mut Pump::default(),
+        &mut Pump::default(),
+        None,
     )
-    .await;
+    .await
+    {
+        tracing::debug!(%guest, %error, "forwarded connection closed");
+    }
 }
 
 /// [`TcpCopy::Offload`]: copies inline until the download backs up (or forever, if it does not),
 /// then hands both sockets, with what is read but not yet written and where each direction
 /// stands, to the copy threads: the pool's, or blocking threads of its own ([`Engine`]).
 async fn proxy_tcp_offload(
-    client: TcpStream,
+    mut client: TcpStream,
     guest: SocketAddr,
     pool: Arc<Pool>,
     offload: Offload,
 ) {
-    let Some(upstream) = connect_guest(&client, guest).await else {
+    let Some(mut upstream) = connect_guest(&client, guest).await else {
         return;
     };
     let mut to_guest = Pump::default();
     let mut to_client = Pump::default();
     let (lease, engine) = loop {
         match pump(
-            &client,
-            &upstream,
+            &mut client,
+            &mut upstream,
             &mut to_guest,
             &mut to_client,
             Some(offload.after),
@@ -595,8 +610,14 @@ async fn proxy_tcp_offload(
             let Some(threads) = pool.get() else {
                 // No threads to be had: go on here.
                 drop(lease);
-                if let Err(error) =
-                    pump(&client, &upstream, &mut to_guest, &mut to_client, None).await
+                if let Err(error) = pump(
+                    &mut client,
+                    &mut upstream,
+                    &mut to_guest,
+                    &mut to_client,
+                    None,
+                )
+                .await
                 {
                     tracing::debug!(%guest, %error, "forwarded connection closed");
                 }
@@ -655,11 +676,13 @@ fn take_lease(holding: &Arc<lease::Moved>, offload: Offload) -> Option<(lease::L
     .or_else(|| lease::Lease::take(holding, bytes, false).map(|lease| (lease, Engine::Pool)))
 }
 
-/// One direction of the inline copy of [`TcpCopy::Offload`]: like `copy_bidirectional`'s, but
-/// its state can be handed to the copy threads between two system calls.
+/// One direction of the inline copy ([`TcpCopy::Inline`], and [`TcpCopy::Offload`] until a
+/// connection moves): like `copy_bidirectional`'s, but its buffer is taken on the first data
+/// only, and its state can be handed to the copy threads between two system calls.
 #[derive(Debug, Default)]
 struct Pump {
-    /// [`TCP_BUFFER`] bytes, allocated on the first data in this direction.
+    /// [`TCP_BUFFER`] bytes, allocated on the first read that fills [`SMALL_READ`] or that the
+    /// destination does not take at once.
     buffer: Option<Box<[u8]>>,
     /// `buffer[written..read]` is read from the source and not yet written to the destination.
     written: usize,
@@ -670,6 +693,14 @@ struct Pump {
     shut: bool,
     /// Bytes of the current run of reads of at least [`BACKLOG_READ`].
     backlog: usize,
+}
+
+/// A socket call that did nothing and can be tried again once the socket is ready.
+fn retry(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
 }
 
 /// Why [`pump`] returned.
@@ -684,66 +715,138 @@ enum Pumped {
 impl Pump {
     /// Copies from `from` to `to` until EOF has been passed on (`Done`), until this direction
     /// backs up (`Backlog`, only with `after`), or until a socket would block (`Pending`).
+    ///
+    /// Reads and writes go through `poll_read` and `poll_write` as in `copy_bidirectional`: a
+    /// short read or write marks the socket as not ready, without another system call that
+    /// would only fail with `EWOULDBLOCK`.
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
-        from: &TcpStream,
-        to: &TcpStream,
+        from: &mut TcpStream,
+        to: &mut TcpStream,
         after: Option<usize>,
     ) -> Poll<io::Result<Pumped>> {
         loop {
-            if let Some(buffer) = &self.buffer
+            if let Some(buffer) = &mut self.buffer
                 && self.written < self.read
             {
-                std::task::ready!(to.poll_write_ready(cx))?;
-                match to.try_write(&buffer[self.written..self.read]) {
-                    Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                    Ok(sent) => self.written += sent,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => return Poll::Ready(Err(error)),
+                match Pin::new(&mut *to).poll_write(cx, &buffer[self.written..self.read]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                    }
+                    Poll::Ready(Ok(sent)) => self.written += sent,
+                    Poll::Ready(Err(error)) if retry(&error) => {}
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => {
+                        // While the destination is full, top the buffer up (as
+                        // `copy_bidirectional` does), so that the next write is larger.
+                        if self.eof || self.read == buffer.len() {
+                            return Poll::Pending;
+                        }
+                        let mut tail = ReadBuf::new(&mut buffer[self.read..]);
+                        let Some(read) =
+                            std::task::ready!(Self::read(cx, from, &mut tail, &mut self.eof))?
+                        else {
+                            continue;
+                        };
+                        self.read += read;
+                        if self.backed_up(read, after) {
+                            return Poll::Ready(Ok(Pumped::Backlog));
+                        }
+                    }
                 }
                 continue;
             }
             if self.eof {
                 if !self.shut {
-                    SockRef::from(to).shutdown(Shutdown::Write)?;
+                    SockRef::from(&*to).shutdown(Shutdown::Write)?;
                     self.shut = true;
                 }
                 return Poll::Ready(Ok(Pumped::Done));
             }
-            if self.buffer.is_none() {
-                // No buffer while the direction is idle. Readiness can be reported without data
-                // (right after the socket is registered), so look for a byte first.
-                let mut probe = [0; 1];
-                if std::task::ready!(from.poll_peek(cx, &mut ReadBuf::new(&mut probe)))? == 0 {
-                    self.eof = true;
+            if let Some(buffer) = &mut self.buffer {
+                let mut whole = ReadBuf::new(buffer);
+                let Some(read) =
+                    std::task::ready!(Self::read(cx, from, &mut whole, &mut self.eof))?
+                else {
                     continue;
+                };
+                self.written = 0;
+                self.read = read;
+                if self.backed_up(read, after) {
+                    return Poll::Ready(Ok(Pumped::Backlog));
+                }
+                continue;
+            }
+            // No buffer yet (no data so far, or only small messages): read onto the stack.
+            // Readiness can be reported without data (right after the socket is registered),
+            // and a small message that the destination takes at once needs no buffer of its own.
+            let mut small = [MaybeUninit::uninit(); SMALL_READ];
+            let mut small = ReadBuf::uninit(&mut small);
+            let Some(read) = std::task::ready!(Self::read(cx, from, &mut small, &mut self.eof))?
+            else {
+                continue;
+            };
+            let small = small.filled();
+            let backlog = self.backed_up(read, after);
+            let mut sent = 0;
+            if read < SMALL_READ && !backlog {
+                match Pin::new(&mut *to).poll_write(cx, small) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                    }
+                    Poll::Ready(Ok(written)) => sent = written,
+                    Poll::Ready(Err(error)) if retry(&error) => {}
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    // Waits for the destination below, with the rest in a buffer.
+                    Poll::Pending => {}
                 }
             }
-            std::task::ready!(from.poll_read_ready(cx))?;
-            let buffer = self
-                .buffer
-                .get_or_insert_with(|| vec![0; TCP_BUFFER].into_boxed_slice());
-            match from.try_read(buffer) {
-                Ok(0) => self.eof = true,
-                Ok(read) => {
-                    self.written = 0;
-                    self.read = read;
-                    if let Some(after) = after {
-                        self.backlog = if read >= BACKLOG_READ.min(after.max(1)) {
-                            self.backlog + read
-                        } else {
-                            0
-                        };
-                        if self.backlog >= after {
-                            return Poll::Ready(Ok(Pumped::Backlog));
-                        }
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => return Poll::Ready(Err(error)),
+            if sent < read {
+                // A large read (likely more to come), or a destination that does not take it
+                // all: from here on this direction has its buffer.
+                let mut buffer = vec![0; TCP_BUFFER].into_boxed_slice();
+                buffer[..read - sent].copy_from_slice(&small[sent..]);
+                self.buffer = Some(buffer);
+                self.written = 0;
+                self.read = read - sent;
+            }
+            if backlog {
+                return Poll::Ready(Ok(Pumped::Backlog));
             }
         }
+    }
+
+    /// One read from `from` into `buffer`: `Some(bytes)`, or `None` at EOF (noted in `eof`) and
+    /// when it can be tried again at once.
+    fn read(
+        cx: &mut Context<'_>,
+        from: &mut TcpStream,
+        buffer: &mut ReadBuf<'_>,
+        eof: &mut bool,
+    ) -> Poll<io::Result<Option<usize>>> {
+        match std::task::ready!(Pin::new(from).poll_read(cx, buffer)) {
+            Ok(()) if buffer.filled().is_empty() => {
+                *eof = true;
+                Poll::Ready(Ok(None))
+            }
+            Ok(()) => Poll::Ready(Ok(Some(buffer.filled().len()))),
+            Err(error) if retry(&error) => Poll::Ready(Ok(None)),
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    /// Counts a read of `read` bytes towards [`Offload::after`]: whether the direction backed up.
+    fn backed_up(&mut self, read: usize, after: Option<usize>) -> bool {
+        let Some(after) = after else {
+            return false;
+        };
+        self.backlog = if read >= BACKLOG_READ.min(after.max(1)) {
+            self.backlog + read
+        } else {
+            0
+        };
+        self.backlog >= after
     }
 
     /// Where this direction stands, for the copy threads.
@@ -766,16 +869,16 @@ impl Pump {
 /// Copies both directions of a connection on this task until both are done, until the first
 /// error, or (with `after`) until the download backs up. Ends like `copy_bidirectional`.
 async fn pump(
-    client: &TcpStream,
-    upstream: &TcpStream,
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
     to_guest: &mut Pump,
     to_client: &mut Pump,
     after: Option<usize>,
 ) -> io::Result<Pumped> {
     std::future::poll_fn(|cx| {
         // Only a backed-up download (guest → client) moves the connection; uploads stay inline.
-        let sent = to_guest.poll(cx, client, upstream, None);
-        let received = to_client.poll(cx, upstream, client, after);
+        let sent = to_guest.poll(cx, &mut *client, &mut *upstream, None);
+        let received = to_client.poll(cx, &mut *upstream, &mut *client, after);
         match (sent, received) {
             (Poll::Ready(Err(error)), _) | (_, Poll::Ready(Err(error))) => Poll::Ready(Err(error)),
             (Poll::Ready(Ok(Pumped::Backlog)), _) | (_, Poll::Ready(Ok(Pumped::Backlog))) => {
@@ -1689,6 +1792,57 @@ mod tests {
         addr
     }
 
+    /// Two connected sockets on loopback.
+    async fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let near = TcpStream::connect(listener.local_addr().expect("addr"))
+            .await
+            .expect("connect");
+        let (far, _) = listener.accept().await.expect("accept");
+        (near, far)
+    }
+
+    /// The inline copy holds no buffer for a direction without traffic, nor for one whose small
+    /// messages the destination took at once. A direction takes its buffer for a large message.
+    #[tokio::test]
+    async fn the_inline_copy_takes_buffers_for_bulk_data_only() {
+        let (mut app, mut client) = socket_pair().await;
+        let (mut upstream, mut server) = socket_pair().await;
+        let mut to_guest = Pump::default();
+        let mut to_client = Pump::default();
+        let idle = tokio::time::timeout(
+            Duration::from_millis(100),
+            pump(
+                &mut client,
+                &mut upstream,
+                &mut to_guest,
+                &mut to_client,
+                None,
+            ),
+        )
+        .await;
+        assert!(idle.is_err(), "an idle connection keeps being copied");
+        assert!(to_guest.buffer.is_none() && to_client.buffer.is_none());
+
+        for message in [pattern(7, 1), pattern(4 * SMALL_READ, 2)] {
+            app.write_all(&message).await.expect("send");
+            let received = async {
+                let mut copy = vec![0; message.len()];
+                server.read_exact(&mut copy).await.expect("receive");
+                copy
+            };
+            tokio::select! {
+                copied = pump(&mut client, &mut upstream, &mut to_guest, &mut to_client, None) => {
+                    panic!("the copy ended early: {copied:?}");
+                }
+                copy = received => assert_eq!(copy, message),
+            }
+            let bulk = message.len() > SMALL_READ;
+            assert_eq!(to_guest.buffer.is_some(), bulk, "{} bytes", message.len());
+            assert!(to_client.buffer.is_none(), "no reply, so no buffer for it");
+        }
+    }
+
     /// Parallel connections each carry their own data, intact and in order, in both directions.
     #[tokio::test]
     async fn parallel_connections_keep_their_data() {
@@ -2249,6 +2403,22 @@ mod tests {
         bench::run();
     }
 
+    /// Round-trip latency of small messages through the forwarder, for `bench/network.md`
+    /// (#79): interactive traffic must not pay for the bulk copy. Not a test:
+    /// `cargo test --release -p hafend -- --ignored --nocapture forward_latency`.
+    ///
+    /// A stand-in guest echoes on `127.0.0.1` behind the forwarder, as in
+    /// [`forward_throughput`]. Per configuration and round (ABBA): `FWD_SHORT` short
+    /// connections (default 2000; connect, 64 bytes there and back, close) and `FWD_PINGS`
+    /// round trips of 64 bytes on one connection (default 20000). `FWD_ROUNDS` (default 6) and
+    /// `FWD_CONFIGS` (default `inline`) as there. Then per configuration the memory of 256
+    /// kept-alive connections after one round trip each.
+    #[test]
+    #[ignore = "benchmark; run explicitly"]
+    fn forward_latency() {
+        bench::latency();
+    }
+
     mod bench {
         use std::io::{Read as _, Write as _};
         use std::net::{Shutdown, TcpListener, TcpStream};
@@ -2609,6 +2779,124 @@ mod tests {
                     "idle {:>9}: {IDLE} open connections, RSS {grown} KiB, \
                      forwarder wakeups in 5 s: {woken}",
                     names[index],
+                );
+                drop(held);
+            }
+        }
+
+        /// A guest that echoes every connection on a thread of its own.
+        fn echo() -> SocketAddr {
+            let echo = TcpListener::bind("127.0.0.1:0").expect("echo");
+            let addr = echo.local_addr().expect("addr");
+            thread::spawn(move || {
+                for stream in echo.incoming() {
+                    let mut stream = stream.expect("accept");
+                    thread::spawn(move || {
+                        let _ = stream.set_nodelay(true);
+                        let mut buf = [0; 4096];
+                        while let Ok(n @ 1..) = stream.read(&mut buf) {
+                            if stream.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            addr
+        }
+
+        /// One 64-byte round trip on `stream`, in µs.
+        fn round_trip(stream: &mut TcpStream) -> f64 {
+            let mut buf = [7; 64];
+            let start = Instant::now();
+            stream.write_all(&buf).expect("ping");
+            stream.read_exact(&mut buf).expect("pong");
+            start.elapsed().as_secs_f64() * 1e6
+        }
+
+        /// The value below which `share` of `values` lie (sorts them).
+        fn percentile(values: &mut [f64], share: f64) -> f64 {
+            values.sort_by(f64::total_cmp);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss,
+                reason = "an index into a short list"
+            )]
+            let index = ((values.len() as f64 * share) as usize).min(values.len() - 1);
+            values[index]
+        }
+
+        pub(super) fn latency() {
+            let rounds = env("FWD_ROUNDS", 6);
+            let short = env("FWD_SHORT", 2000);
+            let pings = env("FWD_PINGS", 20_000);
+            let names: Vec<String> = std::env::var("FWD_CONFIGS")
+                .unwrap_or_else(|_| "inline".to_owned())
+                .split(',')
+                .map(str::to_owned)
+                .collect();
+            let guest = echo();
+            let modes = daemon([guest; 3], names.iter().map(|name| config(name)).collect());
+            println!(
+                "forward_latency: {short} short connections and {pings} round trips of 64 bytes \
+                 per configuration and round, {rounds} rounds (ABBA); µs"
+            );
+            for round in 0..rounds {
+                let mut order: Vec<usize> = (0..modes.len()).collect();
+                if round % 2 == 1 {
+                    order.reverse();
+                }
+                for index in order {
+                    let port = modes[index][0];
+                    let mut connections: Vec<f64> = (0..short)
+                        .map(|_| {
+                            let start = Instant::now();
+                            let mut stream =
+                                TcpStream::connect(("127.0.0.1", port)).expect("connect");
+                            stream.set_nodelay(true).expect("nodelay");
+                            round_trip(&mut stream);
+                            drop(stream);
+                            start.elapsed().as_secs_f64() * 1e6
+                        })
+                        .collect();
+                    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+                    stream.set_nodelay(true).expect("nodelay");
+                    let mut trips: Vec<f64> = (0..pings).map(|_| round_trip(&mut stream)).collect();
+                    println!(
+                        "latency {round} {:>9} short p50 {:7.1} p99 {:7.1}  round trip p50 {:6.1} \
+                         p99 {:6.1}",
+                        names[index],
+                        percentile(&mut connections, 0.5),
+                        percentile(&mut connections, 0.99),
+                        percentile(&mut trips, 0.5),
+                        percentile(&mut trips, 0.99),
+                    );
+                }
+            }
+            // Kept-alive connections after a request each: what they hold while idle.
+            for (index, name) in names.iter().enumerate() {
+                let before = rss_kib();
+                let held: Vec<_> = (0..IDLE)
+                    .map(|_| {
+                        let mut stream =
+                            TcpStream::connect(("127.0.0.1", modes[index][0])).expect("connect");
+                        round_trip(&mut stream);
+                        stream
+                    })
+                    .collect();
+                thread::sleep(Duration::from_secs(1));
+                let grown = before.zip(rss_kib()).map_or("n/a".to_owned(), |(a, b)| {
+                    format!("{:+}", i128::from(b) - i128::from(a))
+                });
+                let woken = switches(&FORWARDER_THREADS);
+                thread::sleep(Duration::from_secs(5));
+                let woken = woken
+                    .zip(switches(&FORWARDER_THREADS))
+                    .map_or("n/a".to_owned(), |(a, b)| (b - a).to_string());
+                println!(
+                    "kept-alive {name:>9}: {IDLE} connections after one round trip each, RSS \
+                     {grown} KiB, forwarder wakeups in 5 s: {woken}"
                 );
                 drop(held);
             }

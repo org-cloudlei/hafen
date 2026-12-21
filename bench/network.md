@@ -590,6 +590,99 @@ results must show, for the configured mode and thread count, every boot median a
 inline boots in both directions, at least 40 Gbit/s, no idle CPU or wakeups, a footprint within the SLO,
 and a passing conformance suite.
 
+### Inline copy without idle buffers (HFTCP03)
+
+**What changed.** The default copy (`TcpCopy::Inline`) no longer uses tokio's
+`copy_bidirectional`, which allocates 256 KiB per direction when a connection opens. It now uses
+the same per-direction `Pump` as the inline phase of `--forward-offload`, with three changes that
+apply to both modes:
+
+- A direction without a buffer reads into 16 KiB on the stack (`SMALL_READ`, uninitialized, no
+  memset). A message that small that the destination takes at once is passed on without a heap
+  buffer. A read that fills the 16 KiB, or a destination that does not take everything, gives
+  the direction its 256 KiB buffer, kept until the connection closes, as before. This replaces
+  the 1-byte `peek` that came before the first buffer.
+- Reads and writes go through `poll_read`/`poll_write`, as in `copy_bidirectional`: a short read
+  or write marks the socket not ready without a further `EWOULDBLOCK` system call.
+- While the destination is full, the free end of the buffer is topped up from the source (as
+  `copy_bidirectional` does), so the next write is larger.
+
+Semantics are unchanged: EOF becomes a write shutdown while the other direction continues, and
+the first error closes both sockets. Every forwarder test runs on the new path, and the new
+`the_inline_copy_takes_buffers_for_bulk_data_only` test covers the buffer rule. That test checks
+`Pump` directly. It would not fail if `proxy_tcp` went back to `copy_bidirectional`; the memory
+rows below show the difference.
+
+**Result: less memory, no throughput gain.** Linux, forwarder only (not the Mac path).
+AMD Ryzen 7 PRO 8700GE (8 cores, 16 threads), 61 GiB, Debian, Linux 6.12, rustc 1.100.1, release
+profile. Base `38cc110` against `38cc110` plus this change. Run on 2026-12-21, load average
+0.4–3.3 from other jobs. Each variant ran in its own process, with processes alternating ABBA. 1 stream
+per sample, 2 s samples, 1 MiB client buffer. Medians in Gbit/s, IQR in brackets, Mann-Whitney U
+p-values:
+
+| Comparison | n per side | Up (Mac→ctr) | Down (ctr→Mac) | CPU s/GB down |
+|---|---:|---|---|---:|
+| Same binary, `copy_bidirectional` vs. new copy | 32 | 37.88 → 37.88 (+0.03 %, p = 0.96) | 39.31 → 39.24 (−0.19 %, p = 0.24) | 0.204 → 0.204 |
+| Base build vs. candidate build | 32 | 37.84 → 37.87 (+0.08 %, p = 0.86) | 39.49 [39.38–39.67] → 39.19 [38.96–39.38] (−0.77 %, p = 4·10⁻⁵) | 0.203 → 0.204 |
+| Layout control: base build vs. candidate build, both on `copy_bidirectional` | 32 | 37.89 → 37.89 (p = 0.67) | 39.49 → 39.28 (−0.53 %, p = 0.007) | – |
+| 4 parallel streams, base vs. candidate build | 12 | 37.59 → 37.75 (+0.41 %, p = 0.36) | 37.61 → 37.76 (+0.40 %, p = 0.033) | 0.212 → 0.212 |
+| `--forward-offload 2` (inline phase changed), base vs. candidate build | 16 | 37.98 → 37.80 (−0.47 %, p = 0.45) | 59.33 → 59.64 (+0.54 %, p = 0.68) | 0.223 → 0.222 |
+
+The candidate build is 0.77 % slower on download than the base build. The same
+`copy_bidirectional` code differs by 0.53 % between the two builds (code layout). In one binary,
+the two copy loops are within 0.2 % (not significant). This is below the gate's 5 % threshold. By
+chapter 12 it is a warning to review, not a gain. Four parallel streams (+0.4 %) and offload's
+download (+0.5 %) stay within the same noise: **no throughput gain is claimed.** The offload
+rows also show that the inline phase still hands over correctly: the download moved and reached
+its usual 59–60 Gbit/s, with idle RSS unchanged (+200 KiB per 256 connections).
+
+Memory and latency, same machine, base vs. candidate build:
+
+| Check | n per side | Base | Candidate |
+|---|---:|---:|---:|
+| 256 open connections without data, after a round of transfers: RSS growth | 8 | +5212 KiB | **+108 KiB** |
+| 256 kept-alive connections after one 64-byte round trip each: RSS growth (the stand-in guest's 256 echo threads included in both) | 8 | +9252 KiB | **+3962 KiB** |
+| Forwarder wakeups in 5 s with these connections idle | 8 | 0 | 0 |
+| Short connection (connect, 64 B there and back, close), p50 / p99 µs | 16 | 50.0 / 94.0 | 50.0 / 92.5 |
+| 64-byte round trip on one connection, p50 / p99 µs | 16 | 99.0 / 225.3 | 99.0 / 214.6 |
+
+(`forward_latency`, 8 alternating process pairs × 2 rounds; 2000 short connections and 20,000
+round trips per round.) On this machine, p50 latency falls on fixed steps of about 50 µs, so only
+p99 can show small differences, and its ranges overlap (base 93.1–99.7, candidate 91.1–98.4 µs).
+Latency is unchanged, not improved. The memory saving is about 20 KiB per connection with
+glibc. On macOS, freed 256 KiB blocks can be reused and must then be zeroed by `calloc`, so
+the saving there may be larger, up to 512 KiB per connection. That is not measured yet (Mac
+acceptance, step 5).
+
+**Discarded variants** (same setup):
+
+- `peek` before the first buffer (the offload pump as it was): throughput equal, p99 of short
+  connections +2.5 % (two extra system calls per connection).
+- A stack buffer zeroed on every pass of the loop, even with a heap buffer present: −1.0 %
+  download and +1 % CPU/GB. Fixed by touching the stack buffer only without a heap buffer, uninitialized.
+- `try_read`/`try_write` instead of `poll_read`/`poll_write` (an extra `EWOULDBLOCK` call after
+  each short read or write): no difference measurable on Linux. Kept the tokio behavior.
+- `SO_RCVLOWAT` against small reads in the pooled reader: rejected without measurement. A message
+  smaller than the low-water mark is not reported readable and would stall without a timer.
+- Modeling the guest's receive path (below) with veth and network namespaces on Linux: the veth
+  receive runs on the sender's CPU, unlike the guest's fixed virtio interrupt, so it is no evidence.
+
+**Upload (Mac → container): where the time goes, and a pilot instead of code.** The forwarder
+does not limit the upload. With the guest interrupt fixed, `--forward-threads`/symmetric offload
+did not raise it ("Mac results with the download-only trigger" above). The upload instead
+depends on whether the receiving process shares a vCPU with the virtio-net receive softirq
+(63.43 vs. 47.71 Gbit/s with the receiver bound to vCPU 1). With 2 vCPUs, an unbound receiver
+can easily land there. TCP wakes the reader from softirq with a sync hint, and softirq time does
+not count as a runnable task, so the scheduler sees the interrupt vCPU as free. Hypothesis:
+**threaded NAPI** (`/sys/class/net/eth0/threaded = 1`) moves the uplink's receive processing into
+a kernel thread. The scheduler sees that thread and can place it and the receiver on different vCPUs.
+This needs no CPU or IRQ pinning, no timer and no polling. Risks: one more thread wakeup per
+receive batch (latency), and the TX completion NAPI becomes threaded too (download). It is **not
+implemented**. It cannot be measured without the Mac's VZ guest, and the change would go into `hafen-init`
+only after a Mac result. `bench/forward-ab.sh --threads 0 --napi-threaded --guest-stats` enables it on
+candidate boots only. It records NET_RX softirqs per vCPU per boot, so boots can also be sorted by
+where receive processing ran.
+
 ### Mac acceptance (to do)
 
 1. The forwarder alone on the Mac's loopback, both thread counts:
@@ -634,6 +727,27 @@ and a passing conformance suite.
    that the `hafend-fwd-*` threads are gone after one (`sample <hafend>`).
 4. Run the conformance suites as for any default change (PLAN.md, chapter 9) with
    `HAFEN_FORWARD_THREADS` or `HAFEN_FORWARD_OFFLOAD` set.
+5. HFTCP03, default copy (a build of `main` as base against this build, both inline):
+
+   ```sh
+   caffeinate -dims bench/forward-ab.sh --image-tar /tmp/h142bench.tar --threads 0 \
+     --base-hafend /path/to/main/target/release/hafend --boots 3 --samples 5
+   FWD_ROUNDS=6 cargo test --release -p hafend -- --ignored --nocapture forward_latency   # each build
+   ```
+
+   Pass if every candidate boot median is within the gate (no significant loss above 5 %).
+   Report the `phys_footprint` column, and `footprint <hafend>` with 256 kept-alive connections
+   (step 3, by hand), per build.
+6. Threaded NAPI pilot for the upload (default daemon, same build on both sides):
+
+   ```sh
+   caffeinate -dims bench/forward-ab.sh --image-tar /tmp/h142bench.tar --threads 0 \
+     --napi-threaded --guest-stats --boots 5 --samples 5
+   ```
+
+   Compare upload and download, their spread across boots, and `guest_net_rx` per boot. Repeat
+   the `hafen bench` 3 boots × 30 run only if every candidate boot is ahead on upload and download
+   does not lose. Only then implement it in `hafen-init` (uplink, with 2 or more vCPUs).
 
 ## What the final path adds (#18)
 
