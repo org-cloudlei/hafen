@@ -677,11 +677,67 @@ not count as a runnable task, so the scheduler sees the interrupt vCPU as free. 
 **threaded NAPI** (`/sys/class/net/eth0/threaded = 1`) moves the uplink's receive processing into
 a kernel thread. The scheduler sees that thread and can place it and the receiver on different vCPUs.
 This needs no CPU or IRQ pinning, no timer and no polling. Risks: one more thread wakeup per
-receive batch (latency), and the TX completion NAPI becomes threaded too (download). It is **not
-implemented**. It cannot be measured without the Mac's VZ guest, and the change would go into `hafen-init`
-only after a Mac result. `bench/forward-ab.sh --threads 0 --napi-threaded --guest-stats` enables it on
-candidate boots only. It records NET_RX softirqs per vCPU per boot, so boots can also be sorted by
-where receive processing ran.
+receive batch (latency), and the TX completion NAPI becomes threaded too (download). Whether it
+helps cannot be measured without the Mac's VZ guest. It is therefore **not the default**, only an
+explicit switch for the A/B below.
+
+### Threaded NAPI switch for the upload A/B (experimental, off by default)
+
+**Why the first pilot was not usable as is.** `forward-ab.sh --napi-threaded` used to write `1` to
+`/sys/class/net/eth*/threaded` from a privileged container on the guest's host network, after the
+container was up. Checked against the code and a real kernel:
+
+- *Network namespace and uplink detection.* With `--network host` the container's `/sys/class/net`
+  is the guest's root namespace, so the write reached the right device. But `eth*` is a guess (a
+  second NIC would be switched too, a renamed uplink not at all), and nothing checked which
+  device carries the default route.
+- *Permissions.* It needed a privileged container (a writable `/sys`) for a benchmark setting.
+- *Kernel support.* The guest kernel is 6.18 (`guest/kernel/linux.env`): `threaded` exists for
+  every interface, writing it fails for a driver without NAPI instances, and newer kernels also
+  accept `2` (busy-polling threads, which spin a vCPU). The pilot checked only that it read back
+  `1` once, on the candidate side; base boots were never checked, and neither was the value after
+  the samples.
+- *NET_RX per CPU is no proof of the switch.* With threaded NAPI the uplink's poll no longer raises
+  NET_RX, but the bridge and veth hop to the container still do (`netif_rx` backlog, on the CPU of
+  the NAPI thread). The counter moves, it does not drop to zero, and it does not show what the
+  receive work cost.
+
+**What exists now.** `hafend --experimental-threaded-napi` (`HAFEN_EXPERIMENTAL_THREADED_NAPI=1`)
+boots the guest with `hafen.uplink_napi=threaded`. `hafen-init` (`guest/hafen-init/src/napi.rs`)
+then writes `1` to the uplink's `threaded` file once, right after bringing up the interface it
+configures by DHCP, before the first packet of the lease. It changes only `0` to `1`, reads the
+value back, writes `0` again if it did not stick, and logs `threaded NAPI on uplink <dev>` with
+the NAPI threads' PIDs and the online CPUs to the console log, or a warning with the reason. No
+privileged container, no timer, nothing after boot; without the option nothing is written.
+
+`bench/forward-ab.sh --threads 0 --napi-threaded` starts candidate daemons with the variable at
+1 and base daemons with it at 0, on the same build. On every boot, before and after the samples,
+an unprivileged container on the guest's host network reads the default route's device, its
+`threaded` value, NET_RX per vCPU and `/proc/stat` per vCPU. The run stops (`switch check failed`)
+unless candidate boots read `1` with hafen-init's log line for that device and base boots read `0`
+without it. Per boot it adds the slowest upload sample, the samples below `--floor` (40 Gbit/s),
+and per vCPU the NET_RX count, busy % and softirq % between the two probes. The summary per
+side adds the slowest sample, the count below the floor and the guest's CPU, and prints a verdict
+(`bench/forward-ab-report.py`: REJECT if upload or download median loses more than 5 % or more
+samples fall below the floor; PROMISING only if, in addition, the candidate is ahead on upload in
+every ABBA round and gains at least 5 % or has fewer samples below the floor; INCONCLUSIVE with
+fewer than 3 boots per side).
+
+**Checked on Linux (no VZ, no virtio-net, not a throughput result).** No KVM was available on the
+development server, so no virtio-net guest was booted. Instead:
+
+- `guest/hafen-init/tests/napi.rs` runs the switch against the host kernel (Linux 6.12) in a user,
+  network and mount namespace. A veth pair with GRO stands in for the uplink: a dummy device and
+  veth without GRO refuse the write and stay at `0`; with GRO the switch reads back `1`, starts a
+  `napi/<dev>-<id>` kernel thread, and that thread's CPU time grows while 1 GiB crosses the pair
+  (18 clock ticks in three runs). The sender sits in its own network namespace with TSO off, so
+  the data goes through the receiver's NAPI and not through loopback.
+- `bench/forward-ab-check.sh` runs `forward-ab.sh` itself with a fake daemon, Docker CLI and
+  `footprint` and Python servers in place of the container: a working switch, a candidate that
+  ignores it, a base boot with it on, and a switch reset during the samples. The last three must
+  stop the run with `switch check failed`, and every case must leave no process and no scratch
+  directory behind. The probe script itself also ran under BusyBox (`awk`, `grep`, `sh`) against
+  the real `/proc` and `/sys` of the server.
 
 ### Mac acceptance (to do)
 
@@ -738,16 +794,25 @@ where receive processing ran.
    Pass if every candidate boot median is within the gate (no significant loss above 5 %).
    Report the `phys_footprint` column, and `footprint <hafend>` with 256 kept-alive connections
    (step 3, by hand), per build.
-6. Threaded NAPI pilot for the upload (default daemon, same build on both sides):
+6. Threaded NAPI switch for the upload (same build on both sides, default resources: 2 vCPUs,
+   1 GiB). The rootfs must contain this tree's `hafen-init`:
 
    ```sh
+   cargo xtask kernel && cargo xtask rootfs && cargo xtask sign --release
+   bench/forward-ab-check.sh                      # the script itself, no VM (about a minute)
    caffeinate -dims bench/forward-ab.sh --image-tar /tmp/h142bench.tar --threads 0 \
-     --napi-threaded --guest-stats --boots 5 --samples 5
+     --napi-threaded --boots 5 --samples 5 | tee /tmp/napi-ab.tsv
    ```
 
-   Compare upload and download, their spread across boots, and `guest_net_rx` per boot. Repeat
-   the `hafen bench` 3 boots × 30 run only if every candidate boot is ahead on upload and download
-   does not lose. Only then implement it in `hafen-init` (uplink, with 2 or more vCPUs).
+   The run stops on its own if the switch did not take effect on a candidate boot or is on in a
+   base boot. Read the last lines: the verdict, both sides' medians, the slowest upload sample and
+   the samples below 40 Gbit/s. Per boot, `guest_busy_pct` and `guest_softirq_pct` show the cost:
+   on candidate boots the softirq share of the interrupt vCPU should fall and the busy total
+   should not rise by more than the gain. Only after PROMISING: repeat with `--boots 5` once more
+   on another day, run `hafen bench` 3 boots × 30 with `HAFEN_EXPERIMENTAL_THREADED_NAPI=1`,
+   check idle CPU and wakeups (`top -pid <hafend> -stats cpu,idlew` against a VM without the
+   switch), and only then propose a default in a separate change. REJECT or NO EFFECT: leave the
+   switch off and record the result here.
 
 ## What the final path adds (#18)
 

@@ -261,6 +261,14 @@ struct Args {
         default_value_t = 0
     )]
     forward_offload: usize,
+
+    /// Run the guest uplink's receive processing in kernel threads (threaded NAPI) instead of
+    /// as softirq on the vCPU that takes its interrupt: the guest boots with
+    /// `hafen.uplink_napi=threaded` and logs to the console log whether it took effect.
+    /// Experimental and off by default, an A/B switch for `bench/forward-ab.sh --napi-threaded`
+    /// (#79, `bench/network.md`).
+    #[arg(long, env = "HAFEN_EXPERIMENTAL_THREADED_NAPI")]
+    experimental_threaded_napi: bool,
 }
 
 /// Files the VM boots from, and the directories it shares.
@@ -288,6 +296,8 @@ struct VmFiles {
     cpus: Option<u32>,
     /// The prepared data disk image ([`data_disk::prepare`]), attached writable after the root.
     data_disk: Option<PathBuf>,
+    /// `hafen.uplink_napi=threaded` on the guest's command line (experimental).
+    threaded_napi: bool,
 }
 
 /// The directory shared by default: where macOS keeps home directories and projects.
@@ -389,6 +399,7 @@ impl VmFiles {
             memory_mib: args.memory_mib,
             cpus: args.cpus,
             data_disk: None,
+            threaded_napi: args.experimental_threaded_napi,
         })
     }
 
@@ -1223,6 +1234,11 @@ fn vm_config(files: &VmFiles) -> VmConfig {
     if let Some(cpus) = files.cpus {
         config.cpus = cpus;
     }
+    if files.threaded_napi
+        && let Err(error) = config.boot.cmdline.push("hafen.uplink_napi", "threaded")
+    {
+        tracing::error!(%error, "cannot ask the guest for threaded NAPI");
+    }
     // The erofs image as `/dev/vda` (plus `root=`), or the initramfs.
     files.root.apply(&mut config);
     // The data disk after the root, named for hafen-init on the command line.
@@ -1663,6 +1679,37 @@ mod tests {
         for bad in ["relative", "/", "/Users/../etc", "/Users/./x:ro", ":ro"] {
             assert!(HostShare::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn threaded_napi_is_opt_in() {
+        use clap::{CommandFactory as _, FromArgMatches as _};
+        // Without the environment binding, so the test's environment cannot switch it on.
+        let files = |list: &[&str]| {
+            let matches = Args::command()
+                .mut_arg("experimental_threaded_napi", |arg| arg.env(None::<&str>))
+                .try_get_matches_from(
+                    [
+                        "hafend",
+                        "--kernel",
+                        "/vm/Image",
+                        "--rootfs",
+                        "/vm/root.erofs",
+                    ]
+                    .into_iter()
+                    .chain(list.iter().copied()),
+                )
+                .expect("valid arguments");
+            VmFiles::from_args(&Args::from_arg_matches(&matches).expect("arguments"))
+                .expect("files")
+        };
+        let default = vm_config(&files(&[]));
+        assert!(default.boot.cmdline.get("hafen.uplink_napi").is_none());
+        let threaded = vm_config(&files(&["--experimental-threaded-napi"]));
+        assert_eq!(
+            threaded.boot.cmdline.get("hafen.uplink_napi"),
+            Some(Some("threaded"))
+        );
     }
 
     #[test]

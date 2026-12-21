@@ -174,7 +174,7 @@ fn run() -> Result<PowerAction> {
     let boot = boot_options();
     crate::data::mount(boot.data_disk.as_deref());
     supervisor::prepare_system_cgroup();
-    crate::uplink::start();
+    crate::uplink::start(boot.uplink_napi);
     let listener = listen_vsock(CONTROL_PORT)
         .with_context(|| format!("cannot listen on vsock port {CONTROL_PORT}"))?;
     info!(port = CONTROL_PORT, "control channel listening");
