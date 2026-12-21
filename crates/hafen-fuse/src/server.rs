@@ -20,6 +20,21 @@
 //! must not share a lock with replies (the kernel may block a notification until a pending
 //! request of the same directory is answered).
 //!
+//! ## Writing new files
+//!
+//! A handle that `CREATE` opens write-only on a file it just created is answered with
+//! `FOPEN_DIRECT_IO`: the guest sends its writes straight to the server instead of copying them
+//! through its page cache first. That saves two kinds of synchronous requests per new file
+//! that the page-cache path costs and that carry nothing: the `security.capability` query
+//! before the first write (this server never stores `security.*` attributes, and with
+//! `HANDLE_KILLPRIV_V2` it clears setuid/setgid itself on `WRITE_KILL_SUIDGID`, which the
+//! guest sets under the same condition on both paths), and the second `WRITE` the page-cache
+//! path sends whenever a write starts inside a page that an earlier write filled only partly.
+//! Nothing else changes for the guest: a write-only handle can neither be read nor mapped,
+//! other opens of the file keep the page cache (the kernel writes back their dirty pages before
+//! and drops their pages after each range written this way), every write is still on the host
+//! when the call returns, and the profile's timeouts are untouched.
+//!
 //! ## Ownership
 //!
 //! Like Virtualization.framework's server, the guest sees every file as owned by the
@@ -1159,14 +1174,31 @@ impl Server {
     }
 
     fn open_reply(&self, fh: u64, keep: bool) -> Vec<u8> {
-        let mut out = Out::with_capacity(16);
         let flags = if self.config.profile.keep_cache || keep {
             fopen::KEEP_CACHE
         } else {
             0
         };
+        Self::open_reply_with(fh, flags)
+    }
+
+    fn open_reply_with(fh: u64, flags: u32) -> Vec<u8> {
+        let mut out = Out::with_capacity(16);
         out.u64(fh).u32(flags).u32(0);
         out.bytes
+    }
+
+    /// Whether a `CREATE` that made a new file and opened it with `host_flags` answers with
+    /// `FOPEN_DIRECT_IO` (module docs, "Writing new files"). Only for write-only handles (no
+    /// reads, no `mmap` through them), only with `HANDLE_KILLPRIV_V2` (the server, not the
+    /// guest, clears setuid/setgid on writes) and only where written pages would not outlive
+    /// the open anyway: not with the write-back cache, and not with `keep_cache`, whose
+    /// profile could reuse pages the writer left in the guest.
+    fn direct_new_writes(&self, host_flags: OFlags) -> bool {
+        host_flags & (OFlags::WRONLY | OFlags::RDWR) == OFlags::WRONLY
+            && self.negotiated(init::HANDLE_KILLPRIV_V2)
+            && !self.negotiated(init::WRITEBACK_CACHE)
+            && !self.config.profile.keep_cache
     }
 
     fn insert_handle(&self, handle: Handle) -> u64 {
@@ -1275,7 +1307,11 @@ impl Server {
             key: key_of(&st),
         });
         let mut body = self.entry(id, &st);
-        body.extend_from_slice(&self.open_reply(fh, false));
+        body.extend_from_slice(&if created && self.direct_new_writes(host_flags) {
+            Self::open_reply_with(fh, fopen::DIRECT_IO)
+        } else {
+            self.open_reply(fh, false)
+        });
         Ok(body)
     }
 
@@ -1911,6 +1947,56 @@ mod tests {
             .open(lookup(), WRITE_TRUNCATE, 0)
             .expect("fresh handle");
         assert_eq!(fs::metadata(path).expect("metadata").len(), 0);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn create_answers_direct_io_only_for_new_write_only_files() {
+        use std::fs;
+
+        const WRONLY: u32 = 0o1;
+        const RDWR: u32 = 0o2;
+        let root = std::env::temp_dir().join(format!("hafen-fuse-create-{}", std::process::id()));
+        fs::create_dir(&root).expect("private test directory");
+        fs::write(root.join("existing"), "").expect("existing file");
+        let all = u32::MAX;
+        let open_flags = |profile: Profile, kernel: u32, name: &str, flags: u32| {
+            let server = Server::new(
+                &root,
+                Config {
+                    profile,
+                    ..Config::default()
+                },
+            )
+            .expect("server");
+            server
+                .init(abi::KERNEL_VERSION, abi::MAX_MINOR, 1 << 20, kernel)
+                .expect("init");
+            let reply = server
+                .create(ROOT_ID, OsStr::new(name), flags, 0o644, 0)
+                .expect("create");
+            // fuse_entry_out (128 bytes), then fuse_open_out: fh, open_flags, padding.
+            u32::from_ne_bytes(reply[136..140].try_into().expect("open flags"))
+        };
+        let lean = || Profile::lean();
+        assert_eq!(open_flags(lean(), all, "a", WRONLY), fopen::DIRECT_IO);
+        assert_eq!(
+            open_flags(Profile::validated(), all, "b", WRONLY),
+            fopen::DIRECT_IO
+        );
+        // Not for handles that read, files that existed, kernels without HANDLE_KILLPRIV_V2,
+        // Apple's behavior, or profiles that keep pages across opens.
+        assert_eq!(open_flags(lean(), all, "c", RDWR), 0);
+        assert_eq!(open_flags(lean(), all, "existing", WRONLY), 0);
+        let no_killpriv = all & !init::HANDLE_KILLPRIV_V2;
+        assert_eq!(open_flags(lean(), no_killpriv, "d", WRONLY), 0);
+        assert_eq!(open_flags(Profile::apple(), all, "e", WRONLY), 0);
+        assert_eq!(
+            open_flags(Profile::notified(), all, "f", WRONLY),
+            fopen::KEEP_CACHE
+        );
+        let writeback = Profile::named("lean+writeback").expect("profile");
+        assert_eq!(open_flags(writeback, all, "g", WRONLY), 0);
         fs::remove_dir_all(root).expect("cleanup");
     }
 

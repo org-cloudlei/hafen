@@ -37,6 +37,8 @@ bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, t
 - `engine-compare.sh`: `hafen bench` with a private, disposable `hafend` against the engines you
   name (latency, bind mount read, TCP per direction, offline `npm ci`); `fake-engine.py`: a fake
   Docker API that checks the harness and its ceiling without any engine
+- `fuse-create.md`: synchronous requests per new file on the FUSE server (#43): which ones the
+  server can drop, direct writes for new files, Linux A/B results, drawbacks, Mac acceptance
 - `start-latency.md`: `run alpine true` on the v1.0 path: the calls per step, what overlaps,
   guest network costs on Linux, the fake-containerd model, the acceptance run on the Mac
 - `sources.md`: origin of all third-party figures (vendor claims, version, hardware)

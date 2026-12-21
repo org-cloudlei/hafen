@@ -15,7 +15,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+use std::os::unix::fs::{
+    FileExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -1511,11 +1513,12 @@ fn lean_profile_needs_fewer_requests_per_file() {
             "security.capability before writes"
         );
         assert!(lean_flush <= 1, "FLUSH answered ENOSYS once");
-        // HANDLE_KILLPRIV_V2 sets SB_NOSEC: the kernel checks `security.capability` once per
-        // inode (then marks it S_NOSEC) instead of before every write.
+        // HANDLE_KILLPRIV_V2 sets SB_NOSEC: the kernel checks `security.capability` at most
+        // once per inode (then marks it S_NOSEC) instead of before every write, and not at all
+        // through the direct handles new files get (`new_files_are_written_without_detours`).
         assert!(
             lean_xattr <= FILES as u64,
-            "one capability check per new file: {lean_xattr}"
+            "at most one capability check per new file: {lean_xattr}"
         );
         assert!(
             lean_xattr * 2 < apple_xattr,
@@ -1631,4 +1634,183 @@ fn a_host_lost_after_init_fails_requests_instead_of_hanging() {
             let _ = fs::remove_dir_all(&scratch);
         },
     );
+}
+
+// Direct writes to new files (#43, `bench/fuse-create.md`).
+
+/// Waits until the server answered a `RELEASE` for every file the guest opened (sent in the
+/// background after `close`), so no release is still on its way when the test unmounts.
+fn settle(m: &Mounted) {
+    let count = |op: &str| m.server.stats().snapshot().get(op).map_or(0, |s| s.count);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count("RELEASE") < count("OPEN") + count("CREATE") {
+        assert!(Instant::now() < deadline, "RELEASE missing");
+        thread::sleep(Duration::from_millis(1));
+    }
+    // The reply follows the count; one more round trip lets it through.
+    let _ = fs::metadata(&m.guest);
+}
+
+/// Creates `count` new files in the guest and writes each in three unaligned 5000-byte calls,
+/// write-only or read-write; returns the `GETXATTR` and `WRITE` requests it took.
+fn create_and_write(m: &Mounted, count: usize, read_write: bool) -> (u64, u64) {
+    let get = |op: &str| m.server.stats().snapshot().get(op).map_or(0, |s| s.count);
+    let (xattr, writes) = (get("GETXATTR"), get("WRITE"));
+    for i in 0..count {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .read(read_write)
+            .create_new(true)
+            .open(m.g(&format!("new{i}")))
+            .unwrap();
+        for _ in 0..3 {
+            f.write_all(&[b'x'; 5000]).unwrap();
+        }
+    }
+    for i in 0..count {
+        assert_eq!(fs::read(m.h(&format!("new{i}"))).unwrap(), [b'x'; 15000]);
+    }
+    settle(m);
+    (get("GETXATTR") - xattr, get("WRITE") - writes)
+}
+
+/// A write-only handle on a file `CREATE` just made is answered with `FOPEN_DIRECT_IO`: no
+/// `security.capability` query before the first write, and one `WRITE` per write call even
+/// where a call starts inside a page an earlier one filled partly (the page cache sends two).
+/// Read-write handles, profiles without `HANDLE_KILLPRIV_V2` and `keep_cache` keep the page
+/// cache and its requests.
+#[test]
+fn new_files_are_written_without_detours() {
+    in_userns("new_files_are_written_without_detours", || {
+        const FILES: usize = 20;
+        for profile in [Profile::lean(), Profile::validated()] {
+            let m = Mounted::new(profile);
+            assert_eq!(create_and_write(&m, FILES, false), (0, 3 * FILES as u64));
+            // Through the relay, as in `hafend`.
+            let m = Mounted::new_with(m.server.profile().clone(), true);
+            assert_eq!(create_and_write(&m, FILES, false), (0, 3 * FILES as u64));
+        }
+        let page_cache = |profile: Profile, read_write: bool| {
+            let m = Mounted::new(profile);
+            let (xattr, writes) = create_and_write(&m, FILES, read_write);
+            assert!(
+                xattr >= FILES as u64 && writes >= 3 * FILES as u64,
+                "{xattr} capability checks, {writes} writes"
+            );
+        };
+        page_cache(Profile::lean(), true);
+        page_cache(Profile::apple(), false);
+        page_cache(Profile::notified(), false);
+        // An existing file opened for writing (`OPEN`, not `CREATE`) is not affected either.
+        let m = Mounted::new(Profile::lean());
+        fs::write(m.h("old"), b"").unwrap();
+        let mut f = OpenOptions::new().write(true).open(m.g("old")).unwrap();
+        f.write_all(b"data").unwrap();
+        drop(f);
+        settle(&m);
+        let snap = m.server.stats().snapshot();
+        assert_eq!(snap.get("GETXATTR").map_or(0, |s| s.count), 1);
+        assert_eq!(fs::read(m.h("old")).unwrap(), b"data");
+    });
+}
+
+/// Direct writes to a new file stay coherent with the guest's other opens of it: a reader
+/// whose page cache holds a partly written page, concurrent writers through direct and
+/// page-cache handles, and setuid bits, which a writer without `CAP_FSETID` clears through
+/// either kind of handle (the user namespace's root lacks it in the initial namespace). A
+/// shared mapping is checked in `bench/fuse-create.md` (no `unsafe` in this crate).
+#[test]
+fn direct_writes_to_new_files_stay_coherent() {
+    in_userns("direct_writes_to_new_files_stay_coherent", || {
+        for profile in [Profile::lean(), Profile::validated()] {
+            let m = Mounted::new(profile);
+            let mut writer = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(m.g("f"))
+                .unwrap();
+            writer.write_all(b"aaaa").unwrap();
+            let reader = File::open(m.g("f")).unwrap();
+            let read = |at: u64| {
+                let mut buf = vec![0; 16_384];
+                let n = reader.read_at(&mut buf, at).unwrap();
+                buf.truncate(n);
+                buf
+            };
+            assert_eq!(read(0), b"aaaa");
+            writer.write_all(b"bbbb").unwrap();
+            assert_eq!(read(0), b"aaaabbbb", "the cached partial page was dropped");
+            writer.write_all_at(b"XY", 1).unwrap();
+            assert_eq!(read(0), b"aXYabbbb");
+            writer.write_all_at(&[b'a'; 8192], 0).unwrap();
+            assert_eq!(read(0), [b'a'; 8192]);
+            assert_eq!(fs::read(m.h("f")).unwrap(), [b'a'; 8192]);
+
+            // Concurrent writers: per new file, its direct handle writes the even 3000-byte
+            // blocks and a page-cache handle the odd ones, which share pages with them.
+            let files: Vec<(File, File)> = (0..4)
+                .map(|i| {
+                    let path = m.g(&format!("p{i}"));
+                    let direct = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .unwrap();
+                    let cached = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&path)
+                        .unwrap();
+                    (direct, cached)
+                })
+                .collect();
+            thread::scope(|s| {
+                for (i, (direct, cached)) in files.iter().enumerate() {
+                    let byte = b'0' + u8::try_from(i).unwrap();
+                    s.spawn(move || {
+                        for block in (0..32_u64).step_by(2) {
+                            direct.write_all_at(&[byte; 3000], block * 3000).unwrap();
+                        }
+                    });
+                    s.spawn(move || {
+                        for block in (1..32_u64).step_by(2) {
+                            cached
+                                .write_all_at(&[byte + 10; 3000], block * 3000)
+                                .unwrap();
+                        }
+                    });
+                }
+            });
+            for (i, (_, cached)) in files.iter().enumerate() {
+                let byte = b'0' + u8::try_from(i).unwrap();
+                let expected: Vec<u8> = (0..32)
+                    .flat_map(|block| [if block % 2 == 0 { byte } else { byte + 10 }; 3000])
+                    .collect();
+                assert_eq!(fs::read(m.h(&format!("p{i}"))).unwrap(), expected);
+                assert_eq!(read_all(&m.g(&format!("p{i}"))), expected);
+                let mut through = vec![0; expected.len()];
+                cached.read_exact_at(&mut through, 0).unwrap();
+                assert_eq!(through, expected, "the page-cache handle's pages");
+            }
+
+            // setuid and setgid go with the first write, as through the page cache.
+            for read_write in [false, true] {
+                let name = format!("suid-{read_write}");
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .read(read_write)
+                    .create_new(true)
+                    .mode(0o6775)
+                    .open(m.g(&name))
+                    .unwrap();
+                assert_eq!(mode(&m.h(&name)) & 0o6000, 0o6000);
+                f.write_all(b"x").unwrap();
+                drop(f);
+                assert_eq!(mode(&m.h(&name)), 0o775, "read-write: {read_write}");
+                assert_eq!(mode(&m.g(&name)), 0o775);
+            }
+            drop((writer, reader, files));
+            settle(&m);
+        }
+    });
 }
