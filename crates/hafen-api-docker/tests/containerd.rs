@@ -1308,6 +1308,15 @@ async fn mounts_into_proc(api: &TestApi) {
     let (status, body) = call(api, commit).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     remove(api, "proc-link").await;
+    // The committed image keeps the link (the setup of the case below).
+    let code = run_script(
+        api,
+        "proc-link-kept",
+        "test \"$(readlink /myproc)\" = /proc",
+        json!({"Image": "hafen.test/proc-link:1"}),
+    )
+    .await;
+    assert_eq!(code, 0, "the image links /myproc to /proc");
     create(
         api,
         "into-proc-link",

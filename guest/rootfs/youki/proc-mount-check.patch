@@ -1,16 +1,21 @@
 Refuse mounts inside /proc for every mount type, as runc does.
 
-youki 0.8.0 runs check_proc_mount only for proc and sysfs mounts. runc runs
-checkProcMount for every mount, so Docker refuses a volume, bind or tmpfs
-mount inside /proc (Moby's TestMountIntoProc) except the entries lxcfs
-emulates. The check resolves the destination inside the root file system
-while the container is being set up, so a symbolic link in the image cannot
-lead a mount into /proc.
+youki 0.8.0 runs check_proc_mount only for proc and sysfs mounts, and only on
+the destination as written (join_safely joins it lexically). runc runs
+checkProcMount for every mount, on the destination resolved inside the root
+file system, so Docker refuses a volume, bind or tmpfs mount inside /proc
+(Moby's TestMountIntoProc) except the entries lxcfs emulates.
+
+This runs the check for every mount type in setup_mount, and again in
+mount_into_container on the target that the mount is moved onto: the
+descriptor resolved inside the root file system, so a symbolic link in the
+image cannot lead a mount into /proc.
 
 Applied to youki v0.8.0 (696ed8cebac84902ef1bdc2ff1d3a559914971ee), Apache-2.0.
-Remove once upstream checks every mount. Hafen also refuses such destinations
-before it creates the task (volumes::mounts::check_proc); the regression
-exercise is mounts_into_proc in crates/hafen-api-docker/tests/containerd.rs.
+Remove once upstream does both. Hafen also refuses such destinations before it
+creates the task (volumes::mounts::check_proc); the regression exercises are
+test_mount_into_container_checks_the_resolved_target below and
+mounts_into_proc in crates/hafen-api-docker/tests/containerd.rs.
 
 --- a/crates/libcontainer/src/rootfs/mount.rs
 +++ b/crates/libcontainer/src/rootfs/mount.rs
@@ -25,3 +30,101 @@ exercise is mounts_into_proc in crates/hafen-api-docker/tests/containerd.rs.
                  if mount.destination() == Path::new("/dev") {
                      mount_option_config.flags &= !MsFlags::MS_RDONLY;
                      self.mount_into_container(
+@@ -654,6 +658,13 @@
+         let dest: OwnedFd = root.resolve(container_dest)?.into();
+         let dest_fd = dest.as_fd();
+ 
++        // runc's checkProcMount on the target as resolved inside the root file system:
++        // the check in setup_mount sees the destination as written, so a symbolic link in
++        // the image could lead the mount into /proc. This checks the file the mount goes
++        // onto (the descriptor used by move_mount below).
++        let resolved = fs::read_link(format!("/proc/self/fd/{}", dest.as_raw_fd()))?;
++        self.check_proc_mount_at(&fs::canonicalize(rootfs)?, m, &resolved)?;
++
+         // fd-based mount flow:
+         // - bind: open_tree -> mount_setattr -> move_mount
+         // - nonbind: fsopen -> fsconfig -> fsmount -> mount_setattr -> move_mount
+@@ -1047,6 +1058,26 @@
+     /// assert!(mounter.check_proc_mount(rootfs.as_path(), &mount).is_err());
+     /// ```
+     pub fn check_proc_mount(&self, rootfs: &Path, mount: &SpecMount) -> Result<()> {
++        let dest = mount.destination();
++        let dest_path = rootfs.join_safely(dest).map_err(|err| {
++            tracing::error!(
++                "could not join rootfs path with mount destination {:?}: {}",
++                dest,
++                err
++            );
++            MountError::Other(err.into())
++        })?;
++        self.check_proc_mount_at(rootfs, mount, &dest_path)
++    }
++
++    /// check_proc_mount for the mount target `dest_path` below `rootfs`, as given or as
++    /// resolved inside the root file system.
++    fn check_proc_mount_at(
++        &self,
++        rootfs: &Path,
++        mount: &SpecMount,
++        dest_path: &Path,
++    ) -> Result<()> {
+         const PROC_ROOT_INO: u64 = 1;
+         const VALID_PROC_MOUNTS: &[&str] = &[
+             "/proc/cpuinfo",
+@@ -1064,14 +1095,6 @@
+         let dest = mount.destination();
+ 
+         let container_proc_path = rootfs.join("proc");
+-        let dest_path = rootfs.join_safely(dest).map_err(|err| {
+-            tracing::error!(
+-                "could not join rootfs path with mount destination {:?}: {}",
+-                dest,
+-                err
+-            );
+-            MountError::Other(err.into())
+-        })?;
+ 
+         // If path is Ok, it means dest_path is under /proc.
+         // - Ok(p) with p.is_empty(): mount target is exactly /proc.
+@@ -2053,6 +2076,41 @@
+         Ok(())
+     }
+ 
++    #[test]
++    fn test_mount_into_container_checks_the_resolved_target() -> Result<()> {
++        let rootfs = tempfile::tempdir()?;
++        std::fs::create_dir_all(rootfs.path().join("proc/sys"))?;
++        std::fs::create_dir_all(rootfs.path().join("srv"))?;
++        std::os::unix::fs::symlink("/proc", rootfs.path().join("myproc"))?;
++        std::os::unix::fs::symlink("/srv", rootfs.path().join("data"))?;
++        let source = tempfile::tempdir()?;
++        let bind = |destination: &str| {
++            SpecMountBuilder::default()
++                .destination(PathBuf::from(destination))
++                .typ("bind".to_string())
++                .source(source.path().to_path_buf())
++                .options(vec!["rbind".to_string()])
++                .build()
++        };
++
++        let m = Mount::new();
++        let into_proc = bind("/myproc/sys")?;
++        assert!(m.check_proc_mount(rootfs.path(), &into_proc).is_ok());
++        let error = m
++            .mount_into_container(&into_proc, rootfs.path(), &parse_mount(&into_proc)?, None)
++            .expect_err("a link must not lead a mount into /proc");
++        assert!(
++            error.to_string().contains("is not a valid mount under /proc"),
++            "{error}"
++        );
++        assert!(helper_syscall(&m).get_move_mount_args().is_empty());
++
++        let elsewhere = bind("/data/x")?;
++        m.mount_into_container(&elsewhere, rootfs.path(), &parse_mount(&elsewhere)?, None)?;
++        assert!(rootfs.path().join("srv/x").is_dir());
++        Ok(())
++    }
++
+     #[test]
+     fn test_check_proc_mount_denied_subpath() -> Result<()> {
+         let rootfs = tempfile::tempdir()?;

@@ -239,10 +239,11 @@ stop and a notification followed by an explicit resume.
 
 **Mounts inside `/proc`.** runc refuses every mount inside `/proc` except a fresh procfs on
 `/proc` and the entries lxcfs emulates (`checkProcMount`); youki 0.8.0 checks only proc and sysfs
-mounts. `youki/proc-mount-check.patch` runs youki's own `check_proc_mount` for every other mount,
-too, with the destination resolved inside the root file system as the container is set up, so a
-symbolic link in the image cannot lead a volume or bind mount into `/proc` (Moby's
-`TestMountIntoProc`). `hafend` refuses such destinations before it creates the task as well.
+mounts, and only the destination as written. `youki/proc-mount-check.patch` runs youki's own
+`check_proc_mount` for every mount, and again on the target the mount is moved onto, resolved
+inside the root file system, so a symbolic link in the image cannot lead a volume or bind mount
+into `/proc` (Moby's `TestMountIntoProc`). `hafend` refuses such destinations before it creates
+the task as well.
 
 The C libraries come from their release tarballs, built for musl with Debian's `musl-gcc`
 (only libelf of elfutils: its tools need argp, fts and obstack, which musl lacks). Upstream's
