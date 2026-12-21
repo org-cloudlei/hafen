@@ -7,6 +7,7 @@
 
 use std::process::ExitCode;
 
+#[cfg(target_os = "macos")]
 const USAGE: &str = "\
 usage: hafen-helper <command>
 
