@@ -12,12 +12,16 @@
 //! Mac fails the container start the way Docker's does. Nothing here runs while no port is
 //! published; a published port costs one idle task per listener.
 //!
-//! TCP data is copied in one of two ways ([`TcpCopy`]). By default both directions of a
+//! TCP data is copied in one of three ways ([`TcpCopy`]). By default both directions of a
 //! connection are copied by one task on the daemon's single-threaded runtime: per direction a
 //! read and a write take turns on one thread. With `--forward-threads` each socket of a
 //! connection is served by its own thread of a small pool, so a direction's read (on the thread of
-//! its source) and write (on the thread of its destination) overlap. `bench/network.md` has the
-//! measurements behind both.
+//! its source) and write (on the thread of its destination) overlap. With `--forward-offload` a
+//! connection starts inline and moves to such a pool only once its download (guest to client)
+//! backs up behind the inline copy ([`Offload`]); the pool runs only while a moved connection
+//! does. Experimentally, a moved connection can instead get blocking threads of its own
+//! ([`Engine::Blocking`], `bulk.rs`).
+//! `bench/network.md` has the measurements behind all three.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -26,16 +30,22 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use hafen_api_docker::networks::ports::{PortRequest, Protocol, host_addresses};
 use socket2::{Domain, SockRef, Socket, Type};
+use tokio::io::ReadBuf;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
+
+mod bulk;
+mod lease;
+
+pub(crate) use bulk::Engine;
 
 /// Copy buffer per direction of a TCP connection. Larger than tokio's 8 KiB default: the
 /// forwarder is throughput-bound (`bench/network.md`).
@@ -189,16 +199,216 @@ pub(crate) enum TcpCopy {
     /// two), started with the first published TCP port. Idle threads wait in the kernel without
     /// timers.
     Threads(NonZeroUsize),
+    /// Every connection starts inline on the daemon's runtime. One whose download (guest to
+    /// client) backs up behind that copy moves, with both directions, to a pool as in
+    /// [`Self::Threads`]; see [`Offload`].
+    Offload(Offload),
+}
+
+/// [`TcpCopy::Offload`]: when a connection leaves the inline copy, and for which threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Offload {
+    /// Size of the pool (at least two). It starts with the first connection that moves and
+    /// stops when the last moved connection has closed.
+    pub(crate) threads: NonZeroUsize,
+    /// A connection moves once its download (guest to client) has read this many bytes in
+    /// consecutive reads of at least [`BACKLOG_READ`] each: data was waiting every time, so the
+    /// single thread is what limits the transfer. Uploads never move a connection: on the Mac
+    /// they gained nothing on the threads (`bench/network.md`). 0 moves a connection at its first
+    /// read from the guest of any size (tests).
+    pub(crate) after: usize,
+    /// How a moved connection is copied: on the pool (default) or on blocking threads of its own.
+    pub(crate) engine: Engine,
+    /// Buffers of a moved connection.
+    pub(crate) chunks: Chunks,
+}
+
+/// The buffers a direction of a connection on threads hands from its reader to its writer: at
+/// most `count` per direction, of `down` bytes from the guest to the client (the download) and
+/// of `up` bytes the other way, allocated on the first data in that direction and kept until
+/// the connection closes. This bounds what the forwarder holds back per direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Chunks {
+    pub(crate) down: usize,
+    pub(crate) up: usize,
+    pub(crate) count: usize,
+}
+
+impl Chunks {
+    const DEFAULT: Self = Self {
+        down: CHUNK,
+        up: CHUNK,
+        count: CHUNKS,
+    };
+
+    /// The most both directions can hold at once, the inline copy's handed-over buffer
+    /// included ([`lease::Lease`]).
+    fn bytes(self) -> usize {
+        self.count * (self.down.max(TCP_BUFFER) + self.up.max(TCP_BUFFER))
+    }
+}
+
+impl Default for Chunks {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Bounds of the experimental offload tunables ([`Offload::tuned`]).
+const CHUNK_KIB: std::ops::RangeInclusive<usize> = 64..=8192;
+const CHUNK_COUNT: std::ops::RangeInclusive<usize> = 2..=4;
+const AFTER_KIB: std::ops::RangeInclusive<usize> = 0..=1024 * 1024;
+
+/// The most one moved connection's chunks may hold, both directions together: what 4 chunks of
+/// 4 MiB per direction allowed before chunks of 8 MiB could be set ([`Chunks::bytes`]).
+const CONNECTION_BYTES: usize = 2 * 4 * 4096 * 1024;
+
+impl Offload {
+    /// Applies the experimental tunables `lookup` finds (the environment in `hafend`), each
+    /// checked against its bounds: `HAFEN_FORWARD_ENGINE` (`pool` or `blocking`),
+    /// `HAFEN_FORWARD_CHUNK_KIB` (64–8192, both directions), `HAFEN_FORWARD_UP_CHUNK_KIB`
+    /// (64–8192, the client-to-guest direction only), `HAFEN_FORWARD_CHUNKS` (2–4) and
+    /// `HAFEN_FORWARD_OFFLOAD_AFTER_KIB` (0–1048576). Unset ones keep their defaults. Together,
+    /// a connection's chunks may hold at most [`CONNECTION_BYTES`] (32 MiB): 8 MiB chunks
+    /// need a count of 2, or a smaller upload chunk.
+    pub(crate) fn tuned(mut self, lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let number = |name: &str, bounds: std::ops::RangeInclusive<usize>| {
+            lookup(name)
+                .map(|value| {
+                    value
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| bounds.contains(n))
+                        .ok_or_else(|| {
+                            format!(
+                                "{name}={value}: expected a number from {} to {}",
+                                bounds.start(),
+                                bounds.end()
+                            )
+                        })
+                })
+                .transpose()
+        };
+        if let Some(engine) = lookup("HAFEN_FORWARD_ENGINE") {
+            self.engine = match engine.trim() {
+                "pool" => Engine::Pool,
+                "blocking" => Engine::Blocking,
+                other => {
+                    return Err(format!(
+                        "HAFEN_FORWARD_ENGINE={other}: expected `pool` or `blocking`"
+                    ));
+                }
+            };
+        }
+        if let Some(kib) = number("HAFEN_FORWARD_CHUNK_KIB", CHUNK_KIB)? {
+            self.chunks.down = kib * 1024;
+            self.chunks.up = kib * 1024;
+        }
+        if let Some(kib) = number("HAFEN_FORWARD_UP_CHUNK_KIB", CHUNK_KIB)? {
+            self.chunks.up = kib * 1024;
+        }
+        if let Some(count) = number("HAFEN_FORWARD_CHUNKS", CHUNK_COUNT)? {
+            self.chunks.count = count;
+        }
+        if self.chunks.bytes() > CONNECTION_BYTES {
+            return Err(format!(
+                "HAFEN_FORWARD_CHUNKS × (HAFEN_FORWARD_CHUNK_KIB + HAFEN_FORWARD_UP_CHUNK_KIB) is \
+                 {} KiB per connection, more than {} KiB",
+                self.chunks.bytes() / 1024,
+                CONNECTION_BYTES / 1024
+            ));
+        }
+        if let Some(kib) = number("HAFEN_FORWARD_OFFLOAD_AFTER_KIB", AFTER_KIB)? {
+            self.after = kib * 1024;
+        }
+        Ok(self)
+    }
 }
 
 impl TcpCopy {
     /// `--forward-threads`: 0 copies inline, 1 is raised to 2 (a connection needs two threads to
     /// overlap anything).
     pub(crate) fn from_threads(threads: usize) -> Self {
+        NonZeroUsize::new(threads).map_or(Self::Inline, |n| Self::Threads(at_least_two(n)))
+    }
+
+    /// `--forward-offload`: 0 copies inline, 1 is raised to 2.
+    pub(crate) fn offload(threads: usize) -> Self {
         NonZeroUsize::new(threads).map_or(Self::Inline, |n| {
-            Self::Threads(n.max(NonZeroUsize::MIN.saturating_add(1)))
+            Self::Offload(Offload {
+                threads: at_least_two(n),
+                after: OFFLOAD_AFTER,
+                engine: Engine::Pool,
+                chunks: Chunks::default(),
+            })
         })
     }
+}
+
+fn at_least_two(threads: NonZeroUsize) -> NonZeroUsize {
+    threads.max(NonZeroUsize::MIN.saturating_add(1))
+}
+
+/// [`TcpCopy::Offload`]: a read of at least this many bytes counts as backed up. Below a
+/// typical segment burst, above the messages of interactive protocols.
+const BACKLOG_READ: usize = 64 * 1024;
+
+/// [`TcpCopy::Offload`]: default [`Offload::after`]. Large enough that requests, responses and
+/// small files stay inline, small against a bulk transfer.
+const OFFLOAD_AFTER: usize = 4 * 1024 * 1024;
+
+/// The copy threads of a forwarder: started on first use, shared by every connection that
+/// holds them, stopped when the last holder is gone.
+#[derive(Debug)]
+struct Pool {
+    threads: NonZeroUsize,
+    running: Mutex<std::sync::Weak<CopyPool>>,
+    /// Connections moved from the inline copy ([`TcpCopy::Offload`]).
+    moved: AtomicUsize,
+    /// What moved connections hold right now, within the bounds of [`lease`].
+    holding: Arc<lease::Moved>,
+}
+
+impl Pool {
+    fn new(threads: NonZeroUsize) -> Self {
+        Self {
+            threads,
+            running: Mutex::new(std::sync::Weak::new()),
+            moved: AtomicUsize::new(0),
+            holding: Arc::default(),
+        }
+    }
+
+    /// The running pool, started if there is none. `None` when it cannot be started (no
+    /// threads left): the caller copies inline.
+    fn get(&self) -> Option<Arc<CopyPool>> {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pool) = running.upgrade() {
+            return Some(pool);
+        }
+        match CopyPool::start(self.threads) {
+            Ok(pool) => {
+                let pool = Arc::new(pool);
+                *running = Arc::downgrade(&pool);
+                Some(pool)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot start the forwarding threads; copying inline");
+                None
+            }
+        }
+    }
+}
+
+/// How one listener's connections are copied.
+#[derive(Debug, Clone)]
+enum Copier {
+    Inline,
+    /// Holds the pool for as long as the listener runs.
+    Threads(Arc<CopyPool>),
+    /// Takes the pool (or blocking threads) when a connection moves.
+    Offload(Arc<Pool>, Offload),
 }
 
 /// The running forwarders, by owner (container).
@@ -206,34 +416,41 @@ impl TcpCopy {
 pub(crate) struct Forwarder {
     owners: Mutex<HashMap<String, Vec<JoinHandle<()>>>>,
     copy: TcpCopy,
-    /// [`TcpCopy::Threads`]: the pool, started with the first TCP listener.
-    pool: OnceLock<Arc<CopyPool>>,
+    /// [`TcpCopy::Threads`] and [`TcpCopy::Offload`]: the copy threads.
+    pool: Option<Arc<Pool>>,
 }
 
 impl Forwarder {
     pub(crate) fn new(copy: TcpCopy) -> Self {
+        let pool = match copy {
+            TcpCopy::Inline => None,
+            TcpCopy::Threads(threads) | TcpCopy::Offload(Offload { threads, .. }) => {
+                Some(Arc::new(Pool::new(threads)))
+            }
+        };
         Self {
             copy,
+            pool,
             ..Self::default()
         }
     }
 
-    /// The copy threads for a new TCP listener, `None` to copy inline. A pool that cannot be
-    /// started (no threads left) falls back to copying inline.
-    fn pool(&self) -> Option<Arc<CopyPool>> {
-        let TcpCopy::Threads(threads) = self.copy else {
-            return None;
-        };
-        if let Some(pool) = self.pool.get() {
-            return Some(Arc::clone(pool));
+    /// How a new TCP listener copies. A pool that cannot be started falls back to copying
+    /// inline.
+    fn copier(&self) -> Copier {
+        match (self.copy, &self.pool) {
+            (TcpCopy::Threads(_), Some(pool)) => pool.get().map_or(Copier::Inline, Copier::Threads),
+            (TcpCopy::Offload(offload), Some(pool)) => Copier::Offload(Arc::clone(pool), offload),
+            _ => Copier::Inline,
         }
-        match CopyPool::start(threads) {
-            Ok(pool) => Some(Arc::clone(self.pool.get_or_init(|| Arc::new(pool)))),
-            Err(error) => {
-                tracing::warn!(%error, "cannot start the forwarding threads; copying inline");
-                None
-            }
-        }
+    }
+
+    /// Connections moved to the copy threads so far ([`TcpCopy::Offload`]).
+    #[cfg(test)]
+    fn moved(&self) -> usize {
+        self.pool
+            .as_ref()
+            .map_or(0, |pool| pool.moved.load(Ordering::Relaxed))
     }
 
     /// Forwards everything that reaches `listeners` to `guest`. Must be called inside the
@@ -249,7 +466,7 @@ impl Forwarder {
             let task = match listener {
                 Listener::Tcp(listener) => {
                     let listener = TcpListener::from_std(listener)?;
-                    tokio::spawn(serve_tcp(listener, guest, self.pool()))
+                    tokio::spawn(serve_tcp(listener, guest, self.copier()))
                 }
                 Listener::Udp(socket) => {
                     let socket = UdpSocket::from_std(socket)?;
@@ -281,18 +498,19 @@ impl Forwarder {
 }
 
 /// Accepts connections until aborted; dropping the task drops every connection with it.
-async fn serve_tcp(listener: TcpListener, guest: SocketAddr, pool: Option<Arc<CopyPool>>) {
+async fn serve_tcp(listener: TcpListener, guest: SocketAddr, copier: Copier) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((client, _)) => {
-                    if let Some(pool) = &pool {
-                        let pool = Arc::clone(pool);
-                        connections.spawn(proxy_tcp_threads(client, guest, pool));
-                    } else {
-                        connections.spawn(proxy_tcp(client, guest));
-                    }
+                    match &copier {
+                        Copier::Inline => connections.spawn(proxy_tcp(client, guest)),
+                        Copier::Threads(pool) => connections
+                            .spawn(proxy_tcp_threads(client, guest, Arc::clone(pool))),
+                        Copier::Offload(pool, offload) => connections
+                            .spawn(proxy_tcp_offload(client, guest, Arc::clone(pool), *offload)),
+                    };
                 }
                 Err(error) => {
                     // E.g. out of file descriptors: back off instead of spinning.
@@ -305,16 +523,24 @@ async fn serve_tcp(listener: TcpListener, guest: SocketAddr, pool: Option<Arc<Co
     }
 }
 
-async fn proxy_tcp(mut client: TcpStream, guest: SocketAddr) {
-    let mut upstream = match TcpStream::connect(guest).await {
+/// Connects to the published port in the guest for `client`; `None` (logged) if that fails.
+async fn connect_guest(client: &TcpStream, guest: SocketAddr) -> Option<TcpStream> {
+    let upstream = match TcpStream::connect(guest).await {
         Ok(stream) => stream,
         Err(error) => {
             tracing::debug!(%guest, %error, "cannot reach the published port in the guest");
-            return;
+            return None;
         }
     };
     let _ = client.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
+    Some(upstream)
+}
+
+async fn proxy_tcp(mut client: TcpStream, guest: SocketAddr) {
+    let Some(mut upstream) = connect_guest(&client, guest).await else {
+        return;
+    };
     let _ = tokio::io::copy_bidirectional_with_sizes(
         &mut client,
         &mut upstream,
@@ -322,6 +548,246 @@ async fn proxy_tcp(mut client: TcpStream, guest: SocketAddr) {
         TCP_BUFFER,
     )
     .await;
+}
+
+/// [`TcpCopy::Offload`]: copies inline until the download backs up (or forever, if it does not),
+/// then hands both sockets, with what is read but not yet written and where each direction
+/// stands, to the copy threads: the pool's, or blocking threads of its own ([`Engine`]).
+async fn proxy_tcp_offload(
+    client: TcpStream,
+    guest: SocketAddr,
+    pool: Arc<Pool>,
+    offload: Offload,
+) {
+    let Some(upstream) = connect_guest(&client, guest).await else {
+        return;
+    };
+    let mut to_guest = Pump::default();
+    let mut to_client = Pump::default();
+    let (lease, engine) = loop {
+        match pump(
+            &client,
+            &upstream,
+            &mut to_guest,
+            &mut to_client,
+            Some(offload.after),
+        )
+        .await
+        {
+            Ok(Pumped::Done) => return,
+            Ok(Pumped::Backlog) => {}
+            Err(error) => {
+                tracing::debug!(%guest, %error, "forwarded connection closed");
+                return;
+            }
+        }
+        if let Some(taken) = take_lease(&pool.holding, offload) {
+            break taken;
+        }
+        // The moved connections hold all they may: go on inline, ask again after the next
+        // backlog.
+        to_client.backlog = 0;
+        tracing::debug!(%guest, "the forwarding threads are full; copying inline for now");
+    };
+    let threads = match engine {
+        Engine::Blocking => None,
+        Engine::Pool => {
+            let Some(threads) = pool.get() else {
+                // No threads to be had: go on here.
+                drop(lease);
+                if let Err(error) =
+                    pump(&client, &upstream, &mut to_guest, &mut to_client, None).await
+                {
+                    tracing::debug!(%guest, %error, "forwarded connection closed");
+                }
+                return;
+            };
+            Some(threads)
+        }
+    };
+    let (client, upstream) = match (client.into_std(), upstream.into_std()) {
+        (Ok(client), Ok(upstream)) => (client, upstream),
+        (Err(error), _) | (_, Err(error)) => {
+            tracing::debug!(%error, "cannot hand a forwarded connection to its threads");
+            return;
+        }
+    };
+    pool.moved.fetch_add(1, Ordering::Relaxed);
+    if let Some(threads) = threads {
+        tracing::debug!(%guest, "moving a bulk connection to the forwarding threads");
+        copy_on_threads(
+            client,
+            upstream,
+            &threads,
+            guest,
+            (to_guest.handover(), to_client.handover()),
+            offload.chunks,
+            Some(Arc::new(lease)),
+        )
+        .await;
+    } else {
+        tracing::debug!(%guest, "moving a bulk connection to blocking forwarding threads");
+        let copied = bulk::copy(
+            client,
+            upstream,
+            to_guest.handover(),
+            to_client.handover(),
+            offload.chunks,
+            lease,
+        )
+        .await;
+        if let Err(error) = copied {
+            tracing::debug!(%guest, %error, "forwarded connection closed");
+        }
+    }
+}
+
+/// Room for a connection that moves ([`lease`]), and the engine it gets: blocking threads if
+/// asked for and a place is free, else the pool. `None` when its chunks do not fit the budget.
+fn take_lease(holding: &Arc<lease::Moved>, offload: Offload) -> Option<(lease::Lease, Engine)> {
+    let bytes = offload.chunks.bytes();
+    match offload.engine {
+        Engine::Blocking => {
+            lease::Lease::take(holding, bytes, true).map(|lease| (lease, Engine::Blocking))
+        }
+        Engine::Pool => None,
+    }
+    .or_else(|| lease::Lease::take(holding, bytes, false).map(|lease| (lease, Engine::Pool)))
+}
+
+/// One direction of the inline copy of [`TcpCopy::Offload`]: like `copy_bidirectional`'s, but
+/// its state can be handed to the copy threads between two system calls.
+#[derive(Debug, Default)]
+struct Pump {
+    /// [`TCP_BUFFER`] bytes, allocated on the first data in this direction.
+    buffer: Option<Box<[u8]>>,
+    /// `buffer[written..read]` is read from the source and not yet written to the destination.
+    written: usize,
+    read: usize,
+    /// The source reached EOF.
+    eof: bool,
+    /// The destination's write half is shut down (after EOF and everything written).
+    shut: bool,
+    /// Bytes of the current run of reads of at least [`BACKLOG_READ`].
+    backlog: usize,
+}
+
+/// Why [`pump`] returned.
+#[derive(Debug, PartialEq, Eq)]
+enum Pumped {
+    /// Both directions reached EOF, passed on as write shutdowns.
+    Done,
+    /// The direction polled with `after` backed up.
+    Backlog,
+}
+
+impl Pump {
+    /// Copies from `from` to `to` until EOF has been passed on (`Done`), until this direction
+    /// backs up (`Backlog`, only with `after`), or until a socket would block (`Pending`).
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        from: &TcpStream,
+        to: &TcpStream,
+        after: Option<usize>,
+    ) -> Poll<io::Result<Pumped>> {
+        loop {
+            if let Some(buffer) = &self.buffer
+                && self.written < self.read
+            {
+                std::task::ready!(to.poll_write_ready(cx))?;
+                match to.try_write(&buffer[self.written..self.read]) {
+                    Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Ok(sent) => self.written += sent,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
+                continue;
+            }
+            if self.eof {
+                if !self.shut {
+                    SockRef::from(to).shutdown(Shutdown::Write)?;
+                    self.shut = true;
+                }
+                return Poll::Ready(Ok(Pumped::Done));
+            }
+            if self.buffer.is_none() {
+                // No buffer while the direction is idle. Readiness can be reported without data
+                // (right after the socket is registered), so look for a byte first.
+                let mut probe = [0; 1];
+                if std::task::ready!(from.poll_peek(cx, &mut ReadBuf::new(&mut probe)))? == 0 {
+                    self.eof = true;
+                    continue;
+                }
+            }
+            std::task::ready!(from.poll_read_ready(cx))?;
+            let buffer = self
+                .buffer
+                .get_or_insert_with(|| vec![0; TCP_BUFFER].into_boxed_slice());
+            match from.try_read(buffer) {
+                Ok(0) => self.eof = true,
+                Ok(read) => {
+                    self.written = 0;
+                    self.read = read;
+                    if let Some(after) = after {
+                        self.backlog = if read >= BACKLOG_READ.min(after.max(1)) {
+                            self.backlog + read
+                        } else {
+                            0
+                        };
+                        if self.backlog >= after {
+                            return Poll::Ready(Ok(Pumped::Backlog));
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+    }
+
+    /// Where this direction stands, for the copy threads.
+    fn handover(self) -> Handover {
+        let pending = match self.buffer {
+            Some(mut buffer) if self.written < self.read => {
+                buffer.copy_within(self.written..self.read, 0);
+                Some((buffer, self.read - self.written))
+            }
+            _ => None,
+        };
+        Handover {
+            pending,
+            eof: self.eof,
+            shut: self.shut,
+        }
+    }
+}
+
+/// Copies both directions of a connection on this task until both are done, until the first
+/// error, or (with `after`) until the download backs up. Ends like `copy_bidirectional`.
+async fn pump(
+    client: &TcpStream,
+    upstream: &TcpStream,
+    to_guest: &mut Pump,
+    to_client: &mut Pump,
+    after: Option<usize>,
+) -> io::Result<Pumped> {
+    std::future::poll_fn(|cx| {
+        // Only a backed-up download (guest → client) moves the connection; uploads stay inline.
+        let sent = to_guest.poll(cx, client, upstream, None);
+        let received = to_client.poll(cx, upstream, client, after);
+        match (sent, received) {
+            (Poll::Ready(Err(error)), _) | (_, Poll::Ready(Err(error))) => Poll::Ready(Err(error)),
+            (Poll::Ready(Ok(Pumped::Backlog)), _) | (_, Poll::Ready(Ok(Pumped::Backlog))) => {
+                Poll::Ready(Ok(Pumped::Backlog))
+            }
+            (Poll::Ready(Ok(Pumped::Done)), Poll::Ready(Ok(Pumped::Done))) => {
+                Poll::Ready(Ok(Pumped::Done))
+            }
+            _ => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// Threads that copy TCP data ([`TcpCopy::Threads`]), each running a single-threaded runtime
@@ -409,15 +875,9 @@ impl Future for Side {
 /// like `copy_bidirectional`: when both directions reached EOF (each passed on as a write
 /// shutdown), or at the first error, which closes both sockets.
 async fn proxy_tcp_threads(client: TcpStream, guest: SocketAddr, pool: Arc<CopyPool>) {
-    let upstream = match TcpStream::connect(guest).await {
-        Ok(stream) => stream,
-        Err(error) => {
-            tracing::debug!(%guest, %error, "cannot reach the published port in the guest");
-            return;
-        }
+    let Some(upstream) = connect_guest(&client, guest).await else {
+        return;
     };
-    let _ = client.set_nodelay(true);
-    let _ = upstream.set_nodelay(true);
     let (client, upstream) = match (client.into_std(), upstream.into_std()) {
         (Ok(client), Ok(upstream)) => (client, upstream),
         (Err(error), _) | (_, Err(error)) => {
@@ -425,55 +885,172 @@ async fn proxy_tcp_threads(client: TcpStream, guest: SocketAddr, pool: Arc<CopyP
             return;
         }
     };
-    let (to_guest, from_client) = mpsc::channel(CHUNKS);
-    let (to_client, from_guest) = mpsc::channel(CHUNKS);
-    let (client_recycle, client_buffers) = mpsc::channel(CHUNKS);
-    let (guest_recycle, guest_buffers) = mpsc::channel(CHUNKS);
+    copy_on_threads(
+        client,
+        upstream,
+        &pool,
+        guest,
+        (Handover::default(), Handover::default()),
+        Chunks::default(),
+        None,
+    )
+    .await;
+}
+
+/// Where one direction of a connection stands when the copy threads take it over.
+#[derive(Debug, Default)]
+struct Handover {
+    /// Read from the source, not yet written to the destination: written first.
+    pending: Option<Chunk>,
+    /// The source reached EOF: nothing more is read from it.
+    eof: bool,
+    /// The destination's write half is already shut down: not again.
+    shut: bool,
+}
+
+/// Copies a connection on two threads of `pool`, the client's socket on one, the guest's on the
+/// other, starting from where each direction stands. Ends like `copy_bidirectional`: when both
+/// directions reached EOF (each passed on as a write shutdown), or at the first error, which
+/// closes both sockets.
+async fn copy_on_threads(
+    client: std::net::TcpStream,
+    upstream: std::net::TcpStream,
+    pool: &CopyPool,
+    guest: SocketAddr,
+    (mut to_guest, mut to_client): (Handover, Handover),
+    chunks: Chunks,
+    lease: Option<Arc<lease::Lease>>,
+) {
+    let (client_out, from_client) = mpsc::channel(chunks.count);
+    let (guest_out, from_guest) = mpsc::channel(chunks.count);
+    let (client_recycle, client_buffers) = mpsc::channel(chunks.count);
+    let (guest_recycle, guest_buffers) = mpsc::channel(chunks.count);
+    let client_in = Inbound::new(
+        client_out,
+        client_buffers,
+        &mut to_guest,
+        chunks.up,
+        chunks.count,
+    );
+    let guest_in = Inbound::new(
+        guest_out,
+        guest_buffers,
+        &mut to_client,
+        chunks.down,
+        chunks.count,
+    );
     let (near, far) = pool.pair();
     let near = Side(near.spawn(copy_socket(
         client,
-        to_guest,
-        client_buffers,
-        from_guest,
-        guest_recycle,
+        client_in,
+        Outbound {
+            incoming: from_guest,
+            recycle: guest_recycle,
+            shut: to_client.shut,
+        },
+        lease.clone(),
     )));
     let far = Side(far.spawn(copy_socket(
         upstream,
-        to_client,
-        guest_buffers,
-        from_client,
-        client_recycle,
+        guest_in,
+        Outbound {
+            incoming: from_client,
+            recycle: client_recycle,
+            shut: to_guest.shut,
+        },
+        lease,
     )));
     if let Err(error) = tokio::try_join!(near, far) {
         tracing::debug!(%guest, %error, "forwarded connection closed");
     }
 }
 
-/// One socket of a forwarded connection: what it receives goes to `out` in chunks (buffers come
-/// back through `buffers`), what arrives on `incoming` is written to it (buffers go back through
-/// `recycle`). Runs on one pool thread; the socket is registered with that thread's runtime.
+/// What a socket's task reads from it, and where that goes ([`receive`]).
+struct Inbound {
+    /// Chunks for the other socket.
+    out: mpsc::Sender<Chunk>,
+    /// Chunks the other socket has written, to fill again.
+    buffers: mpsc::Receiver<Box<[u8]>>,
+    /// The socket reached EOF before the threads took over.
+    eof: bool,
+    /// Buffers of this direction that exist already (the one handed over).
+    allocated: usize,
+    /// Size of this direction's buffers, and how many it may have.
+    size: usize,
+    count: usize,
+}
+
+impl Inbound {
+    /// Queues what `handover` holds for the other socket, ahead of anything read later.
+    fn new(
+        out: mpsc::Sender<Chunk>,
+        buffers: mpsc::Receiver<Box<[u8]>>,
+        handover: &mut Handover,
+        size: usize,
+        count: usize,
+    ) -> Self {
+        let mut allocated = 0;
+        if let Some(chunk) = handover.pending.take() {
+            // A new channel of `CHUNKS` places always takes the first chunk.
+            let queued = out.try_send(chunk);
+            debug_assert!(queued.is_ok(), "the handed-over chunk was not queued");
+            allocated = 1;
+        }
+        Self {
+            out,
+            buffers,
+            eof: handover.eof,
+            allocated,
+            size,
+            count,
+        }
+    }
+}
+
+/// What a socket's task writes to it ([`send`]).
+struct Outbound {
+    /// Chunks from the other socket.
+    incoming: mpsc::Receiver<Chunk>,
+    /// Written chunks, back to the other socket.
+    recycle: mpsc::Sender<Box<[u8]>>,
+    /// The write half was shut down before the threads took over.
+    shut: bool,
+}
+
+/// One socket of a forwarded connection: what it receives goes to the other socket in chunks,
+/// what the other socket received is written to it. Runs on one pool thread; the socket is
+/// registered with that thread's runtime. Holds the connection's `lease`, if any, until the
+/// task is gone with its buffers (also when it is aborted).
 async fn copy_socket(
     stream: std::net::TcpStream,
-    out: mpsc::Sender<Chunk>,
-    buffers: mpsc::Receiver<Box<[u8]>>,
-    incoming: mpsc::Receiver<Chunk>,
-    recycle: mpsc::Sender<Box<[u8]>>,
+    inbound: Inbound,
+    outbound: Outbound,
+    lease: Option<Arc<lease::Lease>>,
 ) -> io::Result<()> {
+    let _lease = lease;
     let stream = TcpStream::from_std(stream)?;
-    tokio::try_join!(
-        receive(&stream, out, buffers),
-        send(&stream, incoming, recycle)
-    )?;
+    tokio::try_join!(receive(&stream, inbound), send(&stream, outbound))?;
     Ok(())
 }
 
 /// Reads `stream` into chunks for the other socket until EOF, which drops `out`.
-async fn receive(
-    stream: &TcpStream,
-    out: mpsc::Sender<Chunk>,
-    mut buffers: mpsc::Receiver<Box<[u8]>>,
-) -> io::Result<()> {
-    let mut allocated = 0;
+async fn receive(stream: &TcpStream, inbound: Inbound) -> io::Result<()> {
+    let Inbound {
+        out,
+        mut buffers,
+        eof,
+        mut allocated,
+        size,
+        count,
+    } = inbound;
+    if eof {
+        return Ok(());
+    }
+    if allocated == 0 && stream.peek(&mut [0; 1]).await? == 0 {
+        // EOF before any data. Readiness can be reported without data (right after the socket
+        // is registered), so the first buffer waits for a byte.
+        return Ok(());
+    }
     let mut spare: Option<Box<[u8]>> = None;
     loop {
         // No buffer is taken (or allocated) while the connection is idle.
@@ -482,9 +1059,9 @@ async fn receive(
             Some(buffer) => buffer,
             None => match buffers.try_recv() {
                 Ok(buffer) => buffer,
-                Err(_) if allocated < CHUNKS => {
+                Err(_) if allocated < count => {
                     allocated += 1;
-                    vec![0; CHUNK].into_boxed_slice()
+                    vec![0; size].into_boxed_slice()
                 }
                 // Every buffer is on its way to the other socket: wait for the writer (the
                 // backpressure that keeps a slow receiver from filling memory).
@@ -494,6 +1071,12 @@ async fn receive(
                 },
             },
         };
+        if buffer.len() != size {
+            // The inline copy's buffer, handed over: freed before a chunk-sized one replaces
+            // it, so a direction never holds more than `count` buffers.
+            drop(buffer);
+            buffer = vec![0; size].into_boxed_slice();
+        }
         let mut len = 0;
         let mut eof = false;
         // Fill the buffer with what is there, so a chunk is one wakeup for the writer.
@@ -522,11 +1105,12 @@ async fn receive(
 
 /// Writes the chunks from the other socket to `stream`; at their end (EOF there) shuts down the
 /// write half, as `copy_bidirectional` does.
-async fn send(
-    stream: &TcpStream,
-    mut incoming: mpsc::Receiver<Chunk>,
-    recycle: mpsc::Sender<Box<[u8]>>,
-) -> io::Result<()> {
+async fn send(stream: &TcpStream, outbound: Outbound) -> io::Result<()> {
+    let Outbound {
+        mut incoming,
+        recycle,
+        shut,
+    } = outbound;
     while let Some((buffer, len)) = incoming.recv().await {
         let mut written = 0;
         while written < len {
@@ -540,6 +1124,9 @@ async fn send(
         }
         // At most `CHUNKS` buffers exist per direction, so there is always room.
         let _ = recycle.try_send(buffer);
+    }
+    if shut {
+        return Ok(());
     }
     SockRef::from(stream).shutdown(Shutdown::Write)
 }
@@ -702,10 +1289,228 @@ mod tests {
 
     const LOOPBACK: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    const MODES: [TcpCopy; 2] = [
+    const TWO: NonZeroUsize = NonZeroUsize::new(2).expect("two");
+
+    /// Offload to `engine` after `after` bytes, with two threads and the default chunks.
+    const fn offload_mode(after: usize, engine: Engine) -> TcpCopy {
+        TcpCopy::Offload(Offload {
+            threads: TWO,
+            after,
+            engine,
+            chunks: Chunks::DEFAULT,
+        })
+    }
+
+    /// Large download chunks with the smallest upload chunks, at a threshold of 0.
+    const fn asymmetric(engine: Engine) -> TcpCopy {
+        TcpCopy::Offload(Offload {
+            threads: TWO,
+            after: 0,
+            engine,
+            chunks: Chunks {
+                down: 8192 * 1024,
+                up: 64 * 1024,
+                count: 2,
+            },
+        })
+    }
+
+    /// Every way of copying; each behavior test runs in all of them. `after: 0` moves each
+    /// connection to the threads at its first read from the guest, with that read's data not yet
+    /// written, so every test with data from the guest also covers the handover. Both engines
+    /// of a moved connection are covered, also with download chunks of 8 MiB and upload chunks
+    /// smaller than the handed-over buffer.
+    const MODES: [TcpCopy; 8] = [
         TcpCopy::Inline,
-        TcpCopy::Threads(NonZeroUsize::new(2).expect("two")),
+        TcpCopy::Threads(TWO),
+        offload_mode(0, Engine::Pool),
+        offload_mode(256 * 1024, Engine::Pool),
+        offload_mode(0, Engine::Blocking),
+        offload_mode(256 * 1024, Engine::Blocking),
+        asymmetric(Engine::Pool),
+        asymmetric(Engine::Blocking),
     ];
+
+    /// `Offload::tuned` with `pairs` as its environment.
+    fn tune(pairs: &[(&str, &str)]) -> Result<Offload, String> {
+        let TcpCopy::Offload(base) = TcpCopy::offload(2) else {
+            unreachable!("offload with two threads")
+        };
+        base.tuned(|name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    }
+
+    #[test]
+    fn offload_tunables_are_bounded() {
+        let TcpCopy::Offload(base) = TcpCopy::offload(2) else {
+            unreachable!("offload with two threads")
+        };
+        assert_eq!(tune(&[]), Ok(base), "nothing set keeps the defaults");
+        assert_eq!(base.engine, Engine::Pool);
+        assert_eq!(base.chunks, Chunks::DEFAULT);
+        let tuned = tune(&[
+            ("HAFEN_FORWARD_ENGINE", "blocking"),
+            ("HAFEN_FORWARD_CHUNK_KIB", "512"),
+            ("HAFEN_FORWARD_CHUNKS", "4"),
+            ("HAFEN_FORWARD_OFFLOAD_AFTER_KIB", "0"),
+        ])
+        .expect("valid");
+        assert_eq!(tuned.engine, Engine::Blocking);
+        assert_eq!(
+            tuned.chunks,
+            Chunks {
+                down: 512 * 1024,
+                up: 512 * 1024,
+                count: 4
+            }
+        );
+        assert_eq!(tuned.after, 0);
+        assert_eq!(tuned.threads, base.threads);
+        for bad in [
+            ("HAFEN_FORWARD_ENGINE", "fast"),
+            ("HAFEN_FORWARD_CHUNK_KIB", "32"),
+            ("HAFEN_FORWARD_CHUNK_KIB", "8193"),
+            ("HAFEN_FORWARD_UP_CHUNK_KIB", "63"),
+            ("HAFEN_FORWARD_UP_CHUNK_KIB", "16384"),
+            ("HAFEN_FORWARD_CHUNKS", "1"),
+            ("HAFEN_FORWARD_CHUNKS", "5"),
+            ("HAFEN_FORWARD_OFFLOAD_AFTER_KIB", "1048577"),
+            ("HAFEN_FORWARD_OFFLOAD_AFTER_KIB", "-1"),
+        ] {
+            let error = tune(&[bad]).expect_err("out of bounds");
+            assert!(error.starts_with(bad.0), "{error}");
+        }
+    }
+
+    #[test]
+    fn offload_chunks_stay_within_the_connection_bound() {
+        // The measured reference of HFTCP01: 4 MiB × 2 in both directions.
+        let reference = tune(&[
+            ("HAFEN_FORWARD_CHUNK_KIB", "4096"),
+            ("HAFEN_FORWARD_CHUNKS", "2"),
+        ])
+        .expect("valid");
+        assert_eq!(reference.chunks.down, 4096 * 1024);
+        assert_eq!(reference.chunks.up, 4096 * 1024);
+        // Larger downloads with a small upload side, and 8 MiB both ways at two chunks: within
+        // the per-connection bound of 32 MiB.
+        let asymmetric = tune(&[
+            ("HAFEN_FORWARD_CHUNK_KIB", "8192"),
+            ("HAFEN_FORWARD_UP_CHUNK_KIB", "256"),
+            ("HAFEN_FORWARD_CHUNKS", "3"),
+        ])
+        .expect("valid");
+        assert_eq!(
+            asymmetric.chunks,
+            Chunks {
+                down: 8192 * 1024,
+                up: 256 * 1024,
+                count: 3
+            }
+        );
+        assert_eq!(asymmetric.chunks.bytes(), 3 * (8192 + 256) * 1024);
+        let both = tune(&[("HAFEN_FORWARD_CHUNK_KIB", "8192")]).expect("valid");
+        assert_eq!(both.chunks.bytes(), CONNECTION_BYTES);
+        // The handed-over inline buffer counts where it is larger than a chunk.
+        let small_up = tune(&[("HAFEN_FORWARD_UP_CHUNK_KIB", "64")]).expect("valid");
+        assert_eq!(small_up.chunks.bytes(), 2 * (1024 + 256) * 1024);
+        // 3 × 16 MiB, 4 × 9 MiB and 3 × 12 MiB: each over 32 MiB.
+        let over: [&[(&str, &str)]; 3] = [
+            &[
+                ("HAFEN_FORWARD_CHUNK_KIB", "8192"),
+                ("HAFEN_FORWARD_CHUNKS", "3"),
+            ],
+            &[
+                ("HAFEN_FORWARD_UP_CHUNK_KIB", "8192"),
+                ("HAFEN_FORWARD_CHUNKS", "4"),
+            ],
+            &[
+                ("HAFEN_FORWARD_CHUNK_KIB", "4096"),
+                ("HAFEN_FORWARD_UP_CHUNK_KIB", "8192"),
+                ("HAFEN_FORWARD_CHUNKS", "3"),
+            ],
+        ];
+        for pairs in over {
+            let error = tune(pairs).expect_err("over the bound");
+            assert!(error.contains("per connection"), "{pairs:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn leases_are_bounded() {
+        let moved = Arc::default();
+        let small = 1024 * 1024;
+        let places: Vec<_> = (0..lease::MAX_BLOCKING)
+            .map(|_| lease::Lease::take(&moved, small, true).expect("a place"))
+            .collect();
+        assert!(
+            lease::Lease::take(&moved, small, true).is_none(),
+            "every blocking place is taken"
+        );
+        // Without blocking threads only the bytes count.
+        let pooled = lease::Lease::take(&moved, small, false).expect("room for the pool");
+        assert_eq!(moved.blocking(), lease::MAX_BLOCKING);
+        drop(places);
+        drop(pooled);
+        assert_eq!((moved.bytes(), moved.blocking()), (0, 0));
+
+        let most = lease::Lease::take(&moved, lease::BUDGET - small, false).expect("room");
+        assert!(
+            lease::Lease::take(&moved, small + 1, true).is_none(),
+            "over the budget"
+        );
+        assert_eq!(moved.blocking(), 0, "a refused lease takes no place");
+        let last = lease::Lease::take(&moved, small, true).expect("exactly the budget");
+        assert!(lease::Lease::take(&moved, 1, false).is_none());
+        drop((most, last));
+        assert_eq!((moved.bytes(), moved.blocking()), (0, 0));
+    }
+
+    /// A connection that finds the budget used up stays on the inline copy, intact, and asks
+    /// again at its next backlog; once room is back, bulk connections move again.
+    #[tokio::test]
+    async fn offload_waits_inline_while_the_budget_is_used_up() {
+        for engine in [Engine::Pool, Engine::Blocking] {
+            let copy = offload_mode(256 * 1024, engine);
+            let (forwarder, port) = publish(copy, echo_guest().await);
+            let holding = Arc::clone(&forwarder.pool.as_ref().expect("pool").holding);
+            let hog = lease::Lease::take(&holding, lease::BUDGET, false).expect("everything");
+            let data = pattern(16 * 1024 * 1024, 23);
+            let echo = |data: Vec<u8>| async move {
+                let (mut read, mut write) = connect(port).await.into_split();
+                let sent = data.clone();
+                let writer = tokio::spawn(async move {
+                    write.write_all(&sent).await.expect("write");
+                    write.shutdown().await.expect("shutdown");
+                });
+                let mut echoed = Vec::new();
+                tokio::time::timeout(Duration::from_secs(60), read.read_to_end(&mut echoed))
+                    .await
+                    .expect("echoed in time")
+                    .expect("read");
+                writer.await.expect("writer");
+                assert!(echoed == data, "{engine:?}: the echo lost data");
+            };
+            echo(data.clone()).await;
+            assert_eq!(forwarder.moved(), 0, "{engine:?}: no room, stays inline");
+            drop(hog);
+            echo(data).await;
+            assert_eq!(forwarder.moved(), 1, "{engine:?}: room again, moves");
+            // Every lease is given back with its connection.
+            for _ in 0..500 {
+                if holding.bytes() == 0 && holding.threads() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!((holding.bytes(), holding.blocking()), (0, 0), "{engine:?}");
+            assert_eq!(holding.threads(), 0, "{engine:?}");
+        }
+    }
 
     /// How long a test waits for something the forwarder should do right away.
     const PROMPT: Duration = Duration::from_secs(10);
@@ -912,6 +1717,7 @@ mod tests {
             })
             .await
             .unwrap_or_else(|_| panic!("parallel connections stalled ({copy:?})"));
+            assert_moved_at_once(copy, &forwarder, 8);
             forwarder.stop("c1");
         }
     }
@@ -1073,7 +1879,7 @@ mod tests {
                 let (stream, _) = guest.accept().await.expect("accept");
                 accepted.send(stream).await.ok();
             });
-            let (_forwarder, port) = publish(copy, guest_addr);
+            let (forwarder, port) = publish(copy, guest_addr);
             let mut client = connect(port).await;
             let mut guest_stream = tokio::time::timeout(PROMPT, stream.recv())
                 .await
@@ -1099,6 +1905,329 @@ mod tests {
                 .expect("drained in time")
                 .expect("read");
             assert_eq!(all.len(), sent, "{copy:?}");
+            // An upload never moves a connection, however backed up.
+            assert_moved_at_once(copy, &forwarder, 0);
+        }
+    }
+
+    /// A client that does not read stalls the guest the same way, also across the handover to
+    /// the threads.
+    #[tokio::test]
+    async fn slow_client_pushes_back() {
+        for copy in MODES {
+            let guest = TcpListener::bind("127.0.0.1:0").await.expect("guest");
+            let guest_addr = guest.local_addr().expect("addr");
+            let (stalled, mut sent) = mpsc::channel(1);
+            tokio::spawn(async move {
+                let (mut stream, _) = guest.accept().await.expect("accept");
+                let chunk = vec![7; 64 * 1024];
+                let mut total = 0_usize;
+                while let Ok(written) =
+                    tokio::time::timeout(Duration::from_millis(500), stream.write(&chunk)).await
+                {
+                    total += written.expect("write");
+                    assert!(
+                        total < 256 * 1024 * 1024,
+                        "{copy:?}: no backpressure after {total} bytes"
+                    );
+                }
+                stream.shutdown().await.expect("shutdown");
+                stalled.send(total).await.expect("report");
+            });
+            let (forwarder, port) = publish(copy, guest_addr);
+            let mut client = connect(port).await;
+            let total = tokio::time::timeout(Duration::from_secs(60), sent.recv())
+                .await
+                .expect("the guest stalled in time")
+                .expect("report");
+            let mut all = Vec::new();
+            tokio::time::timeout(PROMPT, client.read_to_end(&mut all))
+                .await
+                .expect("drained in time")
+                .expect("read");
+            assert_eq!(all.len(), total, "{copy:?}");
+            assert_moved_at_once(copy, &forwarder, 1);
+        }
+    }
+
+    /// With `after: 0`, exactly `connections` connections were moved to the threads: every one
+    /// that carried data from the guest.
+    fn assert_moved_at_once(copy: TcpCopy, forwarder: &Forwarder, connections: usize) {
+        if let TcpCopy::Offload(Offload { after: 0, .. }) = copy {
+            assert_eq!(forwarder.moved(), connections, "{copy:?}");
+        }
+    }
+
+    /// Offload with a threshold of a few bytes: reads of fewer bytes stay inline.
+    fn offload_after(after: usize) -> TcpCopy {
+        offload_mode(after, Engine::Pool)
+    }
+
+    /// The client's direction ends inline (EOF passed on as a shutdown), then the download moves
+    /// the connection: the threads neither read the finished side again nor shut it down twice,
+    /// and the download carries everything, followed by its own EOF. When the guest's direction
+    /// ends first, the upload that follows stays inline.
+    #[tokio::test]
+    async fn offload_takes_over_after_an_eof_inline() {
+        // The guest finishes first; the upload after it does not move the connection.
+        let guest = TcpListener::bind("127.0.0.1:0").await.expect("guest");
+        let guest_addr = guest.local_addr().expect("addr");
+        let (received, mut count) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let (mut stream, _) = guest.accept().await.expect("accept");
+            stream.write_all(b"hi").await.expect("write");
+            stream.shutdown().await.expect("shutdown");
+            let mut all = Vec::new();
+            stream.read_to_end(&mut all).await.expect("read");
+            received.send(all).await.expect("report");
+        });
+        let (forwarder, port) = publish(offload_after(6), guest_addr);
+        let mut client = connect(port).await;
+        let mut greeting = Vec::new();
+        tokio::time::timeout(PROMPT, client.read_to_end(&mut greeting))
+            .await
+            .expect("EOF in time")
+            .expect("read");
+        assert_eq!(greeting, b"hi");
+        assert_eq!(forwarder.moved(), 0, "two bytes stay inline");
+        let data = pattern(3 * 1024 * 1024, 3);
+        client.write_all(&data).await.expect("write");
+        client.shutdown().await.expect("shutdown");
+        let got = tokio::time::timeout(PROMPT, count.recv())
+            .await
+            .expect("guest saw EOF in time")
+            .expect("report");
+        assert!(
+            got == data,
+            "the guest got {} of {} bytes",
+            got.len(),
+            data.len()
+        );
+        assert_eq!(forwarder.moved(), 0, "an upload stays inline");
+
+        // The client finishes first.
+        let guest = TcpListener::bind("127.0.0.1:0").await.expect("guest");
+        let guest_addr = guest.local_addr().expect("addr");
+        let reply = pattern(3 * 1024 * 1024, 5);
+        let sent = reply.clone();
+        tokio::spawn(async move {
+            let (mut stream, _) = guest.accept().await.expect("accept");
+            let mut all = Vec::new();
+            stream.read_to_end(&mut all).await.expect("read");
+            assert_eq!(all, b"hi");
+            stream.write_all(&sent).await.expect("reply");
+        });
+        let (forwarder, port) = publish(offload_after(6), guest_addr);
+        let mut client = connect(port).await;
+        client.write_all(b"hi").await.expect("write");
+        client.shutdown().await.expect("shutdown");
+        let mut all = Vec::new();
+        tokio::time::timeout(PROMPT, client.read_to_end(&mut all))
+            .await
+            .expect("reply and EOF in time")
+            .expect("read");
+        assert!(
+            all == reply,
+            "the client got {} of {} bytes",
+            all.len(),
+            reply.len()
+        );
+        assert_eq!(forwarder.moved(), 1);
+    }
+
+    /// With the default threshold an exchange of small messages stays inline, a bulk transfer
+    /// moves, and the threads stop once no moved connection is left.
+    #[tokio::test]
+    async fn offload_moves_bulk_transfers_only() {
+        let (forwarder, port) = publish(TcpCopy::offload(2), echo_guest().await);
+        let mut client = connect(port).await;
+        for round in 0..200_u8 {
+            let message = pattern(1000, round);
+            client.write_all(&message).await.expect("write");
+            let mut echoed = vec![0; message.len()];
+            client.read_exact(&mut echoed).await.expect("echo");
+            assert_eq!(echoed, message);
+        }
+        drop(client);
+        assert_eq!(forwarder.moved(), 0, "interactive traffic stays inline");
+        let pool = Arc::clone(forwarder.pool.as_ref().expect("pool"));
+        assert!(pool.running.lock().expect("lock").upgrade().is_none());
+
+        let data = pattern(64 * 1024 * 1024, 9);
+        let (mut read, mut write) = connect(port).await.into_split();
+        let sent = data.clone();
+        let writer = tokio::spawn(async move {
+            write.write_all(&sent).await.expect("write");
+            write.shutdown().await.expect("shutdown");
+        });
+        let mut echoed = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), read.read_to_end(&mut echoed))
+            .await
+            .expect("echoed in time")
+            .expect("read");
+        writer.await.expect("writer");
+        assert!(echoed == data, "the bulk transfer lost data");
+        assert_eq!(forwarder.moved(), 1, "the bulk transfer moved");
+        // The connection is over: its threads stop.
+        for _ in 0..100 {
+            if pool.running.lock().expect("lock").upgrade().is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the copy threads kept running after the last moved connection");
+    }
+
+    /// Uploads stay inline at any threshold, however large; downloads move once they back up.
+    #[tokio::test]
+    async fn offload_moves_downloads_only() {
+        for copy in [TcpCopy::offload(2), offload_after(0)] {
+            // A pure upload into a guest that only reads.
+            let guest = TcpListener::bind("127.0.0.1:0").await.expect("guest");
+            let guest_addr = guest.local_addr().expect("addr");
+            let (received, mut count) = mpsc::channel(1);
+            tokio::spawn(async move {
+                let (mut stream, _) = guest.accept().await.expect("accept");
+                let mut all = Vec::new();
+                stream.read_to_end(&mut all).await.expect("read");
+                received.send(all).await.expect("report");
+            });
+            let (forwarder, port) = publish(copy, guest_addr);
+            let mut client = connect(port).await;
+            let data = pattern(32 * 1024 * 1024, 11);
+            client.write_all(&data).await.expect("write");
+            client.shutdown().await.expect("shutdown");
+            let got = tokio::time::timeout(Duration::from_secs(60), count.recv())
+                .await
+                .expect("the guest saw EOF in time")
+                .expect("report");
+            assert!(got == data, "{copy:?}: the upload lost data");
+            let mut rest = Vec::new();
+            tokio::time::timeout(PROMPT, client.read_to_end(&mut rest))
+                .await
+                .expect("EOF in time")
+                .expect("read");
+            assert!(rest.is_empty(), "{copy:?}");
+            assert_eq!(forwarder.moved(), 0, "{copy:?}: the upload stays inline");
+
+            // A pure download from a guest that only writes.
+            let guest = TcpListener::bind("127.0.0.1:0").await.expect("guest");
+            let guest_addr = guest.local_addr().expect("addr");
+            let data = pattern(32 * 1024 * 1024, 13);
+            let sent = data.clone();
+            tokio::spawn(async move {
+                let (mut stream, _) = guest.accept().await.expect("accept");
+                stream.write_all(&sent).await.expect("write");
+                stream.shutdown().await.expect("shutdown");
+                let mut rest = Vec::new();
+                stream.read_to_end(&mut rest).await.expect("read");
+                assert_eq!(rest, b"", "the client sent nothing");
+            });
+            let (forwarder, port) = publish(copy, guest_addr);
+            let mut client = connect(port).await;
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_secs(60), client.read_to_end(&mut got))
+                .await
+                .expect("downloaded in time")
+                .expect("read");
+            assert!(got == data, "{copy:?}: the download lost data");
+            client.shutdown().await.expect("shutdown");
+            assert_eq!(forwarder.moved(), 1, "{copy:?}: the download moves");
+        }
+    }
+
+    /// A download moves the connection while the upload is backed up, with bytes read from the
+    /// client and not yet written to the guest: the threads write those first, then go on with
+    /// the upload, both with the client still sending (`duplex`) and after its EOF (half-close).
+    #[tokio::test]
+    async fn offload_hands_over_a_pending_upload() {
+        for duplex in [false, true] {
+            let guest = TcpListener::bind("127.0.0.1:0").await.expect("guest");
+            let guest_addr = guest.local_addr().expect("addr");
+            let (accepted, mut accept) = mpsc::channel(1);
+            tokio::spawn(async move {
+                let (stream, _) = guest.accept().await.expect("accept");
+                accepted.send(stream).await.ok();
+            });
+            let (forwarder, port) = publish(offload_after(256 * 1024), guest_addr);
+            let (mut client_read, mut client_write) = connect(port).await.into_split();
+            let guest_stream = tokio::time::timeout(PROMPT, accept.recv())
+                .await
+                .expect("accepted in time")
+                .expect("stream");
+
+            // Fill the upload path while the guest does not read: the inline copy holds bytes
+            // it cannot write.
+            let upload = pattern(256 * 1024 * 1024, 17);
+            let mut filled = 0_usize;
+            while let Ok(written) = tokio::time::timeout(
+                Duration::from_millis(500),
+                client_write.write(&upload[filled..filled + 64 * 1024]),
+            )
+            .await
+            {
+                filled += written.expect("write");
+                assert!(
+                    filled + 64 * 1024 <= upload.len() / 2,
+                    "no backpressure after {filled} bytes"
+                );
+            }
+            assert_eq!(forwarder.moved(), 0, "a backed-up upload stays inline");
+            if !duplex {
+                client_write.shutdown().await.expect("shutdown");
+            }
+
+            // The guest's download moves the connection.
+            let download = pattern(16 * 1024 * 1024, 19);
+            let (guest_read, mut guest_write) = guest_stream.into_split();
+            let sent = download.clone();
+            let guest_writer = tokio::spawn(async move {
+                guest_write.write_all(&sent).await.expect("download");
+                guest_write.shutdown().await.expect("shutdown");
+            });
+            let mut got = vec![0; download.len()];
+            tokio::time::timeout(Duration::from_secs(60), client_read.read_exact(&mut got))
+                .await
+                .expect("downloaded in time")
+                .expect("read");
+            assert!(got == download, "duplex {duplex}: the download lost data");
+            assert_eq!(forwarder.moved(), 1, "duplex {duplex}: the download moved");
+            guest_writer.await.expect("guest writer");
+
+            // The guest reads the upload: the pending bytes first, then the rest.
+            let total = if duplex {
+                upload.len() / 2 + 12_345
+            } else {
+                filled
+            };
+            let reader = tokio::spawn(async move {
+                let mut guest_read = guest_read;
+                let mut all = Vec::new();
+                guest_read.read_to_end(&mut all).await.expect("read");
+                all
+            });
+            if duplex {
+                client_write
+                    .write_all(&upload[filled..total])
+                    .await
+                    .expect("write after the move");
+                client_write.shutdown().await.expect("shutdown");
+            }
+            let all = tokio::time::timeout(Duration::from_secs(60), reader)
+                .await
+                .expect("the guest saw EOF in time")
+                .expect("reader");
+            assert!(
+                all[..] == upload[..total],
+                "duplex {duplex}: the guest got {} of {total} bytes, or other bytes",
+                all.len()
+            );
+            let mut rest = Vec::new();
+            tokio::time::timeout(PROMPT, client_read.read_to_end(&mut rest))
+                .await
+                .expect("EOF in time")
+                .expect("read");
+            assert!(rest.is_empty(), "duplex {duplex}");
         }
     }
 
@@ -1107,9 +2236,13 @@ mod tests {
     ///
     /// A stand-in guest (sink and source on `127.0.0.1`) behind the forwarder on a
     /// single-threaded runtime of its own thread, as in `hafend`; clients on their own threads.
-    /// The modes alternate in ABBA order per round. Environment: `FWD_SECONDS` per sample
-    /// (default 2), `FWD_ROUNDS` (default 6), `FWD_STREAMS` (default 1), `FWD_BUFFER` client
-    /// buffer in bytes (default 1 MiB), `FWD_THREADS` for the threaded mode (default 2).
+    /// The configurations alternate in ABBA order per round. Environment: `FWD_SECONDS` per
+    /// sample (default 2), `FWD_ROUNDS` (default 6), `FWD_STREAMS` (default 1), `FWD_BUFFER`
+    /// client buffer in bytes (default 1 MiB), `FWD_THREADS` for the threaded mode (default 2),
+    /// `FWD_CONFIGS` the configurations, comma-separated (default `inline,threads<FWD_THREADS>`):
+    /// `inline`, `threads<N>` (`--forward-threads`) or `offload<N>` (`--forward-offload`), the
+    /// latter optionally with `-pool` or `-blocking` and tunables of its own, e.g.
+    /// `offload2-blocking+chunk=8192+up=256+count=2` (`chunk`, `up`, `after` in KiB).
     #[test]
     #[ignore = "benchmark; run explicitly"]
     fn forward_throughput() {
@@ -1229,6 +2362,7 @@ mod tests {
                 ticks +=
                     fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
             }
+            ticks += bulk::exited::TICKS.load(Ordering::Relaxed);
             // USER_HZ is 100 on every Linux this runs on.
             #[expect(clippy::cast_precision_loss, reason = "CPU ticks, far below 2^52")]
             Some(ticks as f64 / 100.0)
@@ -1259,7 +2393,7 @@ mod tests {
                     }
                 }
             }
-            Some(total)
+            Some(total + bulk::exited::SWITCHES.load(Ordering::Relaxed))
         }
 
         /// Resident memory of the process in KiB (Linux only).
@@ -1279,7 +2413,59 @@ mod tests {
             }
         }
 
-        const NAMES: [&str; 2] = ["inline", "threads"];
+        /// `inline`, `threads<N>` or `offload<N>`.
+        fn config(spec: &str) -> TcpCopy {
+            let count = |n: &str| n.parse().expect("thread count");
+            if spec == "inline" {
+                TcpCopy::Inline
+            } else if let Some(n) = spec.strip_prefix("threads") {
+                TcpCopy::from_threads(count(n))
+            } else if let Some(rest) = spec.strip_prefix("offload") {
+                // `+chunk=KiB`, `+up=KiB`, `+count=N`: tunables of this configuration only.
+                let mut parts = rest.split('+');
+                let rest = parts.next().unwrap_or_default();
+                let own: Vec<(String, String)> = parts
+                    .map(|part| {
+                        let (key, value) = part.split_once('=').expect("key=value");
+                        let name = match key {
+                            "chunk" => "HAFEN_FORWARD_CHUNK_KIB",
+                            "up" => "HAFEN_FORWARD_UP_CHUNK_KIB",
+                            "count" => "HAFEN_FORWARD_CHUNKS",
+                            "after" => "HAFEN_FORWARD_OFFLOAD_AFTER_KIB",
+                            _ => panic!("unknown tunable {key:?} in {spec:?}"),
+                        };
+                        (name.to_owned(), value.to_owned())
+                    })
+                    .collect();
+                let (n, engine) = match rest.split_once('-') {
+                    Some((n, "blocking")) => (n, Some(Engine::Blocking)),
+                    Some((n, "pool")) => (n, Some(Engine::Pool)),
+                    None => (rest, None),
+                    Some(_) => panic!("unknown engine in {spec:?}"),
+                };
+                match TcpCopy::offload(count(n)) {
+                    // The daemon's tunables apply here too (`HAFEN_FORWARD_CHUNK_KIB` …).
+                    TcpCopy::Offload(offload) => {
+                        let mut offload = offload
+                            .tuned(|name| {
+                                own.iter()
+                                    .find(|(key, _)| key == name)
+                                    .map(|(_, value)| value.clone())
+                                    .or_else(|| std::env::var(name).ok())
+                            })
+                            .expect("valid HAFEN_FORWARD_* tunables");
+                        if let Some(engine) = engine {
+                            offload.engine = engine;
+                        }
+                        TcpCopy::Offload(offload)
+                    }
+                    other => other,
+                }
+            } else {
+                panic!("unknown configuration {spec:?}")
+            }
+        }
+
         const FORWARDER_THREADS: [&str; 2] = ["fwd-daemon", "hafend-fwd"];
         /// Connections held open per mode for the idle check.
         const IDLE: usize = 256;
@@ -1287,9 +2473,9 @@ mod tests {
         /// The published ports of one mode: sink, source, idle holder.
         type Ports = [u16; 3];
 
-        /// Publishes `targets` once per mode on the daemon's runtime: one thread, as `hafend`'s
-        /// `main`.
-        fn daemon(targets: [SocketAddr; 3], threads: usize) -> Vec<Ports> {
+        /// Publishes `targets` once per configuration on the daemon's runtime: one thread, as
+        /// `hafend`'s `main`.
+        fn daemon(targets: [SocketAddr; 3], configs: Vec<TcpCopy>) -> Vec<Ports> {
             let (ports_tx, ports_rx) = std::sync::mpsc::channel();
             thread::Builder::new()
                 .name(FORWARDER_THREADS[0].to_owned())
@@ -1301,7 +2487,7 @@ mod tests {
                     runtime.block_on(async move {
                         let mut forwarders = Vec::new();
                         let mut ports = Vec::new();
-                        for copy in [TcpCopy::Inline, TcpCopy::from_threads(threads)] {
+                        for copy in configs {
                             let forwarder = Forwarder::new(copy);
                             let mut mode = [0; 3];
                             for (port, guest) in mode.iter_mut().zip(targets) {
@@ -1316,6 +2502,13 @@ mod tests {
                             ports.push(mode);
                             forwarders.push(forwarder);
                         }
+                        // Offload's threads exit after each moved connection, and with them
+                        // their CPU time in `/proc/self/task`: keep them for the measurement.
+                        let _kept: Vec<_> = forwarders
+                            .iter()
+                            .filter(|f| matches!(f.copy, TcpCopy::Offload(_)))
+                            .filter_map(|f| f.pool.as_ref()?.get())
+                            .collect();
                         ports_tx.send(ports).expect("ports");
                         std::future::pending::<()>().await;
                     });
@@ -1330,9 +2523,15 @@ mod tests {
             buffer: usize,
         }
 
-        /// Per mode: upload and download Gbit/s, upload and download forwarder CPU s per GB.
-        fn throughput(modes: &[Ports], load: &Load, rounds: usize) -> Vec<[Vec<f64>; 4]> {
-            let mut results = vec![[Vec::new(), Vec::new(), Vec::new(), Vec::new()]; modes.len()];
+        /// Per configuration: upload and download Gbit/s, upload and download forwarder CPU s
+        /// per GB, upload and download forwarder wakeups (context switches) per GB.
+        fn throughput(
+            modes: &[Ports],
+            names: &[String],
+            load: &Load,
+            rounds: usize,
+        ) -> Vec<[Vec<f64>; 6]> {
+            let mut results = vec![<[Vec<f64>; 6]>::default(); modes.len()];
             // Warm-up, not counted.
             for &[up, down, _] in modes {
                 let warm = Duration::from_millis(500);
@@ -1340,22 +2539,32 @@ mod tests {
                 sample(down, false, load.streams, load.buffer, warm);
             }
             for round in 0..rounds {
-                let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
+                let mut order: Vec<usize> = (0..modes.len()).collect();
+                if round % 2 == 1 {
+                    order.reverse();
+                }
                 for index in order {
                     let [up, down, _] = modes[index];
                     for (slot, upload, port) in [(0, true, up), (1, false, down)] {
                         let before = cpu(&FORWARDER_THREADS);
+                        let woken = switches(&FORWARDER_THREADS);
                         let start = Instant::now();
                         let gbits = sample(port, upload, load.streams, load.buffer, load.seconds);
                         let gigabytes = gbits / 8.0 * start.elapsed().as_secs_f64();
                         let cpu_per_gb = before
                             .zip(cpu(&FORWARDER_THREADS))
                             .map_or(f64::NAN, |(a, b)| (b - a) / gigabytes);
+                        #[expect(clippy::cast_precision_loss, reason = "a count, far below 2^52")]
+                        let wakeups_per_gb = woken
+                            .zip(switches(&FORWARDER_THREADS))
+                            .map_or(f64::NAN, |(a, b)| (b - a) as f64 / gigabytes);
                         results[index][slot].push(gbits);
                         results[index][slot + 2].push(cpu_per_gb);
+                        results[index][slot + 4].push(wakeups_per_gb);
                         println!(
-                            "round {round} {:>7} {:>8} {gbits:7.2} Gbit/s  {cpu_per_gb:5.3} CPU-s/GB",
-                            NAMES[index],
+                            "round {round} {:>9} {:>8} {gbits:7.2} Gbit/s  {cpu_per_gb:5.3} CPU-s/GB  \
+                             {wakeups_per_gb:6.0} wakeups/GB",
+                            names[index],
                             if upload { "Mac→ctr" } else { "ctr→Mac" },
                         );
                     }
@@ -1365,12 +2574,21 @@ mod tests {
         }
 
         /// Open connections without data: memory per connection, and no wakeups.
-        fn idle(modes: &[Ports]) {
+        fn idle(modes: &[Ports], names: &[String]) {
             // Freed memory is reused by the next mode, so each mode's first measurement in a
-            // process is the one to compare: `FWD_IDLE_FIRST=threads` swaps the order.
-            let mut order = [0, 1];
-            if std::env::var("FWD_IDLE_FIRST").is_ok_and(|first| first == "threads") {
-                order.reverse();
+            // process is the one to compare: `FWD_IDLE_FIRST=<configuration>` measures that one
+            // first (`threads` names the second configuration, as before).
+            let mut order: Vec<usize> = (0..modes.len()).collect();
+            if let Ok(first) = std::env::var("FWD_IDLE_FIRST") {
+                let first = names
+                    .iter()
+                    .position(|name| *name == first)
+                    .or_else(|| (first == "threads").then_some(1))
+                    .filter(|&index| index < modes.len());
+                if let Some(first) = first {
+                    order.retain(|&index| index != first);
+                    order.insert(0, first);
+                }
             }
             for index in order {
                 let [_, _, port] = modes[index];
@@ -1388,9 +2606,9 @@ mod tests {
                     .zip(switches(&FORWARDER_THREADS))
                     .map_or("n/a".to_owned(), |(a, b)| (b - a).to_string());
                 println!(
-                    "idle {:>7}: {IDLE} open connections, RSS {grown} KiB, \
+                    "idle {:>9}: {IDLE} open connections, RSS {grown} KiB, \
                      forwarder wakeups in 5 s: {woken}",
-                    NAMES[index],
+                    names[index],
                 );
                 drop(held);
             }
@@ -1404,7 +2622,15 @@ mod tests {
             };
             // `FWD_ROUNDS=0` only measures idle connections.
             let rounds = env("FWD_ROUNDS", 6);
-            let modes = daemon(guest(load.buffer), env("FWD_THREADS", 2));
+            let names: Vec<String> = std::env::var("FWD_CONFIGS")
+                .unwrap_or_else(|_| format!("inline,threads{}", env("FWD_THREADS", 2)))
+                .split(',')
+                .map(str::to_owned)
+                .collect();
+            let modes = daemon(
+                guest(load.buffer),
+                names.iter().map(|name| config(name)).collect(),
+            );
             println!(
                 "forward_throughput: {} stream(s), {} s per sample, {} KiB client buffer, \
                  {rounds} rounds (ABBA); forwarder CPU in s per GB (Linux only)",
@@ -1412,21 +2638,28 @@ mod tests {
                 load.seconds.as_secs(),
                 load.buffer / 1024
             );
-            let mut results = throughput(&modes, &load, rounds);
+            let mut results = throughput(&modes, &names, &load, rounds);
             if rounds > 0 {
-                println!("median   mode  Mac→ctr  ctr→Mac (Gbit/s)  CPU-s/GB up / down  min, max");
-                for (name, [up, down, cpu_up, cpu_down]) in NAMES.iter().zip(&mut results) {
+                println!(
+                    "median    config  Mac→ctr  ctr→Mac (Gbit/s)  CPU-s/GB up / down  \
+                     wakeups/GB up / down  min, max"
+                );
+                for (name, [up, down, cpu_up, cpu_down, woken_up, woken_down]) in
+                    names.iter().zip(&mut results)
+                {
                     let (low, high) = (
                         |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min),
                         |v: &[f64]| v.iter().copied().fold(0.0, f64::max),
                     );
                     println!(
-                        "median {name:>7} {:8.2} {:8.2}          {:5.3} / {:5.3}  \
-                         up {:.2}–{:.2}, down {:.2}–{:.2}",
+                        "median {name:>9} {:8.2} {:8.2}          {:5.3} / {:5.3}  \
+                         {:6.0} / {:6.0}  up {:.2}–{:.2}, down {:.2}–{:.2}",
                         median(up),
                         median(down),
                         median(cpu_up),
                         median(cpu_down),
+                        median(woken_up),
+                        median(woken_down),
                         low(up),
                         high(up),
                         low(down),
@@ -1434,7 +2667,7 @@ mod tests {
                     );
                 }
             }
-            idle(&modes);
+            idle(&modes, &names);
         }
     }
 }

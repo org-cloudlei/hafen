@@ -244,6 +244,23 @@ struct Args {
         default_value_t = 0
     )]
     forward_threads: usize,
+
+    /// Copy TCP connections to published ports on `localhost` and the Mac's other addresses on
+    /// the daemon's main thread, and move a connection to this many threads (as with
+    /// `--forward-threads`) once its download (container to Mac) backs up behind that copy:
+    /// large downloads get the threads in both directions; uploads, short and interactive
+    /// connections stay where they are. The threads start with
+    /// the first such connection and stop after the last one. 0 never moves a connection; not
+    /// together with a non-zero `--forward-threads`. Experimental: see `bench/network.md` (#79),
+    /// also for the tunables `HAFEN_FORWARD_ENGINE`, `HAFEN_FORWARD_CHUNK_KIB`,
+    /// `HAFEN_FORWARD_UP_CHUNK_KIB`, `HAFEN_FORWARD_CHUNKS` and `HAFEN_FORWARD_OFFLOAD_AFTER_KIB`.
+    #[arg(
+        long,
+        value_name = "THREADS",
+        env = "HAFEN_FORWARD_OFFLOAD",
+        default_value_t = 0
+    )]
+    forward_offload: usize,
 }
 
 /// Files the VM boots from, and the directories it shares.
@@ -750,13 +767,30 @@ fn vm_resources(vm_files: Option<&VmFiles>) -> (u32, u64) {
     })
 }
 
+/// How published TCP ports on the Mac copy their connections (`--forward-threads`,
+/// `--forward-offload`).
+fn tcp_copy(args: &Args) -> anyhow::Result<forward::TcpCopy> {
+    match (args.forward_threads, args.forward_offload) {
+        (threads, 0) => Ok(forward::TcpCopy::from_threads(threads)),
+        (0, threads) => match forward::TcpCopy::offload(threads) {
+            // Experimental tunables for measurements, read from the environment only.
+            forward::TcpCopy::Offload(offload) => Ok(forward::TcpCopy::Offload(
+                offload
+                    .tuned(|name| std::env::var(name).ok())
+                    .map_err(anyhow::Error::msg)?,
+            )),
+            other => Ok(other),
+        },
+        _ => anyhow::bail!("use either --forward-threads or --forward-offload, not both"),
+    }
+}
+
 /// Container networking through the guest, with host routes when `--route-helper` asks for them.
 fn guest_network(
     args: &Args,
     link: containerd::GuestLink,
 ) -> anyhow::Result<network::GuestNetwork> {
-    let network = network::GuestNetwork::new(link)
-        .with_tcp_copy(forward::TcpCopy::from_threads(args.forward_threads));
+    let network = network::GuestNetwork::new(link).with_tcp_copy(tcp_copy(args)?);
     if !args.route_helper {
         return Ok(network);
     }
@@ -1670,6 +1704,37 @@ mod tests {
             config.boot.cmdline.get("hafen.data"),
             Some(Some("/dev/vda"))
         );
+    }
+
+    #[test]
+    fn forward_copy_options() {
+        use clap::{CommandFactory as _, FromArgMatches as _};
+        // Without the environment bindings: `HAFEN_FORWARD_*` in the test's environment must
+        // not change what the arguments mean.
+        let copy = |list: &[&str]| {
+            let matches = Args::command()
+                .mut_arg("forward_threads", |arg| arg.env(None::<&str>))
+                .mut_arg("forward_offload", |arg| arg.env(None::<&str>))
+                .try_get_matches_from(std::iter::once("hafend").chain(list.iter().copied()))
+                .expect("valid arguments");
+            let args = Args::from_arg_matches(&matches).expect("arguments");
+            tcp_copy(&args)
+        };
+        let two = std::num::NonZeroUsize::new(2).expect("two");
+        assert_eq!(copy(&[]).expect("default"), forward::TcpCopy::Inline);
+        assert_eq!(
+            copy(&["--forward-threads", "1"]).expect("threads"),
+            forward::TcpCopy::Threads(two)
+        );
+        assert_eq!(
+            copy(&["--forward-offload", "1"]).expect("offload"),
+            forward::TcpCopy::offload(2)
+        );
+        assert!(matches!(
+            copy(&["--forward-offload", "2", "--forward-threads", "0"]).expect("offload"),
+            forward::TcpCopy::Offload(offload) if offload.threads == two
+        ));
+        assert!(copy(&["--forward-offload", "2", "--forward-threads", "2"]).is_err());
     }
 
     #[test]

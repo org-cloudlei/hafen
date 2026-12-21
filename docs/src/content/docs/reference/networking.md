@@ -61,9 +61,21 @@ addresses go through `hafend`: only a process listening on the port gives Docker
 published-port measurements in
 [`bench/network.md`](https://github.com/org-cloudlei/hafen/blob/main/bench/network.md).
 
-By default `hafend` copies these connections on its main thread. The experimental
-`hafend --forward-threads <n>` (or `HAFEN_FORWARD_THREADS`) copies them on `n` threads
-instead, each socket of a connection on its own. It is off until its gain is measured on a Mac.
+By default `hafend` copies these connections on its main thread. Two experimental options
+use more threads, and both are off by default:
+
+- `hafend --forward-threads <n>` (or `HAFEN_FORWARD_THREADS`) copies every connection on `n`
+  threads instead, each socket of a connection on its own.
+- `hafend --forward-offload <n>` (or `HAFEN_FORWARD_OFFLOAD`) keeps each connection on the main
+  thread until a large download (container to Mac) backs up behind that copy. Only then does it
+  move the connection, with both directions, to `n` threads. Uploads, short and interactive
+  connections stay on the main thread, and the threads run only while a moved connection does.
+
+The two options cannot be combined. For measurements, `--forward-offload` also reads
+`HAFEN_FORWARD_ENGINE` (`pool` or `blocking`, threads of the connection's own),
+`HAFEN_FORWARD_CHUNK_KIB`, `HAFEN_FORWARD_UP_CHUNK_KIB`, `HAFEN_FORWARD_CHUNKS` and
+`HAFEN_FORWARD_OFFLOAD_AFTER_KIB`; their bounds, including the memory limits per connection and
+for all connections, are in `bench/network.md`.
 
 ## Container IPs from the Mac (experimental)
 
