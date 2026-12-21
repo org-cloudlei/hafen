@@ -41,6 +41,10 @@ pub(crate) struct Catalog {
 pub(crate) struct Test {
     pub(crate) name: String,
     pub(crate) file: String,
+    /// The test's first statement is `t.Skip(…)`: upstream disabled it unconditionally, on every
+    /// engine. Read from the pinned source, never from `e2e.txt`, so no list kept by hand can
+    /// excuse a skip.
+    pub(crate) upstream_skip: bool,
 }
 
 /// A test with its classification.
@@ -188,6 +192,14 @@ fn test_name(line: &str) -> Option<&str> {
     (is_test && params.starts_with("t *testing.T)")).then_some(name)
 }
 
+/// Whether the body that starts after a test's `func` line begins with `t.Skip(…)` or
+/// `t.SkipNow()`: blank lines and `//` comments before it are allowed, nothing else.
+fn skips_unconditionally<'a>(body: impl Iterator<Item = &'a str>) -> bool {
+    body.map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("//"))
+        .is_some_and(|line| line.starts_with("t.Skip(") || line == "t.SkipNow()")
+}
+
 /// The top-level tests of one source file, if the file is built for `goos`.
 pub(crate) fn scan_source(file: &str, source: &str, goos: &str) -> Result<Vec<Test>> {
     for line in source.lines() {
@@ -200,12 +212,20 @@ pub(crate) fn scan_source(file: &str, source: &str, goos: &str) -> Result<Vec<Te
             break;
         }
     }
-    Ok(source
-        .lines()
-        .filter_map(test_name)
-        .map(|name| Test {
-            name: name.to_owned(),
-            file: file.to_owned(),
+    let lines: Vec<&str> = source.lines().collect();
+    Ok(lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let name = test_name(line)?;
+            // A one-line body (`func TestX(t *testing.T) {}`) has no statement to look at.
+            let opens_body = line.trim_end().ends_with('{');
+            Some(Test {
+                name: name.to_owned(),
+                file: file.to_owned(),
+                upstream_skip: opens_body
+                    && skips_unconditionally(lines[index + 1..].iter().copied()),
+            })
         })
         .collect())
 }
@@ -244,6 +264,7 @@ mod tests {
         Test {
             name: name.into(),
             file: file.into(),
+            upstream_skip: false,
         }
     }
 
@@ -327,6 +348,32 @@ needs TestWatch      archive    sync
             none
         );
         assert!(scan_source("x_test.go", "//go:build linux || darwin\n", "linux").is_err());
+    }
+
+    #[test]
+    fn finds_only_unconditional_upstream_skips() {
+        let source = "package e2e\n\n\
+            func TestOff(t *testing.T) {\n\tt.Skip(\"waiting for a release\")\n\tc := NewCLI(t)\n}\n\
+            func TestNote(t *testing.T) {\n\n\t// flaky upstream\n\tt.SkipNow()\n}\n\
+            func TestCI(t *testing.T) {\n\tif os.Getenv(\"CI\") != \"\" {\n\t\tt.Skip(\"CI\")\n\t}\n}\n\
+            func TestLater(t *testing.T) {\n\tc := NewCLI(t)\n\tt.Skip(\"x\")\n}\n\
+            func TestEmpty(t *testing.T) {}\n\
+            func TestLast(t *testing.T) {\n";
+        let skips: Vec<(String, bool)> = scan_source("x_test.go", source, "linux")
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.name, t.upstream_skip))
+            .collect();
+        let expected = [
+            ("TestOff", true),
+            ("TestNote", true),
+            ("TestCI", false),
+            ("TestLater", false),
+            ("TestEmpty", false),
+            ("TestLast", false),
+        ]
+        .map(|(n, s)| (n.to_owned(), s));
+        assert_eq!(skips, expected);
     }
 
     #[test]

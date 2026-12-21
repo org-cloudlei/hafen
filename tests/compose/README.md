@@ -35,10 +35,23 @@ VM sees only the checkout's `target/compose/` directory, where the suite keeps i
 temporary directories. Kernel, rootfs and data template come from `~/.hafen/vm`
 (`cargo xtask install-vm`) or `--kernel`/`--rootfs`/`--data-template`.
 
-Exit codes: 0 the exercises passed and the suite ran (a completed run is not a green suite; read
-its summary), 1 an exercise failed, 2 setup error or the suite could not run, 3 the exercises
-passed except checks blocked by a missing engine endpoint. `hafend`'s log and the guest console
-are kept in `target/compose/hafend/<date>/`.
+Exit codes: 0 the exercises passed and, unless `--no-suite`, the suite's [verdict](#the-verdict)
+is green, 1 an exercise failed, 2 setup error or the suite could not run, 3 the exercises passed
+except checks blocked by a missing engine endpoint, 4 the exercises passed but the suite is not
+green (also every partial run). Everything of one run is in `target/compose/runs/<date>/`: the
+suite's files (the script sets `--out`) and `e2e.json`, which the script writes on every exit,
+also after a setup error or Ctrl-C:
+
+```json
+{"schema":1,"date":"…","hafen_commit":"…","exit_code":4,
+ "exercises":[{"name":"healthchecks","state":"pass","exit_code":0}, …],
+ "suite":{"state":"not-green","results":"target/compose/runs/<date>/results.json"},
+ "hafend_logs":"target/compose/hafend/<date>"}
+```
+
+`exercises[].state` is `pass`, `blocked` or `fail`; `suite.state` is `not-run`, `could-not-run`,
+`green` or `not-green`. `hafend`'s log and the guest console are kept in
+`target/compose/hafend/<date>/`.
 
 ## The suite: `cargo xtask compose`
 
@@ -48,6 +61,7 @@ cargo xtask compose build
 cargo xtask compose run --docker-host unix:///tmp/hfc.x/docker.sock
 cargo xtask compose run --docker-host … --area health,profiles  # partial run
 cargo xtask compose run --docker-host … --filter TestWatch      # partial run
+cargo xtask compose verdict target/compose/runs/<date>          # exit 0 only if green
 ```
 
 - **Pinned inputs.** Compose v2.40.3 (commit checked after the fetch), the release Docker 28.5.2
@@ -75,8 +89,10 @@ cargo xtask compose run --docker-host … --filter TestWatch      # partial run
   including the fixtures and temporary directories in `target/compose/tmp`. Compose's framework passes only `DOCKER_CONTEXT` to the CLI, not
   `DOCKER_HOST`, and copies `$HOME/.docker/contexts`; before the first test the harness checks
   that the CLI in that environment reaches the engine the guards checked.
-- **Results** in `target/compose/runs/<date>/`: `results.json` (per test: file, area, needs,
-  status, duration, message), `summary.md` (also printed) and `e2e.log`, the full test output.
+- **Results** in `target/compose/runs/<date>/`: `results.json` (schema 2: the
+  [verdict](#the-verdict), the package's test count `suite_total` and per test: file, area,
+  needs, `upstream_skip`, status, duration, message), `summary.md` (also printed) and `e2e.log`,
+  the full test output.
   As with the Moby harness, a test binary that dies mid-run is restarted for the tests that had
   not started (at most 5 times); every selected test gets exactly one result.
 
@@ -86,6 +102,24 @@ only when it is *missing* (an inverted check), so the file must exist or every t
 the harness puts the pinned one into its `HOME`; and its `findExecutable` would resolve the
 example provider through `COMPOSE_E2E_BIN_PATH` too, so the harness builds into `bin/build/`
 instead of setting it.
+
+### The verdict
+
+`results.json` carries `verdict: {green, reasons}`, the summary prints it first, and
+`cargo xtask compose verdict <run dir>` recomputes it from the file's tests (and refuses a file
+whose stored verdict does not match them). A run is **green** only if
+
+- it selected every test of the pinned package (no `--area`/`--filter`), and `results.json` has
+  exactly one result for each of them (`suite_total`);
+- the engine is Hafen (a `--reference` run is never green);
+- no test failed or was blocked; and
+- every skipped test is one of upstream's unconditional skips: the test's first statement is
+  `t.Skip`, read from the pinned source (`upstream_skip`), never from a list kept here. In
+  v2.40.3 these are `TestAttachRestart`, `TestComposeModel` and `TestNetworkConfigChanged`
+  (`cargo xtask compose list` marks them). A skip a test decides at run time, e.g. on the
+  engine's version or on `CI`, is not green.
+
+Issue #51 needs a green verdict from a run against Hafen.
 
 ### Reading the summary
 

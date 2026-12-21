@@ -1,17 +1,27 @@
 //! Results of a Compose E2E run: `results.json` and a Markdown summary.
 //!
-//! Schema (version 1) of `results.json`:
+//! Schema (version 2) of `results.json`:
 //!
 //! ```text
-//! { schema: 1, date, duration_s, hafen_commit, partial, selection: {areas, filters},
+//! { schema: 2, date, duration_s, hafen_commit, partial, selection: {areas, filters},
 //!   compose: {tag, commit, mode}, go, docker_cli, buildx, parallel,
 //!   engine: {name, version, api_version, os, arch},
+//!   suite_total,
+//!   verdict: {green, reasons: [..]},
 //!   totals: {pass, fail, skip, blocked, total},
 //!   areas: [{area, pass, fail, skip, blocked, total}],
 //!   dependencies: [{dependency, what, pass, fail, skip, blocked, total}],
 //!   without_dependency: {pass, fail, skip, blocked, total},
-//!   tests: [{name, file, area, needs: [..], status, duration_s, message?}] }
+//!   tests: [{name, file, area, needs: [..], upstream_skip, status, duration_s, message?}] }
 //! ```
+//!
+//! `suite_total` is the number of tests the pinned package has on this platform. `verdict` is
+//! the acceptance result for #51: `green` only for a complete run (every test of the package,
+//! no `--area`/`--filter`) against Hafen in which no test failed or was blocked and every skip
+//! is one of upstream's unconditional ones (`upstream_skip`: the test's first statement is
+//! `t.Skip`, read from the pinned source). `reasons` says why a run is not green.
+//! `cargo xtask compose verdict` recomputes it from the other fields.
+//! Schema 2 added `suite_total`, `verdict` and `upstream_skip`.
 //!
 //! `partial` is true when `--area` or `--filter` narrowed the selection: such counts are not the
 //! suite's result. A test with several dependencies counts once under each of them in
@@ -26,7 +36,7 @@ use crate::moby::gotest::{Status, TestResult};
 use crate::moby::json::{Value, object};
 use crate::moby::report::Engine;
 
-pub(crate) const SCHEMA: usize = 1;
+pub(crate) const SCHEMA: usize = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Record {
@@ -49,6 +59,8 @@ pub(crate) struct Meta {
     pub(crate) buildx: String,
     pub(crate) parallel: usize,
     pub(crate) engine: Engine,
+    /// Tests of the pinned package on this platform, selected or not.
+    pub(crate) suite_total: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -132,6 +144,172 @@ pub(crate) fn without_dependency(records: &[Record]) -> Counts {
     Counts::of(records.iter().filter(|r| r.test.needs.is_empty()))
 }
 
+/// What the acceptance verdict depends on: the same whether it comes from a finished run or
+/// from a `results.json` read back.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Outcome {
+    pub(crate) partial: bool,
+    pub(crate) engine: String,
+    pub(crate) suite_total: usize,
+    /// `(name, status, upstream_skip)` of every test that has a result.
+    pub(crate) tests: Vec<(String, Status, bool)>,
+}
+
+impl Outcome {
+    pub(crate) fn of(meta: &Meta, records: &[Record]) -> Self {
+        Outcome {
+            partial: meta.partial,
+            engine: meta.engine.name.clone(),
+            suite_total: meta.suite_total,
+            tests: records
+                .iter()
+                .map(|r| {
+                    (
+                        r.result.name.clone(),
+                        r.result.status,
+                        r.test.test.upstream_skip,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// From a `results.json` of schema 2.
+    pub(crate) fn from_results(doc: &Value) -> Result<Self, String> {
+        let count = |key: &str| match doc.get(key) {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "checked to be a small whole number"
+            )]
+            Some(Value::Number(n)) if *n >= 0.0 && n.fract() == 0.0 && *n < 1e9 => Ok(*n as usize),
+            _ => Err(format!("`{key}` is not a count")),
+        };
+        let schema = count("schema")?;
+        if schema != SCHEMA {
+            return Err(format!(
+                "schema {schema}, this harness reads {SCHEMA} (rerun the suite)"
+            ));
+        }
+        let Some(Value::Array(list)) = doc.get("tests") else {
+            return Err("no `tests` list".into());
+        };
+        let tests = list
+            .iter()
+            .map(|test| {
+                let name = test.str_or_empty("name");
+                let status = parse_status(&test.str_or_empty("status"))
+                    .ok_or_else(|| format!("{name}: unknown status"))?;
+                let upstream_skip = test.get("upstream_skip") == Some(&Value::Bool(true));
+                Ok((name, status, upstream_skip))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Outcome {
+            partial: doc.get("partial") != Some(&Value::Bool(false)),
+            engine: doc
+                .get("engine")
+                .map_or_else(String::new, |e| e.str_or_empty("name")),
+            suite_total: count("suite_total")?,
+            tests,
+        })
+    }
+}
+
+fn parse_status(text: &str) -> Option<Status> {
+    [Status::Pass, Status::Fail, Status::Skip, Status::Blocked]
+        .into_iter()
+        .find(|s| s.as_str() == text)
+}
+
+/// Whether a run accepts Hafen for #51, and if not, why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Verdict {
+    pub(crate) green: bool,
+    pub(crate) reasons: Vec<String>,
+}
+
+impl Verdict {
+    fn to_value(&self) -> Value {
+        object([
+            ("green", Value::Bool(self.green)),
+            ("reasons", strings(&self.reasons)),
+        ])
+    }
+}
+
+fn names(tests: &[&(String, Status, bool)]) -> String {
+    tests
+        .iter()
+        .map(|(name, _, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Green only for every test of the package, run against Hafen, none failed or blocked, and
+/// every skip an unconditional upstream one.
+pub(crate) fn judge(outcome: &Outcome) -> Verdict {
+    let mut reasons = Vec::new();
+    if outcome.partial {
+        reasons.push("partial run (--area or --filter): not the suite's result".to_owned());
+    }
+    if !super::target::is_hafen(&outcome.engine) {
+        let engine = if outcome.engine.is_empty() {
+            "an unnamed engine"
+        } else {
+            outcome.engine.as_str()
+        };
+        reasons.push(format!("engine is {engine}, not Hafen (reference run)"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let duplicates: Vec<&str> = outcome
+        .tests
+        .iter()
+        .filter(|(name, _, _)| !seen.insert(name.as_str()))
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    if !duplicates.is_empty() {
+        reasons.push(format!(
+            "more than one result for {}",
+            duplicates.join(", ")
+        ));
+    }
+    if outcome.suite_total == 0 || seen.len() != outcome.suite_total {
+        reasons.push(format!(
+            "results for {} of the package's {} tests",
+            seen.len(),
+            outcome.suite_total
+        ));
+    }
+    let with = |status: Status| -> Vec<&(String, Status, bool)> {
+        outcome
+            .tests
+            .iter()
+            .filter(|(_, s, _)| *s == status)
+            .collect()
+    };
+    for (status, label) in [(Status::Fail, "failed"), (Status::Blocked, "blocked")] {
+        let tests = with(status);
+        if !tests.is_empty() {
+            reasons.push(format!("{} {label}: {}", tests.len(), names(&tests)));
+        }
+    }
+    let skipped: Vec<_> = with(Status::Skip)
+        .into_iter()
+        .filter(|(_, _, upstream)| !upstream)
+        .collect();
+    if !skipped.is_empty() {
+        reasons.push(format!(
+            "{} skipped although upstream runs them: {}",
+            skipped.len(),
+            names(&skipped)
+        ));
+    }
+    Verdict {
+        green: reasons.is_empty(),
+        reasons,
+    }
+}
+
 fn round(n: f64, digits: i32) -> f64 {
     let factor = 10f64.powi(digits);
     (n * factor).round() / factor
@@ -150,6 +328,7 @@ pub(crate) fn results(meta: &Meta, records: &[Record]) -> Value {
                 ("file", r.test.test.file.as_str().into()),
                 ("area", r.test.area.as_str().into()),
                 ("needs", strings(&r.test.needs)),
+                ("upstream_skip", Value::Bool(r.test.test.upstream_skip)),
                 ("status", r.result.status.as_str().into()),
                 ("duration_s", round(r.result.duration, 2).into()),
             ]);
@@ -213,6 +392,8 @@ pub(crate) fn results(meta: &Meta, records: &[Record]) -> Value {
                 ("arch", meta.engine.arch.as_str().into()),
             ]),
         ),
+        ("suite_total", meta.suite_total.into()),
+        ("verdict", judge(&Outcome::of(meta, records)).to_value()),
         ("totals", totals(records).to_value()),
         ("areas", Value::Array(areas)),
         ("dependencies", Value::Array(dependencies)),
@@ -245,6 +426,9 @@ fn counts_row(out: &mut String, label: &str, c: Counts) {
 fn problem_line(out: &mut String, r: &Record) {
     let mut tags = vec![r.test.area.clone()];
     tags.extend(r.test.needs.iter().map(|n| format!("needs {n}")));
+    if r.test.test.upstream_skip {
+        tags.push("unconditional upstream skip".to_owned());
+    }
     tags.push(r.result.status.as_str().to_owned());
     let _ = writeln!(
         out,
@@ -332,6 +516,19 @@ pub(crate) fn markdown(meta: &Meta, records: &[Record]) -> String {
             selection.join("; ")
         );
     }
+    let verdict = judge(&Outcome::of(meta, records));
+    if verdict.green {
+        out.push_str(
+            "**Verdict: green.** Every test of the package ran against Hafen; none failed or \
+             was blocked; the only skips are upstream's unconditional ones.\n\n",
+        );
+    } else {
+        out.push_str("**Verdict: not green.**\n\n");
+        for reason in &verdict.reasons {
+            let _ = writeln!(out, "- {reason}");
+        }
+        out.push('\n');
+    }
     let _ = writeln!(
         out,
         "{} passed, {} failed, {} blocked, {} skipped of {} tests. Skipped and blocked tests are \
@@ -376,6 +573,7 @@ mod tests {
                 test: Test {
                     name: name.into(),
                     file: format!("{area}_test.go"),
+                    upstream_skip: false,
                 },
                 area: area.into(),
                 needs: needs.iter().map(|&n| n.to_owned()).collect(),
@@ -482,6 +680,130 @@ mod tests {
         assert!(text.contains("## By engine dependency"));
         assert!(!text.contains("missing dependency"));
         assert!(text.contains("## Skipped (1)"));
+    }
+
+    fn hafen() -> Engine {
+        Engine {
+            name: "Hafen 0.1.0".into(),
+            version: "0.1.0".into(),
+            ..Engine::default()
+        }
+    }
+
+    /// A complete run of a three-test package.
+    fn complete() -> (Meta, Vec<Record>) {
+        let meta = Meta {
+            engine: hafen(),
+            suite_total: 3,
+            ..Meta::default()
+        };
+        let mut model = record("TestModel", "model", &[], Status::Skip, "waiting");
+        model.test.test.upstream_skip = true;
+        let records = vec![
+            record("TestUp", "lifecycle", &[], Status::Pass, ""),
+            record("TestCopy", "cp", &["archive"], Status::Pass, ""),
+            model,
+        ];
+        (meta, records)
+    }
+
+    fn verdict_of(meta: &Meta, records: &[Record]) -> Verdict {
+        judge(&Outcome::of(meta, records))
+    }
+
+    #[test]
+    fn only_a_complete_clean_hafen_run_is_green() {
+        let (meta, records) = complete();
+        let verdict = verdict_of(&meta, &records);
+        assert!(verdict.green, "{verdict:?}");
+        assert!(markdown(&meta, &records).contains("**Verdict: green.**"));
+
+        // A partial selection, a reference engine, missing tests: never green, even with
+        // every selected test passing.
+        let partial = Meta {
+            partial: true,
+            ..meta.clone()
+        };
+        assert!(verdict_of(&partial, &records).reasons[0].starts_with("partial run"));
+        let docker = Meta {
+            engine: Engine {
+                name: "Docker Engine - Community".into(),
+                ..Engine::default()
+            },
+            ..meta.clone()
+        };
+        let verdict = verdict_of(&docker, &records);
+        assert_eq!(
+            verdict.reasons,
+            ["engine is Docker Engine - Community, not Hafen (reference run)"]
+        );
+        let verdict = verdict_of(&meta, &records[..2]);
+        assert_eq!(verdict.reasons, ["results for 2 of the package's 3 tests"]);
+        let unknown = Meta {
+            suite_total: 0,
+            ..meta.clone()
+        };
+        assert!(!verdict_of(&unknown, &records).green);
+    }
+
+    #[test]
+    fn failures_blocks_and_own_skips_are_not_green() {
+        let (meta, mut records) = complete();
+        records[0].result.status = Status::Fail;
+        records[1].result.status = Status::Blocked;
+        let verdict = verdict_of(&meta, &records);
+        assert_eq!(verdict.reasons, ["1 failed: TestUp", "1 blocked: TestCopy"]);
+
+        // A skip the test decided at run time (an engine version, an environment variable)
+        // is not upstream's unconditional one.
+        let (meta, mut records) = complete();
+        records[0].result.status = Status::Skip;
+        let verdict = verdict_of(&meta, &records);
+        assert_eq!(
+            verdict.reasons,
+            ["1 skipped although upstream runs them: TestUp"]
+        );
+        let text = markdown(&meta, &records);
+        assert!(text.contains("**Verdict: not green.**\n\n- 1 skipped although"));
+        assert!(text.contains("`TestModel` (model, unconditional upstream skip, skip)"));
+
+        let (meta, mut records) = complete();
+        records[1] = records[0].clone();
+        let verdict = verdict_of(&meta, &records);
+        assert_eq!(
+            verdict.reasons,
+            [
+                "more than one result for TestUp",
+                "results for 2 of the package's 3 tests"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_verdict_survives_results_json() {
+        for change in [
+            |_: &mut Meta, _: &mut Vec<Record>| {},
+            |m: &mut Meta, _: &mut Vec<Record>| m.partial = true,
+            |_: &mut Meta, r: &mut Vec<Record>| r[2].result.status = Status::Fail,
+            |_: &mut Meta, r: &mut Vec<Record>| r[2].test.test.upstream_skip = false,
+        ] {
+            let (mut meta, mut records) = complete();
+            change(&mut meta, &mut records);
+            let doc = crate::moby::json::parse(&results(&meta, &records).to_pretty()).unwrap();
+            let outcome = Outcome::from_results(&doc).unwrap();
+            assert_eq!(outcome, Outcome::of(&meta, &records));
+            let stored = doc.get("verdict").unwrap();
+            assert_eq!(stored, &judge(&outcome).to_value());
+        }
+        let old = crate::moby::json::parse(r#"{"schema":1,"tests":[]}"#).unwrap();
+        assert!(
+            Outcome::from_results(&old)
+                .unwrap_err()
+                .contains("schema 1")
+        );
+        // Without `partial` the run cannot prove it was complete.
+        let bare = crate::moby::json::parse(r#"{"schema":2,"suite_total":0,"tests":[]}"#).unwrap();
+        assert!(Outcome::from_results(&bare).unwrap().partial);
     }
 
     #[test]
