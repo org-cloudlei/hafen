@@ -2,12 +2,15 @@
 //!
 //! The options use a `hafen.` prefix. The kernel treats dotted parameters as module parameters
 //! and passes them neither to PID 1's argv nor to its environment, so `hafen-init` reads them
-//! from `/proc/cmdline`. Both name a block device, which the host attaches:
+//! from `/proc/cmdline`. The first two name a block device, which the host attaches:
 //!
 //! | Option | Effect |
 //! |---|---|
 //! | `hafen.data=/dev/vdb` | ext4 data disk for `/var/lib` (containerd's images and snapshots); without it `/var/lib` is a tmpfs |
 //! | `hafen.selftest=/dev/vdc` | test disk (erofs, `cargo xtask rootfs`): `hafen-init` runs its `/run` once containerd is up and powers off when it ends |
+//! | `hafen.uplink_napi=threaded` | experimental: the uplink's receive processing in kernel threads ([`crate::napi`], #79); without it the kernel's default |
+
+use crate::napi::{BOOT_OPTION, UplinkNapi};
 
 /// Options read from the kernel command line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -16,16 +19,20 @@ pub struct BootOptions {
     pub data_disk: Option<String>,
     /// Block device with the self-test (`hafen.selftest`).
     pub selftest_disk: Option<String>,
+    /// How the uplink's receive processing runs (`hafen.uplink_napi`).
+    pub uplink_napi: UplinkNapi,
 }
 
-/// An option was given with a value that is not a device path.
+/// An option was given with a value it does not accept.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("ignoring {name}={value:?}: expected a device path under /dev/")]
+#[error("ignoring {name}={value:?}: expected {expected}")]
 pub struct InvalidOption {
     /// Parameter name.
     pub name: String,
     /// Rejected value.
     pub value: String,
+    /// What the option accepts.
+    pub expected: &'static str,
 }
 
 impl BootOptions {
@@ -37,6 +44,17 @@ impl BootOptions {
         let mut options = Self::default();
         let mut invalid = Vec::new();
         for (name, value) in params(cmdline) {
+            if name == BOOT_OPTION {
+                match value.and_then(UplinkNapi::parse) {
+                    Some(mode) => options.uplink_napi = mode,
+                    None => invalid.push(InvalidOption {
+                        name: name.to_owned(),
+                        value: value.unwrap_or_default().to_owned(),
+                        expected: "threaded",
+                    }),
+                }
+                continue;
+            }
             let slot = match name {
                 "hafen.data" => &mut options.data_disk,
                 "hafen.selftest" => &mut options.selftest_disk,
@@ -47,6 +65,7 @@ impl BootOptions {
                 _ => invalid.push(InvalidOption {
                     name: name.to_owned(),
                     value: value.unwrap_or_default().to_owned(),
+                    expected: "a device path under /dev/",
                 }),
             }
         }
@@ -133,6 +152,24 @@ mod tests {
         assert_eq!(options, BootOptions::default());
         let values: Vec<_> = invalid.iter().map(|i| i.value.as_str()).collect();
         assert_eq!(values, ["", "/etc/passwd", "/dev/../etc", "/dev/"]);
+    }
+
+    #[test]
+    fn threaded_napi_is_opt_in() {
+        let (options, invalid) = BootOptions::parse("root=/dev/vda hafen.uplink_napi=threaded");
+        assert_eq!(options.uplink_napi, UplinkNapi::Threaded);
+        assert_eq!(invalid, []);
+
+        // Unknown values keep the kernel's default and are reported; the last valid one wins.
+        let (options, invalid) =
+            BootOptions::parse("hafen.uplink_napi hafen.uplink_napi=1 hafen.uplink_napi=busy");
+        assert_eq!(options.uplink_napi, UplinkNapi::Kernel);
+        let values: Vec<_> = invalid.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(values, ["", "1", "busy"]);
+        assert_eq!(
+            invalid[2].to_string(),
+            "ignoring hafen.uplink_napi=\"busy\": expected threaded"
+        );
     }
 
     #[test]

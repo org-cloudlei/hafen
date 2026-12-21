@@ -8,6 +8,9 @@
 //! is applied. Without an `eth*` interface (a VM without a network device) the thread logs that
 //! and ends.
 //!
+//! With `hafen.uplink_napi=threaded` (experimental, #79) the uplink's receive processing is
+//! switched to kernel threads once, right after the interface comes up ([`crate::napi`]).
+//!
 //! The pure parts (messages, lease, timing, `resolv.conf`) live in [`crate::dhcp`] and
 //! [`crate::network`]. `unsafe` is limited to the `SIOC*` interface and route ioctls, which have
 //! no safe wrapper in `nix`.
@@ -32,6 +35,7 @@ use nix::sys::socket::{
 use tracing::{debug, error, info, warn};
 
 use crate::dhcp::{self, MessageType, Reply};
+use crate::napi::{self, UplinkNapi};
 use crate::network::{Backoff, Lease, RESOLV_CONF, resolv_conf, uplink_interface};
 
 /// How long each attempt of DISCOVER → ACK waits for an answer before sending again; after the
@@ -48,16 +52,40 @@ const RETRANSMIT: [Duration; 5] = [
 /// How long a renewal waits for its answer.
 const RENEW_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Switches `interface` to threaded NAPI and logs the outcome, with the NAPI threads' process
+/// IDs and the online CPUs, so a benchmark can check from the console log that the switch took
+/// effect. Failures keep the kernel's default.
+fn threaded_napi(interface: &str) {
+    let online = fs::read_to_string("/sys/devices/system/cpu/online")
+        .map_or_else(|_| String::new(), |cpus| cpus.trim().to_owned());
+    match napi::enable_threaded(std::path::Path::new("/sys"), interface) {
+        Ok(enabled) => {
+            let threads =
+                napi::napi_threads(std::path::Path::new("/proc"), interface).unwrap_or_default();
+            // forward-ab-report.py looks for "threaded NAPI on uplink <interface> ".
+            info!(
+                ?enabled,
+                ?threads,
+                cpus = %online,
+                "threaded NAPI on uplink {interface} ({})",
+                napi::BOOT_OPTION
+            );
+        }
+        Err(error) => warn!(cpus = %online, "{error}; the uplink keeps softirq NAPI"),
+    }
+}
+
 /// Starts the uplink thread. Never blocks; failures are logged (the guest then has no network,
 /// but containers that need none still run).
-pub fn start() {
-    let spawned = thread::Builder::new()
-        .name("uplink".into())
-        .spawn(|| match Uplink::open() {
-            Ok(Some(uplink)) => uplink.run(),
-            Ok(None) => info!("no network interface: the guest has no network"),
-            Err(error) => error!("network setup failed: {error}"),
-        });
+pub fn start(napi: UplinkNapi) {
+    let spawned =
+        thread::Builder::new()
+            .name("uplink".into())
+            .spawn(move || match Uplink::open(napi) {
+                Ok(Some(uplink)) => uplink.run(),
+                Ok(None) => info!("no network interface: the guest has no network"),
+                Err(error) => error!("network setup failed: {error}"),
+            });
     if let Err(error) = spawned {
         error!(%error, "cannot start the network thread: the guest has no network");
     }
@@ -72,8 +100,9 @@ struct Uplink {
 }
 
 impl Uplink {
-    /// Brings up `lo` and the first `eth*` interface; `None` if there is none.
-    fn open() -> Result<Option<Self>, String> {
+    /// Brings up `lo` and the first `eth*` interface, with `napi` for its receive processing;
+    /// `None` if there is none.
+    fn open(napi: UplinkNapi) -> Result<Option<Self>, String> {
         let control = socket(
             AddressFamily::Inet,
             SockType::Datagram,
@@ -95,6 +124,9 @@ impl Uplink {
             return Ok(None);
         };
         set_up(&control, &name)?;
+        if napi == UplinkNapi::Threaded {
+            threaded_napi(&name);
+        }
         let mac = hardware_address(&control, &name)?;
         Ok(Some(Self { control, name, mac }))
     }

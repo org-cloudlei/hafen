@@ -77,6 +77,12 @@ The two options cannot be combined. For measurements, `--forward-offload` also r
 `HAFEN_FORWARD_OFFLOAD_AFTER_KIB`; their bounds, including the memory limits per connection and
 for all connections, are in `bench/network.md`.
 
+`hafend --experimental-threaded-napi` (or `HAFEN_EXPERIMENTAL_THREADED_NAPI=1`) is a measurement
+switch for uploads into the VM, also off by default. The guest then processes its network
+device's received packets in kernel threads instead of on the virtual CPU that takes the device's
+interrupt. The guest's console log records whether the switch took effect. Whether it helps on
+a Mac has not been measured yet (`bench/network.md`).
+
 ## Container IPs from the Mac (experimental)
 
 On Linux, the Docker host reaches its containers by their IP address. In Hafen this needs a

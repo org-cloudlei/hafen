@@ -10,7 +10,7 @@
 //! masquerading, and the embedded DNS server of [`dns`] on its own thread).
 //!
 //! The platform-independent logic ([`boot`], [`bridge`], [`cgroups`], [`control`], [`copyup`]
-//! (its planning), [`dhcp`], [`dns`], [`mounts`], [`network`], [`nftables`], [`ports`],
+//! (its planning), [`dhcp`], [`dns`], [`mounts`], [`napi`], [`network`], [`nftables`], [`ports`],
 //! [`export`] (its archive format), [`procs`],
 //! [`relay`], [`rootfs`] (its planning), [`rtnetlink`], [`service`], [`shares`], [`shutdown`],
 //! [`datadisk`]) is tested on the host; the Linux runtime (`pid1`, `data`, `netlink`, `netdev`,
@@ -32,6 +32,7 @@ pub mod dns_server;
 pub mod export;
 pub mod fuse;
 pub mod mounts;
+pub mod napi;
 #[cfg(target_os = "linux")]
 pub mod netdev;
 #[cfg(target_os = "linux")]

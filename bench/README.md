@@ -34,6 +34,10 @@ bench/gate.sh <base> <head> <out>         # measure two checkouts alternately, t
   on Linux. `--baseline BIN` runs a second build of the server in the same rounds (A/B). See
   `fs.md` for the request counts per profile and RFC 0001 for the experiment.
 - `npm-install.sh`, `fuse-trace.js`: the real `npm ci` benchmark and its FUSE trace summary
+- `forward-ab.sh`: published ports on `localhost` (#79), alternating disposable daemons as A/B
+  (copy modes, two builds, or the experimental threaded NAPI switch on the guest's uplink);
+  `forward-ab-report.py` evaluates it (switch check, per-boot guest CPU, verdict) and
+  `forward-ab-check.sh` checks the script without a VM
 - `engine-compare.sh`: `hafen bench` with a private, disposable `hafend` against the engines you
   name (latency, bind mount read, TCP per direction, offline `npm ci`); `fake-engine.py`: a fake
   Docker API that checks the harness and its ceiling without any engine
