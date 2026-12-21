@@ -2411,8 +2411,11 @@ mod tests {
     /// [`forward_throughput`]. Per configuration and round (ABBA): `FWD_SHORT` short
     /// connections (default 2000; connect, 64 bytes there and back, close) and `FWD_PINGS`
     /// round trips of 64 bytes on one connection (default 20000). `FWD_ROUNDS` (default 6) and
-    /// `FWD_CONFIGS` (default `inline`) as there. Then per configuration the memory of 256
-    /// kept-alive connections after one round trip each.
+    /// `FWD_CONFIGS` (default `inline`) as there. With `FWD_LOAD` (default 0), that many
+    /// downloads from a stand-in source as in [`forward_throughput`] run through the same
+    /// forwarder meanwhile: how long bulk traffic keeps other connections waiting
+    /// (`bench/forward-fairness.md`). Then per configuration the memory of 256 kept-alive
+    /// connections after one round trip each.
     #[test]
     #[ignore = "benchmark; run explicitly"]
     fn forward_latency() {
@@ -2784,6 +2787,70 @@ mod tests {
             }
         }
 
+        /// Downloads through the forwarder on threads of their own, from their start until
+        /// [`Background::finish`]: bulk load while small messages are timed.
+        struct Background {
+            stop: Arc<std::sync::atomic::AtomicBool>,
+            streams: Vec<thread::JoinHandle<u64>>,
+            start: Instant,
+        }
+
+        impl Background {
+            /// `count` downloads from `port`, past offload's threshold before this returns.
+            fn downloads(port: u16, count: usize) -> Self {
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let start = Instant::now();
+                let streams = (0..count)
+                    .map(|_| {
+                        let stop = Arc::clone(&stop);
+                        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+                        thread::spawn(move || {
+                            let mut buf = vec![0; 1 << 20];
+                            let mut bytes = 0;
+                            while !stop.load(Ordering::Relaxed) {
+                                let n = stream.read(&mut buf).expect("download");
+                                assert_ne!(n, 0, "source closed");
+                                bytes += n as u64;
+                            }
+                            bytes
+                        })
+                    })
+                    .collect();
+                if count > 0 {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                Self {
+                    stop,
+                    streams,
+                    start,
+                }
+            }
+
+            /// Stops the downloads: their rate in Gbit/s since their start, together (0 without
+            /// any).
+            fn finish(mut self) -> f64 {
+                self.stop.store(true, Ordering::Relaxed);
+                let seconds = self.start.elapsed().as_secs_f64();
+                let bytes: u64 = self
+                    .streams
+                    .drain(..)
+                    .map(|stream| stream.join().expect("download"))
+                    .sum();
+                #[expect(clippy::cast_precision_loss, reason = "a rate, far below 2^52 bytes")]
+                let bits = bytes as f64 * 8e-9;
+                bits / seconds
+            }
+        }
+
+        impl Drop for Background {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                for stream in self.streams.drain(..) {
+                    let _ = stream.join();
+                }
+            }
+        }
+
         /// A guest that echoes every connection on a thread of its own.
         fn echo() -> SocketAddr {
             let echo = TcpListener::bind("127.0.0.1:0").expect("echo");
@@ -2836,11 +2903,18 @@ mod tests {
                 .split(',')
                 .map(str::to_owned)
                 .collect();
+            let load = env("FWD_LOAD", 0);
             let guest = echo();
-            let modes = daemon([guest; 3], names.iter().map(|name| config(name)).collect());
+            let [_, source, _] = self::guest(1 << 20);
+            // Per configuration: the echo port, the bulk source, the echo port again (unused).
+            let modes = daemon(
+                [guest, source, guest],
+                names.iter().map(|name| config(name)).collect(),
+            );
             println!(
                 "forward_latency: {short} short connections and {pings} round trips of 64 bytes \
-                 per configuration and round, {rounds} rounds (ABBA); µs"
+                 per configuration and round, {rounds} rounds (ABBA), {load} download(s) through \
+                 the same forwarder meanwhile; µs"
             );
             for round in 0..rounds {
                 let mut order: Vec<usize> = (0..modes.len()).collect();
@@ -2849,6 +2923,7 @@ mod tests {
                 }
                 for index in order {
                     let port = modes[index][0];
+                    let background = Background::downloads(modes[index][1], load);
                     let mut connections: Vec<f64> = (0..short)
                         .map(|_| {
                             let start = Instant::now();
@@ -2863,9 +2938,10 @@ mod tests {
                     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
                     stream.set_nodelay(true).expect("nodelay");
                     let mut trips: Vec<f64> = (0..pings).map(|_| round_trip(&mut stream)).collect();
+                    let gbits = background.finish();
                     println!(
                         "latency {round} {:>9} short p50 {:7.1} p99 {:7.1}  round trip p50 {:6.1} \
-                         p99 {:6.1}",
+                         p99 {:6.1}  load {gbits:6.2} Gbit/s",
                         names[index],
                         percentile(&mut connections, 0.5),
                         percentile(&mut connections, 0.99),
