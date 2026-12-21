@@ -141,3 +141,24 @@ pub(crate) fn enable_forwarding(family: Family) {
         warn!(path, %error, "cannot enable IP forwarding");
     }
 }
+
+/// Sets `net.ipv4.conf.<interface>.route_localnet`: whether `interface` routes packets with a
+/// loopback source or destination. Writes nothing if the value is already right.
+///
+/// # Errors
+///
+/// The interface does not exist, or the sysctl cannot be written.
+pub fn set_route_localnet(interface: &str, on: bool) -> io::Result<()> {
+    if matches!(interface, "" | "." | "..") || interface.contains('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid interface name {interface:?}"),
+        ));
+    }
+    let path = format!("/proc/sys/net/ipv4/conf/{interface}/route_localnet");
+    let value = if on { "1" } else { "0" };
+    if fs::read_to_string(&path)?.trim() == value {
+        return Ok(());
+    }
+    fs::write(&path, value)
+}

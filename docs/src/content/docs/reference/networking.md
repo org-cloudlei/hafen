@@ -55,6 +55,17 @@ A published port is reachable from the Mac in two ways:
 - **The VM's address**, e.g. `192.168.64.5:<port>`: the VM forwards it to the container in its
   kernel (nftables), without any process in between.
 
+Containers with `--network host` share the VM's network, so for them the VM is the Docker
+host: `localhost:<port>`, `127.0.0.1:<port>` and the VM's own addresses reach published ports,
+as on a Linux Docker host. The VM translates its own connections as well as incoming ones, and
+the bridges accept the loopback source of these connections (`route_localnet`, masqueraded to
+the bridge's address). A guard rule drops every packet to `127.0.0.0/8` that does not come from
+the VM's own loopback interface, so containers on a bridge cannot reach services that listen
+only on the VM's loopback. This works for IPv4; `[::1]` does not reach published ports.
+Inside the VM a published port answers on all of the VM's addresses, whatever host address
+`-p ip:…` names on the Mac. If two host addresses publish the same port number, the VM forwards
+the second one on another free port, so `localhost:<port>` inside the VM reaches only the first.
+
 Inside the VM the forwarding is always done by the kernel. On the Mac, `localhost` and LAN
 addresses go through `hafend`: only a process listening on the port gives Docker's behavior
 (a port taken on the Mac fails the start, `-p 127.0.0.1:…` binds only loopback). See the
