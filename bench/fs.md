@@ -339,7 +339,7 @@ One sample per transport on battery cannot establish a performance advantage.
 - **Reading faster:** not reachable with this transport (above). Reads stay on virtiofs. The
   guest-side read-ahead window is now the default (512 KiB), see the next section.
 - **Default unchanged:** virtiofs stays the default. The transport exists only behind
-  `hafend --experimental-fuse-shares` (profile `lean` only; see RFC 0001).
+  `hafend --experimental-fuse-shares` (see RFC 0001 for profiles).
 
 ## Read-ahead for virtiofs shares (#79)
 
@@ -540,7 +540,7 @@ The first version (`hafen-cache-01`) confirmed a version at the open itself. On 
 2001 synchronized reopens after a hidden 256-byte change returned stale bytes. A parallel
 open's keep reply could reach the guest before another open's drop. A replacement behind a
 hard-linked alias, and a regrow within the 1 s attribute timeout, were also stale. The
-current version fixes all three. Mac measurements of it are pending. The Linux tests
+current version fixes all three. See the Mac checks below. The Linux tests
 (`tests/mount.rs`, `validated_cache_*`) use a test-controlled generation source. On a local
 mount the parallel-open race window is too narrow to hit, so the unit test
 `only_a_read_on_the_pending_handle_confirms` checks the rule deterministically.
@@ -638,7 +638,7 @@ Linux tests (`tests/mount.rs`, `backed_reads_*`, with a local directory as the b
 matching reads, refusal of everything else (other bytes, a symbolic link, a missing file, a
 directory, identical bytes in another file), renamed open files, hidden changes with
 concurrent reopens, and concurrent host writes. No Linux throughput figures: a local backing
-says nothing about Apple's server. Mac measurements are pending.
+says nothing about Apple's server. See the Mac measurements below for the combined path.
 
 The alternative, considered and not built: an APFS clone (`fclonefileat`) of the open
 descriptor into a private directory, read through its own virtiofs device. It would bind
@@ -646,6 +646,175 @@ the bytes to the descriptor without digests, but it needs a host directory outsi
 share, cleanup after crashes, and space for each clone's metadata. The clone also reads from
 the SSD rather than the host's page cache. It stays a fallback if the backing reads above
 reach a ceiling.
+
+## Fewer hand-offs per request (2026-12-21)
+
+The Linux measurements below use a Ryzen 7 PRO 8700GE on Linux 6.12.121, Debian 13, with
+a Unix socket in place of vsock. The separate Mac measurements use the actual VM and vsock.
+
+### What a small request cost
+
+A `stat` of a 4-deep path on a `validated` mount is 9 synchronous requests (4 `LOOKUP`, 5
+`GETATTR`, zero timeouts). The server spent 0.6 µs (`GETATTR`) to 1.2 µs (`LOOKUP`) on each,
+by its own counters. The round trip took 11.1 µs served directly and 21.1 µs through the relay.
+The difference was not the host file system. Before this change, a request woke two threads
+on the host: the session's reader, which read the request and passed it through a channel,
+and then a worker, which answered it. The reader's hand-off was on the critical path of every
+request.
+
+### The change
+
+`hafen_fuse::serve` (`crates/hafen-fuse/src/session.rs`) now lets its workers take turns at
+the source (leader/follower). The worker holding the source reads one message, releases the
+source to the next worker, and answers the message itself. A request wakes only the thread
+already waiting for it. `hafend` serves every FUSE share this way, with 8 workers as before,
+through `serve_socket`. The guest's relay already had no such hand-off. Nothing else
+changes: the same requests and replies, the same profiles, timeouts and checks, and the same
+parallelism (up to 8 requests at a time). A message is still read whole before the next one
+starts. Barrier acknowledgements and the backing offer are handled before the source is
+released, so no later request overtakes them.
+
+How a session ends:
+
+- At the end of the stream, workers answer outstanding requests. Once they join,
+  `serve_socket` shuts down writes so that the peer sees EOF even if a notifier still
+  holds a duplicate descriptor.
+- A read error ends the session with that error.
+- A reply that cannot be written, or a panicking worker, ends the session early.
+  `serve_socket` then shuts down the socket's receiving side, which wakes a worker blocked
+  reading at once, without polling. Replies other workers are writing are not cut off.
+- After each read, a worker checks for cancellation before handling a request or error.
+  A partial frame caused by a local shutdown cannot mask the original failure.
+- A source poisoned by a panic while reading is not read again.
+- If no worker can be started, the session fails. If some start, it runs with those.
+
+The generic `serve` has no way to wake a reader blocked inside its source. There, an early
+end takes effect when the source next returns.
+
+Also: `StreamSource` and `MessageFd` read a message straight into the worker's buffer. A
+1 MiB `WRITE` (host) or `READ` reply (relay) is no longer zeroed or copied once more. On a
+stream, as in `hafend`, a worker keeps its buffer between messages only up to a capacity of
+64 KiB. A larger one is freed after its message, so an idle session holds no 1 MiB buffers.
+`/dev/fuse` needs room for the largest message in every read, so a worker reading it keeps
+`MAX_MESSAGE` (1.06 MiB) of capacity. That applies to the Linux bench's direct sides and to
+the guest's relay, which has one such buffer. Without this, leader/follower alone lost ≈ 4 %
+on 1 MiB writes through the relay (median 1.22 against 1.27 GB/s, 5 rounds). With it, writes
+are back at the old build's speed (table below).
+
+A stream that ends inside a length prefix (1–3 bytes) is now an error, not a clean end. A
+clean end has no byte of the next message. The normal path still reads the prefix with one
+`read`.
+
+Rejected: reading the stream through a 64 KiB buffer (several messages per `read`). It did not
+help one thread (153.8 against 155.0 µs per `stat`) and hurt four (45.4 against 40.5 µs), as
+in the earlier attempt.
+
+### Results
+
+`bench/fuse-linux.sh --node <node-v26.15.0>/bin --rev 38cc110 --profiles "lean validated"
+--relay --baseline <mount example of 38cc110> -n 10 --warmup 1 --read-mib 1024`. The `docs`
+lockfile is `9cddd31f…a8eb2`, the same as in the Mac smoke test. Node 26.15.0 and npm 11.21.3
+ran on both sides. Every round ran each side once, the old build (`base-`) right before the
+new one. Load average was 1.1–2.7, with other sessions on the machine. **All 90 samples
+produced the same tree**: 11 659 files, 1 177 directories and 13 links, with modes, link
+targets and the SHA-256 of every file.
+
+| Side | Old build | This change | New / old per round | Faster in |
+|---|---:|---:|---:|---:|
+| native | 1211 ms | | | |
+| `fuse:lean` | 1531 ms (1.26×) | 1487 ms (1.23×) | 0.979 (0.929–1.011) | 9 of 10 |
+| `relay:lean` | 1814 ms (1.50×) | **1714 ms (1.42×)** | **0.949** (0.918–0.987) | 10 of 10 |
+| `fuse:validated` | 4095 ms (3.38×) | 3393 ms (2.80×) | 0.836 (0.814–0.847) | 10 of 10 |
+| `relay:validated` | 6483 ms (5.35×) | **5668 ms (4.68×)** | **0.873** (0.867–0.885) | 10 of 10 |
+
+Medians of 10. The quartiles of the two `relay` sides do not overlap: lean 1793–1828 against
+1702–1747 ms, validated 6466–6504 against 5661–5685 ms. The synchronous requests per file are
+unchanged: 7.93 (`lean`) and 69.69 (`validated`).
+
+| Per request (`stat` loop, 20 000 per sample, 7 samples) | Old build | This change |
+|---|---:|---:|
+| served directly, 1 thread | 100.0 µs per `stat` (11.1 µs per request) | 69.0 µs (7.7 µs) |
+| through the relay, 1 thread | 189.6 µs (21.1 µs) | **158.0 µs (17.6 µs)** |
+| through the relay, 4 threads | 47.9 µs | 40.7 µs |
+
+Large files, `lean` profile, 1 GiB in 1 MiB blocks, host on tmpfs. The read medians come from
+the 10 rounds above, the write medians from 5 extra rounds:
+
+| | Old build | This change |
+|---|---:|---:|
+| read, through the relay | 3.24 GB/s | 3.39 GB/s |
+| read, served directly | 4.20 GB/s | 4.51 GB/s |
+| write, through the relay | 1.30 GB/s | 1.28 GB/s (within the spread: 1.27–1.33) |
+
+Reads do not get slower. Virtiofs reads, the default and the read SLO, do not use this code.
+
+The failure handling (`serve_socket`, control messages under the source's lock, the checks
+after reading) was measured again against the first version of this change. That ran 6
+rounds through the relay, plus 5 `stat` samples. `relay:lean` took 1729 against 1711 ms
+(quartiles 1692–1749 against 1695–1729), `relay:validated` 5668 against 5644 ms, and `stat`
+157.7 against 156.7 µs. The differences are within the spread, and all samples produced the
+same tree.
+
+### Mac measurements on battery (2026-12-21)
+
+A signed release build on an M5 Pro, macOS 27.3, 64 GiB, compared the change against
+`38cc110` with matching options and each build's own guest. The standard configuration
+still uses virtiofs. These results cover experimental profiles on one machine.
+
+| Offline `npm ci`, `lean`, 2 vCPUs and 1 GiB | `38cc110` | Candidate |
+|---|---:|---:|
+| Elapsed time, median | 3009.29 ms | 2933.40 ms |
+| Host `hafend` CPU time, median | 3195.64 ms | 2784.11 ms |
+
+Ten measured rounds after one warm-up, alternating the two builds. The candidate used
+less daemon CPU time in all ten rounds (12.9% lower median). This excludes VM CPU time.
+It finished sooner in eight rounds, with a 2.5% lower median elapsed time. The project
+comparison returned p = 0.162 for elapsed time. The sample falls short of the 30 rounds
+for a regression decision. The install still took 3.20× the native median of 915.38 ms.
+The 1.5× target is 1373.07 ms. Standard virtiofs took 3091.88 ms.
+
+Node 26.15.0 and npm 11.21.3 used the same pinned cache and lockfile, offline, with scripts,
+audit and funding disabled. The native and Hafen trees matched including permissions,
+11,659 files, 1,177 directories and 13 symbolic links.
+
+A separate `validated+backing` install run stopped when the Mac left its nominal thermal
+state. It contributes no timings. Across seven completed installs including warm-up, the
+candidate averaged 814,559 `LOOKUP` and `GETATTR` calls per install (91.4% of requests).
+`lean` averaged 57,854 over eleven installs. The counts include setup and cleanup.
+This suggests investigating metadata round trips while keeping host changes visible.
+
+| 1 GiB read, median | `38cc110` | Candidate | p, duration |
+|---|---:|---:|---:|
+| `lean`, first pass | 0.74 GB/s | 0.75 GB/s | 0.258 |
+| `lean`, reopen | 0.74 GB/s | 0.74 GB/s | 0.264 |
+| `validated+backing`, first pass | 8.61 GB/s | 8.47 GB/s | 0.217 |
+| `validated+backing`, reopen | 34.04 GB/s | 33.95 GB/s | 0.579 |
+
+The read driver interleaves 30 samples after three warm-ups per case. The first pass
+requests eviction of guest file pages. The host can still cache the file. The second pass
+reopens it. `lean` uses 2 vCPUs and 1 GiB, `validated+backing` uses 4 vCPUs and 2 GiB.
+Compare the two builds within each row. The high reopen rate was already present on
+`38cc110`. Standard virtiofs reached 7.48 and 7.03 GB/s in the backing run.
+
+All 20 VM tests passed, as did 25 bulk checks and 28 cache checks per profile. All 977
+parallel opens in the backing test matched the expected data and size. In a selected
+Moby v28.5.2 suite against `lean` the same 27 cases passed, 14 failed and 23 skipped on
+both builds. Setup stubbed `GET /plugins`. Full conformance and AC acceptance remain open.
+
+### Remaining Mac acceptance on external power
+
+Use a quiet Mac, signed releases of both builds and the matching guest for each.
+
+1. Run `cargo xtask vm-test` to check bind mounts with both transports.
+2. For each build, run `bench/npm-install.sh -n 10 --warmup 1 --hafend <hafend> --hafend-arg
+   --experimental-fuse-shares --out <side>.json`. Then repeat with
+   `--hafend-arg --experimental-fuse-shares=validated+backing`. Alternate the builds, and use
+   one VM per run with private `--socket`, `--docker-socket`, `--state` and
+   `--containers-dir`.
+3. Repeat the coherence checks for #79 and run `hafen bench -s read-cold,read-warm` on
+   each FUSE profile.
+
+Default virtiofs is not touched by this change and needs no new run.
 
 ## Leads to reach the `npm install` target
 

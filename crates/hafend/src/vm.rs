@@ -212,18 +212,13 @@ fn connect_fuse_shares<V: VsockConnect + ?Sized>(
         stream
             .write_all(format!("{}\n", share.tag).as_bytes())
             .context("cannot send the FUSE share's tag")?;
-        let reader = stream.try_clone().context("cannot clone the FUSE stream")?;
         let session = Arc::clone(&server);
         let tag = share.tag.clone();
         std::thread::Builder::new()
             .name(format!("fuse-{tag}"))
             .spawn(move || {
-                let result = hafen_fuse::serve(
-                    &session,
-                    hafen_fuse::StreamSource::requests(reader),
-                    Arc::new(hafen_fuse::StreamSink::new(stream)),
-                    FUSE_WORKERS,
-                );
+                // `serve_socket` wakes its blocked reader if the session ends early.
+                let result = hafen_fuse::serve_socket(&session, stream, FUSE_WORKERS);
                 match result {
                     Ok(()) => tracing::info!(tag, "FUSE share session ended"),
                     Err(error) => tracing::warn!(tag, %error, "FUSE share session failed"),

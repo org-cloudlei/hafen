@@ -36,5 +36,5 @@ pub mod stats;
 
 pub use cache::{Generations, Stamp};
 pub use server::{Config, Notifier, Profile, Server};
-pub use session::{MessageFd, Sink, Source, StreamSink, StreamSource, serve};
+pub use session::{MessageFd, Sink, Source, StreamSink, StreamSource, serve, serve_socket};
 pub use stats::Stats;

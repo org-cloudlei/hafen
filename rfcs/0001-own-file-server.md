@@ -105,10 +105,11 @@ prepared but has not happened.
   connects fails its requests with `ENOTCONN` after 10 s instead of hanging.
 - **Host side:** `hafend --experimental-fuse-shares[=lean]` serves every share with it
   instead of adding virtiofs devices, and connects after the mount. The file change bridge
-  calls `Server::invalidate` before it raises inotify events. Only the `lean` profile is
-  accepted, because its 1 s timeouts bound staleness like virtiofs even where no invalidation
-  arrives: paths excluded from `FSEvents`, dropped events, `--no-file-events`. `notified`
-  (10 s) and write-back exist only in the crate, for benchmarks.
+  calls `Server::invalidate` before it raises inotify events. The default experimental
+  profile `lean` uses 1 s timeouts where invalidations cannot arrive. `validated` disables
+  entry and attribute caching and checks the host data generation before retaining pages.
+  `validated+backing` adds a read-only virtiofs device for verified reads. `notified` (10 s)
+  and write-back exist only in the crate for benchmarks.
 - **Tests:**
   - 11 mount tests (`crates/hafen-fuse/tests/mount.rs`; Linux, unprivileged user namespaces)
     cover files, directories, links and modes; Linux error numbers; symlinks that point out of
@@ -212,10 +213,14 @@ and the same machine and session for both sides.
 
 - Latency per request over vsock with the user-space relay in the guest, compared with
   Apple's server. The Linux relay over a Unix socket adds ≈ 300 ms per install, about 17 %.
-  The Mac number decides the spike.
-- ~~`max_pages`/splice for reads~~: answered on Linux. vsock throughput is below virtiofs reads,
-  so reads stay on virtiofs. A share has one transport, so a share on this transport reads
-  slower.
+  The Mac number decides the spike. The host no longer passes each request from a reader
+  thread to a worker (`bench/fs.md`, "Fewer hand-offs per request"). On Linux that took
+  3.5 µs off each request through the relay and 5–13 % off `npm ci`. On a Mac on battery,
+  `lean` used 12.9% less host daemon CPU time by median. Its 2.5% lower median elapsed
+  time over ten installs was inconclusive (p = 0.162). See the
+  [Mac measurements](../bench/fs.md#mac-measurements-on-battery-2026-12-21).
+- Bulk reads over vsock lag virtiofs. The experimental `validated+backing` profile uses
+  verified virtiofs reads and a validated page cache. It still needs an AC acceptance run.
 - One vsock connection per share or several? The spike uses one, with 8 server workers on the
   host.
 - ~~`FSEvents` and write-back caching~~: moot, write-back is rejected.
