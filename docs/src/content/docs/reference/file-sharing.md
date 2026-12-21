@@ -50,6 +50,12 @@ shared Mac paths (`--opt type=none --opt o=bind --opt device=/Users/…`); the f
 mounted for each container that uses the volume, so a `tmpfs` volume is not shared between
 containers. Volumes are not shown in Finder yet.
 
+If Hafen shuts down while a `docker run --rm` container is running, cleanup can finish on the
+next boot. Once containerd confirms that the container has stopped, Hafen frees its name and
+removes its unused anonymous volumes. Named volumes, bind-mounted files and containers that
+were created but never started are kept. If containerd has no record of the container on the
+current data disk, Hafen leaves it in place.
+
 ## Copying files (`docker cp`)
 
 `docker cp` copies files from and into containers, running or stopped, as with Docker:

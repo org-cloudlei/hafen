@@ -1123,7 +1123,9 @@ struct StatefulDaemon {
 
 impl StatefulDaemon {
     fn start(hafend: &Path, scratch: &Path, run: usize) -> Self {
-        let socket = PathBuf::from(format!("/tmp/hafend-st-{}.sock", std::process::id()));
+        // Per scratch directory, so the restart tests of one test process do not share sockets.
+        let tag = scratch.file_name().expect("scratch name").to_string_lossy();
+        let socket = PathBuf::from(format!("/tmp/{tag}.sock"));
         let docker_socket = socket.with_extension("docker.sock");
         let log = scratch.join(format!("hafend-{run}.log"));
         let console = scratch.join(format!("console-{run}.log"));
@@ -1503,6 +1505,106 @@ fn containers_survive_a_daemon_restart() {
         serde_json::json!([])
     );
     let _ = daemon.stop();
+}
+
+/// A running `docker run --rm` container must release its name by the time the next daemon
+/// finishes reconciling. Shutdown may have already removed it. A never-started `AutoRemove`
+/// container and a started one without `AutoRemove` stay.
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
+fn auto_remove_containers_are_removed_after_a_daemon_restart() {
+    let tar = fs::read(env_path("HAFEN_TEST_IMAGE")).expect("read the self-test image");
+    let scratch = Scratch(env::temp_dir().join(format!("hafend-autorm-{}", std::process::id())));
+    fs::create_dir_all(&scratch.0).expect("create scratch dir");
+    let hafend = signed_hafend(&scratch.0);
+    let create = |daemon: &StatefulDaemon, name: &str, auto_remove: bool| {
+        let body = serde_json::json!({
+            "Image": SELFTEST_IMAGE,
+            "Cmd": ["/bin/sh", "-c", "sleep 600"],
+            "HostConfig": {"AutoRemove": auto_remove},
+        });
+        let (status, body) = docker_post_json(
+            &daemon.docker_socket,
+            &format!("/v1.51/containers/create?name={name}"),
+            &body,
+        );
+        assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
+    };
+    let status_of = |daemon: &StatefulDaemon, name: &str| {
+        let (code, body) = docker_call(
+            &daemon.docker_socket,
+            "GET",
+            &format!("/v1.51/containers/{name}/json"),
+            None,
+        );
+        match code {
+            200 => Some(
+                serde_json::from_str::<serde_json::Value>(&body).expect("json")["State"]["Status"]
+                    .as_str()
+                    .expect("Status")
+                    .to_owned(),
+            ),
+            404 => None,
+            _ => panic!("inspect {name}: {code} {body}\n{}", daemon.logs()),
+        }
+    };
+
+    let daemon = StatefulDaemon::start(&hafend, &scratch.0, 1);
+    daemon.wait_ready();
+    daemon.load_image(&tar);
+    create(&daemon, "continuity", true);
+    create(&daemon, "fresh", true);
+    create(&daemon, "plain", false);
+    for name in ["continuity", "plain"] {
+        assert_eq!(
+            daemon.post(&format!("/v1.51/containers/{name}/start")).0,
+            204
+        );
+        assert_eq!(status_of(&daemon, name).as_deref(), Some("running"));
+    }
+    eprintln!("first run:\n{}", daemon.stop());
+
+    let daemon = StatefulDaemon::start(&hafend, &scratch.0, 2);
+    // The socket can become visible either before or after boot reconciliation.
+    let restored = status_of(&daemon, "continuity");
+    if let Some(state) = restored.as_deref() {
+        assert!(
+            matches!(state, "exited" | "dead"),
+            "{state}\n{}",
+            daemon.logs()
+        );
+    }
+    daemon.wait_ready();
+    let started = Instant::now();
+    while !daemon
+        .logs()
+        .contains("containers reconciled with containerd")
+    {
+        assert!(
+            started.elapsed() < BOOT_TIMEOUT,
+            "boot reconciliation did not finish\n{}",
+            daemon.logs()
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(status_of(&daemon, "continuity"), None, "{}", daemon.logs());
+    if restored.is_some() {
+        assert!(daemon.logs().contains("completed pending auto-removal"));
+    }
+    assert_eq!(status_of(&daemon, "fresh").as_deref(), Some("created"));
+    assert_eq!(status_of(&daemon, "plain").as_deref(), Some("exited"));
+    // The name is free again.
+    create(&daemon, "continuity", true);
+    for name in ["continuity", "fresh", "plain"] {
+        let (status, body) = docker_call(
+            &daemon.docker_socket,
+            "DELETE",
+            &format!("/v1.51/containers/{name}?force=1"),
+            None,
+        );
+        assert_eq!(status, 204, "rm {name}: {body}");
+    }
+    eprintln!("second run:\n{}", daemon.stop());
 }
 
 /// Receives log chunks from `stream` until `done` holds for the (stdout, stderr) text so far,

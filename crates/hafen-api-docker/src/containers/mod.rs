@@ -485,6 +485,9 @@ pub struct Reconciled {
     pub unknown: Vec<String>,
     /// Containers whose task is alive although the daemon has them stopped (left alone).
     pub stray_tasks: Vec<String>,
+    /// `AutoRemove` containers that had run and exited, but whose removal did not happen (the
+    /// daemon or the VM stopped first), now removed as `docker run --rm` promised.
+    pub auto_removed: Vec<String>,
 }
 
 /// All containers of the daemon, and the networks they use.
@@ -733,7 +736,14 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
 
     /// Brings the runtime in line with the containers after it (re)started, e.g. once the VM
     /// is up: deletes exited tasks of stopped containers (so they can start again) and reports
-    /// what does not match. Deletes no container: unknown ones in the runtime are only logged.
+    /// what does not match. Unknown containers in the runtime are only logged.
+    ///
+    /// The one container it removes is an `AutoRemove` one whose removal was due but did not
+    /// happen, as Moby's restore removes them ([`Self::auto_remove_due`]): it ran and exited
+    /// (or its removal failed), and the runtime has it without a live task. A container the
+    /// runtime does not list is kept (its file system may be on another data disk), and so is
+    /// one whose exited task could not be deleted. A failed removal leaves it `dead` and is
+    /// tried again at the next reconcile.
     pub async fn reconcile(&self) -> Result<Reconciled, Error> {
         let listed = self.runtime.list().await?;
         let mut report = Reconciled::default();
@@ -754,30 +764,64 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 // Its monitor owns the task.
                 continue;
             }
-            match listed.task {
-                None => {}
+            let no_task = match listed.task {
+                None => true,
                 Some(TaskState::Alive) => {
                     tracing::warn!(container = %listed.id, "a stopped container has a live task; leaving it");
                     report.stray_tasks.push(listed.id.clone());
+                    false
                 }
                 Some(TaskState::Exited { .. }) => {
                     match self.runtime.delete_task(&listed.id).await {
                         Ok(()) | Err(RuntimeError::NotFound(_)) => {
                             report.tasks_deleted.push(listed.id.clone());
+                            true
                         }
                         Err(error) => {
                             tracing::warn!(container = %listed.id, %error, "could not delete an exited task");
+                            false
                         }
+                    }
+                }
+            };
+            if no_task && Self::auto_remove_due(&container) {
+                // Under the operation lock: a start, stop or rm waits, and finds it removed.
+                match self.remove_locked(&container, true).await {
+                    Ok(()) => {
+                        tracing::info!(container = %listed.id, "completed pending auto-removal");
+                        report.auto_removed.push(listed.id.clone());
+                    }
+                    Err(error) => {
+                        tracing::warn!(container = %listed.id, %error, "auto-remove failed; trying again at the next reconcile");
                     }
                 }
             }
         }
         for id in &report.missing {
             tracing::info!(container = %id, "not in the runtime; it is created again on its next start");
+            if let Ok(container) = self.get_by_id(id)
+                && Self::auto_remove_due(&container)
+            {
+                tracing::info!(container = %id, "an AutoRemove container the runtime does not list is kept");
+            }
         }
         report.missing.sort();
         report.unknown.sort();
         Ok(report)
+    }
+
+    /// Whether `container` is an `AutoRemove` container whose removal is due: it has run
+    /// (`StartedAt` is set, unlike a container that was only created or failed to start), it
+    /// is exited, or dead after a failed removal, and nothing restarts it. Before removing it,
+    /// the caller must check this under the operation lock and confirm the runtime state.
+    fn auto_remove_due(container: &Container) -> bool {
+        let state = container.state();
+        container.record.host_config.auto_remove
+            && !state.removed
+            && !state.paused
+            && matches!(state.status, Status::Exited | Status::Dead)
+            && state.started_at.is_some()
+            && Policy::from_config(&state.restart_policy) == Policy::No
     }
 
     /// Puts the per-container directories into `dir` from now on.
