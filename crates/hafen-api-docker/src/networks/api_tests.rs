@@ -360,6 +360,43 @@ async fn user_networks_resolve_names() {
     assert_eq!(body["message"], "network app not found");
 }
 
+/// Moby's `TestNetHostname` (`docker run --net=weird`): create does not look for the network,
+/// start fails with "not found". A 404 from create would make the CLI pull the image again.
+#[tokio::test]
+async fn an_unknown_network_fails_at_start_not_at_create() {
+    let h = harness();
+    let (status, created) = h
+        .create(
+            "app",
+            sleep(json!({"HostConfig": {"NetworkMode": "weird"}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let inspect = h.inspect("app").await;
+    assert_eq!(inspect["HostConfig"]["NetworkMode"], "weird");
+    assert_eq!(
+        inspect["NetworkSettings"]["Networks"]["weird"]["NetworkID"],
+        ""
+    );
+    let (status, body) = h.start("app").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["message"], "network weird not found");
+    assert_eq!(h.inspect("app").await["State"]["Status"], "created");
+
+    // Once the network exists, the container joins it by name.
+    let id = h.network("weird", json!({})).await;
+    let (status, body) = h.start("app").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let inspect = h.inspect("app").await;
+    let endpoint = &inspect["NetworkSettings"]["Networks"]["weird"];
+    assert_eq!(endpoint["NetworkID"], id.as_str());
+    assert_ne!(endpoint["IPAddress"], "");
+    let (status, body) = h
+        .post("/networks/weird/disconnect", &json!({"Container": "app"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 #[tokio::test]
 async fn connect_and_disconnect() {
     let h = harness();
@@ -615,10 +652,6 @@ async fn failures_roll_back() {
 async fn create_validates_networking() {
     let h = harness();
     for (body, status) in [
-        (
-            sleep(json!({"HostConfig": {"NetworkMode": "missing"}})),
-            StatusCode::NOT_FOUND,
-        ),
         (
             sleep(json!({"NetworkingConfig": {"EndpointsConfig": {"bridge": {"Aliases": ["a"]}}}})),
             StatusCode::BAD_REQUEST,

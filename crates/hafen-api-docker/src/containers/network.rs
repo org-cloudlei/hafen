@@ -57,6 +57,18 @@ pub(crate) struct Attachment {
     pub driver_opts: Value,
 }
 
+impl Attachment {
+    /// Whether this is the container's attachment to `network`: by ID, or by name while the
+    /// network was not known when the container was created.
+    fn is_to(&self, network: &Network) -> bool {
+        if self.network_id.is_empty() {
+            self.network_name == network.name
+        } else {
+            self.network_id == network.id
+        }
+    }
+}
+
 /// An interface of a running container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Interface {
@@ -97,14 +109,35 @@ impl NetState {
 /// `EndpointSettings` as clients send them in `NetworkingConfig.EndpointsConfig` and to
 /// `POST /networks/{id}/connect`.
 fn parse_endpoint(network: &Network, settings: &Value) -> Result<Attachment, Error> {
-    let invalid = |message: String| Error::InvalidParameter(message);
-    let aliases = string_list(settings.get("Aliases"));
-    if !aliases.is_empty() && network.is_default_bridge() {
-        return Err(invalid(
+    let mut attachment = pending_endpoint(&network.name, settings)?;
+    check_endpoint(network, &attachment)?;
+    attachment.network_id.clone_from(&network.id);
+    Ok(attachment)
+}
+
+/// What an endpoint's settings must fit of the network they are for.
+fn check_endpoint(network: &Network, attachment: &Attachment) -> Result<(), Error> {
+    if !attachment.aliases.is_empty() && network.is_default_bridge() {
+        return Err(Error::InvalidParameter(
             "network-scoped alias is supported only for containers in user defined networks"
                 .to_owned(),
         ));
     }
+    if attachment.ipv4.is_some() && !network.user_subnet {
+        return Err(Error::InvalidParameter(
+            "user specified IP address is supported only when connecting to networks with user \
+             configured subnets"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The endpoint settings for a network named `name` that does not exist (yet): Moby creates
+/// the container anyway and looks the network up when it starts. Its `network_id` is empty.
+fn pending_endpoint(name: &str, settings: &Value) -> Result<Attachment, Error> {
+    let invalid = |message: String| Error::InvalidParameter(message);
+    let aliases = string_list(settings.get("Aliases"));
     let ipam_config = settings.get("IPAMConfig").cloned().unwrap_or(Value::Null);
     let ipv4 = match ipam_config.get("IPv4Address").and_then(Value::as_str) {
         None | Some("") => None,
@@ -113,13 +146,6 @@ fn parse_endpoint(network: &Network, settings: &Value) -> Result<Attachment, Err
                 .map_err(|_| invalid(format!("invalid IPv4 address: {text}")))?,
         ),
     };
-    if ipv4.is_some() && !network.user_subnet {
-        return Err(invalid(
-            "user specified IP address is supported only when connecting to networks with user \
-             configured subnets"
-                .to_owned(),
-        ));
-    }
     if ipam_config
         .get("IPv6Address")
         .and_then(Value::as_str)
@@ -139,8 +165,8 @@ fn parse_endpoint(network: &Network, settings: &Value) -> Result<Attachment, Err
         }
     };
     Ok(Attachment {
-        network_id: network.id.clone(),
-        network_name: network.name.clone(),
+        network_id: String::new(),
+        network_name: name.to_owned(),
         aliases,
         ipv4,
         mac_address,
@@ -220,31 +246,71 @@ pub(crate) fn plan(
         });
     }
 
-    let primary = networks.get(&host.network_mode)?;
-    let mode = match primary.driver {
-        Driver::Bridge => Mode::Bridge,
-        Driver::Host => Mode::Host,
-        Driver::Null => Mode::None,
+    attach(host, &endpoints, networks, warnings)
+}
+
+/// The networks of a container with a namespace of its own (or the host's): the one its
+/// `NetworkMode` names and those of `EndpointsConfig`.
+fn attach(
+    host: &HostConfig,
+    endpoints: &BTreeMap<String, Value>,
+    networks: &Networks,
+    warnings: &mut Vec<String>,
+) -> Result<NetState, Error> {
+    // Moby does not look for the network at create: a container of an unknown network is
+    // created and fails to start with "network … not found". A 404 here would also make the
+    // CLI pull the image again, as it does for every 404 of create.
+    let known = |name: &str| match networks.get(name) {
+        Ok(network) => Ok(Some(network)),
+        Err(Error::NoSuchNetwork(_)) => Ok(None),
+        Err(error) => Err(error),
+    };
+    let endpoint = |network: Option<&Network>, name: &str, settings: &Value| match network {
+        Some(network) => parse_endpoint(network, settings),
+        None => pending_endpoint(name, settings),
+    };
+    let primary = known(&host.network_mode)?;
+    let mode = match primary.as_ref().map(|network| network.driver) {
+        Some(Driver::Bridge) | None => Mode::Bridge,
+        Some(Driver::Host) => Mode::Host,
+        Some(Driver::Null) => Mode::None,
     };
     if mode == Mode::Host && (!host.port_bindings.is_empty() || host.publish_all_ports) {
         warnings.push("Published ports are discarded when using host network mode".to_owned());
     }
-    let mut attachments = vec![parse_endpoint(&primary, &Value::Null)?];
-    for (name, settings) in &endpoints {
+    let mut attachments = vec![endpoint(
+        primary.as_ref(),
+        &host.network_mode,
+        &Value::Null,
+    )?];
+    for (name, settings) in endpoints {
         // The CLI names the default network `default`, as in `NetworkMode`.
-        let network = if name == "default" {
-            primary.clone()
+        let (network, name) = if name == "default" {
+            (primary.clone(), &host.network_mode)
         } else {
-            networks.get(name)?
+            (known(name)?, name)
         };
-        let attachment = parse_endpoint(&network, settings)?;
-        if network.id == primary.id {
+        let attachment = endpoint(network.as_ref(), name, settings)?;
+        let is_primary = match (&network, &primary) {
+            (Some(network), Some(primary)) => network.id == primary.id,
+            (None, None) => *name == host.network_mode,
+            _ => false,
+        };
+        if is_primary {
             attachments[0] = attachment;
-        } else if mode != Mode::Bridge || network.driver != Driver::Bridge {
-            return Err(conflict(
-                "container cannot be disconnected from host network or connected to host network",
+        } else if mode != Mode::Bridge
+            || network
+                .as_ref()
+                .is_some_and(|network| network.driver != Driver::Bridge)
+        {
+            return Err(Error::InvalidParameter(
+                "conflicting options: container cannot be disconnected from host network or \
+                 connected to host network"
+                    .to_owned(),
             ));
-        } else if !attachments.iter().any(|a| a.network_id == network.id) {
+        } else if !attachments.iter().any(|a| {
+            a.network_id == attachment.network_id && a.network_name == attachment.network_name
+        }) {
             attachments.push(attachment);
         }
     }
@@ -537,6 +603,16 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             }
             return Ok(());
         }
+        // Networks that did not exist at create are looked up now, by name as Moby does.
+        let mut state = state;
+        for attachment in &mut state.attachments {
+            if attachment.network_id.is_empty() {
+                let network = self.networks.get(&attachment.network_name)?;
+                check_endpoint(&network, attachment)?;
+                attachment.network_id = network.id;
+                attachment.network_name = network.name;
+            }
+        }
         let uplink = self.uplink().await;
         let record = &container.record;
         let mut interfaces = Vec::new();
@@ -593,7 +669,10 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         match self.apply(record, &state, &mut active, &uplink, true).await {
             Ok(()) => {
                 let networks = self.run_networks(&state, &active);
-                container.net_mut().active = Some(active);
+                let mut net = container.net_mut();
+                net.attachments = state.attachments;
+                net.active = Some(active);
+                drop(net);
                 self.publish_connections(&record.id, &networks, true);
                 Ok(())
             }
@@ -765,7 +844,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             ));
         }
         let name = container.record.name.bare();
-        if state.attachments.iter().any(|a| a.network_id == network.id) {
+        if state.attachments.iter().any(|a| a.is_to(&network)) {
             return Err(Error::Forbidden(format!(
                 "endpoint with name {name} already exists in network {}",
                 network.name
@@ -827,7 +906,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     .to_owned(),
             ));
         }
-        if !state.attachments.iter().any(|a| a.network_id == network.id) {
+        if !state.attachments.iter().any(|a| a.is_to(&network)) {
             return Err(Error::Forbidden(format!(
                 "container {} is not connected to network {}",
                 container.id(),
@@ -835,7 +914,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             )));
         }
         let mut next = state.clone();
-        next.attachments.retain(|a| a.network_id != network.id);
+        next.attachments.retain(|a| !a.is_to(&network));
         let running = state.active.is_some();
         if let Some(mut active) = state.active.clone() {
             let removed: Vec<Interface> = active
@@ -1249,10 +1328,24 @@ mod tests {
         let (state, _, _) = plan_for("container:other", json!({}), false).expect("container");
         assert_eq!(state.mode, Mode::Container("o".repeat(64)));
 
+        // A network that does not exist is not an error at create, as in Moby: the container
+        // keeps its name and looks it up when it starts.
+        let (state, _, _) = plan_for("missing", json!({"missing": {"Aliases": ["web"]}}), false)
+            .expect("unknown network");
+        assert_eq!(state.mode, Mode::Bridge);
+        assert_eq!(state.attachments.len(), 1);
+        assert_eq!(state.attachments[0].network_id, "");
+        assert_eq!(state.attachments[0].network_name, "missing");
+        assert_eq!(state.attachments[0].aliases, ["web"]);
+        let (state, _, _) =
+            plan_for("bridge", json!({"missing": {}}), false).expect("unknown second network");
+        assert_eq!(state.attachments.len(), 2);
+        assert_eq!(state.attachments[1].network_id, "");
+        assert_eq!(state.attachments[1].network_name, "missing");
+
         for (mode, endpoints, ports) in [
-            ("missing", json!({}), false),
             ("bridge", json!({"bridge": {"Aliases": ["x"]}}), false),
-            ("bridge", json!({"missing": {}}), false),
+            ("host", json!({"missing": {}}), false),
             (
                 "n",
                 json!({"n": {"IPAMConfig": {"IPv4Address": "172.18.0.9"}}}),
