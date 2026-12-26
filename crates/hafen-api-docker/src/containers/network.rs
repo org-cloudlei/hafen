@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::config::{Config, HostConfig};
 use super::network_events::NetworkRef;
 use super::spec::SpecNetwork;
-use super::{Container, Containers, Error, Record, Status, names};
+use super::{Container, Containers, Error, Record, Status, links, names};
 use crate::containers::runtime::ContainerRuntime;
 use crate::networks::driver::{
     EndpointSpec, NetworkDriver, NetworkError, SandboxPaths, SandboxSpec, Uplink,
@@ -26,6 +26,9 @@ use crate::networks::{Driver, Endpoint, Network, Networks};
 /// The resolvers containers use when neither `--dns` nor the guest names one (Docker's
 /// fallback).
 const FALLBACK_NAMESERVERS: [&str; 2] = ["8.8.8.8", "8.8.4.4"];
+
+/// The name of the default bridge network, the only one legacy links work on.
+const DEFAULT_NETWORK: &str = "bridge";
 
 /// The address of the embedded DNS server inside every container on a user network.
 pub(crate) const EMBEDDED_DNS: &str = "127.0.0.11";
@@ -65,6 +68,23 @@ pub(crate) struct Interface {
     pub dns_names: Vec<String>,
 }
 
+/// A legacy link's line in the parent's `/etc/hosts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinkHost {
+    pub alias: String,
+    /// The names of the line ([`links::hosts_names`]).
+    pub names: String,
+    pub address: Ipv4Addr,
+}
+
+/// A legacy link of a starting container, resolved against its running child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Linked {
+    pub host: LinkHost,
+    /// The variables the parent's processes get for it ([`links::env_vars`]).
+    pub env: Vec<String>,
+}
+
 /// What a running container has.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Active {
@@ -72,6 +92,8 @@ pub(crate) struct Active {
     pub ports: Vec<PortBinding>,
     /// Where published ports forward to.
     pub port_target: Option<Ipv4Addr>,
+    /// The lines of its legacy links in `/etc/hosts`.
+    pub links: Vec<LinkHost>,
 }
 
 /// A container's networking state.
@@ -180,24 +202,6 @@ pub(crate) fn plan(
         .map_or_else(BTreeMap::new, |map| {
             map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         });
-    let links = host
-        .extra
-        .get("Links")
-        .and_then(Value::as_array)
-        .is_some_and(|l| !l.is_empty())
-        || endpoints.values().any(|e| {
-            e.get("Links")
-                .and_then(Value::as_array)
-                .is_some_and(|l| !l.is_empty())
-        });
-    if links {
-        warnings.push(
-            "Links are not supported by Hafen; ignoring them. Containers on a user-defined \
-             network reach each other by name."
-                .to_owned(),
-        );
-    }
-
     if let Some(reference) = host.network_mode.strip_prefix("container:") {
         if !config.hostname.is_empty() {
             return Err(conflict("hostname and the network mode"));
@@ -287,12 +291,13 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
         })
 }
 
-/// `/etc/hosts` as Docker writes it: loopback and IPv6 defaults, `--add-host` entries, then the
-/// container's own addresses with its hostname.
+/// `/etc/hosts` as Docker writes it: loopback and IPv6 defaults, `--add-host` entries, the
+/// container's own addresses with its hostname, then the containers it links to.
 pub(crate) fn hosts_file(
     config: &Config,
     host: &HostConfig,
     addresses: &[Ipv4Addr],
+    linked: &[LinkHost],
     uplink: &Uplink,
 ) -> Result<String, Error> {
     let mut out = String::from(
@@ -344,6 +349,9 @@ pub(crate) fn hosts_file(
     for address in addresses {
         let _ = writeln!(out, "{address}\t{names}");
     }
+    for link in linked {
+        let _ = writeln!(out, "{}\t{}", link.address, link.names);
+    }
     Ok(out)
 }
 
@@ -393,9 +401,10 @@ pub(crate) fn resolv_conf(host: &HostConfig, embedded: bool, upstream: &[String]
 fn sandbox_spec(
     record: &Record,
     state: &NetState,
-    interfaces: &[Interface],
+    active: &Active,
     uplink: &Uplink,
 ) -> Result<SandboxSpec, Error> {
+    let interfaces = &active.interfaces;
     let host_network = state.mode == Mode::Host;
     let embedded = interfaces.iter().any(|i| !i.endpoint.default_bridge);
     let addresses: Vec<Ipv4Addr> = interfaces.iter().map(|i| i.endpoint.address).collect();
@@ -420,7 +429,13 @@ fn sandbox_spec(
         host_network,
         endpoints,
         hostname: format!("{}\n", record.config.hostname),
-        hosts: hosts_file(&record.config, &record.host_config, &addresses, uplink)?,
+        hosts: hosts_file(
+            &record.config,
+            &record.host_config,
+            &addresses,
+            &active.links,
+            uplink,
+        )?,
         resolv_conf: resolv_conf(&record.host_config, embedded, &uplink.nameservers),
         embedded_dns: embedded,
         dns_upstream: if embedded { dns } else { Vec::new() },
@@ -431,6 +446,15 @@ fn sandbox_spec(
 /// is not internal.
 fn gateway_interface(interfaces: &[Interface]) -> Option<usize> {
     interfaces.iter().position(|i| !i.endpoint.internal)
+}
+
+/// The container's address on the default bridge network.
+fn bridge_address(active: &Active) -> Option<Ipv4Addr> {
+    active
+        .interfaces
+        .iter()
+        .find(|interface| interface.endpoint.default_bridge)
+        .map(|interface| interface.endpoint.address)
 }
 
 /// Moby's endpoint option for the interface's name inside the container (Compose's
@@ -537,6 +561,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             }
             return Ok(());
         }
+        // Before anything is allocated; Moby fails the start for the same reasons a little later,
+        // when it builds the spec.
+        let linked = self.linked(container)?;
         let uplink = self.uplink().await;
         let record = &container.record;
         let mut interfaces = Vec::new();
@@ -588,13 +615,18 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         }
         let mut active = Active {
             interfaces,
+            links: linked.into_iter().map(|link| link.host).collect(),
             ..Active::default()
         };
         match self.apply(record, &state, &mut active, &uplink, true).await {
             Ok(()) => {
                 let networks = self.run_networks(&state, &active);
+                let address = bridge_address(&active);
                 container.net_mut().active = Some(active);
                 self.publish_connections(&record.id, &networks, true);
+                if let Some(address) = address {
+                    self.update_parents(container, address, &uplink).await;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -621,7 +653,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             .configure_networks(self.networks.bridges())
             .await
             .map_err(|error| driver_error(&error))?;
-        let spec = sandbox_spec(record, state, &active.interfaces, uplink)?;
+        let spec = sandbox_spec(record, state, active, uplink)?;
         self.driver
             .configure_sandbox(spec)
             .await
@@ -657,6 +689,133 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                 .map_err(|error| Error::Internal(error.to_string()))?;
         }
         Ok(())
+    }
+
+    /// The legacy links of `container`, resolved for a start or an exec (Moby's
+    /// `addLegacyLinks` and `setupLinkedContainers`): each child must run on the default bridge
+    /// network. None unless the container is on that network itself. The errors are system
+    /// errors, as in Moby.
+    pub(super) fn linked(&self, container: &Container) -> Result<Vec<Linked>, Error> {
+        let on_bridge = |state: &NetState| {
+            state.mode == Mode::Bridge
+                && state
+                    .attachments
+                    .iter()
+                    .any(|a| a.network_name == DEFAULT_NETWORK)
+        };
+        if !on_bridge(&container.net_state()) {
+            return Ok(Vec::new());
+        }
+        let parent_name = container.record.name.get();
+        let children = self.index().links.children(container.id());
+        let mut linked = Vec::new();
+        for (alias, link) in children {
+            let name = links::full_name(&parent_name, &alias);
+            let not_running = |child_name: &str| {
+                Error::Internal(format!(
+                    "Cannot link to a non running container: {child_name} AS {name}"
+                ))
+            };
+            let Ok(child) = self.get_by_id(&link.child) else {
+                return Err(not_running(&link.child_name));
+            };
+            let child_name = child.record.name.get();
+            let child_net = child.net_state();
+            if !on_bridge(&child_net) {
+                return Err(Error::Internal(format!(
+                    "Cannot link to {child_name}, as it does not belong to the default network"
+                )));
+            }
+            if !child.state().active() {
+                return Err(not_running(&child_name));
+            }
+            let Some(address) = child_net.active.as_ref().and_then(bridge_address) else {
+                return Err(Error::Internal(format!(
+                    "container {} not attached to default bridge network",
+                    child.id()
+                )));
+            };
+            linked.push(Linked {
+                host: LinkHost {
+                    names: links::hosts_names(&alias, &child.record.config.hostname, &child_name),
+                    alias,
+                    address,
+                },
+                env: links::env_vars(
+                    address,
+                    &name,
+                    &child.record.config.env,
+                    &child.record.config.exposed_ports,
+                ),
+            });
+        }
+        Ok(linked)
+    }
+
+    /// The variables of `container`'s legacy links, for its init process or an exec.
+    pub(super) fn link_env(&self, container: &Container) -> Result<Vec<String>, Error> {
+        Ok(self
+            .linked(container)?
+            .into_iter()
+            .flat_map(|link| link.env)
+            .collect())
+    }
+
+    /// Writes the new `address` of the started `child` into the `/etc/hosts` of the running
+    /// containers that link to it (Moby's `UpdateHostsEntry` in `addLegacyLinks`). The caller
+    /// holds the network lock. Failures are only logged.
+    async fn update_parents(&self, child: &Container, address: Ipv4Addr, uplink: &Uplink) {
+        let parents = self.index().links.parents(child.id());
+        for (parent, alias) in parents {
+            let Ok(parent) = self.get_by_id(&parent) else {
+                continue;
+            };
+            let state = parent.net_state();
+            let Some(mut active) = state.active.clone() else {
+                continue;
+            };
+            let Some(link) = active.links.iter_mut().find(|link| link.alias == alias) else {
+                continue;
+            };
+            if link.address == address {
+                continue;
+            }
+            link.address = address;
+            match self
+                .apply(&parent.record, &state, &mut active, uplink, false)
+                .await
+            {
+                Ok(()) => parent.net_mut().active = Some(active),
+                Err(error) => {
+                    tracing::warn!(container = %parent.id(), %alias, %error, "cannot update /etc/hosts for a link");
+                }
+            }
+        }
+    }
+
+    /// Takes the line of the removed link `alias` out of the running `parent`'s `/etc/hosts`.
+    /// Failures are only logged, as in Moby.
+    pub(super) async fn unlink_network(&self, parent: &Container, alias: &str) {
+        let _ops = self.net_ops.lock().await;
+        let state = parent.net_state();
+        let Some(mut active) = state.active.clone() else {
+            return;
+        };
+        let before = active.links.len();
+        active.links.retain(|link| link.alias != alias);
+        if active.links.len() == before {
+            return;
+        }
+        let uplink = self.uplink().await;
+        match self
+            .apply(&parent.record, &state, &mut active, &uplink, false)
+            .await
+        {
+            Ok(()) => parent.net_mut().active = Some(active),
+            Err(error) => {
+                tracing::debug!(container = %parent.id(), %alias, %error, "could not update network to remove a link");
+            }
+        }
     }
 
     fn release(&self, id: &str, interfaces: &[Interface]) {
@@ -1136,8 +1295,14 @@ mod tests {
             gateway: Some(Ipv4Addr::new(192, 168, 64, 1)),
             ..Uplink::default()
         };
-        let hosts =
-            hosts_file(&config, &extra, &[Ipv4Addr::new(172, 18, 0, 2)], &uplink).expect("hosts");
+        let hosts = hosts_file(
+            &config,
+            &extra,
+            &[Ipv4Addr::new(172, 18, 0, 2)],
+            &[],
+            &uplink,
+        )
+        .expect("hosts");
         assert_eq!(
             hosts,
             "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n\
@@ -1154,6 +1319,7 @@ mod tests {
             &domain,
             &HostConfig::default(),
             &[Ipv4Addr::new(10, 0, 0, 2)],
+            &[],
             &Uplink::default(),
         )
         .expect("hosts");
@@ -1170,6 +1336,7 @@ mod tests {
             &fqdn,
             &HostConfig::default(),
             &[Ipv4Addr::new(10, 0, 0, 2)],
+            &[],
             &Uplink::default(),
         )
         .expect("hosts");
@@ -1178,9 +1345,9 @@ mod tests {
             "{hosts}"
         );
         let bad = host(json!({"ExtraHosts": ["nohost"]}));
-        assert!(hosts_file(&config, &bad, &[], &uplink).is_err());
+        assert!(hosts_file(&config, &bad, &[], &[], &uplink).is_err());
         let bad = host(json!({"ExtraHosts": ["x:not-an-ip"]}));
-        assert!(hosts_file(&config, &bad, &[], &uplink).is_err());
+        assert!(hosts_file(&config, &bad, &[], &[], &uplink).is_err());
     }
 
     #[test]

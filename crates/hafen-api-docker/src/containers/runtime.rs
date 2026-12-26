@@ -115,13 +115,16 @@ pub trait ContainerRuntime: VolumeRuntime + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, RuntimeError>> + Send;
 
     /// Starts the container's init process as `user` with its standard streams connected as
-    /// `stdio` asks, and returns its PID (in the guest) and streams. Sets `HOME` to the user's
-    /// home unless the environment has it. On failure, no task is left behind, so `start` can be
-    /// called again.
+    /// `stdio` asks, and returns its PID (in the guest) and streams. `env` replaces the
+    /// environment of the spec the container was created with, for containers whose
+    /// environment depends on the start (legacy links). Sets `HOME` to the user's home unless
+    /// the environment has it. On failure, no task is left behind, so `start` can be called
+    /// again.
     fn start(
         &self,
         id: &str,
         user: &ProcessUser,
+        env: Option<&[String]>,
         stdio: Stdio,
     ) -> impl Future<Output = Result<Started, RuntimeError>> + Send;
 

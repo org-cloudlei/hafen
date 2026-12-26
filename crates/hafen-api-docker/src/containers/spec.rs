@@ -215,7 +215,7 @@ pub fn build(input: &SpecInput<'_>) -> Result<Value, SpecError> {
             // Resolved from the container's own files at every start (`user::resolve`).
             "user": {"uid": 0, "gid": 0},
             "args": argv,
-            "env": env(config, hostname, config.tty, &[]),
+            "env": env(config, hostname, config.tty, &[], &[]),
             "cwd": cwd,
             "capabilities": {
                 "bounding": capabilities,
@@ -451,17 +451,24 @@ fn mount(destination: &str, kind: &str, source: &str, options: &[&str]) -> Value
     json!({"destination": destination, "type": kind, "source": source, "options": options})
 }
 
-/// The process environment as Moby builds it (`CreateDaemonEnvironment`): `PATH`, `HOSTNAME`
-/// and (with a TTY) `TERM`, each replaced in place by the config's variable of the same name,
-/// then the config's other variables. A bare name (`-e FOO` with nothing to take the value
+/// The process environment as Moby builds it (`CreateDaemonEnvironment`): `PATH`, `HOSTNAME`,
+/// (with a TTY) `TERM` and the variables of legacy links (`links`), each replaced in place by
+/// the config's variable of the same name, then the config's other variables. A bare name (`-e FOO` with nothing to take the value
 /// from) unsets the variable. `HOME` is left to the OCI runtime, which sets it from the
 /// user's `/etc/passwd` entry.
-fn env(config: &Config, hostname: &str, tty: bool, extra: &[String]) -> Vec<String> {
+fn env(
+    config: &Config,
+    hostname: &str,
+    tty: bool,
+    links: &[String],
+    extra: &[String],
+) -> Vec<String> {
     let key = |var: &str| var.split_once('=').map_or(var, |(k, _)| k).to_owned();
     let mut env = vec![DEFAULT_PATH_ENV.to_owned(), format!("HOSTNAME={hostname}")];
     if tty {
         env.push("TERM=xterm".to_owned());
     }
+    env.extend(links.iter().cloned());
     for var in config.env.iter().chain(extra) {
         let found = env.iter_mut().find(|existing| key(existing) == key(var));
         match (found, var.contains('=')) {
@@ -477,11 +484,12 @@ fn env(config: &Config, hostname: &str, tty: bool, extra: &[String]) -> Vec<Stri
 }
 
 /// The environment of a process `docker exec` starts in a container with `config` (Moby's
-/// `CreateDaemonEnvironment` for the exec's terminal, then the container's variables, then the
-/// exec's own).
+/// `CreateDaemonEnvironment` for the exec's terminal and the container's legacy `links`, then
+/// the container's variables, then the exec's own). Without `extra` it is the environment of
+/// the container's own process.
 #[must_use]
-pub fn process_env(config: &Config, tty: bool, extra: &[String]) -> Vec<String> {
-    env(config, &config.hostname, tty, extra)
+pub fn process_env(config: &Config, tty: bool, links: &[String], extra: &[String]) -> Vec<String> {
+    env(config, &config.hostname, tty, links, extra)
 }
 
 /// Every capability, for `docker exec --privileged`.

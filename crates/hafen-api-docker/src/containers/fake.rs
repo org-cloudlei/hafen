@@ -122,6 +122,8 @@ struct Inner {
     files: HashMap<String, Vec<u8>>,
     /// The user of each container's last start.
     users: HashMap<String, ProcessUser>,
+    /// The environment each container's last start replaced the spec's with, if it did.
+    start_env: HashMap<String, Vec<String>>,
     /// How each container was started last.
     stdio: HashMap<String, Stdio>,
     /// Exec'd processes by exec ID.
@@ -249,6 +251,11 @@ impl FakeRuntime {
     /// The user container `id` was started as last.
     pub(crate) fn started_as(&self, id: &str) -> Option<ProcessUser> {
         self.inner().users.get(id).cloned()
+    }
+
+    /// The environment the container's last start replaced the spec's with, if it did.
+    pub(crate) fn start_env(&self, id: &str) -> Option<Vec<String>> {
+        self.inner().start_env.get(id).cloned()
     }
 
     /// IDs passed to `remove`, in order.
@@ -786,6 +793,7 @@ impl FakeRuntime {
         &self,
         id: &str,
         user: &ProcessUser,
+        env: Option<&[String]>,
         stdio: Stdio,
     ) -> Result<Started, RuntimeError> {
         let mut inner = self.inner();
@@ -807,6 +815,10 @@ impl FakeRuntime {
         }
         let (task, io) = spawn(&args, stdio)?;
         inner.users.insert(id.to_owned(), user.clone());
+        match env {
+            Some(env) => inner.start_env.insert(id.to_owned(), env.to_vec()),
+            None => inner.start_env.remove(id),
+        };
         inner.stdio.insert(id.to_owned(), stdio);
         *inner.starts.entry(id.to_owned()).or_default() += 1;
         inner.tasks.insert(id.to_owned(), task);
@@ -994,10 +1006,11 @@ impl ContainerRuntime for FakeRuntime {
         &self,
         id: &str,
         user: &ProcessUser,
+        env: Option<&[String]>,
         stdio: Stdio,
     ) -> impl Future<Output = Result<Started, RuntimeError>> + Send {
         self.inner().subpath_log.push(format!("start {id}"));
-        std::future::ready(self.start_now(id, user, stdio))
+        std::future::ready(self.start_now(id, user, env, stdio))
     }
 
     fn exec(

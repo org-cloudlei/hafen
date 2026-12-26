@@ -184,6 +184,57 @@ async fn containers_and_their_state_survive_a_restart() {
     assert_eq!(info["ContainersRunning"], 0);
 }
 
+/// Moby's `restore` registers the links again: names and inspect are as before, also for a
+/// parent that was renamed and a link removed with `rm --link` (which Moby does not store).
+#[tokio::test]
+async fn legacy_links_survive_a_restart() {
+    let dir = ScratchDir::new();
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let runtime = FakeRuntime::default();
+    let api = daemon(&dir, &store, &runtime);
+    let sleep = |links: &[&str]| json!({"Image": "alpine", "Cmd": ["sleep", "60"], "HostConfig": {"Links": links}});
+    create(&api, "db", sleep(&[])).await;
+    create(&api, "cache", sleep(&[])).await;
+    create(&api, "web", sleep(&["db:store", "cache"])).await;
+    let (status, body) = post(&api, "/containers/web/rename?name=site").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = call(
+        &api,
+        ApiRequest::new(Method::DELETE, "/containers/site/cache?link=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        inspect(&api, "site").await["HostConfig"]["Links"],
+        json!(["/db:/site/store"])
+    );
+    drop(api);
+
+    let api = daemon(&dir, &store, &FakeRuntime::default());
+    assert_eq!(
+        inspect(&api, "site").await["HostConfig"]["Links"],
+        json!(["/cache:/site/cache", "/db:/site/store"])
+    );
+    assert_eq!(inspect(&api, "site/store").await["Name"], "/db");
+    let (status, body) = call(&api, ApiRequest::new(Method::GET, "/containers/json?all=1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut names: Vec<Value> = body
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|c| c["Names"].clone())
+        .collect();
+    names.sort_by_key(Value::to_string);
+    assert_eq!(
+        names,
+        [
+            json!(["/cache", "/site/cache"]),
+            json!(["/db", "/site/store"]),
+            json!(["/site"])
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_container_the_runtime_lost_is_created_again_on_start() {
     let dir = ScratchDir::new();

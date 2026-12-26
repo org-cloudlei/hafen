@@ -437,7 +437,12 @@ impl<G: Guest> ContainerdRuntime<G> {
 
     /// Puts `user` into the container's spec (and `HOME`, unless the environment has it) and
     /// returns the spec's working directory (`process.cwd`).
-    async fn apply_user(&self, id: &str, user: &ProcessUser) -> Result<String, RuntimeError> {
+    async fn apply_user(
+        &self,
+        id: &str,
+        user: &ProcessUser,
+        env: Option<&[String]>,
+    ) -> Result<String, RuntimeError> {
         let container = self
             .containerd
             .retry(|c| async move {
@@ -459,7 +464,7 @@ impl<G: Guest> ContainerdRuntime<G> {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let spec = with_user(original.clone(), user);
+        let spec = with_start(original.clone(), user, env);
         if spec == original {
             return Ok(cwd);
         }
@@ -547,12 +552,13 @@ impl<G: Guest> ContainerdRuntime<G> {
         &self,
         id: &str,
         user: &ProcessUser,
+        env: Option<&[String]>,
         stdio: Stdio,
     ) -> Result<Started, RuntimeError> {
         // The FIFOs are set up in the guest while containerd updates the spec. Errors keep the
         // order of before: the root file system's first.
         let prepare = async {
-            let cwd = self.apply_user(id, user).await?;
+            let cwd = self.apply_user(id, user, env).await?;
             let mounts = self.mounts(id).await?;
             self.make_workdir(id, &cwd, &mounts).await?;
             Ok::<_, RuntimeError>(mounts)
@@ -691,6 +697,15 @@ impl<G: Guest> ContainerdRuntime<G> {
 /// Whether `cwd` names the root directory, or nothing: `/`, `//`, `/./..` or empty.
 fn is_root_dir(cwd: &str) -> bool {
     cwd.split('/').all(|part| matches!(part, "" | "." | ".."))
+}
+
+/// `spec` for a start as `user`: with `env`, the environment of this start replaces the one
+/// of the last (a container with legacy links); then as [`with_user`].
+fn with_start(mut spec: Value, user: &ProcessUser, env: Option<&[String]>) -> Value {
+    if let Some(env) = env {
+        spec["process"]["env"] = json!(env);
+    }
+    with_user(spec, user)
 }
 
 /// `spec` with `process.user` set to `user` and `HOME` added unless the environment has it.
@@ -938,9 +953,10 @@ impl<G: Guest> ContainerRuntime for ContainerdRuntime<G> {
         &self,
         id: &str,
         user: &ProcessUser,
+        env: Option<&[String]>,
         stdio: Stdio,
     ) -> Result<Started, RuntimeError> {
-        self.start_task(id, user, stdio).await
+        self.start_task(id, user, env, stdio).await
     }
 
     async fn export(&self, id: &str) -> Result<Export, RuntimeError> {
@@ -1259,6 +1275,22 @@ mod tests {
         );
         // A second start changes nothing.
         assert_eq!(with_user(spec.clone(), &user(&[100, 999])), spec);
+    }
+
+    #[test]
+    fn a_start_with_links_replaces_the_environment_of_the_last() {
+        let spec = json!({"process": {
+            "env": ["PATH=/bin", "DB_NAME=/web/db", "DB_PORT=tcp://172.17.0.2:80", "HOME=/root"],
+        }});
+        let env = ["PATH=/bin".to_owned(), "DB_NAME=/web/db".to_owned()];
+        let started = with_start(spec.clone(), &user(&[]), Some(&env));
+        assert_eq!(
+            started["process"]["env"],
+            json!(["PATH=/bin", "DB_NAME=/web/db", "HOME=/home/node"])
+        );
+        // Without links the spec's environment stays.
+        let plain = with_start(spec.clone(), &user(&[]), None);
+        assert_eq!(plain["process"]["env"], spec["process"]["env"]);
     }
 
     #[test]
