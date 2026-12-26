@@ -57,6 +57,8 @@ use hafen_containerd::services::images::v1::{
     CreateImageRequest, DeleteImageRequest, Image, ListImagesRequest, UpdateImageRequest,
 };
 use hafen_containerd::services::snapshots::v1::{StatSnapshotRequest, UsageRequest};
+use hafen_containerd::services::tasks::v1::ListTasksRequest;
+use hafen_containerd::v1::types::Status as TaskStatus;
 use tonic::{Code, Status};
 
 use self::oci::ImageConfig;
@@ -321,6 +323,119 @@ fn claim(labels: &HashMap<String, String>, image: &str, id: &str, names: &HashSe
         None if names.contains(image) => Claim::Yes,
         None => Claim::BySnapshot,
     }
+}
+
+/// A container of an image that is being removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct User {
+    id: String,
+    running: bool,
+}
+
+/// What `DELETE /images/{name}` does with the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// The names go; the image goes with them if they were its last.
+    Remove,
+    /// The names go and the image stays as a dangling one, for the container that uses it.
+    Orphan,
+}
+
+/// A removal as Moby's `ImageDelete` judges it.
+#[derive(Debug, Clone, Copy)]
+struct Removal<'a> {
+    /// The reference as the client gave it.
+    name: &'a str,
+    id: &'a str,
+    /// Found by ID: every name of the image goes.
+    by_id: bool,
+    force: bool,
+    /// The names to remove are all the image has.
+    last: bool,
+    /// How many names the image has.
+    records: usize,
+}
+
+impl Removal<'_> {
+    /// Moby's conflicts, in its order. By ID (`checkImageDeleteConflict`): a running container
+    /// (never forced), then a stopped one, then several names. By name: a container of the
+    /// image refuses the removal of its last name; forced, the name goes and the image stays.
+    fn decide(&self, users: &[User]) -> Result<Outcome, ImageError> {
+        let short = short_id(self.id);
+        let conflict = |message: String| Err(ImageError::Conflict(message));
+        let container = |user: &User| user.id[..user.id.len().min(12)].to_owned();
+        if self.by_id {
+            if let Some(user) = users.iter().find(|user| user.running) {
+                return conflict(format!(
+                    "conflict: unable to delete {short} (cannot be forced) - image is being used by running container {}",
+                    container(user)
+                ));
+            }
+            if !self.force {
+                if let Some(user) = users.first() {
+                    return conflict(format!(
+                        "conflict: unable to delete {short} (must be forced) - image is being used by stopped container {}",
+                        container(user)
+                    ));
+                }
+                if self.records > 1 {
+                    return conflict(format!(
+                        "conflict: unable to delete {short} (must be forced) - image is referenced in multiple repositories"
+                    ));
+                }
+            }
+            return Ok(Outcome::Remove);
+        }
+        match users.first() {
+            Some(user) if self.last && !self.force => conflict(format!(
+                "conflict: unable to remove repository reference \"{}\" (must force) - container {} is using its referenced image {short}",
+                self.name,
+                container(user)
+            )),
+            Some(_) if self.last => Ok(Outcome::Orphan),
+            _ => Ok(Outcome::Remove),
+        }
+    }
+}
+
+/// The record that keeps the image of `record` once its last name is gone: Moby's
+/// `moby-dangling@<digest>`, with the labels but the name ones.
+fn dangling_of(record: &Image) -> Image {
+    let digest = record
+        .target
+        .as_ref()
+        .map_or("", |target| target.digest.as_str());
+    Image {
+        name: format!("{DANGLING_PREFIX}{digest}"),
+        labels: record
+            .labels
+            .iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    "io.containerd.image.name" | "org.opencontainers.image.ref.name"
+                )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        target: record.target.clone(),
+        created_at: None,
+        updated_at: None,
+    }
+}
+
+/// The dangling record to create before `old`'s name moves to `new`'s target: none if the
+/// target stays the same or the image has another record among `records`.
+fn replaced(old: &Image, new: &Image, records: &[Image]) -> Option<Image> {
+    let digest = |image: &Image| image.target.as_ref().map(|target| target.digest.clone());
+    let target = digest(old)?;
+    if digest(new).as_ref() == Some(&target) {
+        return None;
+    }
+    let others = records
+        .iter()
+        .any(|record| record.name != old.name && digest(record).as_ref() == Some(&target));
+    (!others).then(|| dangling_of(old))
 }
 
 impl ContainerdImages {
@@ -839,36 +954,35 @@ impl ContainerdImages {
         by_id: bool,
         force: bool,
     ) -> Result<Vec<DeleteItem>, ImageError> {
-        let short = short_id(id);
-        // By name: only that record. By id: all of them (with force if there are several).
-        let targets: Vec<&Entry> = if by_id {
-            if all.len() > 1 && !force {
-                return Err(ImageError::Conflict(format!(
-                    "conflict: unable to delete {short} (must be forced) - image is referenced in multiple repositories"
-                )));
-            }
-            all.iter().collect()
-        } else {
-            found
-        };
+        // By name: only that record. By id: all of them.
+        let targets: Vec<&Entry> = if by_id { all.iter().collect() } else { found };
         let last = targets.len() == all.len();
-        if last && !force {
-            let users = self
-                .containers_using(all)
-                .await
-                .map_err(|s| image_error(&s))?;
-            if let Some(container) = users.first() {
-                let container = &container[..container.len().min(12)];
-                return Err(ImageError::Conflict(if by_id {
-                    format!(
-                        "conflict: unable to delete {short} (must be forced) - image is being used by stopped container {container}"
-                    )
-                } else {
-                    format!(
-                        "conflict: unable to remove repository reference \"{name}\" (must force) - container {container} is using its referenced image {short}"
-                    )
-                }));
+        let users = if last {
+            self.users(all).await.map_err(|s| image_error(&s))?
+        } else {
+            Vec::new()
+        };
+        let removal = Removal {
+            name,
+            id,
+            by_id,
+            force,
+            last,
+            records: all.len(),
+        };
+        if removal.decide(&users)? == Outcome::Orphan {
+            // Moby's `softImageDelete`: the container keeps its image, without a name.
+            self.keep_dangling(&targets[0].image).await?;
+            let mut items = Vec::new();
+            for entry in &targets {
+                self.delete(entry.name(), false)
+                    .await
+                    .map_err(|s| image_error(&s))?;
+                if let Ok(reference) = Reference::parse(entry.name()) {
+                    items.push(DeleteItem::Untagged(reference.familiar()));
+                }
             }
+            return Ok(items);
         }
         let mut items = Vec::new();
         for (i, entry) in targets.iter().enumerate() {
@@ -919,19 +1033,101 @@ impl ContainerdImages {
             .await;
         match created {
             Ok(_) => Ok(()),
-            Err(status) if status.code() == Code::AlreadyExists => self
-                .containerd
-                .images()
-                .update(UpdateImageRequest {
-                    image: Some(image),
-                    update_mask: None,
-                    source_date_epoch: None,
-                })
-                .await
-                .map(drop)
-                .map_err(|s| image_error(&s)),
+            Err(status) if status.code() == Code::AlreadyExists => {
+                self.keep_replaced(&image).await?;
+                self.containerd
+                    .images()
+                    .update(UpdateImageRequest {
+                        image: Some(image),
+                        update_mask: None,
+                        source_date_epoch: None,
+                    })
+                    .await
+                    .map(drop)
+                    .map_err(|s| image_error(&s))
+            }
             Err(status) => Err(image_error(&status)),
         }
+    }
+
+    /// Before the record named like `new` moves to `new`'s target: keeps the image it named so
+    /// far as a dangling one if this was its last name, as Moby does when a tag, commit or
+    /// import takes a name over (`softImageDelete`).
+    async fn keep_replaced(&self, new: &Image) -> Result<(), ImageError> {
+        let Some(old) = self.get(&new.name).await.map_err(|s| image_error(&s))? else {
+            return Ok(());
+        };
+        let records = self
+            .containerd
+            .images()
+            .list(ListImagesRequest::default())
+            .await
+            .map_err(|s| image_error(&s))?
+            .into_inner()
+            .images;
+        match replaced(&old, new, &records) {
+            Some(dangling) => self.create_dangling(dangling).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Keeps the image of `record` under its dangling name (Moby's `ensureDanglingImage`).
+    async fn keep_dangling(&self, record: &Image) -> Result<(), ImageError> {
+        self.create_dangling(dangling_of(record)).await
+    }
+
+    async fn create_dangling(&self, image: Image) -> Result<(), ImageError> {
+        let created = self
+            .containerd
+            .images()
+            .create(CreateImageRequest {
+                image: Some(image),
+                source_date_epoch: None,
+            })
+            .await;
+        match created {
+            Ok(_) => Ok(()),
+            Err(status) if status.code() == Code::AlreadyExists => Ok(()),
+            Err(status) => Err(image_error(&status)),
+        }
+    }
+
+    /// The containers of the image `entries` are the names of, with whether they run.
+    async fn users(&self, entries: &[Entry]) -> Result<Vec<User>, Status> {
+        let ids = self.containers_using(entries).await?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tasks = self
+            .containerd
+            .tasks()
+            .list(ListTasksRequest::default())
+            .await?
+            .into_inner()
+            .tasks;
+        // As Moby's `IsRunning`: a paused container runs. A task's ID is its container's.
+        let running: HashSet<&str> = tasks
+            .iter()
+            .filter(|task| {
+                [TaskStatus::Running, TaskStatus::Paused, TaskStatus::Pausing]
+                    .iter()
+                    .any(|status| task.status == *status as i32)
+            })
+            .map(|task| {
+                if task.container_id.is_empty() {
+                    task.id.as_str()
+                } else {
+                    task.container_id.as_str()
+                }
+            })
+            .collect();
+        Ok(ids
+            .into_iter()
+            .map(|id| User {
+                running: running.contains(id.as_str()),
+                id,
+            })
+            .collect())
     }
 }
 
@@ -1118,6 +1314,140 @@ mod tests {
         )
         .expect("valid");
         ContainerdImages::summaries(&select(entries.to_vec(), &options, &Bounds::default()))
+    }
+
+    fn removal(by_id: bool, force: bool, last: bool, records: usize) -> Removal<'static> {
+        Removal {
+            name: "test1:latest",
+            id: D1,
+            by_id,
+            force,
+            last,
+            records,
+        }
+    }
+
+    fn user(id: &str, running: bool) -> User {
+        User {
+            id: id.repeat(64),
+            running,
+        }
+    }
+
+    fn conflict(result: Result<Outcome, ImageError>) -> String {
+        match result {
+            Err(ImageError::Conflict(message)) => message,
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_running_container_refuses_removal_by_id_even_forced() {
+        // Moby's `TestRmiContainerImageNotFound` and
+        // `TestRmiImageIDForceWithRunningContainersAndMultipleTags`: `docker rmi -f <id>`.
+        let users = [user("a", false), user("b", true)];
+        for (force, records) in [(true, 1), (true, 2), (false, 2)] {
+            assert_eq!(
+                conflict(removal(true, force, true, records).decide(&users)),
+                "conflict: unable to delete 111111111111 (cannot be forced) - image is being \
+                 used by running container bbbbbbbbbbbb"
+            );
+        }
+    }
+
+    #[test]
+    fn removal_by_id_checks_stopped_containers_before_names() {
+        let stopped = [user("a", false)];
+        assert_eq!(
+            conflict(removal(true, false, true, 2).decide(&stopped)),
+            "conflict: unable to delete 111111111111 (must be forced) - image is being used \
+             by stopped container aaaaaaaaaaaa"
+        );
+        assert_eq!(
+            conflict(removal(true, false, true, 2).decide(&[])),
+            "conflict: unable to delete 111111111111 (must be forced) - image is referenced \
+             in multiple repositories"
+        );
+        assert_eq!(
+            removal(true, true, true, 2)
+                .decide(&stopped)
+                .expect("forced"),
+            Outcome::Remove
+        );
+        assert_eq!(
+            removal(true, false, true, 1).decide(&[]).expect("unused"),
+            Outcome::Remove
+        );
+    }
+
+    #[test]
+    fn removal_by_name_orphans_the_image_of_a_container() {
+        let users = [user("a", true)];
+        // One of several names: it just goes.
+        assert_eq!(
+            removal(false, false, false, 2).decide(&[]).expect("untag"),
+            Outcome::Remove
+        );
+        // The last name of an image in use: refused, or (forced) only the name goes.
+        assert_eq!(
+            conflict(removal(false, false, true, 1).decide(&users)),
+            "conflict: unable to remove repository reference \"test1:latest\" (must force) - \
+             container aaaaaaaaaaaa is using its referenced image 111111111111"
+        );
+        assert_eq!(
+            removal(false, true, true, 1)
+                .decide(&users)
+                .expect("forced"),
+            Outcome::Orphan
+        );
+        assert_eq!(
+            removal(false, false, true, 1).decide(&[]).expect("unused"),
+            Outcome::Remove
+        );
+    }
+
+    #[test]
+    fn a_replaced_image_stays_as_dangling_if_the_name_was_its_last() {
+        const D2: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        // Moby's `TestImagesEnsureDanglingImageOnlyListedOnce` and `TestRemoveImageOrphaning`:
+        // `docker tag busybox foobox` or a second commit takes the name over.
+        let mut old = entry("docker.io/library/foobox:latest", D1, "").image;
+        old.labels = HashMap::from([
+            ("io.containerd.image.name".to_owned(), old.name.clone()),
+            (
+                "org.opencontainers.image.ref.name".to_owned(),
+                "latest".to_owned(),
+            ),
+            ("hafen.parent".to_owned(), D2.to_owned()),
+        ]);
+        let new = entry("docker.io/library/foobox:latest", D2, "").image;
+        let busybox = entry("docker.io/library/busybox:latest", D2, "").image;
+        let records = [old.clone(), busybox];
+        let dangling = replaced(&old, &new, &records).expect("the last name");
+        assert_eq!(dangling.name, format!("{DANGLING_PREFIX}{D1}"));
+        assert_eq!(dangling.target, old.target);
+        assert_eq!(
+            dangling.labels,
+            HashMap::from([("hafen.parent".to_owned(), D2.to_owned())])
+        );
+        // The same target again (`docker tag` twice), or another name is left: nothing to keep.
+        assert_eq!(replaced(&old, &old, &records), None);
+        let other = entry("docker.io/library/other:latest", D1, "").image;
+        assert_eq!(replaced(&old, &new, &[old.clone(), other]), None);
+        // The dangling image shows up exactly once, and only as dangling.
+        let entries = [
+            entry(&dangling.name, D1, "2024-01-01T00:00:00Z"),
+            entry(
+                "docker.io/library/foobox:latest",
+                D2,
+                "2024-01-01T00:00:00Z",
+            ),
+        ];
+        let listed = list(&entries, "filters=%7B%22dangling%22%3A%5B%22true%22%5D%7D");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, D1);
+        let listed = list(&entries, "filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D");
+        assert!(listed.iter().all(|summary| summary.id != D1));
     }
 
     #[test]
