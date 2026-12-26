@@ -183,7 +183,13 @@ struct Args {
     /// `validated+backing`: `validated`, plus a second, read-only virtiofs device per share
     /// that the guest mounts privately and reads large blocks from, each only after the host
     /// confirmed path, size and times and the guest the digest of the host's bytes, with a
-    /// 16 MiB read-ahead window (issue #79). For measurements, not for daily use.
+    /// 16 MiB read-ahead window (issue #79). Two more suffixes (issue #43), in this order
+    /// and before `+backing`: `validated+names` caches entries, failed lookups and the
+    /// attributes of directories for 1 s like `lean`, while a file's own attributes are
+    /// still fetched for every use; `+relay` (`lean+relay`, `validated+names+relay`) lets the
+    /// guest's relay answer the lookups of a directory entry or of a missing name in a
+    /// directory the guest just created, from what the host told it within the same 1 s.
+    /// For measurements, not for daily use.
     #[arg(
         long,
         value_name = "PROFILE",
@@ -480,16 +486,37 @@ const DEFAULT_SHARE_READ_AHEAD_KB: u32 = 512;
 /// (10 s, coherent only with complete invalidation) and the write-back cache (never coherent
 /// with host changes) stay benchmark-only in `hafen-fuse`.
 ///
-/// `validated+backing` adds verified backing reads (`hafen_fuse::backing`): returned as
-/// `true`.
+/// `validated+names` keeps the validated cache and a file's own attributes uncached, but
+/// caches names and the attributes of directories for 1 s like `lean`
+/// (`hafen_fuse::Profile::validated_names`). `+relay` after `lean` or `validated+names` lets
+/// the guest's relay answer some lookups from what the host told it within those timeouts
+/// (`hafen_fuse::names`).
+///
+/// A final `+backing` on a `validated` profile adds verified backing reads
+/// (`hafen_fuse::backing`): returned as `true`.
 fn fuse_profile(name: &str) -> anyhow::Result<(hafen_fuse::Profile, bool)> {
-    match name {
-        "auto" | "lean" => Ok((hafen_fuse::Profile::lean(), false)),
-        "validated" => Ok((hafen_fuse::Profile::validated(), false)),
-        "validated+backing" => Ok((hafen_fuse::Profile::validated(), true)),
-        _ => bail!(
-            "--experimental-fuse-shares: unknown profile {name:?} (lean, validated, \
-             validated+backing)"
+    const NAMES: [&str; 5] = [
+        "lean",
+        "lean+relay",
+        "validated",
+        "validated+names",
+        "validated+names+relay",
+    ];
+    let name = if name == "auto" { "lean" } else { name };
+    let (base, backing) = match name.strip_suffix("+backing") {
+        Some(base) if base.starts_with("validated") => (base, true),
+        Some(_) => ("", false),
+        None => (name, false),
+    };
+    match NAMES
+        .contains(&base)
+        .then(|| hafen_fuse::Profile::named(base))
+        .flatten()
+    {
+        Some(profile) => Ok((profile, backing)),
+        None => bail!(
+            "--experimental-fuse-shares: unknown profile {name:?} (lean, lean+relay, validated, \
+             validated+names, validated+names+relay; the validated ones also with +backing)"
         ),
     }
 }
@@ -1551,6 +1578,51 @@ mod tests {
         );
     }
 
+    /// The profiles of #43: cached names, and names answered by the guest's relay.
+    #[test]
+    fn the_fuse_profiles_with_cached_names_are_parsed_strictly() {
+        let profile = |name: &str| {
+            let arg = format!("--experimental-fuse-shares={name}");
+            let files = files(&["--kernel", "/vm/Image", &arg]).expect("valid arguments");
+            (files.fuse.clone().expect("a profile"), files.fuse_backing)
+        };
+        let (lean_relay, backing) = profile("lean+relay");
+        assert!(lean_relay.relay_names && !lean_relay.validated_cache && !backing);
+        assert_eq!(
+            hafen_fuse::Profile {
+                relay_names: false,
+                ..lean_relay
+            },
+            hafen_fuse::Profile::lean()
+        );
+        assert_eq!(
+            profile("validated+names"),
+            (hafen_fuse::Profile::validated_names(), false)
+        );
+        let (names, backing) = profile("validated+names+relay+backing");
+        assert!(names.relay_names && names.validated_cache && backing);
+        assert_eq!(names.attr_timeout, Duration::ZERO, "a file's attributes");
+        assert_eq!(names.entry_timeout, Duration::from_secs(1));
+        assert!(profile("validated+names+backing").1);
+        for bad in [
+            &["--experimental-fuse-shares=validated+relay"][..],
+            &["--experimental-fuse-shares=lean+names"],
+            &["--experimental-fuse-shares=lean+relay+backing"],
+            &["--experimental-fuse-shares=validated+relay+names"],
+            &["--experimental-fuse-shares=validated+backing+names"],
+            &["--experimental-fuse-shares=validated+names+names"],
+            &["--experimental-fuse-shares=lean+relay+writeback"],
+            &["--experimental-fuse-shares=notified+relay"],
+        ] {
+            let args: Vec<&str> = ["--kernel", "/vm/Image"]
+                .iter()
+                .chain(bad)
+                .copied()
+                .collect();
+            assert!(files(&args).is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn the_fuse_transport_is_experimental_and_off_by_default() {
         let plain = files(&["--kernel", "/vm/Image"]).expect("valid arguments");
@@ -1629,6 +1701,7 @@ mod tests {
             [("hafen0", "hafenb0", 16_384), ("hafen1", "hafenb1", 16_384)]
         );
         assert!(setup.fuse.expect("fuse").backing);
+
         for bad in [
             &["--experimental-fuse-shares=validated+writeback"][..],
             &["--experimental-fuse-shares=notified"],

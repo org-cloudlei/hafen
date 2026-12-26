@@ -9,7 +9,8 @@
 #
 #   --node DIR        directory with node and npm (default: the ones on PATH)
 #   --rev REV         git revision whose docs/package*.json are installed (default c9f7d96)
-#   --profiles LIST   server profiles, space separated (default "apple lean notified")
+#   --profiles LIST   server profiles, space separated (default "apple lean notified"); any
+#                     name of `Profile::named`, such as lean+relay or validated+names+relay
 #   --relay           also measure each profile through the stream relay (the vsock path)
 #   --direct-off      skip the sides that serve /dev/fuse directly (with --relay: relay only)
 #   --baseline BIN    A/B: also run every FUSE side with this build of the `mount` example
@@ -53,7 +54,7 @@ while [[ $# -gt 0 ]]; do
         --read-mib) read_mib=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
         --keep) keep=1; shift ;;
-        -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -219,10 +220,14 @@ for (const side of out.sides) {
   if (r[0].requests) {
     const ops = {};
     for (const x of r) for (const [op, v] of Object.entries(x.requests)) ops[op] = (ops[op] || 0) + v.count / r.length;
-    let sync = 0;
-    for (const [op, n] of Object.entries(ops)) if (!background.has(op)) sync += n;
+    // RELAY_*: answered by the relay itself (`+relay` profiles); they never reached the server.
+    let sync = 0, local = 0;
+    for (const [op, n] of Object.entries(ops)) {
+      if (op.startsWith("RELAY_")) local += n; else if (!background.has(op)) sync += n;
+    }
     s.requests_per_sample = Object.fromEntries(Object.entries(ops).map(([k, v]) => [k, Math.round(v)]));
     s.sync_requests_per_file = +(sync / s.files).toFixed(2);
+    if (local) s.relay_answers_per_file = +(local / s.files).toFixed(2);
   }
   const rd = reads.filter(x => x.side === side).map(x => x.mb_s);
   if (rd.length) s.read_mb_s = {median: med(rd), min: Math.min(...rd), max: Math.max(...rd)};

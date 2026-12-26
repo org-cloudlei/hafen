@@ -108,8 +108,12 @@ prepared but has not happened.
   calls `Server::invalidate` before it raises inotify events. The default experimental
   profile `lean` uses 1 s timeouts where invalidations cannot arrive. `validated` disables
   entry and attribute caching and checks the host data generation before retaining pages.
-  `validated+backing` adds a read-only virtiofs device for verified reads. `notified` (10 s)
-  and write-back exist only in the crate for benchmarks.
+  `validated+backing` adds a read-only virtiofs device for verified reads. `validated+names`
+  trusts names and directory attributes for 1 s like `lean` and still fetches a file's
+  attributes on every use. A `+relay` suffix (`lean+relay`, `validated+names+relay`) lets the
+  relay in the guest answer the lookups it can prove, see "Fewer lookups" in
+  [bench/fs.md](../bench/fs.md). `notified` (10 s) and write-back exist only in the crate for
+  benchmarks.
 - **Tests:**
   - 11 mount tests (`crates/hafen-fuse/tests/mount.rs`; Linux, unprivileged user namespaces)
     cover files, directories, links and modes; Linux error numbers; symlinks that point out of

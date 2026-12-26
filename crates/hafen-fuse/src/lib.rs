@@ -14,6 +14,8 @@
 //! - [`server`]: the operations on the host directory, beneath its root, never following
 //!   symlinks;
 //! - [`relay`]: the guest side, `/dev/fuse` ↔ a stream to the host;
+//! - [`names`]: the lookups the relay answers itself, from what the host told it within the
+//!   profile's timeouts (`+relay` profiles, #43);
 //! - [`session`]: transports (`/dev/fuse`, a byte stream such as vsock) and the worker pool;
 //! - [`stats`]: request counts per opcode, the figure that carries over from Linux to the Mac;
 //! - [`cache`]: when the guest may keep a file's pages across opens, from the host's data
@@ -31,6 +33,7 @@ pub mod abi;
 pub mod backing;
 pub mod cache;
 mod host;
+pub mod names;
 pub mod relay;
 pub mod server;
 pub mod session;

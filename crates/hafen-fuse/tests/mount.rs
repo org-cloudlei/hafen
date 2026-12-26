@@ -47,6 +47,11 @@ fn in_userns(test: &str, body: impl FnOnce()) {
         eprintln!("SKIPPED {test}: no unprivileged user namespaces (unshare -rm failed)");
         return;
     }
+    run_in_userns(test, &[]);
+}
+
+/// Runs the test named `test` of this binary in a fresh user and mount namespace, with `env`.
+fn run_in_userns(test: &str, env: &[(&str, &str)]) {
     let exe = std::env::current_exe().unwrap();
     let output = Command::new("unshare")
         .args([
@@ -59,13 +64,14 @@ fn in_userns(test: &str, body: impl FnOnce()) {
         .arg(exe)
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(IN_NAMESPACE, "1")
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
-        "{test} in the namespace:\n{stdout}\n{stderr}"
+        "{test} in the namespace with {env:?}:\n{stdout}\n{stderr}"
     );
 }
 
@@ -764,12 +770,23 @@ impl Generations for FakeGenerations {
     }
 }
 
+/// Names the profile the `validated` tests run with instead of `validated`
+/// (`validated_checks_hold_with_cached_names` runs them again with `validated+names+relay`).
+const VALIDATED_AS: &str = "HAFEN_FUSE_TEST_VALIDATED_AS";
+
+fn validated_profile() -> Profile {
+    match std::env::var(VALIDATED_AS) {
+        Ok(name) => Profile::named(&name).expect("a profile name"),
+        Err(_) => Profile::validated(),
+    }
+}
+
 /// A `validated` mount with `generations`, on 8 workers like `hafend`. Its profile caches no
 /// entries or attributes, so no host change needs an invalidation or a wait to be seen.
 fn validated(generations: Option<Arc<FakeGenerations>>) -> Mounted {
     Mounted::new_config(
         Config {
-            profile: Profile::validated(),
+            profile: validated_profile(),
             generations: generations.map(|g| g as Arc<dyn Generations>),
             ..Config::default()
         },
@@ -1185,7 +1202,7 @@ fn random_bytes(len: usize) -> Vec<u8> {
 fn backed(generations: &Arc<FakeGenerations>, backing: impl FnOnce(&Path) -> PathBuf) -> Mounted {
     Mounted::new_config_backed(
         Config {
-            profile: Profile::validated(),
+            profile: validated_profile(),
             generations: Some(Arc::clone(generations) as Arc<dyn Generations>),
             backing: true,
             ..Config::default()
@@ -1314,7 +1331,7 @@ fn backed_reads_need_both_sides() {
         // The relay offers, the host does not want it.
         let m = Mounted::new_config_backed(
             Config {
-                profile: Profile::validated(),
+                profile: validated_profile(),
                 generations: Some(Arc::clone(&gens) as Arc<dyn Generations>),
                 ..Config::default()
             },
@@ -1328,7 +1345,7 @@ fn backed_reads_need_both_sides() {
         // The host wants it, the relay (an older guest) does not offer.
         let m = Mounted::new_config(
             Config {
-                profile: Profile::validated(),
+                profile: validated_profile(),
                 backing: true,
                 ..Config::default()
             },
@@ -1395,7 +1412,7 @@ fn backed_reads_while_the_host_writes() {
     in_userns("backed_reads_while_the_host_writes", || {
         let m = Arc::new(Mounted::new_config_backed(
             Config {
-                profile: Profile::validated(),
+                profile: validated_profile(),
                 backing: true,
                 ..Config::default()
             },
@@ -1447,7 +1464,7 @@ const SMALL_MEMORY: u64 = 48 << 20;
 fn retained(generations: &Arc<FakeGenerations>, memory: u64) -> Mounted {
     Mounted::new_config_backed_memory(
         Config {
-            profile: Profile::validated(),
+            profile: validated_profile(),
             generations: Some(Arc::clone(generations) as Arc<dyn Generations>),
             backing: true,
             ..Config::default()
@@ -1888,7 +1905,11 @@ fn create_and_write(m: &Mounted, count: usize, read_write: bool) -> (u64, u64) {
 fn new_files_are_written_without_detours() {
     in_userns("new_files_are_written_without_detours", || {
         const FILES: usize = 20;
-        for profile in [Profile::lean(), Profile::validated()] {
+        for profile in [
+            Profile::lean(),
+            Profile::validated(),
+            Profile::validated_names(),
+        ] {
             let m = Mounted::new(profile);
             assert_eq!(create_and_write(&m, FILES, false), (0, 3 * FILES as u64));
             // Through the relay, as in `hafend`.
@@ -1927,7 +1948,11 @@ fn new_files_are_written_without_detours() {
 #[test]
 fn direct_writes_to_new_files_stay_coherent() {
     in_userns("direct_writes_to_new_files_stay_coherent", || {
-        for profile in [Profile::lean(), Profile::validated()] {
+        for profile in [
+            Profile::lean(),
+            Profile::validated(),
+            Profile::validated_names(),
+        ] {
             let m = Mounted::new(profile);
             let mut writer = OpenOptions::new()
                 .write(true)
@@ -2017,5 +2042,491 @@ fn direct_writes_to_new_files_stay_coherent() {
             drop((writer, reader, files));
             settle(&m);
         }
+    });
+}
+
+fn count(m: &Mounted, op: &str) -> u64 {
+    m.server.stats().snapshot().get(op).map_or(0, |s| s.count)
+}
+
+/// Every test of the validated cache, the backing reads and the kept prefix again, with the
+/// profile that caches names (`validated+names`) and lets the relay answer some
+/// (`+relay`, used by the tests that go through the relay): what they check about a file's
+/// data, size and replacement must hold unchanged.
+#[test]
+fn validated_checks_hold_with_cached_names() {
+    if std::env::var_os(IN_NAMESPACE).is_some() {
+        return;
+    }
+    let probe = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "true"])
+        .status();
+    if !probe.is_ok_and(|s| s.success()) {
+        eprintln!("SKIPPED: no unprivileged user namespaces (unshare -rm failed)");
+        return;
+    }
+    for test in [
+        "validated_cache_keeps_pages_only_while_the_generation_holds",
+        "validated_cache_without_generations_keeps_nothing",
+        "validated_cache_with_overlapping_opens",
+        "validated_cache_synchronized_reopens_after_a_hidden_change",
+        "validated_cache_replacement_after_an_alias_and_regrow",
+        "validated_cache_with_guest_writers_and_aliases",
+        "backed_reads_come_from_the_backing_and_match",
+        "backed_reads_refuse_everything_that_is_not_the_hosts_bytes",
+        "backed_reads_are_never_hinted_for_a_moved_file",
+        "backed_reads_need_both_sides",
+        "backed_reads_with_hidden_changes_and_concurrent_reopens",
+        "backed_reads_while_the_host_writes",
+        "retained_reads_keep_a_prefix_of_a_file_larger_than_memory",
+        "retained_reads_see_every_host_change",
+        "retained_reads_with_hidden_changes_and_concurrent_reopens",
+    ] {
+        run_in_userns(test, &[(VALIDATED_AS, "validated+names+relay")]);
+    }
+}
+
+/// `validated+names` (#43) and hard links: the node of a file follows the name looked up
+/// last, so a replacement of an earlier name must not go unnoticed behind it. A file that has
+/// several names is asked for every time; one that got its second name after the guest
+/// cached the first is checked at that first name too.
+#[test]
+fn validated_names_see_a_replaced_file_behind_every_hard_link() {
+    in_userns(
+        "validated_names_see_a_replaced_file_behind_every_hard_link",
+        || {
+            let gens = Arc::new(FakeGenerations::default());
+            let m = Mounted::new_config(
+                Config {
+                    profile: Profile::validated_names(),
+                    generations: Some(Arc::clone(&gens) as Arc<dyn Generations>),
+                    ..Config::default()
+                },
+                false,
+                8,
+            );
+            let replace = |name: &str, with: &[u8]| {
+                fs::write(m.h(".tmp"), with).unwrap();
+                gens.bump(&m.h(".tmp"));
+                fs::rename(m.h(".tmp"), m.h(name)).unwrap();
+            };
+
+            // Linked before the guest saw either name.
+            fs::write(m.h("f"), b"old").unwrap();
+            gens.bump(&m.h("f"));
+            fs::hard_link(m.h("f"), m.h("alias")).unwrap();
+            assert_eq!(read_all(&m.g("f")), b"old");
+            assert_eq!(read_all(&m.g("alias")), b"old");
+            replace("f", b"new");
+            // No error through the name that still is the old file, asked for first.
+            assert_eq!(read_all(&m.g("alias")), b"old");
+            assert_eq!(read_all(&m.g("f")), b"new");
+            assert_eq!(fs::metadata(m.g("f")).unwrap().len(), 3);
+
+            // Linked after the guest cached the first name, replaced within its timeout.
+            fs::write(m.h("g"), b"first").unwrap();
+            gens.bump(&m.h("g"));
+            assert_eq!(read_all(&m.g("g")), b"first");
+            fs::hard_link(m.h("g"), m.h("g-alias")).unwrap();
+            assert_eq!(read_all(&m.g("g-alias")), b"first");
+            replace("g", b"second!");
+            assert_eq!(read_all(&m.g("g")), b"second!");
+            assert_eq!(fs::metadata(m.g("g")).unwrap().len(), 7);
+            // The other name is the old file, at the latest once the first has expired.
+            assert!(eventually(Duration::from_secs(3), || {
+                fs::read(m.g("g-alias")).is_ok_and(|v| v == b"first")
+            }));
+
+            // Renamed on the host (no other file behind the old name): no error for the new.
+            fs::write(m.h("h"), b"moved").unwrap();
+            gens.bump(&m.h("h"));
+            assert_eq!(read_all(&m.g("h")), b"moved");
+            fs::rename(m.h("h"), m.h("h2")).unwrap();
+            assert_eq!(read_all(&m.g("h2")), b"moved");
+
+            // The guest's own link and unlink (how a file is put in place atomically).
+            fs::write(m.g("t.tmp"), b"placed").unwrap();
+            fs::hard_link(m.g("t.tmp"), m.g("t")).unwrap();
+            assert_eq!(read_all(&m.g("t")), b"placed");
+            fs::remove_file(m.g("t.tmp")).unwrap();
+            assert_eq!(read_all(&m.g("t")), b"placed");
+            fs::write(m.h("t.tmp"), b"another").unwrap();
+            assert_eq!(read_all(&m.g("t")), b"placed");
+            assert_eq!(read_all(&m.h("t")), b"placed");
+        },
+    );
+}
+
+/// `validated+names` (#43): a path walk costs no request per component, and what a file is
+/// (its data, size, mode, a replacement, its removal) is still seen at once, with neither an
+/// invalidation nor a wait. Names are bounded by the timeout, as in `lean`.
+#[test]
+fn validated_names_cache_paths_and_show_file_changes_at_once() {
+    in_userns(
+        "validated_names_cache_paths_and_show_file_changes_at_once",
+        || {
+            let requests = |profile: Profile| {
+                let m = Mounted::new(profile);
+                fs::create_dir_all(m.h("a/b/c/d")).unwrap();
+                fs::write(m.h("a/b/c/d/f"), b"x").unwrap();
+                assert_eq!(fs::metadata(m.g("a/b/c/d/f")).unwrap().len(), 1);
+                let before = count(&m, "LOOKUP") + count(&m, "GETATTR");
+                for _ in 0..10 {
+                    assert_eq!(fs::metadata(m.g("a/b/c/d/f")).unwrap().len(), 1);
+                }
+                count(&m, "LOOKUP") + count(&m, "GETATTR") - before
+            };
+            let (validated, names) = (
+                requests(Profile::validated()),
+                requests(Profile::validated_names()),
+            );
+            eprintln!("10 stats of a/b/c/d/f: validated {validated}, validated+names {names}");
+            assert!(validated >= 90, "two per component: {validated}");
+            assert_eq!(names, 10, "the file's attributes only");
+
+            let gens = Arc::new(FakeGenerations::default());
+            let m = Mounted::new_config(
+                Config {
+                    profile: Profile::validated_names(),
+                    generations: Some(Arc::clone(&gens) as Arc<dyn Generations>),
+                    ..Config::default()
+                },
+                false,
+                8,
+            );
+            fs::create_dir_all(m.h("src/lib")).unwrap();
+            let path = "src/lib/a.js";
+            fs::write(m.h(path), b"one").unwrap();
+            gens.bump(&m.h(path));
+            assert_eq!(read_all(&m.g(path)), b"one");
+            assert_eq!(read_counted(&m, path), (b"one".to_vec(), false), "kept");
+
+            // Grown, with new data: size and contents at once.
+            fs::write(m.h(path), b"two, longer").unwrap();
+            gens.bump(&m.h(path));
+            assert_eq!(fs::metadata(m.g(path)).unwrap().len(), 11);
+            assert_eq!(read_all(&m.g(path)), b"two, longer");
+            // Shrunk.
+            fs::write(m.h(path), b"3").unwrap();
+            gens.bump(&m.h(path));
+            assert_eq!(read_all(&m.g(path)), b"3");
+            assert_eq!(fs::metadata(m.g(path)).unwrap().len(), 1);
+            // Mode.
+            fs::set_permissions(m.h(path), fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(mode(&m.g(path)), 0o600);
+            // Replaced by rename, as editors save: the open finds another inode behind the
+            // name, the guest looks it up again.
+            fs::write(m.h("src/lib/.tmp"), b"replaced").unwrap();
+            gens.bump(&m.h("src/lib/.tmp"));
+            fs::rename(m.h("src/lib/.tmp"), m.h(path)).unwrap();
+            assert_eq!(read_all(&m.g(path)), b"replaced");
+            assert_eq!(fs::metadata(m.g(path)).unwrap().len(), 8);
+            // Replaced again, seen by `stat` first.
+            fs::write(m.h("src/lib/.tmp"), b"replaced again").unwrap();
+            gens.bump(&m.h("src/lib/.tmp"));
+            fs::rename(m.h("src/lib/.tmp"), m.h(path)).unwrap();
+            assert_eq!(fs::metadata(m.g(path)).unwrap().len(), 14);
+            assert_eq!(read_all(&m.g(path)), b"replaced again");
+            // Removed.
+            fs::remove_file(m.h(path)).unwrap();
+            assert_eq!(errno(fs::metadata(m.g(path))), libc_enoent());
+            assert_eq!(errno(File::open(m.g(path))), libc_enoent());
+
+            // Names: a new file where the guest cached a miss appears within the timeout
+            // without an invalidation, and at once with one.
+            assert!(!m.g("src/lib/new.js").exists());
+            fs::write(m.h("src/lib/new.js"), b"new").unwrap();
+            assert!(eventually(Duration::from_secs(3), || m
+                .g("src/lib/new.js")
+                .exists()));
+            assert!(!m.g("src/lib/newer.js").exists());
+            fs::write(m.h("src/lib/newer.js"), b"newer").unwrap();
+            assert!(m.server.invalidate(&["src/lib/newer.js"]) > 0);
+            assert_eq!(read_all(&m.g("src/lib/newer.js")), b"newer");
+            // A directory renamed away and replaced: within the timeout, or at once with the
+            // invalidation.
+            assert_eq!(read_all(&m.g("src/lib/new.js")), b"new");
+            fs::rename(m.h("src/lib"), m.h("src/old")).unwrap();
+            fs::create_dir(m.h("src/lib")).unwrap();
+            fs::write(m.h("src/lib/new.js"), b"other").unwrap();
+            assert!(eventually(Duration::from_secs(3), || {
+                fs::read(m.g("src/lib/new.js")).is_ok_and(|v| v == b"other")
+            }));
+            fs::rename(m.h("src/lib"), m.h("src/older")).unwrap();
+            fs::rename(m.h("src/old"), m.h("src/lib")).unwrap();
+            m.server.invalidate(&["src/lib", "src/old", "src/older"]);
+            assert_eq!(read_all(&m.g("src/lib/new.js")), b"new");
+        },
+    );
+}
+
+fn libc_enoent() -> i32 {
+    rustix::io::Errno::NOENT.raw_os_error()
+}
+
+/// Like npm's tar: `mkdir` of the parent before every file, although it exists.
+fn extract_with_mkdir(root: &Path, dirs: usize, files: usize) {
+    for d in 0..dirs {
+        let dir = root.join(format!("node_modules/pkg{d}/lib"));
+        for f in 0..files {
+            match fs::create_dir_all(&dir) {
+                Ok(()) => {}
+                Err(error) => panic!("mkdir {}: {error}", dir.display()),
+            }
+            let _ = fs::create_dir(&dir);
+            fs::write(dir.join(format!("f{f}.js")), [b'x'; 3000]).unwrap();
+        }
+    }
+}
+
+/// `+relay` (#43): the relay answers the lookups an install forces (the parent directory
+/// before each file, the miss before each new file), so they no longer reach the host, and
+/// the tree is the same.
+#[test]
+fn relay_names_answer_the_lookups_of_an_install() {
+    in_userns("relay_names_answer_the_lookups_of_an_install", || {
+        const DIRS: usize = 20;
+        const FILES: usize = 15;
+        let run = |profile: Profile| {
+            let m = Mounted::new_with(profile, true);
+            extract_with_mkdir(&m.guest, DIRS, FILES);
+            settle(&m);
+            let snap = m.server.stats().snapshot();
+            let sync: u64 = snap
+                .iter()
+                .filter(|(op, _)| !matches!(**op, "FORGET" | "BATCH_FORGET" | "RELEASE" | "INIT"))
+                .map(|(_, s)| s.count)
+                .sum();
+            eprintln!("{}", m.server.stats().to_json());
+            for d in 0..DIRS {
+                for f in 0..FILES {
+                    let rel = format!("node_modules/pkg{d}/lib/f{f}.js");
+                    assert_eq!(fs::read(m.h(&rel)).unwrap(), [b'x'; 3000]);
+                    assert_eq!(fs::read(m.g(&rel)).unwrap(), [b'x'; 3000]);
+                }
+                let rel = format!("node_modules/pkg{d}/lib");
+                assert_eq!(fs::read_dir(m.g(&rel)).unwrap().count(), FILES);
+            }
+            (count(&m, "LOOKUP"), count(&m, "GETATTR"), sync)
+        };
+        let files = (DIRS * FILES) as u64;
+        let (lean_lookups, lean_attrs, lean) = run(Profile::lean());
+        let relayed = Profile::named("lean+relay").unwrap();
+        let (lookups, attrs, sync) = run(relayed);
+        eprintln!(
+            "{files} files: lean {lean_lookups} LOOKUP, {lean_attrs} GETATTR, {lean} synchronous; \
+             lean+relay {lookups}, {attrs}, {sync}"
+        );
+        assert!(lean_lookups >= 2 * files, "{lean_lookups}");
+        assert!(lookups * 5 < lean_lookups, "{lookups} vs {lean_lookups}");
+        assert!(attrs <= lean_attrs + files / 10, "{attrs} vs {lean_attrs}");
+        assert!(
+            sync * 10 < lean * 7,
+            "at least 30 % fewer: {sync} vs {lean}"
+        );
+        // Without the grant (a profile that does not ask for it) the relay forwards all.
+        let (again, _, _) = run(Profile::lean());
+        assert!(again >= 2 * files);
+    });
+}
+
+/// What the relay answers must be what the host would answer: the guest's own changes at
+/// once, the host's changes at once with an invalidation and within the timeout without.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one mount, a step per kind of change"
+)]
+fn relay_names_keep_guest_and_host_changes_visible() {
+    in_userns("relay_names_keep_guest_and_host_changes_visible", || {
+        for name in ["lean+relay", "validated+names+relay"] {
+            let m = Mounted::new_with(Profile::named(name).unwrap(), true);
+            let exists = |error: std::io::Result<()>| {
+                error.is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+            };
+            let host_mtime = |rel: &str| fs::metadata(m.h(rel)).unwrap().modified().unwrap();
+            let guest_mtime = |rel: &str| fs::metadata(m.g(rel)).unwrap().modified().unwrap();
+
+            // The guest's own changes. A directory's times after each file created in it,
+            // although the relay answers the lookup that `mkdir` forces in between.
+            fs::create_dir(m.g("d")).unwrap();
+            let before = count(&m, "LOOKUP");
+            for i in 0..50 {
+                assert!(exists(fs::create_dir(m.g("d"))), "{name}");
+                fs::write(m.g(&format!("d/f{i}")), b"x").unwrap();
+                assert!(exists(fs::create_dir(m.g("d"))), "{name}");
+                assert_eq!(guest_mtime("d"), host_mtime("d"), "{name}: after file {i}");
+                assert_eq!(fs::metadata(m.g("d")).unwrap().nlink(), 2);
+            }
+            let lookups = count(&m, "LOOKUP") - before;
+            assert!(lookups < 20, "{name}: {lookups} lookups reached the host");
+            // Subdirectories change the link count; a removal changes the times again.
+            fs::create_dir(m.g("d/sub")).unwrap();
+            assert!(exists(fs::create_dir(m.g("d"))));
+            let nlink = fs::metadata(m.h("d")).unwrap().nlink();
+            assert_eq!(fs::metadata(m.g("d")).unwrap().nlink(), nlink, "{name}");
+            fs::remove_file(m.g("d/f0")).unwrap();
+            assert!(exists(fs::create_dir(m.g("d"))));
+            assert_eq!(guest_mtime("d"), host_mtime("d"), "{name}: after a removal");
+            // `chmod` and `utimes` of the directory itself.
+            fs::set_permissions(m.g("d"), fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(exists(fs::create_dir(m.g("d"))));
+            assert_eq!(mode(&m.g("d")), 0o700, "{name}");
+            fs::set_permissions(m.g("d"), fs::Permissions::from_mode(0o755)).unwrap();
+            // Several writers in one directory: once they are done, the times are the host's.
+            thread::scope(|scope| {
+                for t in 0..4 {
+                    let m = &m;
+                    scope.spawn(move || {
+                        for i in 0..50 {
+                            let _ = fs::create_dir(m.g("d"));
+                            fs::write(m.g(&format!("d/t{t}-{i}")), b"x").unwrap();
+                        }
+                    });
+                }
+            });
+            assert!(exists(fs::create_dir(m.g("d"))));
+            assert_eq!(
+                guest_mtime("d"),
+                host_mtime("d"),
+                "{name}: after the writers"
+            );
+            assert_eq!(fs::read_dir(m.g("d")).unwrap().count(), 50 - 1 + 1 + 200);
+
+            // Removed and created again, renamed, replaced: never an answer from before.
+            fs::create_dir(m.g("e")).unwrap();
+            assert!(exists(fs::create_dir(m.g("e"))));
+            fs::remove_dir(m.g("e")).unwrap();
+            assert!(!m.g("e").exists(), "{name}");
+            fs::create_dir(m.g("e")).unwrap();
+            assert!(m.h("e").is_dir());
+            fs::rename(m.g("e"), m.g("e2")).unwrap();
+            assert!(!m.g("e").exists(), "{name}");
+            assert!(exists(fs::create_dir(m.g("e2"))));
+            fs::create_dir(m.g("e")).unwrap();
+            fs::write(m.g("e/only-here"), b"x").unwrap();
+            fs::create_dir(m.g("e3")).unwrap();
+            fs::rename(m.g("e3"), m.g("e2")).unwrap();
+            assert!(exists(fs::create_dir(m.g("e2"))));
+            assert_eq!(fs::read_dir(m.g("e2")).unwrap().count(), 0, "{name}");
+            // A file the guest creates, removes and looks up in a new directory.
+            fs::create_dir(m.g("n")).unwrap();
+            assert!(!m.g("n/a").exists());
+            fs::write(m.g("n/a"), b"a").unwrap();
+            assert_eq!(fs::read(m.g("n/a")).unwrap(), b"a", "{name}");
+            fs::remove_file(m.g("n/a")).unwrap();
+            assert!(!m.g("n/a").exists());
+            fs::hard_link(m.g("d/f1"), m.g("n/hard")).unwrap();
+            std::os::unix::fs::symlink("../d/f1", m.g("n/soft")).unwrap();
+            fs::rename(m.g("d/f2"), m.g("n/moved")).unwrap();
+            for rel in ["n/hard", "n/soft", "n/moved"] {
+                assert_eq!(fs::read(m.g(rel)).unwrap(), b"x", "{name}: {rel}");
+            }
+
+            // The host's changes with an invalidation: at once.
+            // A file in a directory the guest just created, after the relay answered a miss.
+            fs::create_dir(m.g("h")).unwrap();
+            assert!(!m.g("h/x").exists());
+            assert!(!m.g("h/y").exists());
+            fs::write(m.h("h/x"), b"host").unwrap();
+            m.server.invalidate(&["h/x"]);
+            assert_eq!(fs::read(m.g("h/x")).unwrap(), b"host", "{name}");
+            // The bridge may report the directory only.
+            fs::create_dir(m.g("h2")).unwrap();
+            assert!(!m.g("h2/x").exists());
+            fs::write(m.h("h2/x"), b"host").unwrap();
+            m.server.invalidate(&["h2"]);
+            assert_eq!(fs::read(m.g("h2/x")).unwrap(), b"host", "{name}");
+            // A directory removed on the host: `mkdir` creates it again.
+            fs::create_dir(m.g("gone")).unwrap();
+            assert!(exists(fs::create_dir(m.g("gone"))));
+            fs::remove_dir(m.h("gone")).unwrap();
+            m.server.invalidate(&["gone"]);
+            fs::create_dir(m.g("gone")).unwrap();
+            assert!(m.h("gone").is_dir(), "{name}");
+            // A directory replaced on the host.
+            fs::create_dir(m.g("r")).unwrap();
+            fs::write(m.g("r/old"), b"old").unwrap();
+            assert!(exists(fs::create_dir(m.g("r"))));
+            fs::rename(m.h("r"), m.h("r-old")).unwrap();
+            fs::create_dir(m.h("r")).unwrap();
+            fs::write(m.h("r/new"), b"new").unwrap();
+            m.server.invalidate(&["r", "r-old"]);
+            assert!(exists(fs::create_dir(m.g("r"))));
+            assert!(!m.g("r/old").exists(), "{name}");
+            assert_eq!(fs::read(m.g("r/new")).unwrap(), b"new", "{name}");
+            // Its mode and times changed on the host.
+            fs::set_permissions(m.h("d"), fs::Permissions::from_mode(0o711)).unwrap();
+            fs::write(m.h("d/from-host"), b"h").unwrap();
+            m.server.invalidate(&["d"]);
+            assert!(exists(fs::create_dir(m.g("d"))));
+            assert_eq!(mode(&m.g("d")), 0o711, "{name}");
+            assert_eq!(guest_mtime("d"), host_mtime("d"), "{name}");
+            fs::set_permissions(m.h("d"), fs::Permissions::from_mode(0o755)).unwrap();
+            m.server.invalidate(&["d"]);
+
+            // The host's changes without any invalidation: within the timeout.
+            let soon = Duration::from_secs(3);
+            fs::create_dir(m.g("q")).unwrap();
+            assert!(!m.g("q/x").exists());
+            fs::write(m.h("q/x"), b"host").unwrap();
+            assert!(eventually(soon, || m.g("q/x").exists()), "{name}");
+            fs::create_dir(m.g("q2")).unwrap();
+            assert!(exists(fs::create_dir(m.g("q2"))));
+            fs::remove_dir(m.h("q2")).unwrap();
+            assert!(
+                eventually(soon, || fs::create_dir(m.g("q2")).is_ok()),
+                "{name}"
+            );
+            assert!(m.h("q2").is_dir());
+            fs::set_permissions(m.h("q"), fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                eventually(soon, || {
+                    let _ = fs::create_dir(m.g("q"));
+                    mode(&m.g("q")) == 0o700
+                }),
+                "{name}"
+            );
+            settle(&m);
+        }
+    });
+}
+
+/// The references the relay hands out with its answers are subtracted from what the kernel
+/// forgets, so the host frees a node exactly when the guest has forgotten it.
+#[test]
+fn relay_names_keep_the_hosts_node_count_exact() {
+    in_userns("relay_names_keep_the_hosts_node_count_exact", || {
+        let m = Mounted::new_with(Profile::named("lean+relay").unwrap(), true);
+        fs::create_dir(m.g("keep")).unwrap();
+        let _ = fs::metadata(m.g("keep"));
+        let baseline = m.server.nodes();
+        for round in 0..20 {
+            let rel = format!("d{round}");
+            fs::create_dir(m.g(&rel)).unwrap();
+            // Each of these is answered by the relay with one more reference.
+            let before = count(&m, "LOOKUP");
+            for _ in 0..10 {
+                assert!(fs::create_dir(m.g(&rel)).is_err());
+            }
+            assert_eq!(count(&m, "LOOKUP"), before, "answered by the relay");
+            fs::write(m.g(&format!("{rel}/f")), b"x").unwrap();
+            assert!(fs::create_dir(m.g(&rel)).is_err());
+            fs::remove_file(m.g(&format!("{rel}/f"))).unwrap();
+            fs::remove_dir(m.g(&rel)).unwrap();
+        }
+        // The kernel forgets removed inodes at once; the host must end where it began, and
+        // the directory still in use must still be known.
+        assert!(
+            eventually(Duration::from_secs(5), || m.server.nodes() == baseline),
+            "{} nodes, {baseline} before",
+            m.server.nodes()
+        );
+        for _ in 0..10 {
+            assert!(fs::create_dir(m.g("keep")).is_err());
+        }
+        fs::write(m.g("keep/f"), b"x").unwrap();
+        assert_eq!(fs::read(m.h("keep/f")).unwrap(), b"x");
+        settle(&m);
     });
 }
