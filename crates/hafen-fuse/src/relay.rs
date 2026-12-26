@@ -17,6 +17,11 @@
 //! once ([`crate::abi::HAFEN_BACKING_READY`]) and serves the host's
 //! [`ReadHint`](crate::abi::ReadHint)s on [`WORKERS`](crate::backing::WORKERS) more threads; a
 //! hint it cannot serve goes back to the host as [`crate::abi::HAFEN_READ_DIRECT`].
+//! After `INIT`, the relay offers to answer some `LOOKUP`s itself
+//! ([`crate::abi::HAFEN_NAMES_READY`]);
+//! once the host granted that, the requests thread writes those answers and every message in
+//! either direction passes [`Names`](crate::names::Names) first.
+//!
 //! For a file larger than the guest's memory, it drops the pages a sequential reader left
 //! behind beyond a kept prefix ([`Retention`](crate::backing::Retention)) on one more thread,
 //! started with the first such drop: the invalidation may wait for pages still being read, so
@@ -37,10 +42,13 @@ use std::thread;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use std::time::Instant;
+
 use crate::abi::{
-    BACKING_VERSION, HAFEN_READ_HINT, IN_HEADER_LEN, InHeader, ReadHint, backing_ready,
-    barrier_ack, barrier_id, opcode, read_direct,
+    BACKING_VERSION, HAFEN_READ_HINT, IN_HEADER_LEN, InHeader, NAMES_VERSION, ReadHint, attr_noted,
+    backing_ready, barrier_ack, barrier_id, names_granted, names_ready, opcode, read_direct,
 };
+use crate::names::Names;
 use crate::session::{MessageFd, Sink as _, Source as _, StreamSource};
 
 /// Stack of a relay thread: buffers are on the heap.
@@ -54,6 +62,15 @@ const STACK_SIZE: usize = 128 * 1024;
 ///
 /// The stream cannot be cloned or a thread could not be started.
 pub fn relay(dev: File, stream: UnixStream) -> io::Result<()> {
+    relay_with(dev, stream, None).map(drop)
+}
+
+/// [`relay`], returning what the relay answered itself ([`crate::names`]), for benchmarks.
+///
+/// # Errors
+///
+/// As [`relay`].
+pub fn relay_counted(dev: File, stream: UnixStream) -> io::Result<crate::names::Counts> {
     relay_with(dev, stream, None)
 }
 
@@ -68,7 +85,7 @@ pub fn relay_backed(
     stream: UnixStream,
     backing: crate::backing::Backing,
 ) -> io::Result<()> {
-    relay_with(dev, stream, Some(backing))
+    relay_with(dev, stream, Some(backing)).map(drop)
 }
 
 #[cfg(target_os = "linux")]
@@ -80,7 +97,11 @@ type BackingOption = Option<std::convert::Infallible>;
     clippy::too_many_lines,
     reason = "the relay's threads and their wiring in one place"
 )]
-fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Result<()> {
+fn relay_with(
+    dev: File,
+    stream: UnixStream,
+    backing: BackingOption,
+) -> io::Result<crate::names::Counts> {
     let from_host = stream.try_clone()?;
     // Closed when the replies thread ends (the host closed the stream): wakes the requests
     // thread, which may wait in `/dev/fuse` for a request that only the host could unblock.
@@ -95,6 +116,10 @@ fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Resu
     let mut requests = MessageFd::new(dev);
     let replies = requests.sink();
     let notifications = requests.sink();
+    // Answers of the relay itself, written by the requests thread.
+    let answers = requests.sink();
+    let names = Arc::new(Names::default());
+    let names_from_host = Arc::clone(&names);
     let (notify_tx, notify_rx) = mpsc::channel::<Vec<u8>>();
     #[cfg(target_os = "linux")]
     let hints = backing.map(|backing| {
@@ -147,7 +172,24 @@ fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Resu
                 // notification.
                 let unique = if buf.len() < 16 { 1 } else { unique_of(&buf) };
                 if unique == 0 {
-                    if notify_tx.send(std::mem::take(&mut buf)).is_err() {
+                    if let Some(negative) = names_granted(&buf) {
+                        tracing::debug!(?negative, "the host lets the relay answer names");
+                        names_from_host.grant(negative);
+                        continue;
+                    }
+                    if let Some((node, valid, attr)) = attr_noted(&buf) {
+                        names_from_host.attributes(node, valid, attr, Instant::now());
+                        continue;
+                    }
+                    // Misses the relay answered that this notification makes doubtful are
+                    // invalidated first, in front of the host's barrier.
+                    let extra = if names_from_host.enabled() {
+                        names_from_host.notification(&buf, Instant::now())
+                    } else {
+                        Vec::new()
+                    };
+                    let mut queued = extra.into_iter().chain([std::mem::take(&mut buf)]);
+                    if queued.any(|message| notify_tx.send(message).is_err()) {
                         break;
                     }
                 } else if is_hint(&buf) {
@@ -167,6 +209,10 @@ fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Resu
                     if let Some(hints) = &hints_from_host {
                         hints.answered(unique);
                     }
+                    // Before the kernel sees the reply, so what it asks next finds it.
+                    if names_from_host.enabled() {
+                        names_from_host.reply(&buf, Instant::now());
+                    }
                     if let Err(error) = replies.send(&buf) {
                         tracing::debug!(%error, "cannot deliver a FUSE reply");
                         break;
@@ -181,6 +227,8 @@ fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Resu
     {
         tracing::warn!(%error, "cannot offer backing reads");
     }
+    // Offered after the first request (`INIT`), which stays the first message of a session.
+    let mut names_offered = false;
     let mut buf = Vec::new();
     loop {
         match wait_for_request(requests.fd(), &host_gone) {
@@ -193,6 +241,15 @@ fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Resu
         }
         match requests.next(&mut buf) {
             Ok(true) => {
+                if names.enabled()
+                    && let Some(answer) = names.request(&mut buf, Instant::now())
+                {
+                    if let Err(error) = answers.send(&answer) {
+                        tracing::warn!(%error, "cannot answer a FUSE request");
+                        break;
+                    }
+                    continue;
+                }
                 // An early read's slot exists before the request reaches the host.
                 if let Some(hints) = &hints
                     && let Some((unique, node, fh, offset, size)) = read_request(&buf)
@@ -202,6 +259,12 @@ fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Resu
                 if let Err(error) = send(&to_host, &buf) {
                     tracing::warn!(%error, "FUSE stream to the host failed");
                     break;
+                }
+                if !names_offered {
+                    names_offered = true;
+                    if let Err(error) = send(&to_host, &names_ready(NAMES_VERSION)) {
+                        tracing::warn!(%error, "cannot offer to answer names");
+                    }
                 }
                 // After forwarding: closing the backing file (and maybe freeing the buffers)
                 // does not delay the host's answer.
@@ -236,7 +299,16 @@ fn relay_with(dev: File, stream: UnixStream, backing: BackingOption) -> io::Resu
     if let Some(hints) = hints {
         hints.finish();
     }
-    Ok(())
+    let counts = names.counts();
+    if names.enabled() {
+        tracing::info!(
+            directories = counts.directories,
+            misses = counts.misses,
+            invalidated = counts.invalidated,
+            "names answered by the FUSE relay"
+        );
+    }
+    Ok(counts)
 }
 
 /// Waits until `/dev/fuse` has a request (or an error, such as an unmount) to read: `true`;

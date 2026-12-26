@@ -255,6 +255,99 @@ pub const HAFEN_READ_HINT: i32 = 0x4846_0003;
 /// no kernel uses): a `READ` request with this opcode, answered with an ordinary reply.
 pub const HAFEN_READ_DIRECT: u32 = 0x4846_0004;
 
+/// Version of the names the relay answers itself ([`crate::names`]). Host and relay only use
+/// them if both name exactly this version.
+pub const NAMES_VERSION: u32 = 1;
+
+/// The relay's offer to answer names itself (an opcode no kernel uses), sent once right after
+/// the connection: a request header with `unique == 0` and [`NAMES_VERSION`] as the body.
+pub const HAFEN_NAMES_READY: u32 = 0x4846_0005;
+
+/// The host's grant after [`HAFEN_NAMES_READY`], only with
+/// [`Profile::relay_names`](crate::Profile::relay_names): a notification with this code,
+/// [`NAMES_VERSION`] and the negative timeout in nanoseconds. Without it the relay forwards
+/// every request, so a relay that does not know the grant, or a host that never sends it,
+/// changes nothing.
+pub const HAFEN_NAMES: i32 = 0x4846_0006;
+
+/// The relay's [`HAFEN_NAMES_READY`] message.
+#[must_use]
+pub fn names_ready(version: u32) -> Vec<u8> {
+    request(HAFEN_NAMES_READY, 0, 0, &u64::from(version).to_ne_bytes())
+}
+
+/// The version offered by a [`HAFEN_NAMES_READY`] message, if `message` is exactly one.
+#[must_use]
+pub fn names_ready_version(message: &[u8]) -> Option<u32> {
+    offered_version(message, HAFEN_NAMES_READY)
+}
+
+/// The host's [`HAFEN_NAMES`] grant: misses in a directory the guest just created may be
+/// answered for `negative` (zero: never).
+#[must_use]
+pub fn names_grant(negative: std::time::Duration) -> Vec<u8> {
+    let mut body = Out::with_capacity(16);
+    body.u64(u64::from(NAMES_VERSION))
+        .u64(u64::try_from(negative.as_nanos()).unwrap_or(u64::MAX));
+    notification(HAFEN_NAMES, &body.bytes)
+}
+
+/// The negative timeout of a [`HAFEN_NAMES`] grant for [`NAMES_VERSION`], if `message` is
+/// exactly one.
+#[must_use]
+pub fn names_granted(message: &[u8]) -> Option<std::time::Duration> {
+    if message.len() != OUT_HEADER_LEN + 16 {
+        return None;
+    }
+    let mut c = Cursor { bytes: message };
+    let len = c.u32().ok()?;
+    let code = c.u32().ok()?;
+    let unique = c.u64().ok()?;
+    let version = c.u64().ok()?;
+    let negative = c.u64().ok()?;
+    (len as usize == message.len()
+        && unique == 0
+        && i32::from_ne_bytes(code.to_ne_bytes()) == HAFEN_NAMES
+        && version == u64::from(NAMES_VERSION))
+    .then(|| std::time::Duration::from_nanos(negative))
+}
+
+/// The host's current attributes of a directory (never seen by the kernel), sent only after
+/// a [`HAFEN_NAMES`] grant, in front of the reply to a request that changed the directory: a
+/// notification with this code, the node, the attribute timeout in nanoseconds and the
+/// 88-byte `fuse_attr`. The host reads the attributes while it holds the stream for writing,
+/// so they are newer than every reply written before ([`crate::names`]).
+pub const HAFEN_ATTR: i32 = 0x4846_0007;
+
+/// A [`HAFEN_ATTR`] message for directory `node`.
+#[must_use]
+pub fn attr_note(node: u64, valid: std::time::Duration, attr: &Attr) -> Vec<u8> {
+    let mut body = Out::with_capacity(16 + 88);
+    body.u64(node)
+        .u64(u64::try_from(valid.as_nanos()).unwrap_or(u64::MAX));
+    attr.write(&mut body);
+    notification(HAFEN_ATTR, &body.bytes)
+}
+
+/// Node, attribute timeout and `fuse_attr` of a [`HAFEN_ATTR`] message, if `message` is
+/// exactly one.
+#[must_use]
+pub fn attr_noted(message: &[u8]) -> Option<(u64, std::time::Duration, &[u8])> {
+    if message.len() != OUT_HEADER_LEN + 16 + 88 {
+        return None;
+    }
+    let mut c = Cursor { bytes: message };
+    let len = c.u32().ok()?;
+    let code = c.u32().ok()?;
+    let unique = c.u64().ok()?;
+    let node = c.u64().ok()?;
+    let valid = c.u64().ok()?;
+    (len as usize == message.len()
+        && unique == 0
+        && i32::from_ne_bytes(code.to_ne_bytes()) == HAFEN_ATTR)
+        .then(|| (node, std::time::Duration::from_nanos(valid), c.bytes))
+}
+
 /// Longest path in a [`ReadHint`].
 pub const MAX_HINT_PATH: usize = 4096;
 
@@ -284,8 +377,13 @@ pub fn backing_ready(version: u32) -> Vec<u8> {
 /// The version offered by a [`HAFEN_BACKING_READY`] message, if `message` is exactly one.
 #[must_use]
 pub fn backing_ready_version(message: &[u8]) -> Option<u32> {
+    offered_version(message, HAFEN_BACKING_READY)
+}
+
+/// The version in an offer of the relay with `opcode`, if `message` is exactly one.
+fn offered_version(message: &[u8], opcode: u32) -> Option<u32> {
     let header = InHeader::parse(message).ok()?;
-    if header.opcode != HAFEN_BACKING_READY
+    if header.opcode != opcode
         || header.unique != 0
         || message.len() != IN_HEADER_LEN + 8
         || header.len as usize != message.len()

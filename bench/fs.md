@@ -983,6 +983,160 @@ engines. `read-warm` is the reopen. `versus` compares `candidate` with each othe
 The gap to `virtiofs` is reported as measured. If two or three VMs cannot run at once, run
 the sides one after another in at least three alternating repeats.
 
+## Fewer lookups: cached names and names answered in the guest (2026-12-26)
+
+Experimental, off by default, issue #43. Linux measurements only (Ryzen 7 PRO 8700GE, Linux
+6.12.121, Debian 13, a Unix socket in place of vsock). **No Mac run exists for this change;
+the 1.5× target is not claimed.**
+
+### Where the requests of an install came from
+
+Per install of the `docs` lockfile (11 659 files, 1 177 directories), through the relay, at
+`bdfaef1`:
+
+| Profile | `LOOKUP` | `GETATTR` | `CREATE` | `WRITE` | `MKDIR` | Synchronous per file |
+|---|---:|---:|---:|---:|---:|---:|
+| `lean` | 33 685 | 3 691 | 11 659 | 21 252 | 1 178 | 6.21 |
+| `validated` | 355 846 | 401 447 | 11 659 | 21 252 | 1 178 | 67.95 |
+
+A trace of the `lean` lookups by kind:
+
+- ≈ 20 200 asked again for a directory the guest already knew, inside its 1 s timeout. npm
+  makes every directory with `mkdir -p`. `mkdir` of a name that exists looks it up with
+  `LOOKUP_EXCL`, and the kernel does not trust a cached entry for that.
+- ≈ 13 100 were the first lookup of a name that did not exist: one before each `CREATE`
+  (11 659) and one before each `MKDIR` (1 178). The kernel asks before it creates.
+- The rest found something new.
+
+`validated` has zero timeouts, so every path component of every call costs a `LOOKUP` and a
+`GETATTR`.
+
+### The two changes
+
+**`validated+names`** (`Profile::validated_names`): names, misses and the attributes of
+directories are trusted for 1 s, as in `lean`. The attributes of files are not trusted at
+all, so every `stat` and every open of a file still asks the host, which is what the validated
+page cache needs. A file replaced on the host is still seen at once: `OPEN` and `GETATTR`
+check the inode behind the name and answer `ESTALE`, and the guest looks the path up again.
+Two rules keep that true with hard links, where the node of a file follows the name looked
+up last. A file with more than one link gets no entry timeout (as in `validated`). A name
+that got a sibling after the guest cached it is checked too; if another file is behind it,
+the node answers `ESTALE` until that entry has expired, which fails an open through the other
+name for at most 1 s rather than hand out the old file. What is bounded by 1 s or by the
+FSEvents invalidation instead of seen at once, as in `lean` and on virtiofs: a new name where
+the guest cached a miss, and a renamed or replaced parent directory.
+
+**`+relay`** (`lean+relay`, `validated+names+relay`; `crates/hafen-fuse/src/names.rs`): the
+relay in the guest answers a `LOOKUP` itself when it can prove the answer, and passes
+everything else on:
+
+- A directory the host answered for less than the entry timeout ago, under the same parent
+  and name, gets the same entry again, with the time that is left. Its attributes are
+  included only if the host sent them after every change the relay has seen pass for that
+  directory. For that, the host puts the directory's fresh attributes (`HAFEN_ATTR`) in
+  front of the reply of every request that changes a directory, under the same lock as the
+  reply.
+- A name inside a directory that the guest itself made through this mount less than the
+  negative timeout ago is a miss, unless the relay saw it made, listed or looked up since.
+  The host learns of no such miss. For each one, the relay puts an `INVAL_ENTRY` in front of
+  the next host invalidation of that directory, so the guest's negative entry is dropped
+  with it.
+- Host invalidations (`INVAL_ENTRY`, `INVAL_INODE`) drop what the relay knows before they
+  reach the kernel. A reply that is older than an invalidation is not learned from.
+- The relay subtracts the references it handed out itself from the `FORGET`s it passes on,
+  so the host's node count stays exact.
+- Its tables are bounded. Beyond the bound it stops answering and only keeps the `FORGET`
+  bookkeeping.
+
+The relay offers this after `INIT` (`HAFEN_NAMES_READY`), and the host grants it only for a
+`+relay` profile. An old host ignores the offer, an old relay never offers. Nothing changes
+for the other profiles: `lean` and `validated` send the same requests as before (table
+below).
+
+### Results
+
+`bench/fuse-linux.sh --node <node-v26.15.0>/bin --rev 38cc110 --relay --direct-off -n 10
+--warmup 1 --read-mib 0`, once with `--profiles "lean validated" --baseline <mount example of
+bdfaef1>` and once with `--profiles "lean lean+relay validated+names validated+names+relay"`.
+Lockfile `9cddd31f…a8eb2`, Node 26.15.0, npm 11.21.3. Load average 2.3–4.6 from other
+sessions on the machine. **All 100 samples produced the same tree** (11 659 files, 1 177
+directories, 13 links, with modes, link targets and SHA-256 of every file).
+
+Unchanged profiles against `bdfaef1`, medians of 10 (min–max):
+
+| Side | `bdfaef1` | This change | Synchronous per file |
+|---|---:|---:|---:|
+| native | 1310 ms | | |
+| `relay:lean` | 1811 ms (1723–1839) | 1806 ms (1746–1874) | 6.21 → 6.21 |
+| `relay:validated` | 6555 ms (6484–6597) | 6543 ms (6522–6588) | 67.96 → 67.96 |
+
+New profiles, medians of 10 (min–max), native 1317 ms in this run:
+
+| Side | Time | × native | Requests at the host per file | Answered by the relay per file |
+|---|---:|---:|---:|---:|
+| `relay:lean` | 1804 ms (1773–1886) | 1.37 | 6.21 | |
+| `relay:lean+relay` | **1648 ms** (1588–1697) | 1.25 | **3.62** | 2.61 |
+| `relay:validated+names` | 1854 ms (1815–1908) | 1.41 | 7.20 | |
+| `relay:validated+names+relay` | **1705 ms** (1684–1754) | 1.29 | **4.62** | 2.61 |
+
+Per opcode and install (requests that reached the host):
+
+| Opcode | `lean` | `lean+relay` | `validated` | `validated+names` | `validated+names+relay` |
+|---|---:|---:|---:|---:|---:|
+| `LOOKUP` | 33 685 | 3 311 | 355 851 | 33 686 | 3 288 |
+| `GETATTR` | 3 672 | 3 941 | 401 452 | 15 289 | 15 586 |
+| `WRITE` | 21 252 | 21 252 | 21 252 | 21 252 | 21 252 |
+| `CREATE` | 11 659 | 11 659 | 11 659 | 11 659 | 11 659 |
+| `MKDIR` | 1 178 | 1 178 | 1 178 | 1 178 | 1 178 |
+| answered by the relay: directories | | 17 565 | | | 17 593 |
+| answered by the relay: misses | | 12 810 | | | 12 804 |
+
+`validated+names` pays one `GETATTR` more per new file than `lean` (the permission check at
+the open finds the file's attributes untrusted). That is the price of the validated cache
+with file attributes that are never stale.
+
+These are Linux times with a Unix socket. A request costs more on the Mac (vsock and the VM
+exit), so the requests per file are what should carry over, not the ratios to native.
+
+### What is left per file
+
+With `lean+relay`, a new file still costs the host `CREATE` (1.0), `WRITE` (1.82, the kernel
+splits npm's writes), `RELEASE` (asynchronous) and about 0.6 other requests. None of these can
+be answered in the guest without the host knowing the file:
+
+- Answering `CREATE` and `WRITE` in the relay and sending them behind (write-behind) would
+  remove most of the rest. It changes semantics: an error of the host (`ENOSPC`, `EACCES`, a
+  name that exists) would arrive after the guest was told of success, and a host reader
+  would see the file late. That needs an RFC, not an experiment flag. Not implemented.
+- A guest kernel that skips the lookup before `CREATE` and the forced lookup in `mkdir`
+  would make the relay's answers unnecessary, at the price of a patched kernel.
+- Notifying the guest when a file changes instead of asking at every open would let
+  `validated+names` trust file attributes too. FSEvents is too late for the validated cache
+  as it stands (see "The warm path").
+
+### Mac acceptance (open)
+
+On a quiet Mac on external power, with signed release builds. The relay runs in
+`hafen-init`, so the guest must be rebuilt for this change (`cargo xtask rootfs`).
+
+```sh
+cargo build --release && cargo xtask rootfs && cargo xtask sign --release
+cargo xtask vm-test   # includes the bind-mount round trip for lean+relay and validated+names+relay
+for p in "" "=lean" "=lean+relay" "=validated+backing" "=validated+names+backing" \
+         "=validated+names+relay+backing"; do
+  bench/npm-install.sh -n 10 --warmup 1 --hafend target/release/hafend \
+    ${p:+--hafend-arg --experimental-fuse-shares$p} --out "bench/results/names43${p:-=virtiofs}.json"
+done
+```
+
+`bench/npm-install.sh` starts its own `hafend` with private sockets, state and disk. Run the
+sides in at least three alternating repeats if the machine is not quiet. For a count per
+opcode add `--trace <side>.trace` as in [fuse-create.md](fuse-create.md). The guest console
+log of a `+relay` side must show the line `names answered by the FUSE relay` with nonzero
+counts. It is accepted if the tree of every side matches, `lean+relay` beats `lean` and
+`validated+names+relay+backing` beats `validated+backing`, and `cargo xtask vm-test` passes.
+Whether either reaches 1.5× native is to be reported as measured.
+
 ## Leads to reach the `npm install` target
 
 1. **A file server of our own:** [RFC 0001](../rfcs/0001-own-file-server.md) proposes a FUSE
@@ -990,7 +1144,9 @@ the sides one after another in at least three alternating repeats.
    `--experimental-fuse-shares`, off by default. On Linux it cuts the synchronous requests by
    27 % (10.96 → 7.95 per file). Write-back caching is rejected because it is not coherent. Its
    full Mac acceptance run is open. The smoke test above exceeded 1.5×. Stays within
-   Virtualization.framework (ADR-004).
+   Virtualization.framework (ADR-004). The `+relay` profiles above cut the requests that
+   reach the host further (6.21 → 3.62 per file on Linux); what is left per file needs
+   write-behind (an RFC) or a patched guest kernel.
 2. **Guest kernel tuning against Apple's server:** measured above, no gain. Not pursued.
 3. **Sync mode** (a guest-local copy kept in sync with the host): the "later" tier in PLAN.md
    chapter 5, out of scope for v1.0.

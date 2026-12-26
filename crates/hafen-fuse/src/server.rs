@@ -74,6 +74,10 @@ pub struct Profile {
     pub entry_timeout: Duration,
     /// How long the guest may trust an inode's attributes.
     pub attr_timeout: Duration,
+    /// The same for a directory's attributes, which the guest needs for the permission check
+    /// of every path component. Equal to [`attr_timeout`](Self::attr_timeout) except with
+    /// [`validated_names`](Self::validated_names).
+    pub dir_attr_timeout: Duration,
     /// How long the guest may trust that a name does not exist; `None` answers misses with
     /// `ENOENT`, which the guest does not cache.
     pub negative_timeout: Option<Duration>,
@@ -97,6 +101,12 @@ pub struct Profile {
     pub validated_cache: bool,
     /// `FUSE_DO_READDIRPLUS`: directory listings carry attributes.
     pub readdirplus: bool,
+    /// The guest's relay may answer two kinds of `LOOKUP` itself, from what the host told it
+    /// within the timeouts above ([`crate::names`]): the forced revalidation of a directory
+    /// entry, and a miss in a directory the guest created less than
+    /// [`negative_timeout`](Self::negative_timeout) ago. Used only on a stream transport,
+    /// after the relay offered it. Experimental (#43).
+    pub relay_names: bool,
     /// Largest `WRITE` (and `READ`) in bytes.
     pub max_write: u32,
 }
@@ -111,6 +121,7 @@ impl Profile {
         Self {
             entry_timeout: Duration::from_secs(1),
             attr_timeout: Duration::from_secs(1),
+            dir_attr_timeout: Duration::from_secs(1),
             negative_timeout: None,
             writeback_cache: false,
             killpriv_v2: false,
@@ -118,6 +129,7 @@ impl Profile {
             keep_cache: false,
             validated_cache: false,
             readdirplus: false,
+            relay_names: false,
             max_write: 1 << 20,
         }
     }
@@ -143,6 +155,7 @@ impl Profile {
         Self {
             entry_timeout: Duration::from_secs(10),
             attr_timeout: Duration::from_secs(10),
+            dir_attr_timeout: Duration::from_secs(10),
             negative_timeout: Some(Duration::from_secs(10)),
             keep_cache: true,
             ..Self::lean()
@@ -159,22 +172,47 @@ impl Profile {
         Self {
             entry_timeout: Duration::ZERO,
             attr_timeout: Duration::ZERO,
+            dir_attr_timeout: Duration::ZERO,
             negative_timeout: None,
             validated_cache: true,
             ..Self::lean()
         }
     }
 
-    /// The profile named `name`: `apple`, `lean`, `validated` or `notified`; a `+writeback`
-    /// suffix adds the (incoherent) write-back cache for experiments, except to `validated`,
-    /// whose cache it would defeat.
+    /// [`validated`](Self::validated) with the names of [`lean`](Self::lean): entries, misses
+    /// and the attributes of directories are trusted for 1 s, the attributes of everything
+    /// else not at all. A path walk then costs no request per component, while every `stat`
+    /// and every open of a file still fetches its size and times from the host, which is what
+    /// the validated cache needs (a kept page beyond a stale size would be wrong data, a stale
+    /// name only is an old path). A file replaced on the host is still seen at once: `OPEN`
+    /// and `GETATTR` find another inode behind the name and answer `ESTALE`, and the guest
+    /// looks the path up again. That check is made at the name the node was looked up by
+    /// last, so the name of a file with several hard links is not trusted at all (as in
+    /// `validated`), and a name that got a sibling later is checked as well
+    /// (`former_names_hold`). What is bounded by the timeout instead of seen at once, as in
+    /// `lean` and on virtiofs: a new name where the guest cached a miss, and a renamed or
+    /// replaced parent directory. Experimental (#43).
+    #[must_use]
+    pub fn validated_names() -> Self {
+        Self {
+            entry_timeout: Duration::from_secs(1),
+            dir_attr_timeout: Duration::from_secs(1),
+            negative_timeout: Some(Duration::from_secs(1)),
+            ..Self::validated()
+        }
+    }
+
+    /// The profile named `name`: `apple`, `lean`, `validated` or `notified`, followed by any of
+    /// these suffixes, each at most once:
+    ///
+    /// - `+names` (only `validated`): [`validated_names`](Self::validated_names);
+    /// - `+relay`: [`relay_names`](Self::relay_names), for profiles that cache names;
+    /// - `+writeback`: the (incoherent) write-back cache for experiments, except with
+    ///   `validated`, whose cache it would defeat.
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
-        let (base, writeback) = match name.strip_suffix("+writeback") {
-            Some("validated") => return None,
-            Some(base) => (base, true),
-            None => (name, false),
-        };
+        let mut parts = name.split('+');
+        let base = parts.next()?;
         let mut profile = match base {
             "apple" => Self::apple(),
             "lean" => Self::lean(),
@@ -182,7 +220,27 @@ impl Profile {
             "notified" => Self::notified(),
             _ => return None,
         };
-        profile.writeback_cache = writeback;
+        let mut seen = Vec::new();
+        for part in parts {
+            if seen.contains(&part) {
+                return None;
+            }
+            seen.push(part);
+        }
+        if seen.contains(&"names") {
+            if base != "validated" {
+                return None;
+            }
+            profile = Self::validated_names();
+        }
+        for part in seen {
+            match part {
+                "names" => {}
+                "relay" if !profile.entry_timeout.is_zero() => profile.relay_names = true,
+                "writeback" if base != "validated" => profile.writeback_cache = true,
+                _ => return None,
+            }
+        }
         Some(profile)
     }
 }
@@ -249,6 +307,9 @@ struct Node {
     dir: Option<OwnedFd>,
     /// Where the node was last seen: parent node and name. `None` after it was removed.
     loc: Mutex<Option<(u64, OsString)>>,
+    /// Until when the guest may trust its entry for `loc` without asking again. `None` if it
+    /// was handed out with no timeout.
+    trusted: Mutex<Option<Instant>>,
 }
 
 /// The inode table, under one lock.
@@ -259,7 +320,36 @@ struct Table {
     children: HashMap<(u64, OsString), u64>,
     /// Names answered as missing with a negative timeout, until that expires.
     negative: HashMap<(u64, OsString), Instant>,
+    /// Earlier names of nodes that have another location by now (a hard link looked up
+    /// later), which the guest may still trust until the instant given: the file each led to.
+    /// Only with [`Profile::validated_cache`], see [`Server::former_names_hold`].
+    former: HashMap<(u64, OsString), (Key, Instant)>,
+    /// The names in `former` by file. May name entries that are gone from `former`.
+    former_of: HashMap<Key, Vec<(u64, OsString)>>,
+    /// Size of `former` after it was last cleared of expired names.
+    former_swept: usize,
     next: u64,
+}
+
+impl Table {
+    /// Notes that the guest may trust `name` to lead to the file `key` until `until`, although
+    /// the node of that file is somewhere else now.
+    fn keep_former(&mut self, name: (u64, OsString), key: Key, until: Instant, now: Instant) {
+        if self.former.len() >= 2 * self.former_swept.max(64) {
+            self.former.retain(|_, (_, until)| *until > now);
+            let former = &self.former;
+            self.former_of.retain(|key, names| {
+                names.retain(|name| former.get(name).is_some_and(|(of, _)| of == key));
+                !names.is_empty()
+            });
+            self.former_swept = self.former.len();
+        }
+        let names = self.former_of.entry(key).or_default();
+        if !names.contains(&name) {
+            names.push(name.clone());
+        }
+        self.former.insert(name, (key, until));
+    }
 }
 
 /// An open file or directory.
@@ -303,6 +393,8 @@ pub struct Server {
     cache: Cache,
     /// Verified backing reads, once the relay offered them.
     backing: Backing,
+    /// The relay answers names itself and wants [`abi::HAFEN_ATTR`] ([`Self::grant_names`]).
+    names: std::sync::atomic::AtomicBool,
 }
 
 /// State of the verified backing reads ([`Config::backing`]).
@@ -424,6 +516,7 @@ impl Server {
             key: key_of(&st),
             dir: Some(fd),
             loc: Mutex::new(None),
+            trusted: Mutex::new(None),
         });
         table.by_key.insert(node.key, ROOT_ID);
         table.nodes.insert(ROOT_ID, (node, 1));
@@ -439,6 +532,7 @@ impl Server {
                 secret: if config.backing { random_secret() } else { 0 },
                 ..Backing::default()
             },
+            names: std::sync::atomic::AtomicBool::new(false),
             config,
         })
     }
@@ -453,6 +547,66 @@ impl Server {
             self.backing.active.store(true, Ordering::SeqCst);
         }
         accepted
+    }
+
+    /// The relay offered to answer names itself in `version` ([`abi::HAFEN_NAMES_READY`]).
+    /// Granted only for [`abi::NAMES_VERSION`] and with [`Profile::relay_names`]; returns the
+    /// negative timeout to grant. From then on [`Self::changed_directories`] names the
+    /// directories whose attributes the relay needs.
+    pub fn grant_names(&self, version: u32) -> Option<Duration> {
+        let profile = &self.config.profile;
+        if !profile.relay_names || version != abi::NAMES_VERSION {
+            return None;
+        }
+        self.names.store(true, Ordering::SeqCst);
+        Some(profile.negative_timeout.unwrap_or_default())
+    }
+
+    /// The directories that the request `message` changed, given its `reply`: the parent of a
+    /// name that was created or removed, both parents of a rename. Empty unless the relay
+    /// answers names ([`Self::grant_names`]) and the request succeeded. The session sends
+    /// [`Self::attribute_notes`] for them in front of the reply.
+    #[must_use]
+    pub fn changed_directories(&self, message: &[u8], reply: &[u8]) -> [u64; 2] {
+        let unchanged = [0; 2];
+        if !self.names.load(Ordering::Relaxed) || reply.get(4..8) != Some(&[0; 4][..]) {
+            return unchanged;
+        }
+        let Ok(request) = Request::parse(message) else {
+            return unchanged;
+        };
+        let node = request.header.nodeid;
+        match request.op {
+            Op::Create { .. }
+            | Op::Mkdir { .. }
+            | Op::Mknod { .. }
+            | Op::Symlink { .. }
+            | Op::Link { .. }
+            | Op::Unlink { .. }
+            | Op::Rmdir { .. } => [node, 0],
+            Op::Rename { newdir, .. } => [node, if newdir == node { 0 } else { newdir }],
+            _ => unchanged,
+        }
+    }
+
+    /// The [`abi::HAFEN_ATTR`] messages with the current attributes of the directories
+    /// `nodes` (0: unchanged), one after the other. A directory that is gone has unchanged; the relay
+    /// then asks the host again.
+    #[must_use]
+    pub fn attribute_notes(&self, nodes: [u64; 2]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for id in nodes {
+            if id == 0 {
+                continue;
+            }
+            let Ok(node) = self.node(id) else { continue };
+            let Some(dir) = &node.dir else { continue };
+            if let Ok(st) = rustix::fs::fstat(dir) {
+                let valid = self.config.profile.dir_attr_timeout;
+                out.extend(abi::attr_note(id, valid, &self.attr(&st)));
+            }
+        }
+        out
     }
 
     /// Whether the relay's backing reads were accepted.
@@ -719,6 +873,9 @@ impl Server {
     /// Parent node and name of a non-root node, or `ESTALE`/`ENOENT`.
     fn location(&self, node: &Node) -> Result<(Arc<Node>, OsString), i32> {
         let loc = lock(&node.loc).clone().ok_or(linux::ENOENT)?;
+        if !self.former_names_hold(node) {
+            return Err(linux::ESTALE);
+        }
         Ok((self.node(loc.0)?, loc.1))
     }
 
@@ -769,6 +926,7 @@ impl Server {
                 key,
                 dir,
                 loc: Mutex::new(None),
+                trusted: Mutex::new(None),
             });
             table.by_key.insert(key, id);
             table.nodes.insert(id, (node, 1));
@@ -776,28 +934,109 @@ impl Server {
         };
         let name = name.to_owned();
         table.negative.remove(&(parent_id, name.clone()));
+        // The guest's entry for this name is replaced by the one answered now.
+        table.former.remove(&(parent_id, name.clone()));
         if let Some((node, _)) = table.nodes.get(&id) {
             let node = Arc::clone(node);
+            let now = Instant::now();
+            let timeout = self.entry_timeout(st);
+            let trusted = lock(&node.trusted).replace(now + timeout);
             let old = lock(&node.loc).replace((parent_id, name.clone()));
             if let Some(old) = old
-                && table.children.get(&old) == Some(&id)
+                && old != (parent_id, name.clone())
             {
-                table.children.remove(&old);
+                if table.children.get(&old) == Some(&id) {
+                    table.children.remove(&old);
+                }
+                if self.config.profile.validated_cache
+                    && let Some(until) = trusted.filter(|until| *until > now)
+                {
+                    table.keep_former(old, key, until, now);
+                }
+            }
+            if timeout.is_zero() {
+                *lock(&node.trusted) = None;
             }
         }
         table.children.insert((parent_id, name), id);
         Ok(id)
     }
 
-    fn entry(&self, id: u64, st: &Stat) -> Vec<u8> {
+    /// How long the guest may trust the attributes `st`.
+    fn attr_timeout(&self, st: &Stat) -> Duration {
+        if file_type(st) == FileType::Directory {
+            self.config.profile.dir_attr_timeout
+        } else {
+            self.config.profile.attr_timeout
+        }
+    }
+
+    /// How long the guest may trust the name of `st`. Under the validated cache a file with
+    /// several names is asked for every time, as in `validated`: the host location of its node
+    /// follows the name looked up last, so only that name could notice a replacement.
+    fn entry_timeout(&self, st: &Stat) -> Duration {
         let p = &self.config.profile;
+        if p.validated_cache && file_type(st) != FileType::Directory && self.attr(st).nlink > 1 {
+            Duration::ZERO
+        } else {
+            p.entry_timeout
+        }
+    }
+
+    /// Whether every earlier name of the file `node` that the guest may still trust (see
+    /// [`Table::former`]) still leads to it. A file that got its second name after the guest
+    /// looked up the first is the case: the guest may walk the first name without asking,
+    /// while the node is checked at its newer location only. If another file is behind the
+    /// first name by now, the node answers `ESTALE` and the guest looks its path up again,
+    /// which settles it for the first name. Through the other, still correct name the retry
+    /// fails too until the guest's entry for the first has expired (at most the entry
+    /// timeout): an error for that long, rather than the old file under the replaced name.
+    fn former_names_hold(&self, node: &Node) -> bool {
+        let names: Vec<(Arc<Node>, OsString)> = {
+            let table = lock(&self.table);
+            if table.former.is_empty() {
+                return true;
+            }
+            let Some(names) = table.former_of.get(&node.key) else {
+                return true;
+            };
+            let now = Instant::now();
+            names
+                .iter()
+                .filter(|name| {
+                    table
+                        .former
+                        .get(*name)
+                        .is_some_and(|(key, until)| *key == node.key && *until > now)
+                })
+                // Without the directory's node the guest has no entry in it either.
+                .filter_map(|(parent, name)| {
+                    let (parent, _) = table.nodes.get(parent)?;
+                    Some((Arc::clone(parent), name.clone()))
+                })
+                .collect()
+        };
+        names.iter().all(|(parent, name)| {
+            let Ok(dir) = Self::dir_of(parent) else {
+                return true;
+            };
+            match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => key_of(&st) == node.key,
+                // Moved away (an old path for the same file, as any cached name), or
+                // unreadable: nothing else is behind the name.
+                Err(_) => true,
+            }
+        })
+    }
+
+    fn entry(&self, id: u64, st: &Stat) -> Vec<u8> {
         let mut out = Out::with_capacity(128);
         abi::entry_out(
             &mut out,
             id,
             0,
-            p.entry_timeout,
-            p.attr_timeout,
+            self.entry_timeout(st),
+            self.attr_timeout(st),
             &self.attr(st),
         );
         out.bytes
@@ -812,9 +1051,12 @@ impl Server {
             }
             Err(Errno::NOENT) => match self.config.profile.negative_timeout {
                 Some(timeout) => {
-                    lock(&self.table)
+                    let mut table = lock(&self.table);
+                    table.former.remove(&(parent_id, name.to_owned()));
+                    table
                         .negative
                         .insert((parent_id, name.to_owned()), Instant::now() + timeout);
+                    drop(table);
                     let mut out = Out::with_capacity(128);
                     abi::entry_out(&mut out, 0, 0, timeout, Duration::ZERO, &Attr::default());
                     Ok(out.bytes)
@@ -877,7 +1119,7 @@ impl Server {
             _ => self.stat_node(&*self.node(id)?)?,
         };
         let mut out = Out::with_capacity(104);
-        abi::attr_out(&mut out, self.config.profile.attr_timeout, &self.attr(&st));
+        abi::attr_out(&mut out, self.attr_timeout(&st), &self.attr(&st));
         Ok(out.bytes)
     }
 
@@ -999,7 +1241,7 @@ impl Server {
             None => self.stat_node(&node)?,
         };
         let mut out = Out::with_capacity(104);
-        abi::attr_out(&mut out, self.config.profile.attr_timeout, &self.attr(&st));
+        abi::attr_out(&mut out, self.attr_timeout(&st), &self.attr(&st));
         Ok(out.bytes)
     }
 
@@ -1072,6 +1314,7 @@ impl Server {
         };
         rustix::fs::unlinkat(Self::dir_of(&parent)?, name, flags).map_err(errno)?;
         let mut table = lock(&self.table);
+        table.former.remove(&(parent_id, name.to_owned()));
         if let Some(child) = table.children.remove(&(parent_id, name.to_owned()))
             && let Some((node, _)) = table.nodes.get(&child)
         {
@@ -1122,6 +1365,9 @@ impl Server {
         let mut table = lock(&self.table);
         let old_key = (old_parent, old.to_owned());
         let new_key = (new_parent, new.to_owned());
+        // The guest moved its own entries along.
+        table.former.remove(&old_key);
+        table.former.remove(&new_key);
         let moved = table.children.remove(&old_key);
         let replaced = table.children.remove(&new_key);
         let relocate = |table: &mut Table, id: Option<u64>, to: &(u64, OsString)| {
@@ -1612,8 +1858,8 @@ impl Server {
                         let attr = self.attr(&st);
                         ino = attr.ino;
                         kind = attr.dirent_type();
-                        let p = &self.config.profile;
-                        abi::entry_out(&mut out, id, 0, p.entry_timeout, p.attr_timeout, &attr);
+                        let valid = self.attr_timeout(&st);
+                        abi::entry_out(&mut out, id, 0, self.entry_timeout(&st), valid, &attr);
                     }
                     None => {
                         abi::entry_out(
@@ -2031,6 +2277,55 @@ mod tests {
         assert_eq!(Profile::named("validated+writeback"), None);
         for other in [Profile::apple(), Profile::lean(), Profile::notified()] {
             assert!(!other.validated_cache);
+        }
+        // With cached names, a file's attributes still are not.
+        let names = Profile::named("validated+names").expect("profile");
+        assert_eq!(names, Profile::validated_names());
+        assert!(names.validated_cache && !names.relay_names);
+        assert_eq!(names.attr_timeout, Duration::ZERO);
+        assert_eq!(
+            (
+                names.entry_timeout,
+                names.dir_attr_timeout,
+                names.negative_timeout
+            ),
+            (
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Some(Duration::from_secs(1))
+            )
+        );
+        // The relay answers names only for profiles that cache them, and on request.
+        for name in ["lean+relay", "validated+names+relay", "notified+relay"] {
+            assert!(Profile::named(name).expect(name).relay_names, "{name}");
+        }
+        let relayed = Profile::named("validated+relay+names").expect("any order");
+        assert_eq!(Some(relayed), Profile::named("validated+names+relay"));
+        for name in [
+            "validated+relay",
+            "lean+names",
+            "apple+names",
+            "lean+relay+relay",
+            "validated+names+writeback",
+            "lean+",
+            "+relay",
+            "lean+other",
+        ] {
+            assert_eq!(Profile::named(name), None, "{name}");
+        }
+        let writeback = Profile::named("lean+writeback").expect("profile");
+        assert!(writeback.writeback_cache);
+        for other in [
+            Profile::apple(),
+            Profile::lean(),
+            Profile::notified(),
+            Profile::validated(),
+            Profile::validated_names(),
+        ] {
+            assert!(!other.relay_names);
+            if other != Profile::validated_names() {
+                assert_eq!(other.attr_timeout, other.dir_attr_timeout);
+            }
         }
         // Unchanged defaults of the other profiles.
         let lean = Profile::lean();

@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! unshare --user --map-root-user --mount --propagation private \
-//!     target/release/examples/mount [--profile apple|lean|notified] [--relay] [--threads N] \
+//!     target/release/examples/mount [--profile NAME] [--relay] [--threads N] \
 //!     [--max-request-kib N] [--reply-delay-us N] [--read-ahead-kb N] \
 //!     [--stats FILE] HOST_DIR MOUNT_POINT -- COMMAND [ARGS...]
 //! ```
@@ -16,7 +16,10 @@
 //!
 //! `--relay` goes through `hafen_fuse::relay` and a socket pair, the path `hafen-init` and
 //! `hafend` take over vsock, instead of serving `/dev/fuse` directly. The command's exit status
-//! becomes this program's; the counts (JSON) go to `--stats` or stderr.
+//! becomes this program's; the counts (JSON) go to `--stats` or stderr. The profile is any name
+//! `Profile::named` knows, such as `lean`, `lean+relay` or `validated+names`. With a `+relay`
+//! profile, the lookups the relay answered itself are counted as `RELAY_LOOKUP_DIR` and
+//! `RELAY_LOOKUP_MISS`; they never reached the server.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
@@ -36,16 +39,17 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::fs::OpenOptions;
+    use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixStream;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode};
     use std::sync::Arc;
     use std::thread;
 
     use std::time::Duration;
 
+    use hafen_fuse::names::Counts;
     use hafen_fuse::{
         Config, MessageFd, Profile, Server, Sink, StreamSink, StreamSource, serve, serve_socket,
     };
@@ -64,6 +68,15 @@ mod linux {
 
         fn synchronous(&self) -> bool {
             self.inner.synchronous()
+        }
+
+        fn send_after(
+            &self,
+            first: &mut dyn FnMut() -> Vec<u8>,
+            message: &[u8],
+        ) -> std::io::Result<()> {
+            thread::sleep(self.delay);
+            self.inner.send_after(first, message)
         }
     }
 
@@ -137,17 +150,7 @@ mod linux {
             .read(true)
             .write(true)
             .open("/dev/fuse")?;
-        let data = format!(
-            "fd={},rootmode=40000,user_id=0,group_id=0,default_permissions,allow_other",
-            dev.as_raw_fd()
-        );
-        rustix::mount::mount(
-            "hafen-fuse",
-            &mount,
-            "fuse.hafen",
-            rustix::mount::MountFlags::NOSUID | rustix::mount::MountFlags::NODEV,
-            std::ffi::CString::new(data)?.as_c_str(),
-        )?;
+        mount_fuse(&dev, &mount)?;
         let server = Arc::new(Server::new(
             &host,
             Config {
@@ -155,11 +158,18 @@ mod linux {
                 ..Config::default()
             },
         )?);
+        let answered = Arc::new(std::sync::Mutex::new(Counts::default()));
         let session = {
             let server = Arc::clone(&server);
             if relay {
                 let (guest_end, host_end) = UnixStream::pair()?;
-                let relay = thread::spawn(move || hafen_fuse::relay::relay(dev, guest_end));
+                let answered = Arc::clone(&answered);
+                let relay = thread::spawn(move || {
+                    let counts = hafen_fuse::relay::relay_counted(dev, guest_end);
+                    if let (Ok(counts), Ok(mut answered)) = (counts, answered.lock()) {
+                        *answered = counts;
+                    }
+                });
                 thread::spawn(move || {
                     // As in `hafend`; `--reply-delay-us` needs the explicit sink.
                     let result = if delay.is_zero() {
@@ -187,7 +197,8 @@ mod linux {
         let exit = run_mounted(&mount, read_ahead_kb, session, || {
             Command::new(program).args(rest).status()
         })?;
-        let json = server.stats().to_json();
+        let counts = answered.lock().map_or_default(|counts| *counts);
+        let json = with_relay_counts(server.stats().to_json(), counts);
         match stats {
             Some(path) => std::fs::write(path, json + "\n")?,
             None => eprintln!("{json}"),
@@ -199,6 +210,40 @@ mod linux {
     /// Sets the read-ahead window (if asked), runs `command` on the mount, then always unmounts
     /// and waits for the session. A failed setting skips the command but never leaves the mount
     /// behind: its error is reported after the cleanup.
+    /// Mounts a FUSE file system served through `dev` at `mount`.
+    fn mount_fuse(dev: &File, mount: &Path) -> Result<(), Error> {
+        let data = format!(
+            "fd={},rootmode=40000,user_id=0,group_id=0,default_permissions,allow_other",
+            dev.as_raw_fd()
+        );
+        rustix::mount::mount(
+            "hafen-fuse",
+            mount,
+            "fuse.hafen",
+            rustix::mount::MountFlags::NOSUID | rustix::mount::MountFlags::NODEV,
+            std::ffi::CString::new(data)?.as_c_str(),
+        )?;
+        Ok(())
+    }
+
+    /// `json` (the server's counts per opcode) with the `LOOKUP`s the relay answered itself,
+    /// if it answered any.
+    fn with_relay_counts(mut json: String, counts: Counts) -> String {
+        use std::fmt::Write as _;
+        if counts == Counts::default() {
+            return json;
+        }
+        json.pop();
+        // Writing to a `String` cannot fail.
+        let _ = write!(
+            json,
+            ",\"RELAY_LOOKUP_DIR\":{{\"count\":{},\"failed\":0,\"us\":0}},\
+             \"RELAY_LOOKUP_MISS\":{{\"count\":{},\"failed\":0,\"us\":0}}}}",
+            counts.directories, counts.misses
+        );
+        json
+    }
+
     fn run_mounted<T>(
         mount: &std::path::Path,
         read_ahead_kb: Option<u32>,

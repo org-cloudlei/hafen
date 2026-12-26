@@ -62,6 +62,19 @@ pub trait Sink: Send + Sync {
     fn synchronous(&self) -> bool {
         false
     }
+
+    /// Writes `message` and, in front of it, the messages `first` returns (already framed,
+    /// possibly none), such that `first` runs after every message sent before was written
+    /// and nothing is written in between. Only a stream can promise that
+    /// ([`StreamSink`]); any other sink sends `message` alone and never calls `first`.
+    ///
+    /// # Errors
+    ///
+    /// The transport's error.
+    fn send_after(&self, first: &mut dyn FnMut() -> Vec<u8>, message: &[u8]) -> io::Result<()> {
+        let _ = first;
+        self.send(message)
+    }
 }
 
 /// A file descriptor that reads and writes whole messages (`/dev/fuse`).
@@ -232,6 +245,20 @@ impl<W: Write + Send> Sink for StreamSink<W> {
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        writer.write_all(message)?;
+        writer.flush()
+    }
+
+    fn send_after(&self, first: &mut dyn FnMut() -> Vec<u8>, message: &[u8]) -> io::Result<()> {
+        let mut writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Under the lock: whatever `first` reads now is newer than every reply written so far.
+        let first = first();
+        if !first.is_empty() {
+            writer.write_all(&first)?;
+        }
         writer.write_all(message)?;
         writer.flush()
     }
@@ -543,6 +570,22 @@ impl<S: Source> Session<'_, S> {
                 continue;
             }
             if self.barriers.is_some()
+                && let Some(version) = crate::abi::names_ready_version(buf)
+            {
+                // Only on a stream (the relay is its other end), in the version this code
+                // speaks, and only if the profile asks for it. Without the grant the relay
+                // forwards everything.
+                let granted = self.server.grant_names(version);
+                if let Some(negative) = granted
+                    && let Err(error) = self.sink.send(&crate::abi::names_grant(negative))
+                {
+                    tracing::debug!(%error, "cannot grant the relay its names");
+                }
+                let granted = granted.is_some();
+                tracing::info!(version, granted, "the relay offers to answer names");
+                continue;
+            }
+            if self.barriers.is_some()
                 && let Some(version) = backing_ready_version(buf)
             {
                 let accepted = self.server.accept_backing(version);
@@ -570,14 +613,27 @@ impl<S: Source> Session<'_, S> {
         let mut buf = Vec::new();
         while let Next::Request = self.read(&mut buf) {
             let reply = self.server.handle(&buf);
+            // Directories the request changed, whose attributes the relay gets with the reply.
+            let changed = match &reply {
+                Some(reply) if self.barriers.is_some() => {
+                    self.server.changed_directories(&buf, reply)
+                }
+                _ => [0; 2],
+            };
             // Keep a worker's buffer only up to `keep`: a larger one is freed, as before, so
             // the workers of an idle stream session do not each hold a 1 MiB buffer.
             if buf.capacity() > self.keep {
                 buf = Vec::new();
             }
-            if let Some(reply) = reply
-                && let Err(error) = self.sink.send(&reply)
-            {
+            let sent = reply.map(|reply| {
+                if changed == [0; 2] {
+                    self.sink.send(&reply)
+                } else {
+                    let mut notes = || self.server.attribute_notes(changed);
+                    self.sink.send_after(&mut notes, &reply)
+                }
+            });
+            if let Some(Err(error)) = sent {
                 // The guest cannot get replies any more: end the session. A closed peer ends
                 // it like the end of the stream; anything else is its error.
                 if !peer_gone(&error) {

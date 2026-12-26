@@ -738,17 +738,31 @@ impl Daemon {
 #[test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 fn a_share_below_users_is_mounted_and_bind_mountable() {
-    share_round_trip("subshare", false);
+    share_round_trip("subshare", None);
 }
 
 /// Run the same real host ↔ VM ↔ container test over the opt-in vsock relay.
 #[test]
 #[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
 fn experimental_fuse_share_round_trips_a_bind_mount() {
-    share_round_trip("fuseshare", true);
+    share_round_trip("fuseshare", Some("lean"));
 }
 
-fn share_round_trip(name: &str, fuse: bool) {
+/// The same with the relay in `hafen-init` answering names itself (#43).
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
+fn experimental_fuse_share_with_relay_names_round_trips_a_bind_mount() {
+    share_round_trip("fuserelay", Some("lean+relay"));
+}
+
+/// The same with cached names under the validated cache, and the relay answering names (#43).
+#[test]
+#[ignore = "boots a real VM: needs a kernel, the rootfs and the entitlement (cargo xtask vm-test)"]
+fn experimental_fuse_share_with_validated_names_round_trips_a_bind_mount() {
+    share_round_trip("fusenames", Some("validated+names+relay"));
+}
+
+fn share_round_trip(name: &str, fuse: Option<&str>) {
     const IMAGE: &str = "hafen.test/selftest:1";
     let cli = hafen_cli();
     let pid = std::process::id();
@@ -767,14 +781,15 @@ fn share_round_trip(name: &str, fuse: bool) {
     let share_arg = share_path.to_str().expect("UTF-8 share path");
 
     let mut args = vec!["--share", share_arg];
-    if fuse {
-        args.push("--experimental-fuse-shares=lean");
+    let profile = fuse.map(|profile| format!("--experimental-fuse-shares={profile}"));
+    if let Some(profile) = &profile {
+        args.push(profile);
     }
     let daemon = Daemon::start(&hafend, &cli, &scratch.0, name, &args);
     let console = read(&daemon.console);
     assert_eq!(
         console.contains("experimental FUSE transport"),
-        fuse,
+        fuse.is_some(),
         "{}",
         daemon.logs()
     );
