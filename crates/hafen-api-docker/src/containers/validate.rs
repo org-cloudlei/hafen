@@ -314,6 +314,16 @@ fn resources(host: &HostConfig) -> Result<(), String> {
     if host.cpu_quota > 0 && host.cpu_quota < 1000 {
         return Err("CPU cfs quota can not be less than 1ms (i.e. 1000)".to_owned());
     }
+    for (value, what) in [
+        (&host.cpuset_cpus, "cpuset cpus"),
+        (&host.cpuset_mems, "cpuset mems"),
+    ] {
+        if !is_uint_list(value) {
+            return Err(format!(
+                "Invalid value {value} for {what}: invalid format: {value}"
+            ));
+        }
+    }
     if let Some(weight) = int(host, "BlkioWeight")
         && weight > 0
         && !(10..=1000).contains(&weight)
@@ -335,10 +345,66 @@ fn resources(host: &HostConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `value` is a list of CPUs or memory nodes as Moby's `sysinfo.parseUintList` reads
+/// it: comma-separated numbers and ascending ranges (`0-2,7`); empty means "not set". Whether
+/// the guest has those CPUs is the kernel's to say when the container starts.
+fn is_uint_list(value: &str) -> bool {
+    // Go's `strconv.Atoi` for what can occur here: digits with an optional `+`.
+    fn atoi(text: &str) -> Option<i64> {
+        let digits = text.strip_prefix('+').unwrap_or(text);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
+    }
+    value.is_empty()
+        || value.split(',').all(|part| match part.split_once('-') {
+            None => atoi(part).is_some(),
+            Some((low, high)) => {
+                matches!((atoi(low), atoi(high)), (Some(low), Some(high)) if low <= high)
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rejects_malformed_cpusets_like_moby() {
+        // Moby's `TestPostContainersCreateWithWrongCpusetValues`.
+        assert_eq!(
+            check(json!({"CpusetCpus": "1-42,,"})),
+            Err("Invalid value 1-42,, for cpuset cpus: invalid format: 1-42,,".to_owned())
+        );
+        assert_eq!(
+            check(json!({"CpusetMems": "42-3,1--"})),
+            Err("Invalid value 42-3,1-- for cpuset mems: invalid format: 42-3,1--".to_owned())
+        );
+        // `parseUintList`'s own examples, and what else `strconv.Atoi` takes or refuses.
+        for valid in [
+            "",
+            "7",
+            "1-6",
+            "0,3-4,7,8-10",
+            "0-0,0,1-7",
+            "03,1-3",
+            "3,2,1",
+            "+1",
+        ] {
+            assert!(is_uint_list(valid), "{valid:?}");
+        }
+        for invalid in [
+            ",", "1,", "a", "1-", "-1", "3-1", "1 ,2", "1-2-3", "0x1", "１",
+        ] {
+            assert!(!is_uint_list(invalid), "{invalid:?}");
+        }
+        assert_eq!(
+            check(json!({"CpusetCpus": "0-1", "CpusetMems": "0"})),
+            Ok(())
+        );
+    }
 
     fn host(json: Value) -> HostConfig {
         serde_json::from_value(json).expect("host config")
