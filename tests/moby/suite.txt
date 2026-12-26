@@ -28,6 +28,7 @@ skip    integration/container TestCDISpecDirsAreInSystemInfo  starts its own doc
 package integration/image images
 skip    integration/image TestAPIImagesListSizeShared  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
 skip    integration/image TestRemoveImageGarbageCollector  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
+skip    integration/image TestAPIImagesListManifests  starts its own dockerd on the test machine (Moby does not skip it for remote engines)
 
 package integration/system system
 skip    integration/system TestPingSwarmHeader       Swarm is not in Hafen's scope

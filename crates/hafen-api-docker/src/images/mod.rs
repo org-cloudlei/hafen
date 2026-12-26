@@ -183,7 +183,18 @@ impl PullRequest {
         }
         // Neither tag nor digest: every tag of the repository (`docker pull --all-tags`; the
         // CLI adds `latest` itself otherwise).
-        let platform = get("platform").map(Platform::parse).transpose()?;
+        // As Moby's `postImagesCreate`: containerd's `platforms.Parse`, with its message.
+        let platform = get("platform")
+            .map(|specifier| {
+                crate::containers::platform::Platform::parse(specifier)
+                    .map(|parsed| Platform {
+                        os: parsed.os,
+                        architecture: parsed.architecture,
+                        variant: parsed.variant,
+                    })
+                    .map_err(ImageError::InvalidArgument)
+            })
+            .transpose()?;
         let auth = AuthConfig::from_header(auth_header)
             .map_err(|error| ImageError::InvalidArgument(error.to_string()))?;
         Ok(Self {

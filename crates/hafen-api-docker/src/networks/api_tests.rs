@@ -668,6 +668,12 @@ async fn network_endpoints() {
     let (status, body) = h.get("/networks").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.as_array().expect("list").len(), 4);
+    // Moby routes the trailing slash to the list as well (`TestNetworkList`).
+    for path in ["/networks/", "/v1.47/networks/"] {
+        let (status, body) = h.get(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body.as_array().expect("list").len(), 4, "{path}");
+    }
     let (status, body) = h.get(&format!("/v1.47/networks/{}", &id[..10])).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["Name"], "n1");

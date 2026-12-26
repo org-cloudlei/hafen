@@ -273,6 +273,21 @@ fn strings(host: &HostConfig, key: &str) -> Vec<String> {
     string_list(host.extra.get(key))
 }
 
+/// Why a container in `mode` cannot join a network of `driver`, in the order of Moby's
+/// `ConnectToNetwork` and `updateNetworkSettings`: a shared namespace (another container's or
+/// the host's, on either side) comes before the `none` network (on either side).
+fn connect_conflict(mode: &Mode, driver: Driver) -> Option<&'static str> {
+    const SHARED: &str = "container sharing network namespace with another container or host \
+                          cannot be connected to any other network";
+    const NONE: &str = "container cannot be connected to multiple networks with one of the \
+                        networks in private (none) mode";
+    match (mode, driver) {
+        (Mode::Container(_) | Mode::Host, _) | (_, Driver::Host) => Some(SHARED),
+        (Mode::None, _) | (_, Driver::Null) => Some(NONE),
+        (Mode::Bridge, Driver::Bridge) => None,
+    }
+}
+
 /// The non-empty strings of a JSON list (`null` and other values: none).
 fn string_list(value: Option<&Value>) -> Vec<String> {
     value
@@ -757,12 +772,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let _container_ops = container.ops.lock().await;
         let _ops = self.net_ops.lock().await;
         let state = container.net_state();
-        if state.mode != Mode::Bridge || network.driver != Driver::Bridge {
-            return Err(Error::Forbidden(
-                "container sharing network namespace with another container or host cannot be \
-                 connected to any other network"
-                    .to_owned(),
-            ));
+        if let Some(message) = connect_conflict(&state.mode, network.driver) {
+            return Err(Error::Forbidden(message.to_owned()));
         }
         let name = container.record.name.bare();
         if state.attachments.iter().any(|a| a.network_id == network.id) {
@@ -1090,6 +1101,31 @@ pub(crate) fn display_ports(record: &Record, state: &NetState, running: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_conflicts_follow_moby() {
+        // Moby's `TestContainerWithConflictingNoneNetwork`: a `--net=none` container cannot
+        // join a bridge network, and a bridge container cannot join `none`.
+        let none = Some(
+            "container cannot be connected to multiple networks with one of the networks in \
+             private (none) mode",
+        );
+        assert_eq!(connect_conflict(&Mode::None, Driver::Bridge), none);
+        assert_eq!(connect_conflict(&Mode::Bridge, Driver::Null), none);
+        let shared = Some(
+            "container sharing network namespace with another container or host cannot be \
+             connected to any other network",
+        );
+        assert_eq!(connect_conflict(&Mode::Host, Driver::Bridge), shared);
+        assert_eq!(connect_conflict(&Mode::Bridge, Driver::Host), shared);
+        assert_eq!(connect_conflict(&Mode::None, Driver::Host), shared);
+        assert_eq!(connect_conflict(&Mode::Host, Driver::Null), shared);
+        assert_eq!(
+            connect_conflict(&Mode::Container("c".into()), Driver::Null),
+            shared
+        );
+        assert_eq!(connect_conflict(&Mode::Bridge, Driver::Bridge), None);
+    }
 
     fn host(extra: Value) -> HostConfig {
         serde_json::from_value(extra).expect("host config")

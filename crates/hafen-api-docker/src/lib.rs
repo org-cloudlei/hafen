@@ -249,7 +249,8 @@ impl<'a> Endpoint<'a> {
             ["exec", id, action @ ("start" | "resize" | "json")] if !id.is_empty() => {
                 Self::Exec(id, action)
             }
-            ["networks"] => Self::NetworkList,
+            // Moby routes `/networks/` to the list as well.
+            ["networks"] | ["networks", ""] => Self::NetworkList,
             ["networks", "create"] => Self::NetworkCreate,
             ["networks", "prune"] => Self::NetworkPrune,
             ["networks", id] if !id.is_empty() => Self::Network(id),

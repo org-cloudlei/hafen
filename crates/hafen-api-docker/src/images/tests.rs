@@ -81,6 +81,29 @@ fn invalid_pulls_are_bad_requests() {
 }
 
 #[test]
+fn pull_platforms_parse_as_containerd_does() {
+    let pull = |platform: &str| {
+        PullRequest::from_query(
+            &query(&[("fromImage", "alpine"), ("platform", platform)]),
+            "",
+        )
+    };
+    // Moby's `TestImagePullPlatformInvalid`.
+    let error = pull("foobar").expect_err("invalid");
+    assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    assert!(matches!(
+        error,
+        ImageError::InvalidArgument(m)
+            if m == "\"foobar\": unknown operating system or architecture: invalid argument"
+    ));
+    let platform = |s: &str| pull(s).expect("valid").platform.expect("given");
+    assert_eq!(platform("linux"), Platform::guest());
+    assert_eq!(platform("arm64"), Platform::guest());
+    assert_eq!(platform("linux/x86_64").architecture, "amd64");
+    assert_eq!(platform("linux/aarch64/v8").architecture, "arm64");
+}
+
+#[test]
 fn platforms() {
     assert_eq!(Platform::parse("linux").expect("valid"), Platform::guest());
     assert_eq!(
