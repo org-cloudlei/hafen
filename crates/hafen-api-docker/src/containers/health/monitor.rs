@@ -173,7 +173,14 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         let working_dir = &record.config.working_dir;
         let process = ExecProcess {
             args: check.command.clone(),
-            env: spec::process_env(&record.config, false, &[]),
+            env: spec::process_env(
+                &record.config,
+                false,
+                &self
+                    .link_env(container)
+                    .map_err(|error| error.to_string())?,
+                &[],
+            ),
             cwd: if working_dir.is_empty() {
                 "/".to_owned()
             } else {

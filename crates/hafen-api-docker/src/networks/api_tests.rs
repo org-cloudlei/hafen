@@ -9,7 +9,7 @@ use super::fake::FakeNetwork;
 use crate::containers::fake::FakeRuntime;
 use crate::{Api, ApiRequest, Engine, SystemState};
 
-struct Running;
+pub(super) struct Running;
 
 impl Engine for Running {
     fn system(&self) -> SystemState {
@@ -20,13 +20,13 @@ impl Engine for Running {
     }
 }
 
-struct Harness {
-    api: Api<Running, FakeRuntime, crate::NoImageStore, FakeNetwork>,
-    runtime: FakeRuntime,
-    net: FakeNetwork,
+pub(super) struct Harness {
+    pub(super) api: Api<Running, FakeRuntime, crate::NoImageStore, FakeNetwork>,
+    pub(super) runtime: FakeRuntime,
+    pub(super) net: FakeNetwork,
 }
 
-fn harness() -> Harness {
+pub(super) fn harness() -> Harness {
     let runtime = FakeRuntime::default();
     let net = FakeNetwork::default();
     Harness {
@@ -42,7 +42,7 @@ fn harness() -> Harness {
 }
 
 impl Harness {
-    async fn call(&self, request: ApiRequest) -> (StatusCode, Value) {
+    pub(super) async fn call(&self, request: ApiRequest) -> (StatusCode, Value) {
         let response = self.api.handle(request).await;
         let status = response.status();
         let bytes = response
@@ -59,21 +59,21 @@ impl Harness {
         (status, body)
     }
 
-    async fn get(&self, target: &str) -> (StatusCode, Value) {
+    pub(super) async fn get(&self, target: &str) -> (StatusCode, Value) {
         self.call(ApiRequest::new(Method::GET, target)).await
     }
 
-    async fn post(&self, target: &str, body: &Value) -> (StatusCode, Value) {
+    pub(super) async fn post(&self, target: &str, body: &Value) -> (StatusCode, Value) {
         self.call(ApiRequest::new(Method::POST, target).json(body))
             .await
     }
 
-    async fn create(&self, name: &str, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn create(&self, name: &str, body: Value) -> (StatusCode, Value) {
         self.post(&format!("/v1.47/containers/create?name={name}"), &body)
             .await
     }
 
-    async fn start(&self, reference: &str) -> (StatusCode, Value) {
+    pub(super) async fn start(&self, reference: &str) -> (StatusCode, Value) {
         self.call(ApiRequest::new(
             Method::POST,
             &format!("/containers/{reference}/start"),
@@ -81,7 +81,7 @@ impl Harness {
         .await
     }
 
-    async fn kill(&self, reference: &str) {
+    pub(super) async fn kill(&self, reference: &str) {
         let (status, body) = self
             .call(ApiRequest::new(
                 Method::POST,
@@ -92,7 +92,7 @@ impl Harness {
     }
 
     /// Creates and starts a container; returns its ID.
-    async fn run(&self, name: &str, body: Value) -> String {
+    pub(super) async fn run(&self, name: &str, body: Value) -> String {
         let (status, created) = self.create(name, body).await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
         let id = created["Id"].as_str().expect("Id").to_owned();
@@ -101,13 +101,13 @@ impl Harness {
         id
     }
 
-    async fn inspect(&self, reference: &str) -> Value {
+    pub(super) async fn inspect(&self, reference: &str) -> Value {
         let (status, body) = self.get(&format!("/containers/{reference}/json")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body
     }
 
-    async fn network(&self, name: &str, body: Value) -> String {
+    pub(super) async fn network(&self, name: &str, body: Value) -> String {
         let mut body = body;
         body["Name"] = json!(name);
         let (status, created) = self.post("/networks/create", &body).await;
@@ -121,7 +121,7 @@ impl Harness {
     clippy::needless_pass_by_value,
     reason = "reads better with json! literals"
 )]
-fn sleep(extra: Value) -> Value {
+pub(super) fn sleep(extra: Value) -> Value {
     let mut body = json!({"Image": "alpine", "Cmd": ["sleep", "60"]});
     if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
         body.extend(extra.clone());
@@ -650,12 +650,7 @@ async fn create_validates_networking() {
         .create("linked", sleep(json!({"HostConfig": {"Links": ["db:db"]}})))
         .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert!(
-        created["Warnings"][0]
-            .as_str()
-            .expect("warning")
-            .starts_with("Links are not supported")
-    );
+    assert_eq!(created["Warnings"], json!([]));
 }
 
 #[tokio::test]

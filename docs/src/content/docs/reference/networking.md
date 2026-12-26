@@ -94,6 +94,17 @@ device's received packets in kernel threads instead of on the virtual CPU that t
 interrupt. The guest's console log records whether the switch took effect. Whether it helps on
 a Mac has not been measured yet (`bench/network.md`).
 
+## Legacy links
+
+`docker run --link name[:alias]` works on the default `bridge` network as in Docker. The linking
+container gets a line for the linked one in its `/etc/hosts` (alias, hostname and name) and the
+`ALIAS_NAME`, `ALIAS_PORT…` and `ALIAS_ENV_…` variables, also in `docker exec`. The linked
+container must be running when the linking one starts. `docker ps` shows the extra name
+`linking/alias`, `docker inspect` lists the links in `HostConfig.Links`, and `docker rm --link`
+removes one. When a linked container restarts with another address, the `/etc/hosts` of running
+containers that link to it follows; their variables keep the old address until they restart.
+New setups should use a user-defined network instead.
+
 ## Container IPs from the Mac (experimental)
 
 On Linux, the Docker host reaches its containers by their IP address. In Hafen this needs a
@@ -109,7 +120,8 @@ status:
 - IPv6 on container networks (`--ipv6`, IPv6 subnets and addresses).
 - Network drivers other than `bridge` (`overlay`, `macvlan`, `ipvlan`, plugins) and IPAM
   drivers.
-- `--link`: the option is accepted with a warning; use a user-defined network instead.
+- `--link` on a user-defined network: the option is accepted, but the alias does not resolve;
+  containers on such a network reach each other by name.
 - `com.docker.network.bridge.enable_icc=false`.
 - SCTP ports.
 - Networks are kept in `hafend`'s memory and are lost when it restarts, like containers.

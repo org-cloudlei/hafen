@@ -1054,4 +1054,6 @@ mod api_tests;
 #[cfg(test)]
 pub(crate) mod fake;
 #[cfg(test)]
+mod link_tests;
+#[cfg(test)]
 mod tests;

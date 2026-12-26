@@ -33,6 +33,7 @@ mod export;
 #[cfg(test)]
 pub(crate) mod fake;
 pub mod health;
+mod links;
 pub mod logs;
 pub mod names;
 mod network;
@@ -470,8 +471,128 @@ pub struct Counts {
 #[derive(Debug, Default)]
 struct Index {
     by_id: HashMap<String, Arc<Container>>,
-    /// Name (with `/`) → ID; a name is reserved here before its container exists.
+    /// Name (with `/`) → ID; a name is reserved here before its container exists. A legacy
+    /// link adds the name `/parent/alias` for the linked container.
     names: HashMap<String, String>,
+    /// Legacy links by parent.
+    links: links::LinkIndex,
+}
+
+impl Index {
+    /// Finds a container as Moby does: full ID, then name (with or without `/`, a link's name
+    /// included), then a unique ID prefix.
+    fn find(&self, reference: &str) -> Result<Arc<Container>, Error> {
+        let not_found = || Error::NoSuchContainer(reference.to_owned());
+        if reference.is_empty() {
+            return Err(not_found());
+        }
+        if let Some(container) = self.by_id.get(reference) {
+            return Ok(Arc::clone(container));
+        }
+        let name = if reference.starts_with('/') {
+            reference.to_owned()
+        } else {
+            format!("/{reference}")
+        };
+        if let Some(container) = self.names.get(&name).and_then(|id| self.by_id.get(id)) {
+            return Ok(Arc::clone(container));
+        }
+        let mut matches = self
+            .by_id
+            .iter()
+            .filter(|(id, _)| id.starts_with(reference));
+        match (matches.next(), matches.next()) {
+            (Some((_, container)), None) => Ok(Arc::clone(container)),
+            (Some(_), Some(_)) => Err(Error::InvalidParameter(format!(
+                "multiple IDs found with provided prefix: {reference}"
+            ))),
+            (None, _) => Err(not_found()),
+        }
+    }
+
+    /// Moby's `registerLinks` checks: every link of a container on a predefined network names an
+    /// existing container (an invalid parameter otherwise) that does not use the host network.
+    /// Returns each link's alias and child. Containers on user-defined networks have no legacy
+    /// links: their links are names in the embedded DNS.
+    fn resolve_links(&self, host: &HostConfig) -> Result<Vec<(String, Arc<Container>)>, Error> {
+        if !validate::legacy_links(host) {
+            return Ok(Vec::new());
+        }
+        let mut resolved = Vec::new();
+        for link in validate::links(host) {
+            let target = validate::link_target(link).map_err(Error::InvalidParameter)?;
+            let (_, alias) = links::parse(link).map_err(Error::InvalidParameter)?;
+            let mut child = self.find(target).map_err(|error| {
+                Error::InvalidParameter(format!("could not get container for {target}: {error}"))
+            })?;
+            // Through `container:` network modes to the container that owns the namespace.
+            for _ in 0..16 {
+                let Some(owner) = child
+                    .record
+                    .host_config
+                    .network_mode
+                    .strip_prefix("container:")
+                else {
+                    break;
+                };
+                child = self.find(owner).map_err(|error| {
+                    Error::InvalidParameter(format!("could not get container for {owner}: {error}"))
+                })?;
+            }
+            if child.record.host_config.network_mode == "host" {
+                return Err(Error::InvalidParameter(
+                    "conflicting options: host type networking can't be used with links. This \
+                     would result in undefined behavior"
+                        .to_owned(),
+                ));
+            }
+            resolved.push((alias.to_owned(), child));
+        }
+        Ok(resolved)
+    }
+
+    /// Moby's `registerLink` for each of `links` of the container `parent` named `parent_name`:
+    /// reserves `/parent/alias` for the child and records the link. An alias whose name another
+    /// container has is skipped, as Moby ignores that conflict (the first of two links with one
+    /// alias wins).
+    fn register_links(
+        &mut self,
+        parent: &str,
+        parent_name: &str,
+        links: &[(String, Arc<Container>)],
+    ) {
+        for (alias, child) in links {
+            let name = links::full_name(parent_name, alias);
+            if let Some(owner) = self.names.get(&name)
+                && owner != child.id()
+            {
+                tracing::warn!(container = %parent, child = %child.id(), %alias, "ignoring a link whose name is in use");
+                continue;
+            }
+            self.names.insert(name, child.id().to_owned());
+            self.links.link(
+                parent,
+                alias,
+                links::Link {
+                    child: child.id().to_owned(),
+                    child_name: child.record.name.get(),
+                },
+            );
+        }
+    }
+
+    /// Every name of container `id`, sorted: its own and those links gave it (Moby's
+    /// `getNames`).
+    fn names_of(&self, id: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .names
+            .iter()
+            .filter(|(_, owner)| owner.as_str() == id)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
 }
 
 /// What [`Containers::reconcile`] found.
@@ -678,6 +799,19 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
                     exports: watch::Sender::new(0),
                 }),
             );
+        }
+        // As Moby's `restore`: links are registered again once every container is known.
+        let mut parents: Vec<Arc<Container>> = index.by_id.values().cloned().collect();
+        parents.sort_by_key(|container| container.record.created);
+        for parent in parents {
+            match index.resolve_links(&parent.record.host_config) {
+                Ok(links) => {
+                    index.register_links(parent.id(), &parent.record.name.get(), &links);
+                }
+                Err(error) => {
+                    tracing::warn!(container = %parent.id(), %error, "cannot restore the links");
+                }
+            }
         }
         tracing::info!(
             containers = index.by_id.len(),
@@ -944,36 +1078,9 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             .ok_or_else(|| Error::NoSuchContainer(id.to_owned()))
     }
 
-    /// Finds a container as Moby does: full ID, then name (with or without `/`), then a unique
-    /// ID prefix.
+    /// Finds a container as Moby does ([`Index::find`]).
     pub(crate) fn get(&self, reference: &str) -> Result<Arc<Container>, Error> {
-        let not_found = || Error::NoSuchContainer(reference.to_owned());
-        if reference.is_empty() {
-            return Err(not_found());
-        }
-        let index = self.index();
-        if let Some(container) = index.by_id.get(reference) {
-            return Ok(Arc::clone(container));
-        }
-        let name = if reference.starts_with('/') {
-            reference.to_owned()
-        } else {
-            format!("/{reference}")
-        };
-        if let Some(container) = index.names.get(&name).and_then(|id| index.by_id.get(id)) {
-            return Ok(Arc::clone(container));
-        }
-        let mut matches = index
-            .by_id
-            .iter()
-            .filter(|(id, _)| id.starts_with(reference));
-        match (matches.next(), matches.next()) {
-            (Some((_, container)), None) => Ok(Arc::clone(container)),
-            (Some(_), Some(_)) => Err(Error::InvalidParameter(format!(
-                "multiple IDs found with provided prefix: {reference}"
-            ))),
-            (None, _) => Err(not_found()),
-        }
+        self.index().find(reference)
     }
 
     fn all(&self) -> Vec<Arc<Container>> {
@@ -1069,7 +1176,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             LogConfig::resolve(&mut host_config.extra).map_err(Error::InvalidParameter)?;
         let requested = mounts::parse(&host_config).map_err(Error::InvalidParameter)?;
         let name = requested_name(name)?;
-        self.check_links(&host_config)?;
+        let linked = self.index().resolve_links(&host_config)?;
         if config.image.is_empty() && config.cmd.is_none() && config.entrypoint.is_none() {
             return Err(invalid(config::ConfigError::NoCommand));
         }
@@ -1154,48 +1261,8 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             log_path,
             mounts,
         };
-        self.register(record, state, net, streams);
+        self.register(record, state, net, streams, &linked);
         Ok((id, warnings))
-    }
-
-    /// Moby's `registerLinks` checks at create: every link names an existing container (an
-    /// invalid parameter otherwise) that does not use the host network. Hafen does not wire up
-    /// legacy links; user-defined networks resolve names.
-    fn check_links(&self, host: &HostConfig) -> Result<(), Error> {
-        let mode = host.network_mode.as_str();
-        let user_defined = !matches!(mode, "" | "default" | "bridge" | "host" | "none")
-            && !mode.starts_with("container:");
-        if user_defined {
-            return Ok(());
-        }
-        for link in validate::links(host) {
-            let target = validate::link_target(link).map_err(Error::InvalidParameter)?;
-            let mut child = self.get(target).map_err(|error| {
-                Error::InvalidParameter(format!("could not get container for {target}: {error}"))
-            })?;
-            // Through `container:` network modes to the container that owns the namespace.
-            for _ in 0..16 {
-                let Some(owner) = child
-                    .record
-                    .host_config
-                    .network_mode
-                    .strip_prefix("container:")
-                else {
-                    break;
-                };
-                child = self.get(owner).map_err(|error| {
-                    Error::InvalidParameter(format!("could not get container for {owner}: {error}"))
-                })?;
-            }
-            if child.record.host_config.network_mode == "host" {
-                return Err(Error::InvalidParameter(
-                    "conflicting options: host type networking can't be used with links. This \
-                     would result in undefined behavior"
-                        .to_owned(),
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// The image a new container is made from, as Moby's create looks it up: the reference
@@ -1233,9 +1300,17 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
     }
 
     /// Adds a new container: stores it, publishes `create` and indexes it (its name is
-    /// reserved already).
-    fn register(&self, record: Record, state: State, net: NetState, streams: Arc<Streams>) {
+    /// reserved already) with its legacy links `linked`.
+    fn register(
+        &self,
+        record: Record,
+        state: State,
+        net: NetState,
+        streams: Arc<Streams>,
+        linked: &[(String, Arc<Container>)],
+    ) {
         let id = record.id.clone();
+        let name = record.name.get();
         if let Err(error) = store::row(&record, &state, &net).and_then(|row| self.store.put(&row)) {
             tracing::warn!(container = %id, %error, "could not store the container");
         }
@@ -1249,7 +1324,11 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             net: Mutex::new(net),
             exports: watch::Sender::new(0),
         });
-        self.index().by_id.insert(id.clone(), container);
+        {
+            let mut index = self.index();
+            index.by_id.insert(id.clone(), container);
+            index.register_links(&id, &name, linked);
+        }
         tracing::info!(container = %id, "created");
     }
 
@@ -1475,11 +1554,22 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             self.process_user(container, None)
         );
         timer.mark("network and user");
-        let network = network.and_then(|()| self.check_shared_namespaces(container));
+        // Moby's `setupLinkedContainers` when the spec is created: the variables of legacy links,
+        // with the addresses the children have now.
+        let network = network
+            .and_then(|()| self.check_shared_namespaces(container))
+            .and_then(|()| self.link_env(container));
         let started = match (network, user) {
             (Err(error), _) => Err(error),
-            (Ok(()), Err(message)) => Err(Self::process_failed(container, &message)),
-            (Ok(()), Ok(user)) => self.start_task(container, &user, stdio).await,
+            (Ok(_), Err(message)) => Err(Self::process_failed(container, &message)),
+            (Ok(links), Ok(user)) => {
+                // Only a container with links has an environment that depends on the start.
+                // Also after `rm --link` took the last one: the spec holds the previous start's.
+                let has_links = validate::legacy_links(&container.record.host_config);
+                let env = has_links.then(|| spec::process_env(config, config.tty, &links, &[]));
+                self.start_task(container, &user, env.as_deref(), stdio)
+                    .await
+            }
         };
         timer.mark("task");
         match started {
@@ -1534,6 +1624,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         &self,
         container: &Container,
         user: &user::ProcessUser,
+        env: Option<&[String]>,
         stdio: Stdio,
     ) -> Result<runtime::Started, Error> {
         let points = &container.record.mounts;
@@ -1549,7 +1640,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             })?;
         let started = self
             .runtime
-            .start(container.id(), user, stdio)
+            .start(container.id(), user, env, stdio)
             .await
             .map_err(|error| Self::process_failed(container, &error.to_string()));
         subpaths.release().await;
@@ -2006,9 +2097,15 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             self.volumes.unmount_subpaths(container.id()).await;
         }
         {
+            // Moby's `cleanupContainer`: every name of the container goes, and so do the names
+            // its own links gave to others.
             let mut index = self.index();
+            let name = container.record.name.get();
             index.by_id.remove(container.id());
-            index.names.remove(&container.record.name.get());
+            index.names.retain(|_, owner| owner != container.id());
+            for alias in index.links.delete(container.id(), &name) {
+                index.names.remove(&links::full_name(&name, &alias));
+            }
         }
         self.execs()
             .retain(|_, exec| exec.container_id != container.id());
@@ -2144,7 +2241,55 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         {
             index.names.remove(release);
         }
+        // Moby's `ContainerRename`: the names of the container's links follow its name.
+        for (alias, link) in index.links.children(container.id()) {
+            if index
+                .names
+                .remove(&links::full_name(release, &alias))
+                .is_some()
+            {
+                index
+                    .names
+                    .insert(links::full_name(keep, &alias), link.child);
+            }
+        }
         container.record.name.set(keep.to_owned());
+    }
+
+    /// `DELETE /containers/{parent}/{alias}?link=1` (Moby's `rmLink`): removes the link `name`
+    /// and leaves both containers. The parent's `/etc/hosts` loses the child's line.
+    pub async fn remove_link(&self, name: &str) -> Result<(), Error> {
+        let name = if name.starts_with('/') {
+            name.to_owned()
+        } else {
+            format!("/{name}")
+        };
+        self.get(&name)?;
+        let (parent_name, alias) = name.rsplit_once('/').unwrap_or_default();
+        if parent_name.is_empty() {
+            return Err(Error::Internal(
+                "Conflict, cannot remove the default link name of the container".to_owned(),
+            ));
+        }
+        let parent = {
+            let mut index = self.index();
+            let parent = index
+                .names
+                .get(parent_name)
+                .and_then(|id| index.by_id.get(id))
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Internal(format!(
+                        "Cannot get parent {parent_name} for link name {name}"
+                    ))
+                })?;
+            index.names.remove(&name);
+            index.links.unlink(parent.id(), alias);
+            parent
+        };
+        self.unlink_network(&parent, alias).await;
+        tracing::info!(container = %parent.id(), link = %name, "link removed");
+        Ok(())
     }
 
     /// Starts the containers that their restart policy brings back once the runtime is up again
@@ -2256,7 +2401,7 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
         exec_ids.sort();
         let net = container.net_state();
         let paths = self.sandbox_paths(container.id(), &net);
-        Ok(views::inspect(
+        let mut body = views::inspect(
             &container.record,
             &container.state(),
             &net,
@@ -2264,7 +2409,31 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             &exec_ids,
             size,
             SystemTime::now(),
-        ))
+        );
+        // Moby's `getInspectData`: the legacy links as they are now (`/child:/parent/alias`),
+        // not the request's; `null` without any, also on user-defined networks.
+        let parent_name = container.record.name.get();
+        let children = {
+            let index = self.index();
+            index
+                .links
+                .children(container.id())
+                .into_iter()
+                .map(|(alias, link)| {
+                    let child = index
+                        .by_id
+                        .get(&link.child)
+                        .map_or(link.child_name, |child| child.record.name.get());
+                    format!("{child}:{}", links::full_name(&parent_name, &alias))
+                })
+                .collect::<Vec<String>>()
+        };
+        body["HostConfig"]["Links"] = if children.is_empty() {
+            Value::Null
+        } else {
+            serde_json::json!(children)
+        };
+        Ok(body)
     }
 
     /// `GET /containers/json`, shaped for the request's API `version`.
@@ -2282,7 +2451,16 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             before: None,
             since: None,
             version,
+            names: HashMap::new(),
         };
+        {
+            let index = self.index();
+            options.names = index
+                .by_id
+                .keys()
+                .map(|id| (id.clone(), index.names_of(id)))
+                .collect();
+        }
         options.before = self.filter_container(&options.filters, "before")?;
         options.since = self.filter_container(&options.filters, "since")?;
         let size = options.size;
@@ -2555,7 +2733,12 @@ impl<R: ContainerRuntime, N: NetworkDriver> Containers<R, N> {
             .map_or_else(|| "/".to_owned(), Clone::clone);
         let process = ExecProcess {
             args: config.cmd.clone().unwrap_or_default(),
-            env: spec::process_env(&record.config, config.tty, &config.env),
+            env: spec::process_env(
+                &record.config,
+                config.tty,
+                &self.link_env(&container).map_err(|e| e.to_string())?,
+                &config.env,
+            ),
             cwd,
             user,
             terminal: config.tty,

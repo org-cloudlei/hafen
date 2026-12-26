@@ -56,6 +56,15 @@ pub(super) fn links(host: &HostConfig) -> Vec<&str> {
         .map_or_default(|links| links.iter().filter_map(Value::as_str).collect())
 }
 
+/// Whether the container's links are legacy links (Moby's `registerLinks`): it has some and its
+/// network mode is not a user-defined network, where links are names in the embedded DNS.
+pub(super) fn legacy_links(host: &HostConfig) -> bool {
+    let mode = host.network_mode.as_str();
+    let user_defined = !matches!(mode, "" | "default" | "bridge" | "host" | "none")
+        && !mode.starts_with("container:");
+    !user_defined && !links(host).is_empty()
+}
+
 /// `opts.ParseLink`: the container a link names (without a leading `/`).
 pub(super) fn link_target(link: &str) -> Result<&str, String> {
     let bad = || format!("bad format for links: {link}");

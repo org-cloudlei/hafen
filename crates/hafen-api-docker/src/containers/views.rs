@@ -1,6 +1,7 @@
 //! JSON of `GET /containers/{id}/json` (`container.InspectResponse`) and `GET /containers/json`
 //! (`container.Summary`), with Moby's field names, zero values and status texts.
 
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -169,6 +170,19 @@ pub(super) struct ListOptions {
     pub since: Option<String>,
     /// The request's API version (shapes the entries).
     pub version: ApiVersion,
+    /// Every name of each container by ID, sorted: its own and those legacy links gave it. A
+    /// container that is not listed here has only its own name.
+    pub names: HashMap<String, Vec<String>>,
+}
+
+impl ListOptions {
+    /// The names of the container `record`, as the list shows and filters them.
+    fn names_of(&self, record: &Record) -> Vec<String> {
+        self.names
+            .get(&record.id)
+            .cloned()
+            .unwrap_or_else(|| vec![record.name.get()])
+    }
 }
 
 /// The first API version whose list entries carry `HostConfig.Annotations` (Moby clears them
@@ -372,7 +386,7 @@ pub(super) fn list(
         if !state.active() && !options.all && options.limit <= 0 {
             continue;
         }
-        if !matches_filters(record, state, filters, &exited) {
+        if !matches_filters(record, state, filters, &options.names_of(record), &exited) {
             continue;
         }
         let (networks, ports) = network::summary(record, net, state.running());
@@ -395,7 +409,13 @@ pub(super) fn list(
     Ok(out)
 }
 
-fn matches_filters(record: &Record, state: &State, filters: &Filters, exited: &[i64]) -> bool {
+fn matches_filters(
+    record: &Record,
+    state: &State,
+    filters: &Filters,
+    names: &[String],
+    exited: &[i64],
+) -> bool {
     let any = |key: &str, test: &dyn Fn(&str) -> bool| {
         let values = filters.values(key);
         values.is_empty() || values.iter().any(|v| test(v))
@@ -403,7 +423,9 @@ fn matches_filters(record: &Record, state: &State, filters: &Filters, exited: &[
     let all = |key: &str, test: &dyn Fn(&str) -> bool| filters.values(key).iter().all(|v| test(v));
 
     any("id", &|v| pattern_matches(v, &record.id))
-        && any("name", &|v| pattern_matches(v, &record.name.get()))
+        && any("name", &|v| {
+            names.iter().any(|name| pattern_matches(v, name))
+        })
         && any("status", &|v| v == status(state))
         && all("label", &|v| label_matches(v, &record.config.labels))
         && any("ancestor", &|v| ancestor_matches(v, record))
@@ -484,7 +506,7 @@ fn summary(
         .as_secs();
     let mut body = json!({
         "Id": record.id,
-        "Names": [record.name.get()],
+        "Names": options.names_of(record),
         "Image": record.config.image,
         "ImageID": record.image_id,
         "Command": record.command.display(),

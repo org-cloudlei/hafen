@@ -51,6 +51,7 @@ impl ContainerRuntime for NoImages {
         &self,
         _: &str,
         _: &ProcessUser,
+        _: Option<&[String]>,
         _: Stdio,
     ) -> impl Future<Output = Result<Started, RuntimeError>> + Send {
         std::future::ready(Err(unsupported()))

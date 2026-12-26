@@ -220,7 +220,17 @@ enum Endpoint<'a> {
 
 impl<'a> Endpoint<'a> {
     fn parse(path: &'a str) -> Option<Self> {
-        let segments: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+        let mut segments: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+        // A legacy link's name `parent/alias` in place of a container's (Moby's routes take any
+        // path as the name).
+        if let ["containers", parent, alias, _] = segments.as_slice()
+            && !parent.is_empty()
+            && !alias.is_empty()
+        {
+            let start = "/containers/".len();
+            let name = &path[start..start + parent.len() + 1 + alias.len()];
+            segments.splice(1..3, [name]);
+        }
         Some(match segments.as_slice() {
             ["_ping"] => Self::Ping,
             ["version"] => Self::Version,
@@ -258,6 +268,18 @@ impl<'a> Endpoint<'a> {
             }
             _ => return None,
         })
+    }
+
+    /// `DELETE /containers/{parent}/{alias}`: a legacy link's name (`docker rm --link`), which
+    /// Moby's delete route takes like any other container name.
+    fn link(method: &Method, path: &'a str) -> Option<Self> {
+        let name = path.strip_prefix("/containers/")?;
+        let (parent, alias) = name.split_once('/')?;
+        (method == Method::DELETE
+            && !parent.is_empty()
+            && !alias.is_empty()
+            && !alias.contains('/'))
+        .then_some(Self::Container(name))
     }
 
     fn allowed(self) -> &'static [Method] {
@@ -487,10 +509,10 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
                     |top| json_response(StatusCode::OK, &top),
                 );
         }
-        let Some(endpoint) = Endpoint::parse(path) else {
+        let method = &request.method;
+        let Some(endpoint) = Endpoint::parse(path).or_else(|| Endpoint::link(method, path)) else {
             return error_response(StatusCode::NOT_FOUND, "page not found".to_owned());
         };
-        let method = &request.method;
         let allowed = endpoint.allowed();
         if !allowed.contains(method) {
             let mut response = error_response(
@@ -547,9 +569,16 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             Endpoint::Container(id) => {
                 let containers = Arc::clone(&self.containers);
                 let (id, force, volumes) = (id.to_owned(), query.bool("force"), query.bool("v"));
-                to_completion(async move { containers.remove(&id, force, volumes).await })
-                    .await
-                    .map(|()| no_content())
+                let link = query.bool("link");
+                to_completion(async move {
+                    if link {
+                        containers.remove_link(&id).await
+                    } else {
+                        containers.remove(&id, force, volumes).await
+                    }
+                })
+                .await
+                .map(|()| no_content())
             }
             Endpoint::ContainerAction(id, action) => {
                 self.container_action(id, action, &query, request).await

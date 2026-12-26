@@ -377,6 +377,7 @@ impl ContainerRuntime for FuzzRuntime {
         &self,
         id: &str,
         _user: &ProcessUser,
+        _env: Option<&[String]>,
         stdio: Stdio,
     ) -> impl Future<Output = Result<Started, RuntimeError>> + Send {
         std::future::ready(self.start_now(id, stdio))
