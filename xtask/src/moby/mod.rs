@@ -636,97 +636,236 @@ fn image_name(reference: &str) -> &str {
     reference.split('@').next().unwrap_or(reference)
 }
 
-/// Loads the frozen images the engine lacks (downloaded with Moby's own script, then
-/// `POST /images/load`). Returns the endpoint that blocks the load, if any.
-fn preload_images(
-    dirs: &Dirs,
-    engine: &Endpoint,
-    arch: &str,
-    log: &Path,
-) -> Result<Option<String>> {
-    let mut missing = Vec::new();
+/// A frozen image at the engine: its id, or `None` while the engine lacks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Frozen {
+    name: &'static str,
+    id: Option<String>,
+}
+
+/// Why a frozen image is loaded again before a test binary runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// The engine no longer has an image of that name.
+    Missing,
+    /// The name points at another image than at the start of the run.
+    Moved,
+}
+
+impl Lost {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Moved => "moved",
+        }
+    }
+}
+
+/// The frozen images to load: those the engine lacks, and those whose name points at another
+/// image than in `baseline` (the state after the first load).
+fn lost_images(baseline: &[Frozen], now: &[Frozen]) -> Vec<(&'static str, Lost)> {
+    now.iter()
+        .filter_map(|image| {
+            let Some(id) = &image.id else {
+                return Some((image.name, Lost::Missing));
+            };
+            let before = baseline.iter().find(|b| b.name == image.name)?;
+            (before.id.as_ref().is_some_and(|b| b != id)).then_some((image.name, Lost::Moved))
+        })
+        .collect()
+}
+
+/// The frozen images as the engine has them. `Err`: the endpoint that blocks the check.
+fn frozen_state(engine: &Endpoint) -> Result<std::result::Result<Vec<Frozen>, String>> {
+    let mut state = Vec::new();
     for reference in FROZEN_IMAGES {
         let name = image_name(reference);
         let response = engine.get(&format!("/images/{name}/json"))?;
-        match response.status {
-            200 => {}
+        let id = match response.status {
+            200 => Some(
+                json::parse(&response.text())
+                    .map_err(|e| format!("GET /images/{name}/json: {e}"))?
+                    .str_or_empty("Id"),
+            ),
             404 if response.is_unknown_route() => {
-                return Ok(Some("GET /images/{name}/json".into()));
+                return Ok(Err("GET /images/{name}/json".into()));
             }
-            404 => missing.push(name),
+            404 => None,
             status => return Err(format!("GET /images/{name}/json: HTTP {status}")),
+        };
+        state.push(Frozen { name, id });
+    }
+    Ok(Ok(state))
+}
+
+/// The frozen images of a run: loaded when the engine lacks them at the start, and again before
+/// a test binary runs if one went missing or its name moved meanwhile.
+///
+/// Moby's CI keeps the images in `/docker-frozen-images`, from where the suite's `TestMain`
+/// loads the missing ones. Without that directory `TestMain` pulls the pinned digest from the
+/// registry, tags it and removes the reference it pulled (`pullTagAndRemove`). An engine with
+/// the containerd image store, Moby's own included, resolves that removal to every name of the
+/// image, so the tag is gone again and each later test pulls `busybox:latest` itself. Loading
+/// here first keeps `TestMain` off that path.
+struct FrozenImages<'a> {
+    dirs: &'a Dirs,
+    engine: &'a Endpoint,
+    arch: &'a str,
+    out: &'a Path,
+    /// The archive of this run, once downloaded.
+    tar: Option<PathBuf>,
+    /// The state after the first load.
+    baseline: Vec<Frozen>,
+}
+
+impl<'a> FrozenImages<'a> {
+    fn new(dirs: &'a Dirs, engine: &'a Endpoint, arch: &'a str, out: &'a Path) -> Self {
+        Self {
+            dirs,
+            engine,
+            arch,
+            out,
+            tar: None,
+            baseline: Vec::new(),
         }
     }
-    if missing.is_empty() {
-        return Ok(None);
+
+    /// Loads the frozen images the engine lacks. Returns the endpoint that blocks the load, if
+    /// any.
+    fn preload(&mut self) -> Result<Option<String>> {
+        let state = match frozen_state(self.engine)? {
+            Ok(state) => state,
+            Err(endpoint) => return Ok(Some(endpoint)),
+        };
+        let missing: Vec<&str> = lost_images(&[], &state).iter().map(|(n, _)| *n).collect();
+        if !missing.is_empty() {
+            eprintln!("→ loading frozen images ({})", missing.join(", "));
+            if let Some(endpoint) = self.load(&missing)? {
+                return Ok(Some(endpoint));
+            }
+        }
+        match frozen_state(self.engine)? {
+            Ok(state) => self.baseline = state,
+            Err(endpoint) => return Ok(Some(endpoint)),
+        }
+        Ok(None)
     }
-    eprintln!("→ loading frozen images ({})", missing.join(", "));
-    if output_in(Path::new("."), "jq", &["--version"]).is_none() {
-        return Err(
-            "`jq` not found (Moby's download-frozen-image-v2.sh needs it) → brew bundle".into(),
+
+    /// Before the test binary logging to `log` runs: loads the frozen images that went missing
+    /// or moved since the start, and notes them in `frozen-restored.txt`, so the results show
+    /// in which binary an image was lost (the one before).
+    fn restore(&mut self, log: &Path) -> Result {
+        let state = frozen_state(self.engine)?.map_err(|endpoint| format!("{endpoint} is gone"))?;
+        let lost = lost_images(&self.baseline, &state);
+        if lost.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<&str> = lost.iter().map(|(name, _)| *name).collect();
+        let before = log.file_name().unwrap_or_default().to_string_lossy();
+        eprintln!(
+            "⚠️  frozen images lost before {before}: {} → loading them again",
+            names.join(", ")
         );
+        let note = self.out.join("frozen-restored.txt");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&note)
+            .map_err(|e| format!("cannot open {}: {e}", note.display()))?;
+        for (name, why) in &lost {
+            writeln!(file, "{before}\t{name}\t{}", why.as_str()).map_err(|e| e.to_string())?;
+        }
+        if let Some(endpoint) = self.load(&names)? {
+            return Err(format!("{endpoint} is gone"));
+        }
+        Ok(())
     }
-    let dir = dirs.moby.join(format!("frozen/{arch}"));
-    create_dir(&dir)?;
-    let script = dirs.src.join("contrib/download-frozen-image-v2.sh");
-    let mut args = vec![
-        script.to_string_lossy().into_owned(),
-        dir.to_string_lossy().into_owned(),
-    ];
-    args.extend(FROZEN_IMAGES.iter().map(|s| (*s).to_owned()));
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // The script is chatty (curl headers, progress bars): keep its output in the run directory.
-    let log_file =
-        File::create(log).map_err(|e| format!("cannot create {}: {e}", log.display()))?;
-    let stderr = log_file.try_clone().map_err(|e| e.to_string())?;
-    let status = Command::new("bash")
-        .args(&args)
-        .current_dir(&dirs.moby)
-        .envs([("TARGETARCH", arch), ("TARGETVARIANT", "")])
-        .stdout(log_file)
-        .stderr(stderr)
-        .status()
-        .map_err(|e| format!("`bash` could not be started: {e}"))?;
-    if !status.success() {
-        return Err(format!(
-            "downloading the frozen images failed, see {}",
-            log.display()
-        ));
-    }
-    let tar = dirs.moby.join(format!("frozen-{arch}.tar"));
-    let (tar_arg, dir_arg) = (tar.to_string_lossy(), dir.to_string_lossy());
-    run_in(
-        &dirs.moby,
-        &[],
-        "tar",
-        &["-cf", &tar_arg, "-C", &dir_arg, "."],
-    )?;
-    let response = engine.request(
-        "POST",
-        "/images/load?quiet=1",
-        Some(("application/x-tar", &tar)),
-        Duration::from_secs(600),
-    )?;
-    if response.is_unknown_route() {
-        return Ok(Some("POST /images/load".into()));
-    }
-    let text = response.text();
-    if response.status != 200 || text.contains("\"error") {
-        return Err(format!(
-            "POST /images/load: HTTP {}: {}",
-            response.status,
-            text.trim()
-        ));
-    }
-    for name in missing {
-        if engine.get(&format!("/images/{name}/json"))?.status != 200 {
+
+    /// Downloads the images with Moby's own script (once per run) and loads them with
+    /// `POST /images/load`; `names` must exist afterwards. Returns the endpoint that blocks the
+    /// load, if any.
+    fn load(&mut self, names: &[&str]) -> Result<Option<String>> {
+        let tar = if let Some(tar) = &self.tar {
+            tar.clone()
+        } else {
+            let tar = self.download()?;
+            self.tar.insert(tar).clone()
+        };
+        let response = self.engine.request(
+            "POST",
+            "/images/load?quiet=1",
+            Some(("application/x-tar", &tar)),
+            Duration::from_secs(600),
+        )?;
+        if response.is_unknown_route() {
+            return Ok(Some("POST /images/load".into()));
+        }
+        let text = response.text();
+        if response.status != 200 || text.contains("\"error") {
             return Err(format!(
-                "{name} is still missing after POST /images/load: {}",
+                "POST /images/load: HTTP {}: {}",
+                response.status,
                 text.trim()
             ));
         }
+        for name in names {
+            if self.engine.get(&format!("/images/{name}/json"))?.status != 200 {
+                return Err(format!(
+                    "{name} is still missing after POST /images/load: {}",
+                    text.trim()
+                ));
+            }
+        }
+        Ok(None)
     }
-    Ok(None)
+
+    /// Downloads the frozen images and packs them into the archive to load.
+    fn download(&self) -> Result<PathBuf> {
+        let (dirs, arch) = (self.dirs, self.arch);
+        if output_in(Path::new("."), "jq", &["--version"]).is_none() {
+            return Err(
+                "`jq` not found (Moby's download-frozen-image-v2.sh needs it) → brew bundle".into(),
+            );
+        }
+        let dir = dirs.moby.join(format!("frozen/{arch}"));
+        create_dir(&dir)?;
+        let script = dirs.src.join("contrib/download-frozen-image-v2.sh");
+        let mut args = vec![
+            script.to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+        ];
+        args.extend(FROZEN_IMAGES.iter().map(|s| (*s).to_owned()));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        // The script is chatty (curl headers, progress bars): keep its output in the run
+        // directory.
+        let log = self.out.join("frozen-images.log");
+        let log_file =
+            File::create(&log).map_err(|e| format!("cannot create {}: {e}", log.display()))?;
+        let stderr = log_file.try_clone().map_err(|e| e.to_string())?;
+        let status = Command::new("bash")
+            .args(&args)
+            .current_dir(&dirs.moby)
+            .envs([("TARGETARCH", arch), ("TARGETVARIANT", "")])
+            .stdout(log_file)
+            .stderr(stderr)
+            .status()
+            .map_err(|e| format!("`bash` could not be started: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "downloading the frozen images failed, see {}",
+                log.display()
+            ));
+        }
+        let tar = dirs.moby.join(format!("frozen-{arch}.tar"));
+        let (tar_arg, dir_arg) = (tar.to_string_lossy(), dir.to_string_lossy());
+        run_in(
+            &dirs.moby,
+            &[],
+            "tar",
+            &["-cf", &tar_arg, "-C", &dir_arg, "."],
+        )?;
+        Ok(tar)
+    }
 }
 
 fn default_docker_host() -> Result<String> {
@@ -1040,7 +1179,11 @@ struct RunContext<'a> {
 }
 
 /// Runs the invocations one after another (the suite's cleanup is engine-wide).
-fn run_tests(ctx: &RunContext<'_>, invocations: &[Invocation]) -> Result<Vec<Record>> {
+fn run_tests(
+    ctx: &RunContext<'_>,
+    invocations: &[Invocation],
+    frozen: &mut FrozenImages<'_>,
+) -> Result<Vec<Record>> {
     if ctx.options.runner == Runner::Docker {
         let status = runner_docker(ctx.options)
             .args(["pull", "--quiet", RUNNER_IMAGE])
@@ -1074,6 +1217,10 @@ fn run_tests(ctx: &RunContext<'_>, invocations: &[Invocation]) -> Result<Vec<Rec
                 "{}-{suffix}.log",
                 package.binary().trim_end_matches(".test")
             ));
+            // Each binary starts from the frozen images, whatever the one before left behind.
+            if let Err(error) = frozen.restore(&log) {
+                eprintln!("⚠️  cannot restore the frozen images: {error}");
+            }
             run_invocation(&mut command, &run, &log)
         })?;
         records.extend(results.into_iter().map(|mut result| {
@@ -1119,20 +1266,16 @@ fn run(options: &Options) -> Result {
     let _ = fs::remove_file(&stub_log);
 
     let mut setup = preflight(&engine_endpoint, options.no_stub)?;
-    if setup.blocked.is_empty() {
-        let arch = if engine.arch.is_empty() {
-            go_arch()
-        } else {
-            engine.arch.as_str()
-        };
-        if let Some(endpoint) = preload_images(
-            &dirs,
-            &engine_endpoint,
-            arch,
-            &out.join("frozen-images.log"),
-        )? {
-            setup.blocked.push(endpoint);
-        }
+    let arch = if engine.arch.is_empty() {
+        go_arch().to_owned()
+    } else {
+        engine.arch.clone()
+    };
+    let mut frozen = FrozenImages::new(&dirs, &engine_endpoint, &arch, &out);
+    if setup.blocked.is_empty()
+        && let Some(endpoint) = frozen.preload()?
+    {
+        setup.blocked.push(endpoint);
     }
 
     let records = if setup.blocked.is_empty() {
@@ -1145,7 +1288,7 @@ fn run(options: &Options) -> Result {
             snapshotter,
             out: &out,
         };
-        run_tests(&context, &invocations)?
+        run_tests(&context, &invocations, &mut frozen)?
     } else {
         let reason = format!(
             "setup blocked by missing endpoint {}",
@@ -1253,6 +1396,36 @@ mod tests {
         );
         assert!(parse(&["--runner"]).unwrap_err().contains("needs a value"));
         assert!(parse(&["--frobnicate"]).is_err());
+    }
+
+    #[test]
+    fn lost_frozen_images_are_those_missing_or_moved() {
+        let image = |name: &'static str, id: Option<&str>| Frozen {
+            name,
+            id: id.map(str::to_owned),
+        };
+        let baseline = [
+            image("busybox:latest", Some("sha256:a")),
+            image("busybox:glibc", Some("sha256:b")),
+            image("hello-world:frozen", Some("sha256:c")),
+        ];
+        assert_eq!(lost_images(&baseline, &baseline), []);
+        // What Moby's `TestMain` leaves behind without `/docker-frozen-images`: no tag. And
+        // what a test that moves `busybox:latest` leaves behind when it fails halfway.
+        let now = [
+            image("busybox:latest", None),
+            image("busybox:glibc", Some("sha256:b")),
+            image("hello-world:frozen", Some("sha256:d")),
+        ];
+        assert_eq!(
+            lost_images(&baseline, &now),
+            [
+                ("busybox:latest", Lost::Missing),
+                ("hello-world:frozen", Lost::Moved)
+            ]
+        );
+        // At the start there is no baseline: only what the engine lacks is loaded.
+        assert_eq!(lost_images(&[], &now), [("busybox:latest", Lost::Missing)]);
     }
 
     #[test]

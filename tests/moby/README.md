@@ -141,9 +141,19 @@ The frozen images (`busybox:latest`, `busybox:glibc`, `debian:bookworm-slim`,
 `hello-world:frozen`, `arm32v7/hello-world:latest`, `hello-world:amd64`, `hello-world:arm64`)
 are downloaded with Moby's own
 `contrib/download-frozen-image-v2.sh` for the engine's architecture and loaded with
-`POST /images/load` when the engine lacks them at the start. If an image disappears
-during a run, a later CLI command may try pulling it again. Capture the first missing
-reference and the command output before attributing downstream failures to the CLI.
+`POST /images/load` when the engine lacks them at the start. Before every test binary the
+harness checks them again and reloads an image that is missing or whose name points at another
+image than at the start; `frozen-restored.txt` in the run directory names the binary about to
+run, the image and `missing` or `moved`, so the binary before it is where the image was lost.
+Moby's CI gets the same effect from `/docker-frozen-images`, which the suite's `TestMain` loads
+from. Without that directory `TestMain` pulls the pinned digest, tags it and removes the
+reference it pulled, and an engine with the containerd image store (Moby's included) removes
+the new tag with it: every later test then pulls `busybox:latest` itself and fails wherever it
+reads the command output.
+
+If an image disappears within a binary, a later CLI command may still try pulling it again.
+Capture the first missing reference and the command output before attributing downstream
+failures to the CLI.
 The [Mac comparison](../../docs/src/content/docs/compatibility/mac-results.mdx) records
 an example involving `busybox:latest`.
 
