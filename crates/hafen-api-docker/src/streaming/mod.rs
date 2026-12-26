@@ -20,7 +20,7 @@ use crate::query::Query;
 use crate::stdcopy::Encoder;
 use crate::{
     Api, ApiRequest, ApiResponse, ContainerRuntime, Engine, ImageStore, NetworkDriver, body,
-    json_response, no_content,
+    json_response, no_content, websocket,
 };
 
 /// Log messages buffered for a client before the reader waits for it.
@@ -65,24 +65,76 @@ fn uint32(value: &str) -> std::result::Result<u32, &'static str> {
     Ok(number)
 }
 
+/// The streams an attach request asks for.
+#[derive(Debug, Clone, Copy)]
+struct AttachStreams {
+    stdin: bool,
+    stdout: bool,
+    stderr: bool,
+}
+
+impl AttachStreams {
+    fn of(query: &Query) -> Self {
+        Self {
+            stdin: query.bool("stdin"),
+            stdout: query.bool("stdout"),
+            stderr: query.bool("stderr"),
+        }
+    }
+}
+
 impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, I, N> {
-    /// `POST /containers/{id}/attach`.
-    pub(crate) fn attach(
+    /// `POST /containers/{id}/attach`. A failure is answered as Moby writes it onto the
+    /// connection it has taken over by then: plain text, not JSON ([`hijack::refuse`]).
+    pub(crate) fn attach(&self, request: &ApiRequest, id: &str, query: &Query) -> ApiResponse {
+        match self.attach_session(id, query, AttachStreams::of(query), None) {
+            Ok(session) => hijack::respond(
+                request.upgrade.as_ref(),
+                session.encoder.content_type(),
+                move |reader, sink| session.run(reader, sink, std::future::ready(())),
+            ),
+            Err(error) => hijack::refuse(crate::error_status(&error), &error.to_string()),
+        }
+    }
+
+    /// `GET /containers/{id}/attach/ws`: the attach session in WebSocket frames. As in Moby's
+    /// `wsContainersAttach`, output is never multiplexed (stdout and stderr share the frames),
+    /// and a container that cannot be attached to fails as JSON before the handshake.
+    pub(crate) fn attach_websocket(
         &self,
         request: &ApiRequest,
         id: &str,
         query: &Query,
     ) -> Result<ApiResponse> {
-        let keys = detach::parse(query.get("detachKeys").unwrap_or_default()).map_err(invalid)?;
-        let attachment = self.containers.attach(
+        let session = self.attach_session(
             id,
-            query.bool("stream"),
-            query.bool("logs"),
-            query.bool("stdin"),
+            query,
+            AttachStreams::of(query),
+            Some(Encoder::new(true)),
         )?;
+        let accept = websocket::accept(&request.headers).map_err(invalid)?;
+        hijack::respond_websocket(request.upgrade.as_ref(), &accept, move |reader, sink| {
+            session.run(reader, sink, std::future::ready(()))
+        })
+        .ok_or_else(|| invalid("the connection cannot be upgraded to a WebSocket"))
+    }
+
+    /// The session of an attach request; `encoder` overrides the one the container's terminal
+    /// setting asks for.
+    fn attach_session(
+        &self,
+        id: &str,
+        query: &Query,
+        streams: AttachStreams,
+        encoder: Option<Encoder>,
+    ) -> Result<Session> {
+        let keys = detach::parse(query.get("detachKeys").unwrap_or_default()).map_err(invalid)?;
+        let attachment =
+            self.containers
+                .attach(id, query.bool("stream"), query.bool("logs"), streams.stdin)?;
         let tty = attachment.tty;
-        let encoder = Encoder::new(tty);
-        let (stdout, stderr) = (query.bool("stdout"), query.bool("stderr"));
+        let encoder = encoder.unwrap_or_else(|| Encoder::new(tty));
+        let AttachStreams { stdout, stderr, .. } = streams;
         let prelude = attachment
             .replay
             .iter()
@@ -97,19 +149,14 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
             close_on_eof: attachment.stdin_once && !tty,
             detach: tty.then(|| Scanner::new(keys)),
         });
-        let session = Session {
+        Ok(Session {
             encoder,
             stdout,
             stderr,
             prelude,
             output: attachment.output,
             input,
-        };
-        Ok(hijack::respond(
-            request.upgrade.as_ref(),
-            encoder.content_type(),
-            move |reader, sink| session.run(reader, sink, std::future::ready(())),
-        ))
+        })
     }
 
     /// `GET /containers/{id}/logs`.

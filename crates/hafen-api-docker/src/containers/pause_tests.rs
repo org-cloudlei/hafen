@@ -329,11 +329,24 @@ async fn invalid_transitions_answer_as_moby_does() {
         "cannot remove container \"/web\": container is paused and must be unpaused first"
     );
     // `TestAttachPausedContainer` (the CLI checks first; the daemon refuses too).
-    let (status, body) = h.post("/containers/web/attach?stream=1&stdout=1").await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    // Moby writes an attach error onto the hijacked connection: plain text, not JSON.
+    let response = h
+        .api
+        .handle(ApiRequest::new(
+            Method::POST,
+            "/containers/web/attach?stream=1&stdout=1",
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let text = response
+        .into_body()
+        .collect()
+        .await
+        .expect("infallible")
+        .to_bytes();
     assert_eq!(
-        message(&body),
-        "container web is paused, unpause the container before attach"
+        &text[..],
+        b"container web is paused, unpause the container before attach\r\n"
     );
     // Still paused, untouched.
     assert_eq!(h.state("web").await["Status"], "paused");
