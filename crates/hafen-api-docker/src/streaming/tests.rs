@@ -350,14 +350,19 @@ async fn attach_before_start_sees_all_output() {
         [(1, "hello\n".to_owned())]
     );
 
-    let (status, body) = h
-        .json(ApiRequest::new(
+    // Moby writes an attach error onto the hijacked connection, as plain text.
+    let refused = h
+        .call(ApiRequest::new(
             Method::POST,
             &format!("/containers/{id}/attach?stream=1&detachKeys=ctrl-"),
         ))
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(message(&body), "Invalid detach keys (ctrl-) provided");
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(refused.headers()["content-type"], RAW_STREAM);
+    assert_eq!(
+        &body_bytes(refused).await[..],
+        b"Invalid detach keys (ctrl-) provided\r\n"
+    );
 }
 
 #[tokio::test]
@@ -1382,4 +1387,252 @@ async fn typed_actions_follow_docker_semantics() {
     assert!(running(&h));
     assert_eq!(h.runtime.starts(&id), 3);
     h.api.stop_container(&id).await.expect("stop");
+}
+
+/// Sends `request` (a complete HTTP/1.1 request) and reads the response head.
+async fn raw_request(socket: &std::path::Path, request: &str) -> (UnixStream, String) {
+    let mut stream = UnixStream::connect(socket).await.expect("connect");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write the request");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let byte = tokio::time::timeout(TIMEOUT, stream.read_u8())
+            .await
+            .expect("a response")
+            .expect("read");
+        head.push(byte);
+    }
+    (stream, String::from_utf8(head).expect("UTF-8 head"))
+}
+
+/// A hijack request as Go's HTTP client sends it for Moby's `requestHijack`: `Upgrade: tcp`
+/// and no `Connection: Upgrade`.
+fn upgrade_only(target: &str, content_type: &str, body: &str) -> String {
+    format!(
+        "POST {target} HTTP/1.1\r\nHost: api.moby.localhost\r\nUser-Agent: Go-http-client/1.1\r\n\
+         Content-Length: {}\r\nContent-Type: {content_type}\r\nUpgrade: tcp\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Whether nothing arrives on `stream` for a while (Moby's `expectTimeout`).
+async fn stays_silent(stream: &mut UnixStream) -> bool {
+    let mut buf = [0; 1];
+    tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf))
+        .await
+        .is_err()
+}
+
+#[tokio::test]
+async fn an_upgrade_header_alone_hijacks_attach() {
+    // Moby's TestPostContainersAttach: `docker run -di busybox cat`, then attach with only
+    // `Upgrade: tcp`. Without the 101 Go's client reports "response.Body not writable".
+    let served = served();
+    let h = &served.harness;
+    let id = h
+        .create(json!({"Image": "alpine", "Cmd": ["cat"], "OpenStdin": true}))
+        .await;
+    h.start(&id).await;
+
+    let (mut stdout, head) = raw_request(
+        &served.socket,
+        &upgrade_only(
+            &format!("/containers/{id}/attach?stream=1&stdin=1&stdout=1"),
+            "text/plain",
+            "",
+        ),
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 101 UPGRADED\r\n"), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: application/vnd.docker.multiplexed-stream"),
+        "{head}"
+    );
+    stdout.write_all(b"success").await.expect("write");
+    let output = read_until(&mut stdout, |read| read.len() >= 15).await;
+    assert_eq!(frames(&output), [(1, "success".to_owned())]);
+    drop(stdout);
+
+    // The container only writes to stdout: attached to stderr, nothing comes back.
+    let (mut stderr, head) = raw_request(
+        &served.socket,
+        &upgrade_only(
+            &format!("/containers/{id}/attach?stream=1&stdin=1&stderr=1"),
+            "text/plain",
+            "",
+        ),
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 101 UPGRADED\r\n"), "{head}");
+    stderr.write_all(b"t").await.expect("write");
+    assert!(stays_silent(&mut stderr).await);
+}
+
+#[tokio::test]
+async fn an_upgrade_header_alone_hijacks_exec_start() {
+    // Moby's TestExecResizeImmediatelyAfterExecStart starts the exec the same way.
+    let served = served();
+    let h = &served.harness;
+    let id = h.run(&["sleep", "inf"], json!({})).await;
+    let exec_id = h
+        .exec_create(
+            &id,
+            json!({"Cmd": ["cat"], "AttachStdin": true, "AttachStdout": true, "Tty": true}),
+        )
+        .await;
+    let (mut stream, head) = raw_request(
+        &served.socket,
+        &upgrade_only(
+            &format!("/exec/{exec_id}/start"),
+            "application/json",
+            r#"{"Detach":false,"Tty":true}"#,
+        ),
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 101 UPGRADED\r\n"), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: application/vnd.docker.raw-stream"),
+        "{head}"
+    );
+    let (status, body) = h
+        .json(ApiRequest::new(
+            Method::POST,
+            &format!("/exec/{exec_id}/resize?h=24&w=80"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    stream.write_all(b"typed").await.expect("write");
+    assert_eq!(
+        read_until(&mut stream, |read| read.len() >= 5).await,
+        b"typed"
+    );
+}
+
+#[tokio::test]
+async fn attaching_to_a_missing_container_fails_as_plain_text() {
+    // Moby's TestPostContainersAttachContainerNotFound: the error is written onto the hijacked
+    // connection, so it is no JSON document.
+    let served = served();
+    let (mut stream, head) = raw_request(
+        &served.socket,
+        "POST /containers/doesnotexist/attach HTTP/1.1\r\nHost: docker\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("content-type: application/vnd.docker.raw-stream"),
+        "{head}"
+    );
+    assert!(lower.contains("connection: close"), "{head}");
+    assert_eq!(
+        read_to_end(&mut stream).await,
+        b"No such container: doesnotexist\r\n"
+    );
+}
+
+/// A client's WebSocket frame: final, masked.
+fn client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    const MASK: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+    let length = u8::try_from(payload.len()).expect("a short payload");
+    assert!(length < 126);
+    let mut frame = vec![0x80 | opcode, 0x80 | length];
+    frame.extend_from_slice(&MASK);
+    frame.extend(payload.iter().zip(MASK.iter().cycle()).map(|(b, k)| b ^ k));
+    frame
+}
+
+#[tokio::test]
+async fn attach_over_a_websocket_relays_stdin_and_output() {
+    // Moby's TestGetContainersAttachWebsocket: `docker run -di busybox cat`, write "hello" to
+    // the socket and read it back.
+    let served = served();
+    let h = &served.harness;
+    let id = h
+        .create(json!({"Image": "alpine", "Cmd": ["cat"], "OpenStdin": true}))
+        .await;
+    h.start(&id).await;
+
+    // The handshake of `golang.org/x/net/websocket`'s client.
+    let (mut ws, head) = raw_request(
+        &served.socket,
+        &format!(
+            "GET /containers/{id}/attach/ws?stream=1&stdin=1&stdout=1&stderr=1 HTTP/1.1\r\n\
+             Host: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://localhost\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        "{head}"
+    );
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("upgrade: websocket"), "{head}");
+    assert!(lower.contains("connection: upgrade"), "{head}");
+    assert!(
+        lower.contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="),
+        "{head}"
+    );
+
+    // The client writes text frames by default; the output comes back as one binary frame,
+    // without stdcopy headers.
+    ws.write_all(&client_frame(0x1, b"hello"))
+        .await
+        .expect("write");
+    assert_eq!(
+        read_until(&mut ws, |read| read.len() >= 7).await,
+        b"\x82\x05hello"
+    );
+
+    // A ping is answered, and the client's close ends the session with a close frame.
+    ws.write_all(&client_frame(0x9, b"hi")).await.expect("ping");
+    assert_eq!(
+        read_until(&mut ws, |read| read.len() >= 4).await,
+        b"\x8a\x02hi"
+    );
+    ws.write_all(&client_frame(0x8, b"")).await.expect("close");
+    assert_eq!(read_to_end(&mut ws).await, [0x88, 0]);
+    // Without `StdinOnce`, the container keeps running.
+    assert_eq!(state_of(h, &id), "running");
+}
+
+#[tokio::test]
+async fn websocket_attach_fails_as_json_before_the_handshake() {
+    // Moby's TestGetContainersWsAttachContainerNotFound.
+    let h = harness();
+    let (status, body) = h
+        .json(ApiRequest::new(
+            Method::GET,
+            "/containers/doesnotexist/attach/ws",
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(
+        message(&body).contains("No such container: doesnotexist"),
+        "{body}"
+    );
+
+    // An existing container, but no WebSocket handshake.
+    let id = h.create(json!({"Image": "alpine", "Cmd": ["cat"]})).await;
+    let (status, body) = h
+        .json(ApiRequest::new(
+            Method::GET,
+            &format!("/containers/{id}/attach/ws?stream=1&stdout=1"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // The route is `GET` only.
+    let (status, _) = h
+        .json(ApiRequest::new(
+            Method::POST,
+            &format!("/containers/{id}/attach/ws"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }

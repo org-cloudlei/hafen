@@ -40,6 +40,7 @@ mod streaming;
 pub mod types;
 pub mod version;
 pub mod volumes;
+pub mod websocket;
 
 mod serde_util;
 mod time;
@@ -203,6 +204,8 @@ enum Endpoint<'a> {
     ContainerStats(&'a str),
     /// `logs` (`GET`), `attach`, `resize` and `exec` (`POST`): [`streaming`].
     ContainerStream(&'a str, &'a str),
+    /// `GET /containers/{id}/attach/ws`: attach over a WebSocket.
+    ContainerAttachWs(&'a str),
     /// `/exec/{id}/start`, `/exec/{id}/resize`, `/exec/{id}/json`.
     Exec(&'a str, &'a str),
     /// `GET /containers/{id}/export`.
@@ -244,6 +247,7 @@ impl<'a> Endpoint<'a> {
                 id,
                 action @ ("attach" | "logs" | "resize" | "exec"),
             ] if !id.is_empty() => Self::ContainerStream(id, action),
+            ["containers", id, "attach", "ws"] if !id.is_empty() => Self::ContainerAttachWs(id),
             ["containers", id, "export"] if !id.is_empty() => Self::ContainerExport(id),
             ["containers", id, "changes"] if !id.is_empty() => Self::ContainerChanges(id),
             ["exec", id, action @ ("start" | "resize" | "json")] if !id.is_empty() => {
@@ -271,6 +275,7 @@ impl<'a> Endpoint<'a> {
             | Self::ContainerStats(_)
             | Self::NetworkList
             | Self::ContainerStream(_, "logs")
+            | Self::ContainerAttachWs(_)
             | Self::ContainerExport(_)
             | Self::ContainerChanges(_)
             | Self::Exec(_, "json") => &[Method::GET],
@@ -558,7 +563,8 @@ impl<E: Engine, R: ContainerRuntime, I: ImageStore, N: NetworkDriver> Api<E, R, 
                 let memory = self.engine.system().memory_bytes;
                 self.containers.stats(id, &query, memory).await
             }
-            Endpoint::ContainerStream(id, "attach") => self.attach(request, id, &query),
+            Endpoint::ContainerStream(id, "attach") => return self.attach(request, id, &query),
+            Endpoint::ContainerAttachWs(id) => self.attach_websocket(request, id, &query),
             Endpoint::ContainerStream(id, "logs") => self.logs(id, &query),
             Endpoint::ContainerStream(id, "resize") => self.resize(id, &query).await,
             Endpoint::ContainerStream(id, _) => self.exec_create(request, id),
@@ -1085,13 +1091,19 @@ pub(crate) fn no_content() -> ApiResponse {
 
 /// A failed container operation as Moby answers it.
 fn container_error(error: &containers::Error) -> ApiResponse {
+    if matches!(error, containers::Error::NotModified) {
+        let mut response = Response::new(body::full(Bytes::new()));
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        return response;
+    }
+    error_response(error_status(error), error.to_string())
+}
+
+/// The HTTP status of a failed container operation.
+pub(crate) fn error_status(error: &containers::Error) -> StatusCode {
     use containers::Error;
-    let status = match error {
-        Error::NotModified => {
-            let mut response = Response::new(body::full(Bytes::new()));
-            *response.status_mut() = StatusCode::NOT_MODIFIED;
-            return response;
-        }
+    match error {
+        Error::NotModified => StatusCode::NOT_MODIFIED,
         Error::NoSuchContainer(_)
         | Error::NoSuchImage(_)
         | Error::NoSuchExec(_)
@@ -1102,8 +1114,7 @@ fn container_error(error: &containers::Error) -> ApiResponse {
         Error::Conflict(_) => StatusCode::CONFLICT,
         Error::InvalidParameter(_) => StatusCode::BAD_REQUEST,
         Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    error_response(status, error.to_string())
+    }
 }
 
 /// A Docker-style error: `{"message": "..."}` with `status`.

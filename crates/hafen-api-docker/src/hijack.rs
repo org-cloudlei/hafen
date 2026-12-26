@@ -4,8 +4,13 @@
 //! Docker clients ask for it with `Connection: Upgrade` and `Upgrade: tcp`; Moby answers
 //! `HTTP/1.1 101 UPGRADED` with the stream's content type, and from then on the client's bytes
 //! are the process's stdin and the process's output comes back (multiplexed without a terminal,
-//! [`crate::stdcopy`]). A client that does not ask for an upgrade gets `200 OK` with the output as
-//! the response body and no way to send input.
+//! [`crate::stdcopy`]). Moby looks only at the `Upgrade` header, and so does [`requested`]: Go's
+//! HTTP client sends no `Connection: Upgrade` unless told to. A client that does not ask for an
+//! upgrade gets `200 OK` with the output as the response body and no way to send input.
+//!
+//! `GET /containers/{id}/attach/ws` carries the same session in WebSocket frames
+//! ([`crate::websocket`]): output as binary frames without multiplexing, the payload of the
+//! client's frames as stdin.
 //!
 //! [`Session::run`] moves the bytes. The output side ends when the process's output ends; the
 //! input side follows Moby's rules (`container/stream/attach.go`): when the client's input ends,
@@ -22,6 +27,8 @@ use hyper::{Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, watch};
+
+use crate::websocket::{self, Decoder, Message};
 
 use crate::ApiResponse;
 use crate::body;
@@ -57,23 +64,30 @@ impl Upgrade {
     }
 }
 
-/// Whether a request asks to take the connection over (`Connection: Upgrade`).
+/// Whether a request asks to take the connection over: it has an `Upgrade` header, which is
+/// all Moby's attach and exec handlers look at (`_, upgrade := r.Header["Upgrade"]`).
 #[must_use]
 pub fn requested(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+    headers.contains_key(header::UPGRADE)
 }
 
 type Connection = TokioIo<Upgraded>;
+
+/// The writing half of a WebSocket connection, shared by the output and the pongs that answer
+/// the client's pings.
+type SharedWriter = Arc<tokio::sync::Mutex<WriteHalf<Connection>>>;
+
+async fn write_shared(writer: &SharedWriter, bytes: &[u8]) -> bool {
+    let mut writer = writer.lock().await;
+    writer.write_all(bytes).await.is_ok() && writer.flush().await.is_ok()
+}
 
 /// Where a session's output goes.
 pub(crate) enum Sink {
     Upgraded(WriteHalf<Connection>),
     Body(mpsc::Sender<Bytes>),
+    /// Binary frames on a WebSocket connection.
+    WebSocket(SharedWriter),
 }
 
 impl Sink {
@@ -84,12 +98,77 @@ impl Sink {
                 writer.write_all(&bytes).await.is_ok() && writer.flush().await.is_ok()
             }
             Self::Body(sender) => sender.send(bytes).await.is_ok(),
+            // An empty frame would be noise: the raw stream has no empty writes either.
+            Self::WebSocket(_) if bytes.is_empty() => true,
+            Self::WebSocket(writer) => write_shared(writer, &websocket::binary(&bytes)).await,
         }
     }
 
     pub(crate) async fn close(self) {
-        if let Self::Upgraded(mut writer) = self {
-            let _ = writer.shutdown().await;
+        match self {
+            Self::Upgraded(mut writer) => {
+                let _ = writer.shutdown().await;
+            }
+            Self::Body(_) => {}
+            Self::WebSocket(writer) => {
+                write_shared(&writer, &websocket::close()).await;
+                let _ = writer.lock().await.shutdown().await;
+            }
+        }
+    }
+}
+
+/// Where a session's input comes from.
+pub(crate) enum Source {
+    Upgraded(ReadHalf<Connection>),
+    /// The payload of the client's WebSocket frames.
+    WebSocket {
+        reader: ReadHalf<Connection>,
+        decoder: Decoder,
+        writer: SharedWriter,
+        /// Decoded but not handed out yet.
+        pending: std::collections::VecDeque<Message>,
+    },
+}
+
+impl Source {
+    /// The next input bytes; `None` when the client's input ended (or broke the protocol).
+    async fn read(&mut self, buf: &mut [u8]) -> Option<Vec<u8>> {
+        match self {
+            Self::Upgraded(reader) => match reader.read(buf).await {
+                Ok(0) | Err(_) => None,
+                Ok(n) => Some(buf[..n].to_vec()),
+            },
+            Self::WebSocket {
+                reader,
+                decoder,
+                writer,
+                pending,
+            } => loop {
+                match pending.pop_front() {
+                    Some(Message::Data(data)) if data.is_empty() => {}
+                    Some(Message::Data(data)) => return Some(data),
+                    Some(Message::Ping(payload)) => {
+                        if !write_shared(writer, &websocket::pong(&payload)).await {
+                            return None;
+                        }
+                    }
+                    Some(Message::Close) => return None,
+                    None => {
+                        let n = match reader.read(buf).await {
+                            Ok(0) | Err(_) => return None,
+                            Ok(n) => n,
+                        };
+                        match decoder.feed(&buf[..n]) {
+                            Ok(messages) => pending.extend(messages),
+                            Err(error) => {
+                                tracing::debug!(%error, "the WebSocket client broke the protocol");
+                                return None;
+                            }
+                        }
+                    }
+                }
+            },
         }
     }
 }
@@ -102,7 +181,7 @@ pub(crate) fn respond<F, Fut>(
     run: F,
 ) -> ApiResponse
 where
-    F: FnOnce(Option<ReadHalf<Connection>>, Sink) -> Fut + Send + 'static,
+    F: FnOnce(Option<Source>, Sink) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let content_type = HeaderValue::from_static(content_type);
@@ -111,7 +190,7 @@ where
             match on_upgrade.await {
                 Ok(upgraded) => {
                     let (reader, writer) = tokio::io::split(TokioIo::new(upgraded));
-                    run(Some(reader), Sink::Upgraded(writer)).await;
+                    run(Some(Source::Upgraded(reader)), Sink::Upgraded(writer)).await;
                 }
                 Err(error) => tracing::debug!(%error, "the connection upgrade failed"),
             }
@@ -133,6 +212,60 @@ where
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, content_type);
+    response
+}
+
+/// The response that makes the connection a WebSocket (`accept`: the handshake's
+/// `Sec-WebSocket-Accept`, [`websocket::accept`]) and hands it to `run`. `None` if the
+/// connection cannot be taken over.
+pub(crate) fn respond_websocket<F, Fut>(
+    upgrade: Option<&Upgrade>,
+    accept: &str,
+    run: F,
+) -> Option<ApiResponse>
+where
+    F: FnOnce(Option<Source>, Sink) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let accept = HeaderValue::from_str(accept).ok()?;
+    let on_upgrade = upgrade.and_then(Upgrade::take)?;
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                let (reader, writer) = tokio::io::split(TokioIo::new(upgraded));
+                let writer: SharedWriter = Arc::new(tokio::sync::Mutex::new(writer));
+                let source = Source::WebSocket {
+                    reader,
+                    decoder: Decoder::default(),
+                    writer: Arc::clone(&writer),
+                    pending: std::collections::VecDeque::new(),
+                };
+                run(Some(source), Sink::WebSocket(writer)).await;
+            }
+            Err(error) => tracing::debug!(%error, "the WebSocket upgrade failed"),
+        }
+    });
+    let mut response = Response::new(body::full(Bytes::new()));
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
+    Some(response)
+}
+
+/// An attach that failed before any stream was set up, as Moby writes it onto the hijacked
+/// connection: the status, the raw stream's content type, the message as plain text ending in
+/// `\r\n`, and then the connection is closed.
+pub(crate) fn refuse(status: StatusCode, message: &str) -> ApiResponse {
+    let mut response = Response::new(body::full(format!("{message}\r\n")));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(crate::stdcopy::RAW_STREAM),
+    );
+    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
     response
 }
 
@@ -196,7 +329,7 @@ impl Session {
     /// the exit of an exec'd process), the input side ends the session, or the client leaves.
     pub(crate) async fn run(
         self,
-        reader: Option<ReadHalf<Connection>>,
+        reader: Option<Source>,
         mut sink: Sink,
         after_output: impl Future<Output = ()>,
     ) {
@@ -250,23 +383,15 @@ async fn session_ended(ended: &mut watch::Receiver<bool>) {
 }
 
 /// Copies the client's input to the process until it ends or the detach keys arrive.
-async fn forward_input(
-    mut reader: ReadHalf<Connection>,
-    mut input: Input,
-    end: watch::Sender<bool>,
-) {
+async fn forward_input(mut reader: Source, mut input: Input, end: watch::Sender<bool>) {
     let mut buf = vec![0; INPUT_READ_LEN];
-    loop {
-        let n = match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
+    while let Some(read) = reader.read(&mut buf).await {
         let (data, detach) = match &mut input.detach {
             Some(keys) => {
-                let scanned = keys.feed(&buf[..n]);
+                let scanned = keys.feed(&read);
                 (scanned.forward, scanned.detach)
             }
-            None => (buf[..n].to_vec(), false),
+            None => (read, false),
         };
         if !data.is_empty() {
             // A stdin that is gone swallows the input, as Moby's closed pipe does.
@@ -293,14 +418,25 @@ mod tests {
     fn recognizes_upgrade_requests() {
         let mut headers = HeaderMap::new();
         assert!(!requested(&headers));
-        headers.insert(
-            header::CONNECTION,
-            HeaderValue::from_static("keep-alive, Upgrade"),
-        );
-        assert!(requested(&headers));
-        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-        assert!(requested(&headers));
-        headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        // `Connection: Upgrade` alone names no protocol to switch to.
+        headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
         assert!(!requested(&headers));
+        // What the docker CLI sends.
+        headers.insert(header::UPGRADE, HeaderValue::from_static("tcp"));
+        assert!(requested(&headers));
+        // What Go's HTTP client sends when only `Upgrade` was set (Moby's `requestHijack`).
+        headers.remove(header::CONNECTION);
+        assert!(requested(&headers));
+    }
+
+    #[test]
+    fn a_refused_attach_is_plain_text_on_a_closing_connection() {
+        let response = refuse(StatusCode::NOT_FOUND, "No such container: doesnotexist");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/vnd.docker.raw-stream"
+        );
+        assert_eq!(response.headers()[header::CONNECTION], "close");
     }
 }
